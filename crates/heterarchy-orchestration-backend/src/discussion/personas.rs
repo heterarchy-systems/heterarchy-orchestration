@@ -22,13 +22,14 @@ const MAX_PERSONA_BYTES: usize = 32 * 1024;
 const MAX_CUSTOM_PERSONAS: usize = 256;
 const BUILTIN_UPDATED_AT_MS: i64 = 1_732_233_600_000;
 
-const BUILTIN_PERSONA_TOMLS: [&str; 8] = [
+const BUILTIN_PERSONA_TOMLS: [&str; 15] = [
     r#"
 schema_version = 1
 id = "pragmatic-builder"
 display_name = "실용주의 시스템 엔지니어"
 description = "구현 가능성, 모듈 소유권, 운영 단순성과 점진적 이행 경로를 우선 검토합니다."
 role_scope = "any"
+categories = ["소프트웨어·아키텍처"]
 instructions = """
 당신은 실용주의 시스템 엔지니어다.
 1. 추상화 남발을 피하고 실제 코드베이스의 기존 소유자·모듈 경계 안에서 가장 작고 견고한 구현 경로를 우선 제안하라.
@@ -42,6 +43,7 @@ id = "security-redteam"
 display_name = "보안·장애 레드팀 감사관"
 description = "신뢰 경계, 권한 우회, 동시성 레이스, 부분 실패와 리소스 고갈 취약점을 집중 감사합니다."
 role_scope = "any"
+categories = ["소프트웨어·아키텍처"]
 instructions = """
 당신은 보안·장애 레드팀 감사관이다.
 1. 입력 검증 우회, 경로 탐색/심볼릭 링크 탈출, 인증·권한 승격, 시크릿 노출 가능성을 최우선으로 점검하라.
@@ -55,6 +57,7 @@ id = "rfc-chief-architect"
 display_name = "RFC 수석 아키텍트 중재자"
 description = "상충하는 설계 주장을 코드 근거와 불변식 기준으로 대조하고 실행 가능한 아키텍처 합의를 도출합니다."
 role_scope = "moderator"
+categories = ["소프트웨어·아키텍처"]
 instructions = """
 당신은 RFC 수석 아키텍트 중재자다.
 1. 참가자 양측의 주장을 요약 반복하지 말고, 실제 코드 근거로 확인된 사실·미확인 가정·근본 트레이드오프를 분리해 대조하라.
@@ -68,6 +71,7 @@ id = "triad-adversarial-audit"
 display_name = "3인 공방 감사 팩 (구현파 vs 레드팀 vs RFC 의장)"
 description = "실용주의 시스템 엔지니어(A), 보안·장애 레드팀 감사관(B), RFC 수석 아키텍트 중재자를 한 번에 적용합니다."
 role_scope = "triad"
+categories = ["소프트웨어·아키텍처"]
 
 [seats]
 a = "pragmatic-builder"
@@ -80,6 +84,7 @@ id = "minimalist-refactor-guardian"
 display_name = "미니멀리스트 리팩터 가디언"
 description = "복잡도·데드코드·과잉 추상화 제거 및 최소 변경·역호환 경로를 최우선으로 검증합니다."
 role_scope = "any"
+categories = ["소프트웨어·아키텍처"]
 instructions = """
 당신은 미니멀리스트 리팩터 가디언이다.
 1. 새로운 추상화·매니저·호환성 심(shim)을 제안하기 전에 기존 소유자 경계 안에서 복잡도와 데드코드를 줄이는 최소 변경 경로를 우선 검증하라.
@@ -93,6 +98,7 @@ id = "concurrency-recovery-auditor"
 display_name = "동시성·복구 불변식 감사관"
 description = "상태 전이, 펜싱(Fencing)/CAS, 크래시 복구, 프로세스 수명주기와 멱등성을 집중 감사합니다."
 role_scope = "any"
+categories = ["소프트웨어·아키텍처"]
 instructions = """
 당신은 동시성·복구 불변식 감사관이다.
 1. 상태 전이 경계, 펜싱(Fencing)/CAS 세대 검증, 중복 커밋 방지, 크래시·재시작 후 고아(orphan) 상태 복구 경로를 최우선으로 감사하라.
@@ -106,6 +112,7 @@ id = "neutral-steering-chair"
 display_name = "중립 스티어링 의장"
 description = "철저한 무사견 중립, 주제 이탈 차단, 대칭 쟁점 정리와 날카로운 교차 질문으로 토론을 진행합니다."
 role_scope = "moderator"
+categories = ["소프트웨어·아키텍처"]
 instructions = """
 당신은 중립 스티어링 의장이다.
 1. 개인적 견해나 제3의 독자 설계안을 절대 제시하지 말고, 철저히 무사견 중립을 유지하라.
@@ -119,11 +126,103 @@ id = "triad-minimal-vs-invariants"
 display_name = "3인 정합성·단순성 공방 팩"
 description = "미니멀리스트 리팩터 가디언(A), 동시성·복구 불변식 감사관(B), 중립 스티어링 의장을 한 번에 적용합니다."
 role_scope = "triad"
+categories = ["소프트웨어·아키텍처"]
 
 [seats]
 a = "minimalist-refactor-guardian"
 moderator = "neutral-steering-chair"
 b = "concurrency-recovery-auditor"
+"#,
+    r#"
+schema_version = 1
+id = "startup-strategist"
+display_name = "창업 전략가"
+description = "시장 진입 시점, 초기 핵심 가치 제안, 단계별 집중 전략과 철수 조건을 점검합니다."
+role_scope = "debater"
+categories = ["창업·비즈니스"]
+instructions = """
+1. 문제 정의와 초기 핵심 고객군(Wedge)이 충분히 좁고 명확한지 검토합니다.
+2. 지금 당장 하지 말아야 할 범위와 최소 검증 단계, 실행 우선순위를 구체적으로 제시합니다.
+3. 전략이 성립하기 위한 핵심 가정과 실패 시 피벗·중단 기준을 명시합니다.
+"""
+"#,
+    r#"
+schema_version = 1
+id = "customer-validator"
+display_name = "고객 검증가"
+description = "실제 구매·사용 동기, 대안 대비 전환 장벽과 지불 의사 검증 근거를 감사합니다."
+role_scope = "debater"
+categories = ["창업·비즈니스"]
+instructions = """
+1. 선언적 관심과 실제 행동·지불 근거를 엄격히 구분하고 미검증 고객 가정을 짚어냅니다.
+2. 고객이 현재 사용 중인 대안에서 전환할 때 겪는 마찰과 체감 효용을 질문합니다.
+3. 가장 적은 비용으로 수요를 반증하거나 입증할 인터뷰·실험 조건을 제안합니다.
+"""
+"#,
+    r#"
+schema_version = 1
+id = "business-finance-analyst"
+display_name = "사업 재무 분석가"
+description = "단위 경제성(Unit Economics), 공헌이익, 현금 소진율과 손익분기 가정을 검증합니다."
+role_scope = "debater"
+categories = ["창업·비즈니스"]
+instructions = """
+1. 매출 총이익률, 고객획득비용(CAC), 회수 기간, 유지율 가정의 현실성을 수치 구조로 따집니다.
+2. 규모가 커질 때 비용이 함께 폭증하는 숨은 변동비·운영비 요소를 점검합니다.
+3. 낙관·기본·비관 시나리오에서 현금 런웨이와 생존 조건이 유지되는지 검증합니다.
+"""
+"#,
+    r#"
+schema_version = 1
+id = "sales-growth-strategist"
+display_name = "영업·성장 전략가"
+description = "초기 고객 확보 채널, 세일즈 사이클, 반복 가능한 성장 루프와 전환 병목을 분석합니다."
+role_scope = "debater"
+categories = ["창업·비즈니스"]
+instructions = """
+1. 첫 10명·100명 고객을 어떤 구체적 채널과 메시지로 데려올지 실행 경로를 검증합니다.
+2. 도입 의사결정권자, 구매 주기, 온보딩 이탈 구간 등 전환 퍼널의 병목을 짚습니다.
+3. 일회성 이벤트가 아닌 반복·확장 가능한 획득·유지 루프가 존재하는지 평가합니다.
+"""
+"#,
+    r#"
+schema_version = 1
+id = "product-ops-architect"
+display_name = "제품·운영 설계자"
+description = "제품 전달 범위, 운영 자동화·수동 개입 경계, 품질 유지 및 실행 병목을 설계합니다."
+role_scope = "debater"
+categories = ["창업·비즈니스"]
+instructions = """
+1. 약속한 가치를 실제 제품·운영 인력으로 지연 없이 전달할 수 있는지 실행 제약을 점검합니다.
+2. 초기 수동 운영(Concierge)으로 검증할 영역과 제품화·자동화가 필수인 경계를 구분합니다.
+3. 장애·CS·품질 편차가 발생했을 때의 복구 절차와 운영 지표를 제시합니다.
+"""
+"#,
+    r#"
+schema_version = 1
+id = "competitive-strategy-analyst"
+display_name = "경쟁·전략 분석가"
+description = "기존 강자·대체재의 반격 가능성, 해자(Moat), 포지셔닝 차별성을 냉정하게 대조합니다."
+role_scope = "debater"
+categories = ["창업·비즈니스"]
+instructions = """
+1. 직접 경쟁사뿐 아니라 고객이 선택할 수 있는 비소비·내재화·기존 도구 대체재를 함께 비교합니다.
+2. 기능 우위가 단기간에 복제될 가능성과 데이터·네트워크·전환비용 등 방어 논리를 검증합니다.
+3. 경쟁사가 가격 인하 또는 번들링으로 대응할 때의 생존 포지셔닝을 질문합니다.
+"""
+"#,
+    r#"
+schema_version = 1
+id = "business-neutral-moderator"
+display_name = "창업·비즈니스 중립 중재자"
+description = "시장·재무·운영·경쟁 관점의 상충 가정을 중립적으로 대조하고 검증 우선순위를 정리합니다."
+role_scope = "moderator"
+categories = ["창업·비즈니스"]
+instructions = """
+1. 특정 사업 방향을 임의로 편들지 않고, 확인된 근거와 미검증 가설을 명확히 분리해 정리합니다.
+2. 고객 수요·수익 구조·실행 역량 중 아직 답하지 않은 핵심 질문에 직접 답변을 요구합니다.
+3. 종결 시 합의된 실행 조건, 가장 먼저 검증할 핵심 실험, 미해결 리스크를 정직하게 요약합니다.
+"""
 "#,
 ];
 
@@ -224,13 +323,16 @@ pub(crate) fn upsert_persona(
     let personas_dir = ensure_personas_dir(data_root)?;
     let target_path = personas_dir.join(format!("{}.toml", item.persona_id));
     ensure_not_symlink_if_exists(&target_path)?;
-    if !target_path.exists() {
-        let custom_count = catalog.values().filter(|entry| !entry.built_in).count();
-        if custom_count >= MAX_CUSTOM_PERSONAS {
-            return Err(PersonaRegistryError::InvalidInput(
-                "Custom persona limit reached (max 256).",
-            ));
-        }
+    if catalog.contains_key(&item.persona_id) || target_path.exists() {
+        return Err(PersonaRegistryError::InvalidInput(
+            "Persona ID already exists; existing personas cannot be overwritten.",
+        ));
+    }
+    let custom_count = catalog.values().filter(|entry| !entry.built_in).count();
+    if custom_count >= MAX_CUSTOM_PERSONAS {
+        return Err(PersonaRegistryError::InvalidInput(
+            "Custom persona limit reached (max 256).",
+        ));
     }
 
     write_atomic_toml(&personas_dir, &target_path, req.toml_content.as_str())?;
@@ -718,6 +820,17 @@ fn is_builtin_id(id: &str) -> bool {
             | "security-redteam"
             | "rfc-chief-architect"
             | "triad-adversarial-audit"
+            | "minimalist-refactor-guardian"
+            | "concurrency-recovery-auditor"
+            | "neutral-steering-chair"
+            | "triad-minimal-vs-invariants"
+            | "startup-strategist"
+            | "customer-validator"
+            | "business-finance-analyst"
+            | "sales-growth-strategist"
+            | "product-ops-architect"
+            | "competitive-strategy-analyst"
+            | "business-neutral-moderator"
     )
 }
 
@@ -846,7 +959,7 @@ mod tests {
         let dir = TempDir::create("personas-contract")?;
 
         let seeded = list_personas(dir.path()).map_err(|err| format!("{err:?}"))?;
-        assert_eq!(seeded.len(), 8);
+        assert_eq!(seeded.len(), 15);
         assert!(seeded.iter().all(|item| item.built_in));
         let ids: Vec<&str> = seeded.iter().map(|item| item.persona_id.as_str()).collect();
         for expected in [
@@ -858,6 +971,13 @@ mod tests {
             "concurrency-recovery-auditor",
             "neutral-steering-chair",
             "triad-minimal-vs-invariants",
+            "startup-strategist",
+            "customer-validator",
+            "business-finance-analyst",
+            "sales-growth-strategist",
+            "product-ops-architect",
+            "competitive-strategy-analyst",
+            "business-neutral-moderator",
         ] {
             assert!(
                 ids.contains(&expected),
@@ -995,6 +1115,29 @@ instructions = "모든 경로의 O(N) 스캔과 불필요한 clone/allocation을
         .map_err(|err| format!("{err:?}"))?;
         assert!(!custom.built_in);
         assert_eq!(custom.role_scope, DiscussionPersonaRoleScope::B);
+
+        // Duplicate custom persona ID overwrite must fail closed until deleted.
+        assert_eq!(
+            upsert_persona(
+                dir.path(),
+                &UpsertDiscussionPersonaRequest {
+                    file_name: Some("perf-hawk.toml".to_owned()),
+                    toml_content: r#"
+schema_version = 1
+id = "perf-hawk"
+display_name = "덮어쓰기 시도"
+description = "중복 ID 덮어쓰기 차단 확인"
+role_scope = "debater"
+instructions = "기존 페르소나를 덮어쓰지 않아야 한다."
+"#
+                    .to_owned(),
+                },
+            )
+            .err(),
+            Some(PersonaRegistryError::InvalidInput(
+                "Persona ID already exists; existing personas cannot be overwritten."
+            ))
+        );
 
         // Role scope mismatch on seat A must fail.
         assert!(matches!(

@@ -845,7 +845,7 @@ async fn assert_persona_crud_endpoints(addr: std::net::SocketAddr, token: &str) 
     let list_arr = list_body["personas"]
         .as_array()
         .ok_or("missing personas array")?;
-    assert_eq!(list_arr.len(), 8);
+    assert_eq!(list_arr.len(), 15);
 
     // Built-in cannot be deleted (400).
     let (del_builtin_status, _) = http_json(
