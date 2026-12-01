@@ -48,7 +48,7 @@ pub use profile_catalog::{
     AgentProfileRuntimeSessionRevision, AgentProfileRuntimeSessionState, CliEngine,
     CreateAgentProfile, CreateAgentProfileRuntimeSession, ExecutionPreference,
     ProfileConfiguration, ProfileMutation, ProfileMutationCommand, ProfileMutationKind,
-    ProfileMutationReceipt, RolePromptDigest,
+    ProfileMutationReceipt, RolePromptDigest, is_retired_model_id,
 };
 pub use profile_catalog::{
     AgentProfileLogicalSessionHistory, MAX_AGENT_PROFILE_LOGICAL_SESSION_LINKS,

@@ -89,7 +89,7 @@ mod tests {
             Uuid::from_u128(0xD102),
             "luna-rust-01".to_owned(),
             "Luna Rust 01".to_owned(),
-            Some("gpt-5.6-luna".to_owned()),
+            Some("gpt-6-luna".to_owned()),
             Some("max".to_owned()),
             vec!["rust".to_owned()],
             AgentProfileCreationOrigin::UserManual,

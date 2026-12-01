@@ -98,8 +98,30 @@ pub(super) const AGENT_PROFILE_MUTATION_CAPABILITIES_TABLE_SQL: &str = StaticSql
 )
 .as_str();
 
-pub(super) const SELECT_PROFILE_IDS_FOR_LIST_SQL: &str = StaticSql::dml(
-    "SELECT profile_id FROM agent_profiles ORDER BY created_at_ms DESC, profile_id DESC LIMIT ?1",
+pub(super) const SELECT_PROFILES_FOR_LIST_SQL: &str = StaticSql::dml(
+    "SELECT profile_id,request_id,stable_name,display_name,provider_family,
+       preferred_model,preferred_reasoning,lifecycle_state,creation_origin,
+       created_at_ms,updated_at_ms,last_used_at_ms,revision
+FROM agent_profiles ORDER BY created_at_ms DESC,profile_id DESC LIMIT ?1",
+)
+.as_str();
+
+pub(super) const SELECT_PROFILES_BY_IDS_SQL: &str = StaticSql::dml(
+    "SELECT p.profile_id,p.request_id,p.stable_name,p.display_name,p.provider_family,
+       p.preferred_model,p.preferred_reasoning,p.lifecycle_state,p.creation_origin,
+       p.created_at_ms,p.updated_at_ms,p.last_used_at_ms,p.revision
+FROM agent_profiles AS p
+INNER JOIN (SELECT DISTINCT unhex(value) AS profile_id FROM json_each(?1)) AS target
+  ON target.profile_id=p.profile_id",
+)
+.as_str();
+
+pub(super) const SELECT_PROFILE_CAPABILITIES_BY_IDS_SQL: &str = StaticSql::dml(
+    "SELECT c.profile_id,c.capability
+FROM agent_profile_capabilities AS c
+INNER JOIN (SELECT DISTINCT unhex(value) AS profile_id FROM json_each(?1)) AS target
+  ON target.profile_id=c.profile_id
+ORDER BY c.profile_id,c.capability",
 )
 .as_str();
 
@@ -152,8 +174,11 @@ FROM agent_profile_runtime_sessions WHERE runtime_session_id=?1",
 )
 .as_str();
 
-pub(super) const SELECT_RUNTIME_SESSION_HISTORY_IDS_SQL: &str = StaticSql::dml(
-    "SELECT runtime_session_id FROM agent_profile_runtime_sessions
+pub(super) const SELECT_RUNTIME_SESSION_HISTORY_SQL: &str = StaticSql::dml(
+    "SELECT runtime_session_id,request_id,profile_id,provider_family,
+       provider_conversation_id,state,opened_at_ms,last_seen_at_ms,
+       closed_at_ms,revision
+FROM agent_profile_runtime_sessions
 WHERE profile_id=?1 ORDER BY opened_at_ms DESC,runtime_session_id DESC LIMIT ?2",
 )
 .as_str();

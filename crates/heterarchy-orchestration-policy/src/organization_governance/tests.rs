@@ -645,3 +645,219 @@ fn exact_merit_comparison_handles_maximum_u64_weights() -> Result<(), Box<dyn Er
     );
     Ok(())
 }
+
+#[test]
+fn hard_caps_enforce_four_teams_and_twelve_logical_agents() {
+    assert_eq!(MAX_WORKSPACE_TEAMS, 4);
+    assert_eq!(MAX_WORKSPACE_LOGICAL_AGENTS, 12);
+    assert_eq!(MAX_TEAM_LOGICAL_AGENTS, 12);
+    assert_eq!(MAX_SWARM_RUN_MEMBERS, 12);
+
+    assert_eq!(check_workspace_team_cap(3), CapacityCapDecision::Allowed);
+    assert_eq!(
+        check_workspace_team_cap(4),
+        CapacityCapDecision::AtCapacity {
+            current: 4,
+            limit: 4
+        }
+    );
+
+    assert_eq!(
+        check_workspace_logical_agent_cap(12),
+        CapacityCapDecision::Allowed
+    );
+    assert_eq!(
+        check_workspace_logical_agent_cap(13),
+        CapacityCapDecision::AtCapacity {
+            current: 13,
+            limit: 12
+        }
+    );
+
+    assert!(team_member_cap_is_valid(12));
+    assert!(!team_member_cap_is_valid(13));
+    assert_eq!(check_team_member_cap(5, 5), CapacityCapDecision::Allowed);
+    assert_eq!(
+        check_team_member_cap(6, 5),
+        CapacityCapDecision::AtCapacity {
+            current: 6,
+            limit: 5
+        }
+    );
+    assert_eq!(check_team_member_cap(12, 12), CapacityCapDecision::Allowed);
+    assert_eq!(
+        check_team_member_cap(13, 16),
+        CapacityCapDecision::AtCapacity {
+            current: 13,
+            limit: 12
+        }
+    );
+}
+
+#[test]
+fn excluded_models_policy_blocks_exact_alias_and_family_prefix_variants() {
+    let mut policy = OrganizationGovernancePolicy::new(["gemini-4-carbon", "claude-medium"]);
+    assert!(policy.is_model_excluded("gemini-4-carbon"));
+    assert!(policy.is_model_excluded("gemini-4-carbon-high"));
+    assert!(policy.is_model_excluded("carbon"));
+    assert!(policy.is_model_excluded("claude-medium"));
+    assert!(policy.is_model_excluded("claude-sonnet-4-6"));
+    assert!(policy.is_model_excluded("claude-sonnet-4-6-high"));
+    assert!(!policy.is_model_excluded("gemini-4-argon"));
+    assert!(!policy.is_model_excluded("gpt-6.1-sol"));
+    assert!(!policy.is_model_excluded("gpt-6-astra"));
+
+    assert_eq!(
+        policy.ensure_model_allowed("gemini-4-carbon-medium"),
+        Err(GovernancePolicyError::ModelExcluded {
+            model_id: "gemini-4-carbon-medium".to_owned(),
+        })
+    );
+    assert!(policy.ensure_model_allowed("gemini-4-argon-high").is_ok());
+
+    policy.apply_mutation(GovernanceMutationAction::UpdateExcludedModels {
+        excluded_models: vec!["gemini-4-argon".to_owned()],
+    });
+    assert!(policy.is_model_excluded("gemini-4-argon-high"));
+    assert!(!policy.is_model_excluded("gemini-4-carbon"));
+
+    assert_eq!(required_swarm_verifier_quorum(0), 1);
+    assert_eq!(required_swarm_verifier_quorum(1), 1);
+    assert_eq!(required_swarm_verifier_quorum(4), 1);
+    assert_eq!(required_swarm_verifier_quorum(5), 2);
+    assert_eq!(required_swarm_verifier_quorum(8), 2);
+    assert_eq!(required_swarm_verifier_quorum(9), 3);
+    assert_eq!(required_swarm_verifier_quorum(12), 3);
+}
+
+#[test]
+fn tf_secondment_holds_zero_voting_rights_even_with_tenure_and_merit() -> Result<(), Box<dyn Error>>
+{
+    let perfect_score = final_performance(10, 10)?;
+    assert_eq!(
+        team_member_voter_eligibility(
+            TeamMembershipSecondment::ActiveHomeMember,
+            0,
+            TEAM_VOTER_TENURE_MS * 2,
+            perfect_score,
+        )?,
+        TeamVoterEligibility::Eligible(TeamVoterEligibilityBasis::Tenure)
+    );
+    assert_eq!(
+        team_member_voter_eligibility(
+            TeamMembershipSecondment::SecondedToTaskForce,
+            0,
+            TEAM_VOTER_TENURE_MS * 2,
+            perfect_score,
+        )?,
+        TeamVoterEligibility::Ineligible
+    );
+    assert_eq!(
+        team_member_voter_eligibility(
+            TeamMembershipSecondment::SecondedToTaskForce,
+            1,
+            1,
+            final_performance(31, 100)?,
+        )?,
+        TeamVoterEligibility::Ineligible
+    );
+    assert!(matches!(
+        team_member_voter_eligibility(
+            TeamMembershipSecondment::SecondedToTaskForce,
+            2,
+            1,
+            PerformanceEvaluation::NotEvaluable,
+        ),
+        Err(OrganizationGovernanceError::ElectionOpenedBeforeMembership)
+    ));
+    Ok(())
+}
+
+#[test]
+fn quorum_minimum_yes_and_missed_quorum_thirty_minute_lock_match_phase_one()
+-> Result<(), Box<dyn Error>> {
+    assert_eq!(RECALL_DECISION_WINDOW_MS, 300_000);
+    assert_eq!(MISSED_QUORUM_LOCKOUT_MS, 1_800_000);
+
+    let expected_team_quorums = [0, 1, 2, 2, 3, 4, 4, 5, 6];
+    let expected_workspace_quorums = [0, 1, 2, 3, 3, 4, 5, 6, 6];
+    let expected_min_yes = [2, 2, 2, 2, 3, 3, 4, 4, 5];
+    for e in 0..=8 {
+        assert_eq!(
+            required_quorum(e, ElectionScope::Team)?,
+            expected_team_quorums[e]
+        );
+        assert_eq!(
+            required_quorum(e, ElectionScope::Workspace)?,
+            expected_workspace_quorums[e]
+        );
+        assert_eq!(minimum_yes_votes(e), expected_min_yes[e]);
+    }
+
+    let deadline = 1_000_000;
+    let missed_quorum = ElectionTallyInput::new(
+        ElectionScope::Team,
+        deadline - RECALL_DECISION_WINDOW_MS,
+        vec![1, 2, 3, 4, 5],
+        vec![
+            ballot(1, ElectionVote::Yes, deadline - 10)?,
+            ballot(2, ElectionVote::Abstain, deadline - 5)?,
+        ],
+        deadline,
+        deadline,
+    )?;
+    let missed_tally = tally_election(&missed_quorum)?;
+    assert_eq!(missed_tally.required_quorum(), 4);
+    assert_eq!(missed_tally.minimum_yes_votes(), 3);
+    assert_eq!(missed_tally.status(), ElectionTallyStatus::NoQuorum);
+    assert_eq!(
+        classify_recall_disposition(missed_tally, deadline)?,
+        RecallGovernanceDisposition::Invalidated {
+            lockout_until_ms: deadline + MISSED_QUORUM_LOCKOUT_MS,
+        }
+    );
+    assert!(matches!(
+        classify_recall_disposition(missed_tally, u64::MAX),
+        Err(OrganizationGovernanceError::ArithmeticOverflow)
+    ));
+
+    let rejected_with_quorum = ElectionTallyInput::new(
+        ElectionScope::Team,
+        deadline - RECALL_DECISION_WINDOW_MS,
+        vec![1, 2, 3, 4, 5],
+        vec![
+            ballot(1, ElectionVote::Yes, deadline - 10)?,
+            ballot(2, ElectionVote::Abstain, deadline - 9)?,
+            ballot(3, ElectionVote::Abstain, deadline - 8)?,
+            ballot(4, ElectionVote::Abstain, deadline - 7)?,
+            ballot(5, ElectionVote::Abstain, deadline - 6)?,
+        ],
+        deadline,
+        deadline,
+    )?;
+    let rejected_tally = tally_election(&rejected_with_quorum)?;
+    assert_eq!(
+        classify_recall_disposition(rejected_tally, deadline)?,
+        RecallGovernanceDisposition::Rejected
+    );
+
+    let n4_reduced_electorate = ElectionTallyInput::new(
+        ElectionScope::Team,
+        deadline - RECALL_DECISION_WINDOW_MS,
+        vec![1, 2, 3],
+        vec![
+            ballot(1, ElectionVote::Yes, deadline - 10)?,
+            ballot(2, ElectionVote::Yes, deadline - 5)?,
+        ],
+        deadline,
+        deadline,
+    )?;
+    let n4_tally = tally_election(&n4_reduced_electorate)?;
+    assert_eq!(n4_tally.required_quorum(), 2);
+    assert_eq!(n4_tally.minimum_yes_votes(), 2);
+    assert_eq!(
+        classify_recall_disposition(n4_tally, deadline)?,
+        RecallGovernanceDisposition::Approved
+    );
+    Ok(())
+}

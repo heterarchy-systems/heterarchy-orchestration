@@ -52,7 +52,6 @@ impl McpTokenCatalog {
         Ok(Self { path, connection })
     }
 
-    #[cfg(target_os = "linux")]
     pub(crate) fn path_exists(path: &Path) -> Result<bool, McpTokenCatalogError> {
         let parent = path
             .parent()

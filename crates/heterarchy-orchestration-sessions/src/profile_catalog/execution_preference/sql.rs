@@ -138,6 +138,24 @@ FROM agent_profile_execution_preferences WHERE profile_id=?1",
 )
 .as_str();
 
+pub(super) const SELECT_PROFILE_PREFERENCES_BY_IDS_SQL: &str = StaticSql::dml(
+    "SELECT p.profile_id,p.cli_engine,p.preferred_model,p.preferred_reasoning,p.role_prompt_digest
+FROM agent_profile_execution_preferences AS p
+INNER JOIN (SELECT DISTINCT unhex(value) AS profile_id FROM json_each(?1)) AS target
+  ON target.profile_id=p.profile_id
+ORDER BY p.profile_id",
+)
+.as_str();
+
+pub(super) const SELECT_PROFILE_EXECUTION_CAPABILITIES_BY_IDS_SQL: &str = StaticSql::dml(
+    "SELECT c.profile_id,c.capability
+FROM agent_profile_execution_capabilities AS c
+INNER JOIN (SELECT DISTINCT unhex(value) AS profile_id FROM json_each(?1)) AS target
+  ON target.profile_id=c.profile_id
+ORDER BY c.profile_id,c.capability",
+)
+.as_str();
+
 pub(super) const SELECT_PROFILE_CAPABILITIES_SQL: &str = StaticSql::dml(
     "SELECT capability FROM agent_profile_execution_capabilities
 WHERE profile_id=?1 ORDER BY capability",

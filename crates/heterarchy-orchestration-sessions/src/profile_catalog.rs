@@ -6,7 +6,8 @@
 //! the later identity-mapping cutover so existing session/member/effect keys stay
 //! authoritative until explicit migration proof exists.
 
-use std::fmt;
+use std::collections::BTreeMap;
+use std::fmt::{self, Write as _};
 use std::fs;
 use std::io;
 use std::os::unix::fs::MetadataExt as _;
@@ -33,7 +34,9 @@ pub use deletion::{
     AgentProfileDeletionManifest, AgentProfileDeletionRuntimeEntry,
     AgentProfileDeletionRuntimeEntryPage, AgentProfileDeletionRuntimeTarget,
 };
-pub use execution_preference::{CliEngine, ExecutionPreference, RolePromptDigest};
+pub use execution_preference::{
+    CliEngine, ExecutionPreference, RolePromptDigest, is_retired_model_id,
+};
 pub use home_acceptance::{
     HomeAcceptanceProfileAcquireOutcome, HomeAcceptanceProfileError, HomeAcceptanceProfileIntent,
     HomeAcceptanceProfileOperationsAdmission, HomeAcceptanceProfileOperationsResolution,
@@ -56,10 +59,11 @@ use sql::{
     INSERT_PROFILE_MUTATION_CAPABILITY_SQL, INSERT_PROFILE_MUTATION_RECEIPT_SQL,
     INSERT_PROFILE_SQL, QUICK_CHECK_SQL, SELECT_LOGICAL_SESSION_HISTORY_SQL,
     SELECT_LOGICAL_SESSION_LINK_BY_REQUEST_SQL, SELECT_LOGICAL_SESSION_LINK_BY_SESSION_SQL,
-    SELECT_PROFILE_BY_ID_SQL, SELECT_PROFILE_CAPABILITIES_SQL, SELECT_PROFILE_ID_BY_REQUEST_SQL,
-    SELECT_PROFILE_IDS_FOR_LIST_SQL, SELECT_PROFILE_MUTATION_CAPABILITIES_SQL,
-    SELECT_PROFILE_MUTATION_RECEIPT_SQL, SELECT_RUNTIME_SESSION_BY_ID_SQL,
-    SELECT_RUNTIME_SESSION_HISTORY_IDS_SQL, SELECT_RUNTIME_SESSION_ID_BY_REQUEST_SQL,
+    SELECT_PROFILE_BY_ID_SQL, SELECT_PROFILE_CAPABILITIES_BY_IDS_SQL,
+    SELECT_PROFILE_CAPABILITIES_SQL, SELECT_PROFILE_ID_BY_REQUEST_SQL,
+    SELECT_PROFILE_MUTATION_CAPABILITIES_SQL, SELECT_PROFILE_MUTATION_RECEIPT_SQL,
+    SELECT_PROFILES_BY_IDS_SQL, SELECT_PROFILES_FOR_LIST_SQL, SELECT_RUNTIME_SESSION_BY_ID_SQL,
+    SELECT_RUNTIME_SESSION_HISTORY_SQL, SELECT_RUNTIME_SESSION_ID_BY_REQUEST_SQL,
     SELECT_RUNTIME_SESSIONS_PAGE_SQL, SELECT_TABLE_SCHEMA_SQL, UPDATE_PROFILE_SQL,
 };
 
@@ -454,6 +458,9 @@ impl CreateAgentProfile {
             preferred_model.as_deref(),
             MAX_PROVIDER_PREFERENCE_BYTES,
         )?;
+        if preferred_model.as_deref().is_some_and(is_retired_model_id) {
+            return Err(AgentProfileError::InvalidIdentity("preferred_model"));
+        }
         validate_optional_text(
             "preferred_reasoning",
             preferred_reasoning.as_deref(),
@@ -1212,6 +1219,36 @@ impl AgentProfileCatalog {
         Ok(Some((profile, state)))
     }
 
+    /// Batch-resolve a slice of Profiles and derive each Profile's operational
+    /// state from the same decoded rows (`4` queries total regardless of batch size).
+    ///
+    /// # Errors
+    /// Returns path-integrity, corrupt-row, or SQLite errors. Missing Profiles
+    /// are omitted from the returned map.
+    pub fn resolve_many_with_operational_state(
+        &self,
+        profile_ids: &[AgentProfileId],
+    ) -> Result<
+        BTreeMap<AgentProfileId, (AgentProfile, AgentProfileOperationalState)>,
+        AgentProfileError,
+    > {
+        self.ensure_live_binding()?;
+        if profile_ids.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let profiles = load_profiles_by_ids(&self.connection, profile_ids)?;
+        // Preserve the revalidation previously performed after resolve.
+        self.ensure_live_binding()?;
+        Ok(profiles
+            .into_iter()
+            .map(|profile| {
+                let id = profile.id();
+                let state = derive_operational_state(&profile);
+                (id, (profile, state))
+            })
+            .collect())
+    }
+
     /// Resolve one Profile by its global stable identity.
     ///
     /// # Errors
@@ -1223,9 +1260,8 @@ impl AgentProfileCatalog {
 
     /// Read a bounded, newest-first page of the app-global Profile catalog.
     ///
-    /// The page cap keeps the deliberate per-profile load (one canonical
-    /// decode path) bounded; this is an operator observation surface, not a
-    /// fan-out hot path.
+    /// The page cap keeps the operator observation read bounded (`<= 4` batched
+    /// queries total).
     ///
     /// # Errors
     /// Returns out-of-bounds limits, invalid stored identities, and storage
@@ -1234,28 +1270,9 @@ impl AgentProfileCatalog {
         if limit == 0 || limit > MAX_PROFILES_PER_LIST {
             return Err(AgentProfileError::InvalidIdentity("profile list limit"));
         }
-        let statement = self.connection.prepare(SELECT_PROFILE_IDS_FOR_LIST_SQL);
-        let mut statement = statement?;
-        let ids = statement
-            .query_map(
-                params![
-                    i64::try_from(limit)
-                        .map_err(|_| AgentProfileError::InvalidIdentity("profile list limit"))?
-                ],
-                |row| row.get::<_, Vec<u8>>(0),
-            )?
-            .collect::<Result<Vec<_>, _>>()?;
-        drop(statement);
-        let mut profiles = Vec::with_capacity(ids.len());
-        for id in ids {
-            let uuid = Uuid::from_slice(&id)
-                .map_err(|_| AgentProfileError::Corrupt("profile id length"))?;
-            let profile_id = AgentProfileId::from_uuid(uuid)?;
-            if let Some(profile) = load_profile(&self.connection, profile_id)? {
-                profiles.push(profile);
-            }
-        }
-        Ok(profiles)
+        let sql_limit = i64::try_from(limit)
+            .map_err(|_| AgentProfileError::InvalidIdentity("profile list limit"))?;
+        load_profiles_for_list(&self.connection, sql_limit)
     }
 
     /// Persist an immutable Profile-to-logical-Session identity link after the
@@ -1973,6 +1990,21 @@ struct RawRuntimeSession {
     revision: i64,
 }
 
+fn raw_runtime_session_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawRuntimeSession> {
+    Ok(RawRuntimeSession {
+        id: row.get(0)?,
+        request_id: row.get(1)?,
+        profile_id: row.get(2)?,
+        provider_family: row.get(3)?,
+        provider_conversation_id: row.get(4)?,
+        state: row.get(5)?,
+        opened_at: row.get(6)?,
+        last_seen_at: row.get(7)?,
+        closed_at: row.get(8)?,
+        revision: row.get(9)?,
+    })
+}
+
 fn load_runtime_session(
     connection: &Connection,
     id: AgentProfileRuntimeSessionId,
@@ -1981,20 +2013,7 @@ fn load_runtime_session(
         .query_row(
             SELECT_RUNTIME_SESSION_BY_ID_SQL,
             params![id.into_uuid().as_bytes()],
-            |row| {
-                Ok(RawRuntimeSession {
-                    id: row.get(0)?,
-                    request_id: row.get(1)?,
-                    profile_id: row.get(2)?,
-                    provider_family: row.get(3)?,
-                    provider_conversation_id: row.get(4)?,
-                    state: row.get(5)?,
-                    opened_at: row.get(6)?,
-                    last_seen_at: row.get(7)?,
-                    closed_at: row.get(8)?,
-                    revision: row.get(9)?,
-                })
-            },
+            raw_runtime_session_from_row,
         )
         .optional()?;
     raw.as_ref().map(decode_runtime_session).transpose()
@@ -2038,20 +2057,24 @@ fn runtime_session_history(
 ) -> Result<AgentProfileRuntimeSessionHistory, AgentProfileError> {
     let limit = i64::try_from(MAX_AGENT_PROFILE_RUNTIME_SESSIONS + 1)
         .map_err(|_| AgentProfileError::Corrupt("runtime Session history bound"))?;
-    let mut statement = connection.prepare(SELECT_RUNTIME_SESSION_HISTORY_IDS_SQL)?;
-    let ids = statement
-        .query_map(params![profile_id.into_uuid().as_bytes(), limit], |row| {
-            row.get::<_, Vec<u8>>(0)
-        })?
+    let mut statement = connection.prepare(SELECT_RUNTIME_SESSION_HISTORY_SQL)?;
+    let raw_sessions = statement
+        .query_map(
+            params![profile_id.into_uuid().as_bytes(), limit],
+            raw_runtime_session_from_row,
+        )?
         .collect::<Result<Vec<_>, _>>()?;
-    let truncated = ids.len() > MAX_AGENT_PROFILE_RUNTIME_SESSIONS;
-    let mut sessions = Vec::with_capacity(ids.len().min(MAX_AGENT_PROFILE_RUNTIME_SESSIONS));
-    for raw in ids.into_iter().take(MAX_AGENT_PROFILE_RUNTIME_SESSIONS) {
-        let id = AgentProfileRuntimeSessionId::from_uuid(decode_uuid("runtime_session_id", &raw)?)?;
-        sessions.push(
-            load_runtime_session(connection, id)?
-                .ok_or(AgentProfileError::RuntimeSessionMissing(id))?,
-        );
+    let truncated = raw_sessions.len() > MAX_AGENT_PROFILE_RUNTIME_SESSIONS;
+    let mut sessions =
+        Vec::with_capacity(raw_sessions.len().min(MAX_AGENT_PROFILE_RUNTIME_SESSIONS));
+    for raw in raw_sessions.iter().take(MAX_AGENT_PROFILE_RUNTIME_SESSIONS) {
+        let session = decode_runtime_session(raw)?;
+        if session.profile_id() != profile_id {
+            return Err(AgentProfileError::Corrupt(
+                "Runtime Session history crossed Profile scope",
+            ));
+        }
+        sessions.push(session);
     }
     Ok(AgentProfileRuntimeSessionHistory {
         sessions,
@@ -2615,57 +2638,192 @@ fn insert_profile(
     Ok(())
 }
 
+struct RawProfileRow {
+    profile_id: Vec<u8>,
+    request_id: Vec<u8>,
+    stable_name: String,
+    display_name: String,
+    provider_family: i64,
+    preferred_model: Option<String>,
+    preferred_reasoning: Option<String>,
+    lifecycle_state: i64,
+    creation_origin: i64,
+    created_at_ms: i64,
+    updated_at_ms: i64,
+    last_used_at_ms: Option<i64>,
+    revision: i64,
+}
+
+fn raw_profile_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawProfileRow> {
+    Ok(RawProfileRow {
+        profile_id: row.get(0)?,
+        request_id: row.get(1)?,
+        stable_name: row.get(2)?,
+        display_name: row.get(3)?,
+        provider_family: row.get(4)?,
+        preferred_model: row.get(5)?,
+        preferred_reasoning: row.get(6)?,
+        lifecycle_state: row.get(7)?,
+        creation_origin: row.get(8)?,
+        created_at_ms: row.get(9)?,
+        updated_at_ms: row.get(10)?,
+        last_used_at_ms: row.get(11)?,
+        revision: row.get(12)?,
+    })
+}
+
+fn push_base_capability(
+    capabilities: &mut Vec<String>,
+    capability: String,
+) -> Result<(), AgentProfileError> {
+    if capabilities.len() >= MAX_CAPABILITIES {
+        return Err(AgentProfileError::Corrupt(
+            "agent profile capability count exceeded bound",
+        ));
+    }
+    validate_text("capability", &capability, MAX_CAPABILITY_BYTES)?;
+    capabilities.push(capability);
+    Ok(())
+}
+
+fn decode_raw_profile_row(
+    raw: RawProfileRow,
+    base_capabilities: Vec<String>,
+    execution_preference: Option<ExecutionPreference>,
+) -> Result<AgentProfile, AgentProfileError> {
+    let profile_id = decode_profile_id(&raw.profile_id, "profile_id")?;
+    let request_id = decode_uuid("request_id", &raw.request_id)?;
+    validate_text("stable_name", &raw.stable_name, MAX_PROFILE_NAME_BYTES)?;
+    validate_text("display_name", &raw.display_name, MAX_PROFILE_NAME_BYTES)?;
+    validate_optional_text(
+        "preferred_model",
+        raw.preferred_model.as_deref(),
+        MAX_PROVIDER_PREFERENCE_BYTES,
+    )?;
+    validate_optional_text(
+        "preferred_reasoning",
+        raw.preferred_reasoning.as_deref(),
+        MAX_PROVIDER_PREFERENCE_BYTES,
+    )?;
+    Ok(AgentProfile {
+        id: profile_id,
+        request_id,
+        stable_name: raw.stable_name,
+        display_name: raw.display_name,
+        provider_family: decode_profile_provider(raw.provider_family)?,
+        preferred_model: raw.preferred_model,
+        preferred_reasoning: raw.preferred_reasoning,
+        base_capabilities,
+        execution_preference,
+        lifecycle_state: decode_lifecycle(raw.lifecycle_state)?,
+        creation_origin: decode_origin(raw.creation_origin)?,
+        created_at: TimestampMillis::new(raw.created_at_ms)?,
+        updated_at: TimestampMillis::new(raw.updated_at_ms)?,
+        last_used_at: raw.last_used_at_ms.map(TimestampMillis::new).transpose()?,
+        revision: AgentProfileRevision::new(raw.revision)?,
+    })
+}
+
+fn encode_profile_ids_json(profile_ids: &[AgentProfileId]) -> String {
+    let mut json = String::with_capacity(2 + profile_ids.len() * 35);
+    json.push('[');
+    for (index, profile_id) in profile_ids.iter().enumerate() {
+        if index > 0 {
+            json.push(',');
+        }
+        let _ = write!(json, "\"{:x}\"", profile_id.into_uuid().as_simple());
+    }
+    json.push(']');
+    json
+}
+
+fn load_base_capabilities_by_ids(
+    connection: &Connection,
+    profile_ids_json: &str,
+) -> Result<BTreeMap<AgentProfileId, Vec<String>>, AgentProfileError> {
+    let mut capabilities_by_profile: BTreeMap<AgentProfileId, Vec<String>> = BTreeMap::new();
+    let mut statement = connection.prepare(SELECT_PROFILE_CAPABILITIES_BY_IDS_SQL)?;
+    let mut rows = statement.query(params![profile_ids_json])?;
+    while let Some(row) = rows.next()? {
+        let raw_id: Vec<u8> = row.get(0)?;
+        let profile_id = decode_profile_id(&raw_id, "profile_id")?;
+        let capability: String = row.get(1)?;
+        push_base_capability(
+            capabilities_by_profile.entry(profile_id).or_default(),
+            capability,
+        )?;
+    }
+    Ok(capabilities_by_profile)
+}
+
+fn assemble_profiles_batch(
+    connection: &Connection,
+    raw_rows: Vec<RawProfileRow>,
+) -> Result<Vec<AgentProfile>, AgentProfileError> {
+    if raw_rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut ordered = Vec::with_capacity(raw_rows.len());
+    let mut profile_ids = Vec::with_capacity(raw_rows.len());
+    for raw in raw_rows {
+        let profile_id = decode_profile_id(&raw.profile_id, "profile_id")?;
+        profile_ids.push(profile_id);
+        ordered.push((profile_id, raw));
+    }
+    let profile_ids_json = encode_profile_ids_json(&profile_ids);
+    let mut capabilities_by_profile = load_base_capabilities_by_ids(connection, &profile_ids_json)?;
+    let mut preferences_by_profile =
+        execution_preference::load_for_profiles(connection, &profile_ids_json)?;
+    let mut profiles = Vec::with_capacity(ordered.len());
+    for (profile_id, raw) in ordered {
+        let base_capabilities = capabilities_by_profile
+            .remove(&profile_id)
+            .unwrap_or_default();
+        let execution_preference = preferences_by_profile.remove(&profile_id);
+        profiles.push(decode_raw_profile_row(
+            raw,
+            base_capabilities,
+            execution_preference,
+        )?);
+    }
+    Ok(profiles)
+}
+
+fn load_profiles_for_list(
+    connection: &Connection,
+    sql_limit: i64,
+) -> Result<Vec<AgentProfile>, AgentProfileError> {
+    let mut statement = connection.prepare(SELECT_PROFILES_FOR_LIST_SQL)?;
+    let raw_rows = statement
+        .query_map(params![sql_limit], raw_profile_from_row)?
+        .collect::<Result<Vec<_>, _>>()?;
+    assemble_profiles_batch(connection, raw_rows)
+}
+
+fn load_profiles_by_ids(
+    connection: &Connection,
+    profile_ids: &[AgentProfileId],
+) -> Result<Vec<AgentProfile>, AgentProfileError> {
+    if profile_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let profile_ids_json = encode_profile_ids_json(profile_ids);
+    let mut statement = connection.prepare(SELECT_PROFILES_BY_IDS_SQL)?;
+    let raw_rows = statement
+        .query_map(params![profile_ids_json], raw_profile_from_row)?
+        .collect::<Result<Vec<_>, _>>()?;
+    assemble_profiles_batch(connection, raw_rows)
+}
+
 fn load_profile(
     connection: &Connection,
     id: AgentProfileId,
 ) -> Result<Option<AgentProfile>, AgentProfileError> {
-    let Some(mut profile) = load_profile_base(connection, id)? else {
-        return Ok(None);
-    };
-    profile.execution_preference = execution_preference::load_for_profile(connection, id)?;
-    Ok(Some(profile))
-}
-
-fn load_profile_base(
-    connection: &Connection,
-    id: AgentProfileId,
-) -> Result<Option<AgentProfile>, AgentProfileError> {
-    #[allow(clippy::type_complexity)]
-    let raw: Option<(
-        Vec<u8>,
-        Vec<u8>,
-        String,
-        String,
-        i64,
-        Option<String>,
-        Option<String>,
-        i64,
-        i64,
-        i64,
-        i64,
-        Option<i64>,
-        i64,
-    )> = connection
+    let raw = connection
         .query_row(
             SELECT_PROFILE_BY_ID_SQL,
             params![id.into_uuid().as_bytes()],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                    row.get(6)?,
-                    row.get(7)?,
-                    row.get(8)?,
-                    row.get(9)?,
-                    row.get(10)?,
-                    row.get(11)?,
-                    row.get(12)?,
-                ))
-            },
+            raw_profile_from_row,
         )
         .optional()?;
     let Some(raw) = raw else {
@@ -2675,46 +2833,11 @@ fn load_profile_base(
     let mut statement = connection.prepare(SELECT_PROFILE_CAPABILITIES_SQL)?;
     let mut rows = statement.query(params![id.into_uuid().as_bytes()])?;
     while let Some(row) = rows.next()? {
-        if capabilities.len() >= MAX_CAPABILITIES {
-            return Err(AgentProfileError::Corrupt(
-                "agent profile capability count exceeded bound",
-            ));
-        }
         let capability: String = row.get(0)?;
-        validate_text("capability", &capability, MAX_CAPABILITY_BYTES)?;
-        capabilities.push(capability);
+        push_base_capability(&mut capabilities, capability)?;
     }
-    let profile_id = decode_profile_id(&raw.0, "profile_id")?;
-    let request_id = decode_uuid("request_id", &raw.1)?;
-    validate_text("stable_name", &raw.2, MAX_PROFILE_NAME_BYTES)?;
-    validate_text("display_name", &raw.3, MAX_PROFILE_NAME_BYTES)?;
-    validate_optional_text(
-        "preferred_model",
-        raw.5.as_deref(),
-        MAX_PROVIDER_PREFERENCE_BYTES,
-    )?;
-    validate_optional_text(
-        "preferred_reasoning",
-        raw.6.as_deref(),
-        MAX_PROVIDER_PREFERENCE_BYTES,
-    )?;
-    Ok(Some(AgentProfile {
-        id: profile_id,
-        request_id,
-        stable_name: raw.2,
-        display_name: raw.3,
-        provider_family: decode_profile_provider(raw.4)?,
-        preferred_model: raw.5,
-        preferred_reasoning: raw.6,
-        base_capabilities: capabilities,
-        execution_preference: None,
-        lifecycle_state: decode_lifecycle(raw.7)?,
-        creation_origin: decode_origin(raw.8)?,
-        created_at: TimestampMillis::new(raw.9)?,
-        updated_at: TimestampMillis::new(raw.10)?,
-        last_used_at: raw.11.map(TimestampMillis::new).transpose()?,
-        revision: AgentProfileRevision::new(raw.12)?,
-    }))
+    let execution_preference = execution_preference::load_for_profile(connection, id)?;
+    decode_raw_profile_row(raw, capabilities, execution_preference).map(Some)
 }
 
 fn derive_operational_state(profile: &AgentProfile) -> AgentProfileOperationalState {
@@ -3093,7 +3216,7 @@ mod tests {
             Uuid::from_u128(request),
             stable_name.to_owned(),
             format!("{stable_name} display"),
-            Some("gpt-5.6-luna".to_owned()),
+            Some("gpt-6-luna".to_owned()),
             Some("max".to_owned()),
             vec!["backend".to_owned(), "rust".to_owned()],
             AgentProfileCreationOrigin::UserManual,
@@ -3104,7 +3227,7 @@ mod tests {
     fn configuration(display_name: &str) -> Result<ProfileConfiguration, Box<dyn Error>> {
         Ok(ProfileConfiguration::new(
             display_name.to_owned(),
-            Some("gpt-5.6-luna".to_owned()),
+            Some("gpt-6-luna".to_owned()),
             Some("max".to_owned()),
             vec!["backend".to_owned(), "rust".to_owned()],
         )?)
@@ -3136,7 +3259,7 @@ mod tests {
             stable_name: stable_name.to_owned(),
             display_name: format!("{stable_name} display"),
             provider_family: AgentProfileProviderFamily::ChatGpt,
-            preferred_model: Some("gpt-5.6-luna".to_owned()),
+            preferred_model: Some("gpt-6-luna".to_owned()),
             preferred_reasoning: Some("max".to_owned()),
             base_capabilities: vec!["backend".to_owned(), "rust".to_owned()],
             execution_preference: None,
@@ -4295,7 +4418,7 @@ mod tests {
                 Uuid::from_u128(0xF201),
                 "configuration-replay".to_owned(),
                 "changed create content".to_owned(),
-                Some("gpt-5.6-luna".to_owned()),
+                Some("gpt-6-luna".to_owned()),
                 Some("max".to_owned()),
                 vec!["backend".to_owned(), "rust".to_owned()],
                 AgentProfileCreationOrigin::UserManual,
@@ -4764,6 +4887,225 @@ mod tests {
         let cleared = catalog.mutate_profile(&clear_cmd)?;
         assert_eq!(cleared.profile().execution_preference(), None);
         drop(catalog);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn batched_profile_list_and_resolve_many_preserve_order_preferences_and_missing()
+    -> Result<(), Box<dyn Error>> {
+        let (path, root) = database("batched-profile-list-resolve")?;
+        let mut catalog = AgentProfileCatalog::open(&path)?;
+        assert!(catalog.list_profiles(10)?.is_empty());
+        assert!(catalog.resolve_many_with_operational_state(&[])?.is_empty());
+
+        let missing_id = AgentProfileId::from_uuid(Uuid::from_u128(0xEAFF))?;
+        assert!(
+            catalog
+                .resolve_many_with_operational_state(&[missing_id])?
+                .is_empty()
+        );
+
+        let pref_a = ExecutionPreference::new(
+            CliEngine::Codex,
+            "gpt-6-luna".to_owned(),
+            Some("max".to_owned()),
+            vec!["z-cap".to_owned(), "a-cap".to_owned()],
+            Some(RolePromptDigest::new([0x55_u8; 32])?),
+        )?;
+        let id_low_tie = AgentProfileId::from_uuid(Uuid::from_u128(0xEA01))?;
+        let id_high_tie = AgentProfileId::from_uuid(Uuid::from_u128(0xEA02))?;
+        let id_oldest = AgentProfileId::from_uuid(Uuid::from_u128(0xEA03))?;
+
+        let first = catalog.create_profile(
+            &CreateAgentProfile::new(
+                id_oldest,
+                Uuid::from_u128(0xEB01),
+                "oldest".to_owned(),
+                "Oldest Display".to_owned(),
+                None,
+                None,
+                vec!["docs".to_owned()],
+                AgentProfileCreationOrigin::UserManual,
+                TimestampMillis::new(10)?,
+            )?
+            .with_execution_preference(Some(pref_a)),
+        )?;
+        let second = catalog.create_profile(&CreateAgentProfile::new(
+            id_low_tie,
+            Uuid::from_u128(0xEB02),
+            "tie-low".to_owned(),
+            "Tie Low Display".to_owned(),
+            Some("gpt-6-luna".to_owned()),
+            None,
+            vec!["backend".to_owned(), "audit".to_owned()],
+            AgentProfileCreationOrigin::UserManual,
+            TimestampMillis::new(20)?,
+        )?)?;
+        let third = catalog.create_profile(&CreateAgentProfile::new(
+            id_high_tie,
+            Uuid::from_u128(0xEB03),
+            "tie-high".to_owned(),
+            "Tie High Display".to_owned(),
+            None,
+            Some("high".to_owned()),
+            Vec::new(),
+            AgentProfileCreationOrigin::UserManual,
+            TimestampMillis::new(20)?,
+        )?)?;
+
+        let all_listed = catalog.list_profiles(10)?;
+        assert_eq!(
+            all_listed,
+            vec![
+                third.profile().clone(),
+                second.profile().clone(),
+                first.profile().clone(),
+            ]
+        );
+        assert_eq!(
+            catalog.list_profiles(2)?,
+            vec![third.profile().clone(), second.profile().clone()]
+        );
+
+        let batch = catalog.resolve_many_with_operational_state(&[
+            id_oldest,
+            missing_id,
+            id_high_tie,
+            id_oldest,
+        ])?;
+        assert_eq!(batch.len(), 2);
+        assert_eq!(
+            batch.get(&id_oldest),
+            catalog.resolve_with_operational_state(id_oldest)?.as_ref()
+        );
+        assert_eq!(
+            batch.get(&id_high_tie),
+            catalog
+                .resolve_with_operational_state(id_high_tie)?
+                .as_ref()
+        );
+
+        drop(catalog);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    fn assert_retired_models_rejected_on_write() -> Result<(), Box<dyn Error>> {
+        for retired in [
+            "gpt-5.6-sol",
+            "gpt-5.6-terra",
+            "gpt-6-sol",
+            "gpt-6-sol-xhigh",
+            "gemini-3.8-flash",
+            "gemini-3-8-flash-high",
+        ] {
+            let engine = if retired.starts_with("gemini-") {
+                CliEngine::Agy
+            } else {
+                CliEngine::Codex
+            };
+            assert!(
+                ExecutionPreference::new(engine, retired.to_owned(), None, Vec::new(), None)
+                    .is_err(),
+                "ExecutionPreference must reject retired {retired}"
+            );
+            assert!(
+                CreateAgentProfile::new(
+                    AgentProfileId::from_uuid(Uuid::from_u128(0xEC01))?,
+                    Uuid::from_u128(0xEC02),
+                    "retired-check".to_owned(),
+                    "Retired Check".to_owned(),
+                    Some(retired.to_owned()),
+                    None,
+                    Vec::new(),
+                    AgentProfileCreationOrigin::UserManual,
+                    TimestampMillis::new(10)?,
+                )
+                .is_err(),
+                "CreateAgentProfile must reject retired {retired}"
+            );
+            assert!(
+                ProfileConfiguration::new(
+                    "Retired Update".to_owned(),
+                    Some(retired.to_owned()),
+                    None,
+                    Vec::new(),
+                )
+                .is_err(),
+                "ProfileConfiguration must reject retired {retired}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn retired_models_rejected_on_write_while_historical_sqlite_rows_read_losslessly()
+    -> Result<(), Box<dyn Error>> {
+        assert_retired_models_rejected_on_write()?;
+
+        // Active successors remain valid.
+        for (engine, active) in [
+            (CliEngine::Codex, "gpt-6.1-sol"),
+            (CliEngine::Codex, "gpt-6.2-sol"),
+            (CliEngine::Agy, "gemini-4-argon"),
+        ] {
+            let pref = ExecutionPreference::new(engine, active.to_owned(), None, Vec::new(), None)?;
+            assert_eq!(pref.preferred_model(), active);
+        }
+
+        // Historical SQLite rows with retired models still deserialize losslessly.
+        let (db_path, root) = database("retired-historical-read")?;
+        let mut catalog = AgentProfileCatalog::open(&db_path)?;
+        let profile_id = AgentProfileId::from_uuid(Uuid::from_u128(0xEC10))?;
+        let active_pref = ExecutionPreference::new(
+            CliEngine::Codex,
+            "gpt-6.1-sol".to_owned(),
+            Some("high".to_owned()),
+            vec!["rust".to_owned()],
+            None,
+        )?;
+        let create = CreateAgentProfile::new(
+            profile_id,
+            Uuid::from_u128(0xEC11),
+            "legacy-profile".to_owned(),
+            "Legacy Profile".to_owned(),
+            Some("gpt-6.1-sol".to_owned()),
+            Some("high".to_owned()),
+            vec!["rust".to_owned()],
+            AgentProfileCreationOrigin::UserManual,
+            TimestampMillis::new(10)?,
+        )?
+        .with_execution_preference(Some(active_pref));
+        catalog.create_profile(&create)?;
+        drop(catalog);
+
+        let raw_conn = Connection::open(&db_path)?;
+        raw_conn.execute(
+            "UPDATE agent_profiles SET preferred_model = 'gpt-6-sol' WHERE profile_id = ?1",
+            params![profile_id.into_uuid().as_bytes().as_slice()],
+        )?;
+        raw_conn.execute(
+            "UPDATE agent_profile_execution_preferences SET preferred_model = 'gpt-6-sol' WHERE profile_id = ?1",
+            params![profile_id.into_uuid().as_bytes().as_slice()],
+        )?;
+        drop(raw_conn);
+
+        let reopened = AgentProfileCatalog::open(&db_path)?;
+        let loaded = reopened
+            .list_profiles(10)?
+            .into_iter()
+            .find(|profile| profile.id() == profile_id)
+            .ok_or("missing historical profile")?;
+        assert_eq!(loaded.preferred_model(), Some("gpt-6-sol"));
+        assert_eq!(
+            loaded
+                .execution_preference()
+                .map(ExecutionPreference::preferred_model),
+            Some("gpt-6-sol")
+        );
+
+        drop(reopened);
         fs::remove_dir_all(root)?;
         Ok(())
     }

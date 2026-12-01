@@ -9,6 +9,22 @@
 use crate::performance::{MAX_PERFORMANCE_MILESTONES, PerformanceEvaluation, PerformanceTotals};
 use std::fmt;
 
+/// Hard cap on preserved/registered Teams (`ACTIVE` + `DISABLED`/`RETIRED`) per Workspace.
+pub const MAX_WORKSPACE_TEAMS: usize = 4;
+/// Hard cap on unique logical Agents per Workspace (including an un-teamed Orchestrator).
+pub const MAX_WORKSPACE_LOGICAL_AGENTS: usize = 12;
+/// Hard cap on explicit per-Team logical Agent member capacity.
+pub const MAX_TEAM_LOGICAL_AGENTS: usize = 12;
+/// Hard cap on logical Agent members in a single workspace Swarm/DAG team configuration.
+pub const MAX_SWARM_RUN_MEMBERS: usize = 12;
+/// Maximum configured model exclusions per Workspace or Swarm run.
+pub const MAX_EXCLUDED_MODELS: usize = 64;
+/// Maximum UTF-8 byte length for one configured model identifier.
+pub const MAX_EXCLUDED_MODEL_ID_BYTES: usize = 256;
+/// Combined recall debate and yes/no/abstain ballot window: 5 minutes in milliseconds.
+pub const RECALL_DECISION_WINDOW_MS: u64 = 5 * 60 * 1_000;
+/// Scope-local re-election lockout after an invalidated (missed-quorum) recall: 30 minutes.
+pub const MISSED_QUORUM_LOCKOUT_MS: u64 = 30 * 60 * 1_000;
 /// Team voter tenure threshold from the governance recommendation.
 pub const TEAM_VOTER_TENURE_MS: u64 = 60 * 60 * 1_000;
 /// Shared processing bound for election and merit cohorts.
@@ -17,6 +33,79 @@ pub const TEAM_VOTER_TENURE_MS: u64 = 60 * 60 * 1_000;
 /// amount of data one pure call processes; it is not a roster, electorate, or
 /// candidate eligibility limit.
 pub const MAX_GOVERNANCE_COHORT_ITEMS: usize = MAX_PERFORMANCE_MILESTONES;
+
+/// Compute the required Swarm Verifier quorum for `author_count` authors (`ceil(authors / 4).max(1)`),
+/// enforcing 1 independent Verifier per 2–4 Authors.
+#[must_use]
+pub const fn required_swarm_verifier_quorum(author_count: usize) -> usize {
+    if author_count == 0 {
+        1
+    } else {
+        author_count.div_ceil(4)
+    }
+}
+
+/// Result of checking a Workspace or Team governance capacity limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapacityCapDecision {
+    Allowed,
+    AtCapacity { current: usize, limit: usize },
+}
+
+/// Check whether creating another Team fits within [`MAX_WORKSPACE_TEAMS`].
+#[must_use]
+pub const fn check_workspace_team_cap(existing_team_count: usize) -> CapacityCapDecision {
+    if existing_team_count < MAX_WORKSPACE_TEAMS {
+        CapacityCapDecision::Allowed
+    } else {
+        CapacityCapDecision::AtCapacity {
+            current: existing_team_count,
+            limit: MAX_WORKSPACE_TEAMS,
+        }
+    }
+}
+
+/// Check whether `projected_unique_agents` fits within [`MAX_WORKSPACE_LOGICAL_AGENTS`].
+#[must_use]
+pub const fn check_workspace_logical_agent_cap(
+    projected_unique_agents: usize,
+) -> CapacityCapDecision {
+    if projected_unique_agents <= MAX_WORKSPACE_LOGICAL_AGENTS {
+        CapacityCapDecision::Allowed
+    } else {
+        CapacityCapDecision::AtCapacity {
+            current: projected_unique_agents,
+            limit: MAX_WORKSPACE_LOGICAL_AGENTS,
+        }
+    }
+}
+
+/// Check whether a Team's explicit member cap is within [`MAX_TEAM_LOGICAL_AGENTS`].
+#[must_use]
+pub const fn team_member_cap_is_valid(configured_team_cap: usize) -> bool {
+    configured_team_cap <= MAX_TEAM_LOGICAL_AGENTS
+}
+
+/// Check whether `projected_team_members` fits within both `configured_team_cap` and [`MAX_TEAM_LOGICAL_AGENTS`].
+#[must_use]
+pub const fn check_team_member_cap(
+    projected_team_members: usize,
+    configured_team_cap: usize,
+) -> CapacityCapDecision {
+    let effective_cap = if configured_team_cap < MAX_TEAM_LOGICAL_AGENTS {
+        configured_team_cap
+    } else {
+        MAX_TEAM_LOGICAL_AGENTS
+    };
+    if projected_team_members <= effective_cap {
+        CapacityCapDecision::Allowed
+    } else {
+        CapacityCapDecision::AtCapacity {
+            current: projected_team_members,
+            limit: effective_cap,
+        }
+    }
+}
 
 /// Invalid or contradictory typed inputs to the pure policy helpers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,6 +241,38 @@ pub fn team_voter_eligibility(
         }
     }
     Ok(TeamVoterEligibility::Ineligible)
+}
+
+/// Membership posture relative to Temporary Force (TF) secondment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TeamMembershipSecondment {
+    /// Active home-Team member with no active TF secondment.
+    ActiveHomeMember,
+    /// Seconded via TF; holds `0` voting rights in both home and host Teams.
+    SecondedToTaskForce,
+}
+
+/// Evaluate Team voter eligibility including the TF secondment exclusion.
+///
+/// Active home-Team members satisfy the `60 minutes OR finalized performance > 30%`
+/// gate via [`team_voter_eligibility`]. Members under TF secondment hold `0`
+/// voting rights in both their home Team and their host TF Team regardless of
+/// tenure or finalized performance.
+///
+/// # Errors
+/// Propagates timestamp or finalized-performance validation errors from
+/// [`team_voter_eligibility`].
+pub fn team_member_voter_eligibility(
+    secondment: TeamMembershipSecondment,
+    joined_at_ms: u64,
+    opened_at_ms: u64,
+    performance: PerformanceEvaluation,
+) -> Result<TeamVoterEligibility, OrganizationGovernanceError> {
+    let base_eligibility = team_voter_eligibility(joined_at_ms, opened_at_ms, performance)?;
+    if matches!(secondment, TeamMembershipSecondment::SecondedToTaskForce) {
+        return Ok(TeamVoterEligibility::Ineligible);
+    }
+    Ok(base_eligibility)
 }
 
 /// Caller-observed Workspace leadership status at the frozen election scope.
@@ -393,6 +514,66 @@ impl ElectionTally {
     pub const fn status(self) -> ElectionTallyStatus {
         self.status
     }
+
+    #[must_use]
+    pub const fn minimum_yes_votes(self) -> usize {
+        minimum_yes_votes(self.electorate_count)
+    }
+}
+
+/// Minimum `Yes` votes required to pass a recall election: `max(floor(E / 2) + 1, 2)`.
+#[must_use]
+pub const fn minimum_yes_votes(electorate_count: usize) -> usize {
+    let strict_majority = (electorate_count / 2).saturating_add(1);
+    if strict_majority < 2 {
+        2
+    } else {
+        strict_majority
+    }
+}
+
+/// Governance disposition derived from a recall [`ElectionTally`] and its deadline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecallGovernanceDisposition {
+    /// Deadline not yet reached; ballot remains open.
+    Open,
+    /// Frozen electorate below 2 voters (`E < 2`) cannot pass a normal recall.
+    InsufficientElectorate,
+    /// Missed participation quorum (`P < Q`) at deadline: `INVALIDATED` + 30-minute scope lock.
+    Invalidated { lockout_until_ms: u64 },
+    /// Quorum met and `Yes >= Y_min`: recall approved; proceed to separated successor stage.
+    Approved,
+    /// Quorum met and `Yes < Y_min`: normal rejection; incumbent retained without invalidation lock.
+    Rejected,
+}
+
+/// Classify a recall [`ElectionTally`] into its Alexandria Phase 1 disposition.
+///
+/// Missed quorum (`ElectionTallyStatus::NoQuorum`) produces
+/// [`RecallGovernanceDisposition::Invalidated`] with a 30-minute (`1_800_000 ms`)
+/// scope lockout anchored at `deadline_at_ms`.
+///
+/// # Errors
+/// Returns [`OrganizationGovernanceError::ArithmeticOverflow`] when adding
+/// [`MISSED_QUORUM_LOCKOUT_MS`] to `deadline_at_ms` overflows `u64`.
+pub fn classify_recall_disposition(
+    tally: ElectionTally,
+    deadline_at_ms: u64,
+) -> Result<RecallGovernanceDisposition, OrganizationGovernanceError> {
+    match tally.status() {
+        ElectionTallyStatus::Open => Ok(RecallGovernanceDisposition::Open),
+        ElectionTallyStatus::InsufficientElectorate => {
+            Ok(RecallGovernanceDisposition::InsufficientElectorate)
+        }
+        ElectionTallyStatus::NoQuorum => {
+            let lockout_until_ms = deadline_at_ms
+                .checked_add(MISSED_QUORUM_LOCKOUT_MS)
+                .ok_or(OrganizationGovernanceError::ArithmeticOverflow)?;
+            Ok(RecallGovernanceDisposition::Invalidated { lockout_until_ms })
+        }
+        ElectionTallyStatus::Passed => Ok(RecallGovernanceDisposition::Approved),
+        ElectionTallyStatus::Rejected => Ok(RecallGovernanceDisposition::Rejected),
+    }
 }
 
 /// Tally one frozen election. The result cannot become terminal before the
@@ -432,7 +613,7 @@ pub fn tally_election(
         ElectionTallyStatus::InsufficientElectorate
     } else if participation_count < required_quorum {
         ElectionTallyStatus::NoQuorum
-    } else if yes_count >= 2 && yes_count > electorate_count / 2 {
+    } else if yes_count >= minimum_yes_votes(electorate_count) {
         ElectionTallyStatus::Passed
     } else {
         ElectionTallyStatus::Rejected
@@ -449,7 +630,11 @@ pub fn tally_election(
     })
 }
 
-fn required_quorum(
+/// Compute the scope participation quorum (`ceil(2E/3)` for Team, `ceil(3E/4)` for Workspace).
+///
+/// # Errors
+/// Returns [`OrganizationGovernanceError::ArithmeticOverflow`] on integer overflow.
+pub fn required_quorum(
     electorate_count: usize,
     scope: ElectionScope,
 ) -> Result<usize, OrganizationGovernanceError> {
@@ -982,6 +1167,147 @@ fn compare_performance(left: PerformanceTotals, right: PerformanceTotals) -> std
 
 fn valid_performance_totals(totals: PerformanceTotals) -> bool {
     totals.obligation_weight() > 0 && totals.accepted_weight() <= totals.obligation_weight()
+}
+
+/// Fail-closed error returned when a candidate model violates [`OrganizationGovernancePolicy`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GovernancePolicyError {
+    ModelExcluded { model_id: String },
+}
+
+impl fmt::Display for GovernancePolicyError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ModelExcluded { model_id } => {
+                write!(
+                    formatter,
+                    "model '{model_id}' is excluded by workspace governance policy"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for GovernancePolicyError {}
+
+/// Mutation action updating the workspace-level excluded models/agents policy.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum GovernanceMutationAction {
+    UpdateExcludedModels { excluded_models: Vec<String> },
+}
+
+/// Workspace-level governance policy enforcing excluded models/agents across
+/// initial Team/DAG/Swarm formation, runtime auto-recruitment, and quota failover.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OrganizationGovernancePolicy {
+    #[serde(default)]
+    pub excluded_models: std::collections::BTreeSet<String>,
+}
+
+/// Canonicalize a model identifier or alias for deterministic exclusion matching.
+#[must_use]
+pub fn normalize_model_key(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    match trimmed.as_str() {
+        "codex" => "gpt-6.2-astra".to_owned(),
+        "claude-medium" => "claude-sonnet-4-6".to_owned(),
+        "argon" => "gemini-4-argon".to_owned(),
+        "carbon" => "gemini-4-carbon".to_owned(),
+        "hydrogen" => "gemini-4-hydrogen".to_owned(),
+        _ => trimmed,
+    }
+}
+
+/// Check whether `candidate_model` matches any entry in `excluded_models` by exact
+/// canonicalized ID, exact lowercase ID, or base model family prefix (`<family>-*`).
+#[must_use]
+pub fn is_model_excluded_in_set(
+    candidate_model: &str,
+    excluded_models: &std::collections::BTreeSet<String>,
+) -> bool {
+    let raw_candidate = candidate_model.trim().to_ascii_lowercase();
+    if raw_candidate.is_empty() {
+        return false;
+    }
+    let norm_candidate = normalize_model_key(candidate_model);
+    for entry in excluded_models {
+        let raw_ex = entry.trim().to_ascii_lowercase();
+        if raw_ex.is_empty() {
+            continue;
+        }
+        let norm_ex = normalize_model_key(entry);
+        if raw_candidate == raw_ex || norm_candidate == norm_ex {
+            return true;
+        }
+        if matches_family_prefix(&raw_candidate, &raw_ex)
+            || matches_family_prefix(&norm_candidate, &norm_ex)
+            || matches_family_prefix(&raw_candidate, &norm_ex)
+            || matches_family_prefix(&norm_candidate, &raw_ex)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn matches_family_prefix(candidate: &str, prefix: &str) -> bool {
+    if prefix.is_empty() || candidate.len() <= prefix.len() {
+        return false;
+    }
+    candidate.starts_with(prefix)
+        && matches!(
+            candidate.as_bytes().get(prefix.len()),
+            Some(b'-' | b'_' | b':' | b'/')
+        )
+}
+
+impl OrganizationGovernancePolicy {
+    /// Construct a policy from an iterator of excluded model identifiers.
+    #[must_use]
+    pub fn new<I, S>(excluded_models: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut set = std::collections::BTreeSet::new();
+        for model in excluded_models {
+            let trimmed = model.as_ref().trim();
+            if !trimmed.is_empty() {
+                set.insert(trimmed.to_ascii_lowercase());
+            }
+        }
+        Self {
+            excluded_models: set,
+        }
+    }
+
+    /// Return `true` if `model_id` is blocked by [`Self::excluded_models`].
+    #[must_use]
+    pub fn is_model_excluded(&self, model_id: &str) -> bool {
+        is_model_excluded_in_set(model_id, &self.excluded_models)
+    }
+
+    /// Enforce that `model_id` is not excluded by this governance policy.
+    ///
+    /// # Errors
+    /// Returns [`GovernancePolicyError::ModelExcluded`] when `model_id` is excluded.
+    pub fn ensure_model_allowed(&self, model_id: &str) -> Result<(), GovernancePolicyError> {
+        if self.is_model_excluded(model_id) {
+            return Err(GovernancePolicyError::ModelExcluded {
+                model_id: model_id.trim().to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Apply a [`GovernanceMutationAction`] in place.
+    pub fn apply_mutation(&mut self, action: GovernanceMutationAction) {
+        match action {
+            GovernanceMutationAction::UpdateExcludedModels { excluded_models } => {
+                *self = Self::new(excluded_models);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

@@ -6,6 +6,7 @@
 //! `WorkspaceId`, `GoalId`, `NodeId`, worktree paths, leases, PIDs, and MCP
 //! grants belong exclusively to `AssignmentExecutionSnapshot` in Operations.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -17,6 +18,35 @@ use super::{
 };
 
 const ROLE_PROMPT_DIGEST_BYTES: usize = 32;
+
+/// Returns `true` when `model_id` identifies a retired model family that must
+/// not be newly configured, selected, or dispatched for execution:
+/// - `gpt-5*` (all GPT-5 / GPT-5.6 variants such as `gpt-5.6-sol`, `gpt-5.6-terra`)
+/// - `gpt-6-sol` and effort-suffixed `gpt-6-sol-*` (preserving `gpt-6.1-sol` and `gpt-6.2-sol`)
+/// - `gemini-3.8-flash`, `gemini-3.8-flash-*`, `gemini-3-8-flash`, `gemini-3-8-flash-*`
+#[must_use]
+pub fn is_retired_model_id(model_id: &str) -> bool {
+    let trimmed = model_id.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let without_provider = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    let base = without_provider
+        .split_once(':')
+        .map_or(without_provider, |(head, _)| head)
+        .trim();
+    let lower = base.to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    lower.starts_with("gpt-5")
+        || lower == "gpt-6-sol"
+        || lower.starts_with("gpt-6-sol-")
+        || lower == "gemini-3.8-flash"
+        || lower.starts_with("gemini-3.8-flash-")
+        || lower == "gemini-3-8-flash"
+        || lower.starts_with("gemini-3-8-flash-")
+}
 
 /// Closed set of supported local CLI execution engines in V1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -174,9 +204,30 @@ impl ExecutionPreference {
     /// ordering.
     ///
     /// # Errors
-    /// Rejects empty/oversized model or reasoning text, excessive capabilities,
-    /// and duplicate capability tags.
+    /// Rejects empty/oversized or retired model text, oversized reasoning text,
+    /// excessive capabilities, and duplicate capability tags.
     pub fn new(
+        cli_engine: CliEngine,
+        preferred_model: String,
+        preferred_reasoning: Option<String>,
+        capabilities: Vec<String>,
+        role_prompt_ref: Option<RolePromptDigest>,
+    ) -> Result<Self, AgentProfileError> {
+        if is_retired_model_id(&preferred_model) {
+            return Err(AgentProfileError::InvalidIdentity(
+                "execution_preferred_model",
+            ));
+        }
+        Self::from_stored(
+            cli_engine,
+            preferred_model,
+            preferred_reasoning,
+            capabilities,
+            role_prompt_ref,
+        )
+    }
+
+    fn from_stored(
         cli_engine: CliEngine,
         preferred_model: String,
         preferred_reasoning: Option<String>,
@@ -247,7 +298,8 @@ use sql::{
     DELETE_PROFILE_CAPABILITIES_SQL, DELETE_PROFILE_PREFERENCE_SQL, INSERT_MUTATION_CAPABILITY_SQL,
     INSERT_MUTATION_PREFERENCE_SQL, INSERT_PROFILE_CAPABILITY_SQL, INSERT_PROFILE_PREFERENCE_SQL,
     OBJECTS, SELECT_MUTATION_CAPABILITIES_SQL, SELECT_MUTATION_PREFERENCE_SQL,
-    SELECT_PROFILE_CAPABILITIES_SQL, SELECT_PROFILE_PREFERENCE_SQL, SELECT_SCHEMA_SQL,
+    SELECT_PROFILE_CAPABILITIES_SQL, SELECT_PROFILE_EXECUTION_CAPABILITIES_BY_IDS_SQL,
+    SELECT_PROFILE_PREFERENCE_SQL, SELECT_PROFILE_PREFERENCES_BY_IDS_SQL, SELECT_SCHEMA_SQL,
 };
 
 pub(in crate::profile_catalog) const OBJECT_COUNT: i64 = 10;
@@ -382,6 +434,94 @@ struct RawExecutionPreferenceRow {
     role_prompt_digest: Option<Vec<u8>>,
 }
 
+pub(in crate::profile_catalog) fn load_for_profiles(
+    connection: &Connection,
+    profile_ids_json: &str,
+) -> Result<BTreeMap<AgentProfileId, ExecutionPreference>, AgentProfileError> {
+    if profile_ids_json == "[]" {
+        return Ok(BTreeMap::new());
+    }
+    let mut pending = BTreeMap::new();
+    let mut statement = connection.prepare(SELECT_PROFILE_PREFERENCES_BY_IDS_SQL)?;
+    let mut rows = statement.query(params![profile_ids_json])?;
+    while let Some(row) = rows.next()? {
+        let raw_profile_id: Vec<u8> = row.get(0)?;
+        let profile_id = super::decode_profile_id(&raw_profile_id, "profile_id")?;
+        let raw = RawExecutionPreferenceRow {
+            cli_engine: row.get(1)?,
+            preferred_model: row.get(2)?,
+            preferred_reasoning: row.get(3)?,
+            role_prompt_digest: row.get(4)?,
+        };
+        if pending.insert(profile_id, (raw, Vec::new())).is_some() {
+            return Err(AgentProfileError::Corrupt(
+                "duplicate Profile execution preference",
+            ));
+        }
+    }
+    drop(rows);
+    drop(statement);
+    if pending.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let mut cap_statement = connection.prepare(SELECT_PROFILE_EXECUTION_CAPABILITIES_BY_IDS_SQL)?;
+    let mut cap_rows = cap_statement.query(params![profile_ids_json])?;
+    while let Some(row) = cap_rows.next()? {
+        let raw_profile_id: Vec<u8> = row.get(0)?;
+        let profile_id = super::decode_profile_id(&raw_profile_id, "profile_id")?;
+        let capability: String = row.get(1)?;
+        if let Some((_, capabilities)) = pending.get_mut(&profile_id) {
+            push_execution_capability(capabilities, capability)?;
+        }
+    }
+    let mut preferences = BTreeMap::new();
+    for (profile_id, (raw, capabilities)) in pending {
+        preferences.insert(profile_id, build_execution_preference(raw, capabilities)?);
+    }
+    Ok(preferences)
+}
+
+fn push_execution_capability(
+    capabilities: &mut Vec<String>,
+    capability: String,
+) -> Result<(), AgentProfileError> {
+    if capabilities.len() >= MAX_CAPABILITIES {
+        return Err(AgentProfileError::Corrupt(
+            "Profile execution capability count exceeded bound",
+        ));
+    }
+    validate_text("execution_capability", &capability, MAX_CAPABILITY_BYTES)?;
+    if capabilities.last() == Some(&capability) {
+        return Err(AgentProfileError::Corrupt(
+            "duplicate Profile execution capability",
+        ));
+    }
+    capabilities.push(capability);
+    Ok(())
+}
+
+fn build_execution_preference(
+    raw: RawExecutionPreferenceRow,
+    capabilities: Vec<String>,
+) -> Result<ExecutionPreference, AgentProfileError> {
+    let cli_engine = CliEngine::decode(raw.cli_engine)?;
+    let role_prompt_ref = raw
+        .role_prompt_digest
+        .as_deref()
+        .map(|bytes| {
+            RolePromptDigest::from_slice(bytes)
+                .map_err(|_| AgentProfileError::Corrupt("invalid role_prompt_digest"))
+        })
+        .transpose()?;
+    ExecutionPreference::from_stored(
+        cli_engine,
+        raw.preferred_model,
+        raw.preferred_reasoning,
+        capabilities,
+        role_prompt_ref,
+    )
+}
+
 fn load_preference_rows(
     connection: &Connection,
     preference_sql: &str,
@@ -401,39 +541,12 @@ fn load_preference_rows(
     let Some(raw) = raw else {
         return Ok(None);
     };
-    let cli_engine = CliEngine::decode(raw.cli_engine)?;
-    let role_prompt_ref = raw
-        .role_prompt_digest
-        .as_deref()
-        .map(|bytes| {
-            RolePromptDigest::from_slice(bytes)
-                .map_err(|_| AgentProfileError::Corrupt("invalid role_prompt_digest"))
-        })
-        .transpose()?;
     let mut capabilities = Vec::new();
     let mut statement = connection.prepare(capability_sql)?;
     let mut rows = statement.query(params![key])?;
     while let Some(row) = rows.next()? {
-        if capabilities.len() >= MAX_CAPABILITIES {
-            return Err(AgentProfileError::Corrupt(
-                "Profile execution capability count exceeded bound",
-            ));
-        }
         let capability: String = row.get(0)?;
-        validate_text("execution_capability", &capability, MAX_CAPABILITY_BYTES)?;
-        if capabilities.last() == Some(&capability) {
-            return Err(AgentProfileError::Corrupt(
-                "duplicate Profile execution capability",
-            ));
-        }
-        capabilities.push(capability);
+        push_execution_capability(&mut capabilities, capability)?;
     }
-    ExecutionPreference::new(
-        cli_engine,
-        raw.preferred_model,
-        raw.preferred_reasoning,
-        capabilities,
-        role_prompt_ref,
-    )
-    .map(Some)
+    build_execution_preference(raw, capabilities).map(Some)
 }

@@ -1,15 +1,17 @@
 //! Owned local token bootstrap for application consumers.
 //!
 //! The Backend and OS-owner credential CLI use the same pepper/catalog policy.
-//! Keeping that policy in the
-//! auth crate prevents any caller from accidentally creating a second token
-//! authority or bypassing the recovery check for a missing Keychain pepper.
+//! Keeping that policy in the auth crate prevents any caller from accidentally
+//! creating a second token authority or bypassing recovery checks for a missing
+//! pepper.
+
+use std::path::Path;
 
 use crate::TokenAuthorityPaths;
-#[cfg(target_os = "linux")]
-use crate::pepper_store::LinuxMcpTokenPepperStore;
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 use crate::pepper_store::MacOsMcpTokenPepperStore;
+#[cfg(unix)]
+use crate::pepper_store::{DEFAULT_PEPPER_FILE_NAME, FileMcpTokenPepperStore};
 use crate::pepper_store::{McpTokenPepper, McpTokenPepperError};
 use forge_domain::TimestampMillis;
 use thiserror::Error;
@@ -24,10 +26,10 @@ const TOKEN_CATALOG_FILE_NAME: &str = "mcp-tokens.sqlite3";
 
 /// Persistence bootstrap policy for the app-global token authority.
 ///
-/// Initializing an empty authority creates the catalog and Keychain pepper,
-/// but it does not issue a bearer token or grant Workspace access.  With no
-/// active token, the HTTP transport remains reachable only to return an
-/// authentication failure.
+/// Initializing an empty authority creates the catalog and pepper, but it does
+/// not issue a bearer token or grant Workspace access. With no active token,
+/// the HTTP transport remains reachable only to return an authentication
+/// failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum McpTokenBootstrapMode {
     /// Require an already initialized catalog and its existing pepper.
@@ -61,46 +63,19 @@ impl McpTokenRuntime {
     /// A missing catalog is allowed only for explicit authority
     /// initialization.  A missing pepper with existing records is always a
     /// recovery error; the runtime never fabricates a replacement authority
-    /// in that case. Linux also rejects a missing pepper for a pre-existing
-    /// empty catalog.
+    /// in that case. File-backed authorities also reject a missing pepper for
+    /// a pre-existing empty catalog.
     ///
     /// # Errors
     ///
-    /// Returns an error when catalog, Keychain pepper, randomness, or worker
+    /// Returns an error when catalog, pepper storage, randomness, or worker
     /// bootstrap fails.
     pub fn start(
         paths: &TokenAuthorityPaths,
         mode: McpTokenBootstrapMode,
     ) -> Result<Self, McpTokenRuntimeError> {
         let catalog_path = paths.application_support().join(TOKEN_CATALOG_FILE_NAME);
-        #[cfg(target_os = "linux")]
-        let (catalog, pepper) = start_linux_authority(paths, &catalog_path, mode)?;
-        #[cfg(not(target_os = "linux"))]
-        let (catalog, pepper) = {
-            let catalog = open_token_catalog(&catalog_path, mode)?;
-            let has_records = !catalog
-                .list(1)
-                .map_err(McpTokenRuntimeError::Catalog)?
-                .is_empty();
-            let store = MacOsMcpTokenPepperStore;
-            let pepper = match store.load().map_err(McpTokenRuntimeError::Pepper)? {
-                Some(pepper) => pepper,
-                None if mode.permits_initialization() && !has_records => {
-                    let mut bytes = [0_u8; MCP_TOKEN_DIGEST_BYTES];
-                    getrandom::fill(&mut bytes).map_err(McpTokenRuntimeError::PepperRandomness)?;
-                    let candidate = McpTokenPepper::new(bytes);
-                    store
-                        .store_if_absent(&candidate)
-                        .map_err(McpTokenRuntimeError::Pepper)?;
-                    store
-                        .load()
-                        .map_err(McpTokenRuntimeError::Pepper)?
-                        .ok_or(McpTokenRuntimeError::PepperWriteUnconfirmed)?
-                }
-                None => return Err(McpTokenRuntimeError::PepperRecoveryRequired),
-            };
-            (catalog, pepper)
-        };
+        let (catalog, pepper) = start_authority(paths, &catalog_path, mode)?;
         let (client, worker) =
             McpTokenWorker::start(McpTokenService::new(pepper.into_bytes(), catalog))
                 .map_err(McpTokenRuntimeError::Worker)?;
@@ -114,7 +89,7 @@ impl McpTokenRuntime {
     ///
     /// For composition owners that already hold a started worker and client
     /// (test harnesses, desktop composition); production binaries should use
-    /// [`Self::start`] so the Keychain/catalog bootstrap policy stays
+    /// [`Self::start`] so the pepper/catalog bootstrap policy stays
     /// centralized.
     pub fn from_parts(client: McpTokenClient, worker: McpTokenWorker<McpTokenCatalog>) -> Self {
         Self {
@@ -205,10 +180,68 @@ impl McpTokenRuntime {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn start_linux_authority(
+fn start_authority(
     paths: &TokenAuthorityPaths,
-    catalog_path: &std::path::Path,
+    catalog_path: &Path,
+    mode: McpTokenBootstrapMode,
+) -> Result<(McpTokenCatalog, McpTokenPepper), McpTokenRuntimeError> {
+    #[cfg(unix)]
+    {
+        if let Some(explicit_pepper_file) = paths.pepper_file() {
+            return start_file_authority(catalog_path, explicit_pepper_file, mode);
+        }
+        let default_pepper_file = paths.application_support().join(DEFAULT_PEPPER_FILE_NAME);
+        #[cfg(target_os = "linux")]
+        {
+            start_file_authority(catalog_path, &default_pepper_file, mode)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            start_macos_default_authority(catalog_path, &default_pepper_file, mode)
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (paths, catalog_path, mode);
+        Err(McpTokenRuntimeError::Pepper(
+            McpTokenPepperError::UnsupportedPlatform,
+        ))
+    }
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn start_macos_default_authority(
+    catalog_path: &Path,
+    default_pepper_file: &Path,
+    mode: McpTokenBootstrapMode,
+) -> Result<(McpTokenCatalog, McpTokenPepper), McpTokenRuntimeError> {
+    match std::fs::symlink_metadata(default_pepper_file) {
+        Ok(_) => return start_file_authority(catalog_path, default_pepper_file, mode),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(McpTokenRuntimeError::Pepper(McpTokenPepperError::Io(error))),
+    }
+    let catalog_exists =
+        McpTokenCatalog::path_exists(catalog_path).map_err(McpTokenRuntimeError::Catalog)?;
+    if !catalog_exists {
+        if !mode.permits_initialization() {
+            return Err(McpTokenRuntimeError::NotConfigured);
+        }
+        return start_file_authority(catalog_path, default_pepper_file, mode);
+    }
+    // Preserve read compatibility for pre-cutover macOS Keychain-backed catalogs
+    // until operators migrate to a private file-backed pepper.
+    let catalog = open_token_catalog(catalog_path, mode)?;
+    let pepper = MacOsMcpTokenPepperStore
+        .load()
+        .map_err(McpTokenRuntimeError::Pepper)?
+        .ok_or(McpTokenRuntimeError::PepperRecoveryRequired)?;
+    Ok((catalog, pepper))
+}
+
+#[cfg(unix)]
+fn start_file_authority(
+    catalog_path: &Path,
+    pepper_file: &Path,
     mode: McpTokenBootstrapMode,
 ) -> Result<(McpTokenCatalog, McpTokenPepper), McpTokenRuntimeError> {
     let catalog_exists =
@@ -217,14 +250,11 @@ fn start_linux_authority(
         return Err(McpTokenRuntimeError::NotConfigured);
     }
 
-    let store = LinuxMcpTokenPepperStore::prepare(
-        paths.application_support(),
-        mode.permits_initialization(),
-    )
-    .map_err(McpTokenRuntimeError::Pepper)?;
+    let store = FileMcpTokenPepperStore::prepare_file(pepper_file, mode.permits_initialization())
+        .map_err(McpTokenRuntimeError::Pepper)?;
     let stored_pepper = match store.load() {
         Ok(pepper) => pepper,
-        Err(McpTokenPepperError::LinuxFileSecurity | McpTokenPepperError::CorruptLength { .. })
+        Err(McpTokenPepperError::FileSecurity | McpTokenPepperError::CorruptLength { .. })
             if catalog_exists =>
         {
             return Err(McpTokenRuntimeError::PepperRecoveryRequired);
@@ -263,7 +293,7 @@ impl Drop for McpTokenRuntime {
 }
 
 fn open_token_catalog(
-    path: &std::path::Path,
+    path: &Path,
     mode: McpTokenBootstrapMode,
 ) -> Result<McpTokenCatalog, McpTokenRuntimeError> {
     if mode.permits_initialization() {
@@ -307,8 +337,16 @@ const _: fn() = || {
 mod tests {
     use super::*;
 
-    #[cfg(target_os = "linux")]
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    #[cfg(unix)]
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+    #[cfg(unix)]
+    fn temp_dir(prefix: &str) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+        let base = std::env::temp_dir().canonicalize()?;
+        let root = base.join(format!("{prefix}-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir(&root)?;
+        Ok(root)
+    }
 
     #[test]
     fn explicit_bootstrap_creates_missing_parent_but_existing_mode_does_not()
@@ -356,15 +394,14 @@ mod tests {
         assert!(McpTokenBootstrapMode::InitializeAuthority.permits_initialization());
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
-    fn linux_explicit_initialization_publishes_private_key_before_catalog_and_reopens()
+    fn explicit_initialization_publishes_private_key_before_catalog_and_reopens()
     -> Result<(), Box<dyn std::error::Error>> {
-        let root = std::env::temp_dir().join(format!("linux-token-init-{}", uuid::Uuid::now_v7()));
-        std::fs::create_dir(&root)?;
+        let root = temp_dir("unix-token-init")?;
         let application_support = root.join("Heterarchy Forge");
         let paths = TokenAuthorityPaths::for_application_support(application_support.clone());
-        let key_path = application_support.join(crate::pepper_store::LINUX_PEPPER_FILE_NAME);
+        let key_path = application_support.join(DEFAULT_PEPPER_FILE_NAME);
         let catalog_path = application_support.join(TOKEN_CATALOG_FILE_NAME);
 
         let mut first = McpTokenRuntime::start(&paths, McpTokenBootstrapMode::InitializeAuthority)?;
@@ -392,19 +429,112 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
-    fn linux_existing_empty_catalog_without_key_requires_recovery_without_rekeying()
+    fn explicit_pepper_file_initializes_and_reopens_independently_of_catalog_dir()
     -> Result<(), Box<dyn std::error::Error>> {
-        let root =
-            std::env::temp_dir().join(format!("linux-token-recovery-{}", uuid::Uuid::now_v7()));
-        std::fs::create_dir(&root)?;
+        let root = temp_dir("unix-explicit-pepper")?;
+        let application_support = root.join("Heterarchy Forge");
+        let custom_pepper = root
+            .join("state")
+            .join("auth")
+            .join(DEFAULT_PEPPER_FILE_NAME);
+        let paths = TokenAuthorityPaths::for_application_support(application_support.clone())
+            .with_pepper_file(custom_pepper.clone())?;
+
+        assert!(matches!(
+            McpTokenRuntime::start(&paths, McpTokenBootstrapMode::ExistingAuthority),
+            Err(McpTokenRuntimeError::NotConfigured)
+        ));
+        assert!(!custom_pepper.exists());
+
+        let mut initialized =
+            McpTokenRuntime::start(&paths, McpTokenBootstrapMode::InitializeAuthority)?;
+        let issued = initialized.issue(McpTokenIssueRequest::new(
+            crate::McpTokenLabel::new("explicit-pepper-op".to_owned())?,
+            TimestampMillis::new(10)?,
+        ))?;
+        let expected_id = issued.metadata().id();
+        let bearer = format!("Bearer {}", issued.reveal().as_str());
+        initialized.shutdown()?;
+
+        assert!(custom_pepper.is_file());
+        assert!(!application_support.join(DEFAULT_PEPPER_FILE_NAME).exists());
+        std::fs::set_permissions(&custom_pepper, std::fs::Permissions::from_mode(0o400))?;
+
+        let mut reopened =
+            McpTokenRuntime::start(&paths, McpTokenBootstrapMode::ExistingAuthority)?;
+        let authenticated = reopened
+            .client()
+            .authenticate(bearer)?
+            .ok_or("issued token did not authenticate after reopen")?;
+        assert_eq!(authenticated.token_id(), expected_id);
+        reopened.shutdown()?;
+
+        std::fs::set_permissions(&custom_pepper, std::fs::Permissions::from_mode(0o600))?;
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_pepper_file_rejects_existing_catalog_without_pepper_or_symlink_pepper()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = temp_dir("unix-explicit-pepper-recovery")?;
         let application_support = root.join("Heterarchy Forge");
         std::fs::create_dir(&application_support)?;
         std::fs::set_permissions(&application_support, std::fs::Permissions::from_mode(0o700))?;
-        let paths = TokenAuthorityPaths::for_application_support(application_support.clone());
         let catalog_path = application_support.join(TOKEN_CATALOG_FILE_NAME);
-        let key_path = application_support.join(crate::pepper_store::LINUX_PEPPER_FILE_NAME);
+        drop(McpTokenCatalog::open(&catalog_path)?);
+
+        let auth_dir = root.join("auth");
+        std::fs::create_dir(&auth_dir)?;
+        std::fs::set_permissions(&auth_dir, std::fs::Permissions::from_mode(0o700))?;
+        let missing_pepper = auth_dir.join(DEFAULT_PEPPER_FILE_NAME);
+        let paths = TokenAuthorityPaths::for_application_support(application_support.clone())
+            .with_pepper_file(missing_pepper.clone())?;
+        for mode in [
+            McpTokenBootstrapMode::ExistingAuthority,
+            McpTokenBootstrapMode::InitializeAuthority,
+        ] {
+            assert!(matches!(
+                McpTokenRuntime::start(&paths, mode),
+                Err(McpTokenRuntimeError::PepperRecoveryRequired)
+            ));
+            assert!(!missing_pepper.exists());
+        }
+
+        let real_pepper = root.join("real-pepper");
+        std::fs::write(&real_pepper, [0x55; 32])?;
+        std::fs::set_permissions(&real_pepper, std::fs::Permissions::from_mode(0o600))?;
+        symlink(&real_pepper, &missing_pepper)?;
+        assert!(matches!(
+            McpTokenRuntime::start(&paths, McpTokenBootstrapMode::ExistingAuthority),
+            Err(McpTokenRuntimeError::PepperRecoveryRequired)
+        ));
+        std::fs::remove_file(&catalog_path)?;
+        assert!(matches!(
+            McpTokenRuntime::start(&paths, McpTokenBootstrapMode::InitializeAuthority),
+            Err(McpTokenRuntimeError::Pepper(
+                McpTokenPepperError::FileSecurity
+            ))
+        ));
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_empty_catalog_without_key_requires_recovery_when_explicit_pepper_is_set()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = temp_dir("unix-token-recovery")?;
+        let application_support = root.join("Heterarchy Forge");
+        std::fs::create_dir(&application_support)?;
+        std::fs::set_permissions(&application_support, std::fs::Permissions::from_mode(0o700))?;
+        let key_path = application_support.join(DEFAULT_PEPPER_FILE_NAME);
+        let paths = TokenAuthorityPaths::for_application_support(application_support.clone())
+            .with_pepper_file(key_path.clone())?;
+        let catalog_path = application_support.join(TOKEN_CATALOG_FILE_NAME);
         drop(McpTokenCatalog::open(&catalog_path)?);
 
         for mode in [
@@ -421,19 +551,17 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
-    fn linux_corrupt_key_for_any_existing_catalog_requires_recovery_without_replacement()
+    fn corrupt_key_for_any_existing_catalog_requires_recovery_without_replacement()
     -> Result<(), Box<dyn std::error::Error>> {
-        let root =
-            std::env::temp_dir().join(format!("linux-token-corrupt-key-{}", uuid::Uuid::now_v7()));
-        std::fs::create_dir(&root)?;
+        let root = temp_dir("unix-token-corrupt-key")?;
         let application_support = root.join("Heterarchy Forge");
         std::fs::create_dir(&application_support)?;
         std::fs::set_permissions(&application_support, std::fs::Permissions::from_mode(0o700))?;
         let paths = TokenAuthorityPaths::for_application_support(application_support.clone());
         let catalog_path = application_support.join(TOKEN_CATALOG_FILE_NAME);
-        let key_path = application_support.join(crate::pepper_store::LINUX_PEPPER_FILE_NAME);
+        let key_path = application_support.join(DEFAULT_PEPPER_FILE_NAME);
         drop(McpTokenCatalog::open(&catalog_path)?);
         std::fs::write(&key_path, [0x7c; 17])?;
         std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))?;
@@ -453,20 +581,15 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
-    fn linux_persisted_key_without_catalog_resumes_only_explicit_initialization()
+    fn persisted_key_without_catalog_resumes_only_explicit_initialization()
     -> Result<(), Box<dyn std::error::Error>> {
-        let root =
-            std::env::temp_dir().join(format!("linux-token-resume-{}", uuid::Uuid::now_v7()));
-        std::fs::create_dir(&root)?;
+        let root = temp_dir("unix-token-resume")?;
         let application_support = root.join("Heterarchy Forge");
         let paths = TokenAuthorityPaths::for_application_support(application_support.clone());
-        let key_path = application_support.join(crate::pepper_store::LINUX_PEPPER_FILE_NAME);
-        let store = crate::linux_pepper_store::LinuxMcpTokenPepperStore::prepare(
-            &application_support,
-            true,
-        )?;
+        let key_path = application_support.join(DEFAULT_PEPPER_FILE_NAME);
+        let store = FileMcpTokenPepperStore::prepare_file(&key_path, true)?;
         let pepper = McpTokenPepper::new([0x6d; 32]);
         store.store_if_absent(&pepper)?;
 

@@ -4,7 +4,7 @@ use uuid::Uuid;
 use super::{
     AgentProfile, AgentProfileError, AgentProfileId, AgentProfileRevision, ExecutionPreference,
     MAX_CAPABILITIES, MAX_CAPABILITY_BYTES, MAX_PROFILE_NAME_BYTES, MAX_PROVIDER_PREFERENCE_BYTES,
-    validate_optional_text, validate_text,
+    is_retired_model_id, validate_optional_text, validate_text,
 };
 
 /// Validated mutable metadata for one global Agent Profile.
@@ -36,6 +36,9 @@ impl ProfileConfiguration {
             preferred_model.as_deref(),
             MAX_PROVIDER_PREFERENCE_BYTES,
         )?;
+        if preferred_model.as_deref().is_some_and(is_retired_model_id) {
+            return Err(AgentProfileError::InvalidIdentity("preferred_model"));
+        }
         validate_optional_text(
             "preferred_reasoning",
             preferred_reasoning.as_deref(),

@@ -9,8 +9,8 @@ use thiserror::Error;
 
 const PEPPER_BYTES: usize = 32;
 
-#[cfg(target_os = "linux")]
-pub(super) const LINUX_PEPPER_FILE_NAME: &str = "mcp-token-pepper-v1";
+/// Default filename for private file-backed bearer-token hash peppers.
+pub const DEFAULT_PEPPER_FILE_NAME: &str = "mcp-token-pepper-v1";
 
 // The service string is fixed: existing installed peppers live under it.
 #[cfg(target_os = "macos")]
@@ -36,7 +36,7 @@ impl McpTokenPepper {
         self.0
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     pub(super) const fn as_bytes(&self) -> &[u8; PEPPER_BYTES] {
         &self.0
     }
@@ -123,8 +123,8 @@ impl MacOsMcpTokenPepperStore {
     }
 }
 
-#[cfg(target_os = "linux")]
-pub(super) use crate::linux_pepper_store::LinuxMcpTokenPepperStore;
+#[cfg(unix)]
+pub(super) use crate::file_pepper_store::FileMcpTokenPepperStore;
 
 #[derive(Debug, Error)]
 pub enum McpTokenPepperError {
@@ -142,18 +142,18 @@ pub enum McpTokenPepperError {
     #[cfg(not(target_os = "macos"))]
     #[error("MCP token pepper storage is supported only on macOS")]
     UnsupportedPlatform,
-    #[cfg(target_os = "linux")]
-    #[error("Linux MCP token pepper path violates private storage requirements")]
-    LinuxPathSecurity,
-    #[cfg(target_os = "linux")]
-    #[error("Linux MCP token pepper file is invalid or insecure")]
-    LinuxFileSecurity,
-    #[cfg(target_os = "linux")]
-    #[error("Linux MCP token pepper filesystem operation failed")]
-    LinuxIo(#[source] std::io::Error),
-    #[cfg(target_os = "linux")]
-    #[error("secure Linux MCP token pepper filename randomness failed")]
-    LinuxRandomness(#[source] getrandom::Error),
+    #[cfg(unix)]
+    #[error("MCP token pepper path violates private storage requirements")]
+    PathSecurity,
+    #[cfg(unix)]
+    #[error("MCP token pepper file is invalid or insecure")]
+    FileSecurity,
+    #[cfg(unix)]
+    #[error("MCP token pepper filesystem operation failed")]
+    Io(#[source] std::io::Error),
+    #[cfg(unix)]
+    #[error("secure MCP token pepper filename randomness failed")]
+    Randomness(#[source] getrandom::Error),
 }
 
 #[cfg(test)]
