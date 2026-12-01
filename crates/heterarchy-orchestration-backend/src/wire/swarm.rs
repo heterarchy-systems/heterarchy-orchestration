@@ -6,19 +6,24 @@
 //! deny_unknown_fields)]` so caller typos and extraneous or secret-bearing fields
 //! fail closed at the transport boundary before reaching runtime or SQLite catalogs.
 
+use std::collections::BTreeMap;
+
 use forge_domain::{DagNodeId, DagRevisionNumber, GoalId};
 use heterarchy_orchestration_operations::{
-    ForgeWorktreeRef, SwarmBoardMessage, SwarmBoardPage, SwarmChannelRecord, SwarmCommitOid,
-    SwarmConvergenceGateOutcome, SwarmDoorbellRecord, SwarmMemberIdentity, SwarmMemberRecord,
-    SwarmPanelSeatRecord, SwarmPostMessageOutcome, SwarmRoleKind, SwarmRunMode, SwarmRunRecord,
-    SwarmRunSnapshot, SwarmTurnFailureDisposition, SwarmTurnOutput, SwarmVerdictRecord,
-    SwarmVerificationPanelRecord, SwarmWakeupBatch, SwarmWorkspaceMode,
+    ForgeWorktreeRef, LatestExecutionSnapshot, SwarmBoardMessage, SwarmBoardPage,
+    SwarmChannelRecord, SwarmCommitOid, SwarmConvergenceGateOutcome, SwarmDoorbellRecord,
+    SwarmMemberIdentity, SwarmMemberRecord, SwarmPanelSeatRecord, SwarmPostMessageOutcome,
+    SwarmRoleKind, SwarmRunMode, SwarmRunRecord, SwarmRunSnapshot, SwarmTurnFailureDisposition,
+    SwarmTurnOutput, SwarmVerdictRecord, SwarmVerificationPanelRecord, SwarmWakeupBatch,
+    SwarmWorkspaceMode,
 };
 use heterarchy_orchestration_runtime::{
     SwarmBottleneckReason, SwarmLivelockReason, SwarmModelSwitchOutcome, SwarmModelSwitchTarget,
     SwarmMonitorActionReport,
 };
-use heterarchy_orchestration_sessions::{AgentProfileId, AgentProfileRevision};
+use heterarchy_orchestration_sessions::{
+    AgentProfileId, AgentProfileRevision, ExecutionPreference,
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -157,6 +162,28 @@ pub struct CreateSwarmRunRequest {
     pub baseline_tree_blake3_hex: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<crate::wire::WorkspaceQueryScope>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_models: Vec<String>,
+}
+
+/// Request to create or replay a Swarm run using Forge's pinned source baseline.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ForgeCreateSwarmRunRequest {
+    pub request_id: String,
+    pub title: String,
+    pub mode: SwarmRunModeWire,
+    pub max_members: u32,
+    pub max_spawn_depth: u8,
+    pub max_total_turns: u64,
+    pub required_verifier_quorum: u32,
+    #[serde(default)]
+    pub allow_worker_all_mention: bool,
+    pub scope: crate::wire::WorkspaceQueryScope,
+    pub forge_session_id: String,
+    pub baseline_member_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_models: Vec<String>,
 }
 
 /// Optional pagination limit when listing Swarm runs in a Workspace.
@@ -197,6 +224,8 @@ pub struct SwarmRunWire {
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
     pub replayed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_models: Vec<String>,
 }
 
 impl From<&SwarmRunRecord> for SwarmRunWire {
@@ -226,6 +255,7 @@ impl From<&SwarmRunRecord> for SwarmRunWire {
             created_at_ms: run.created_at_ms(),
             updated_at_ms: run.updated_at_ms(),
             replayed: run.replayed(),
+            excluded_models: run.excluded_models().iter().cloned().collect(),
         }
     }
 }
@@ -236,6 +266,15 @@ impl From<&SwarmRunRecord> for SwarmRunWire {
 pub struct CreateSwarmRunResponse {
     pub run: SwarmRunWire,
     pub main_channel: SwarmChannelWire,
+}
+
+/// Forge-backed creation receipt with the authenticated Orchestration caller identity.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ForgeCreateSwarmRunResponse {
+    pub run: SwarmRunWire,
+    pub main_channel: SwarmChannelWire,
+    pub principal: PrincipalIdentityWire,
 }
 
 /// Bounded list of Swarm runs within a Workspace.
@@ -387,10 +426,16 @@ pub struct SwarmMemberWire {
     pub worktree_path: Option<String>,
     pub member_state: String,
     pub identity: SwarmMemberIdentityWire,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_preference: Option<ExecutionPreferenceWire>,
     pub committed_seen_seq: u64,
     pub inflight_target_seq: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_snapshot_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_snapshot_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_snapshot_attempt: Option<u32>,
     pub attempt_epoch: u64,
     pub turns_used: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -404,8 +449,69 @@ pub struct SwarmMemberWire {
     pub updated_at_ms: i64,
 }
 
+impl SwarmMemberWire {
+    /// Attach an authoritative SQLite [`ExecutionPreferenceWire`] to this member projection.
+    #[must_use]
+    pub fn with_execution_preference(
+        mut self,
+        execution_preference: Option<ExecutionPreferenceWire>,
+    ) -> Self {
+        self.execution_preference = execution_preference;
+        self
+    }
+
+    /// Attach a fallback latest committed execution snapshot `(snapshot_id, attempt)`
+    /// when `active_snapshot_id` is absent and the member has executed at least one turn.
+    #[must_use]
+    pub const fn with_latest_snapshot(mut self, latest: Option<LatestExecutionSnapshot>) -> Self {
+        if self.active_snapshot_id.is_none()
+            && self.attempt_epoch > 0
+            && let Some(snapshot) = latest
+            && snapshot.attempt >= 1
+        {
+            self.latest_snapshot_id = Some(snapshot.snapshot_id);
+            self.latest_snapshot_attempt = Some(snapshot.attempt);
+        }
+        self
+    }
+
+    /// Project a [`SwarmMemberRecord`] together with its optional authoritative SQLite
+    /// [`ExecutionPreference`].
+    #[must_use]
+    pub fn from_record_with_preference(
+        member: &SwarmMemberRecord,
+        execution_preference: Option<&ExecutionPreference>,
+    ) -> Self {
+        Self::from_record_with_projections(member, execution_preference, None)
+    }
+
+    /// Project a [`SwarmMemberRecord`] together with its optional authoritative SQLite
+    /// [`ExecutionPreference`] and latest committed execution snapshot reference.
+    #[must_use]
+    pub fn from_record_with_projections(
+        member: &SwarmMemberRecord,
+        execution_preference: Option<&ExecutionPreference>,
+        latest_snapshot: Option<LatestExecutionSnapshot>,
+    ) -> Self {
+        Self::from(member)
+            .with_execution_preference(
+                execution_preference.map(ExecutionPreferenceWire::from_execution_preference),
+            )
+            .with_latest_snapshot(latest_snapshot)
+    }
+}
+
 impl From<&SwarmMemberRecord> for SwarmMemberWire {
     fn from(member: &SwarmMemberRecord) -> Self {
+        let (latest_snapshot_id, latest_snapshot_attempt) = match member.active_snapshot_id() {
+            Some(id) => (
+                Some(id),
+                u32::try_from(member.attempt_epoch())
+                    .ok()
+                    .filter(|&attempt| attempt >= 1),
+            ),
+            None => (None, None),
+        };
         Self {
             member_id: member.member_id(),
             swarm_run_id: member.swarm_run_id(),
@@ -418,9 +524,12 @@ impl From<&SwarmMemberRecord> for SwarmMemberWire {
             worktree_path: member.worktree_path().map(|path| path.as_str().to_owned()),
             member_state: member.member_state().as_str().to_owned(),
             identity: SwarmMemberIdentityWire::from(member.identity()),
+            execution_preference: None,
             committed_seen_seq: member.committed_seen_seq(),
             inflight_target_seq: member.inflight_target_seq(),
             active_snapshot_id: member.active_snapshot_id(),
+            latest_snapshot_id,
+            latest_snapshot_attempt,
             attempt_epoch: member.attempt_epoch(),
             turns_used: member.turns_used(),
             ping_pong_peer_id: member.ping_pong_peer_id(),
@@ -576,6 +685,18 @@ pub struct SwarmWakeupBatchWire {
     pub total_body_bytes: usize,
 }
 
+impl SwarmWakeupBatchWire {
+    /// Attach an authoritative SQLite [`ExecutionPreferenceWire`] to `self.member`.
+    #[must_use]
+    pub fn with_member_preference(
+        mut self,
+        execution_preference: Option<ExecutionPreferenceWire>,
+    ) -> Self {
+        self.member.execution_preference = execution_preference;
+        self
+    }
+}
+
 impl From<&SwarmWakeupBatch> for SwarmWakeupBatchWire {
     fn from(batch: &SwarmWakeupBatch) -> Self {
         Self {
@@ -706,15 +827,25 @@ pub struct SwarmModelSwitchResponse {
     pub resolved_preference: ExecutionPreferenceWire,
 }
 
+impl SwarmModelSwitchResponse {
+    /// Attach the fallback latest committed snapshot onto `self.member`.
+    #[must_use]
+    pub fn with_member_latest_snapshot(mut self, latest: Option<LatestExecutionSnapshot>) -> Self {
+        self.member = self.member.with_latest_snapshot(latest);
+        self
+    }
+}
+
 impl From<&SwarmModelSwitchOutcome> for SwarmModelSwitchResponse {
     fn from(outcome: &SwarmModelSwitchOutcome) -> Self {
+        let resolved_preference =
+            ExecutionPreferenceWire::from_execution_preference(&outcome.resolved_preference);
         Self {
-            member: SwarmMemberWire::from(&outcome.member),
+            member: SwarmMemberWire::from(&outcome.member)
+                .with_execution_preference(Some(resolved_preference.clone())),
             profile_id: outcome.profile_id.into_uuid(),
             profile_revision: outcome.profile_revision.get(),
-            resolved_preference: ExecutionPreferenceWire::from_execution_preference(
-                &outcome.resolved_preference,
-            ),
+            resolved_preference,
         }
     }
 }
@@ -844,6 +975,33 @@ impl SwarmRunInspectionResponse {
         panel: Option<&SwarmVerificationPanelRecord>,
         verdicts: &[SwarmVerdictRecord],
     ) -> Self {
+        Self::from_parts_with_preferences(snapshot, panel, verdicts, &BTreeMap::new())
+    }
+
+    #[must_use]
+    pub fn from_parts_with_preferences(
+        snapshot: &SwarmRunSnapshot,
+        panel: Option<&SwarmVerificationPanelRecord>,
+        verdicts: &[SwarmVerdictRecord],
+        preferences: &BTreeMap<AgentProfileId, ExecutionPreference>,
+    ) -> Self {
+        Self::from_parts_with_preferences_and_snapshots(
+            snapshot,
+            panel,
+            verdicts,
+            preferences,
+            &BTreeMap::new(),
+        )
+    }
+
+    #[must_use]
+    pub fn from_parts_with_preferences_and_snapshots(
+        snapshot: &SwarmRunSnapshot,
+        panel: Option<&SwarmVerificationPanelRecord>,
+        verdicts: &[SwarmVerdictRecord],
+        preferences: &BTreeMap<AgentProfileId, ExecutionPreference>,
+        latest_snapshots: &BTreeMap<Uuid, LatestExecutionSnapshot>,
+    ) -> Self {
         Self {
             run: SwarmRunWire::from(snapshot.run()),
             channels: snapshot
@@ -854,7 +1012,13 @@ impl SwarmRunInspectionResponse {
             members: snapshot
                 .members()
                 .iter()
-                .map(SwarmMemberWire::from)
+                .map(|member| {
+                    SwarmMemberWire::from_record_with_projections(
+                        member,
+                        preferences.get(&member.identity().profile_id()),
+                        latest_snapshots.get(&member.member_id()).copied(),
+                    )
+                })
                 .collect(),
             subscriptions: snapshot
                 .subscriptions()
@@ -1227,6 +1391,41 @@ mod tests {
     }
 
     #[test]
+    fn forge_create_swarm_wire_requires_scope_session_and_member_without_client_digests() {
+        let valid = r#"{
+        "requestId": "0196ed00-0000-7000-8000-000000000020",
+        "title": "Native Swarm",
+        "mode": { "kind": "STANDALONE" },
+        "maxMembers": 8,
+        "maxSpawnDepth": 2,
+        "maxTotalTurns": 64,
+        "requiredVerifierQuorum": 1,
+        "scope": {
+            "workspaceId": "0196ed00-0000-7000-8000-000000000021",
+            "locationId": "0196ed00-0000-7000-8000-000000000022",
+            "locationRevision": 1,
+            "workspaceRevision": 1,
+            "locator": "forge://workspace"
+        },
+        "forgeSessionId": "0196ed00-0000-7000-8000-000000000023",
+        "baselineMemberId": "0196ed00-0000-7000-8000-000000000024"
+    }"#;
+        assert!(serde_json::from_str::<ForgeCreateSwarmRunRequest>(valid).is_ok());
+
+        let client_digest = valid.replace(
+        "\"baselineMemberId\"",
+        "\"baselineCommitOid\": \"0123456789abcdef0123456789abcdef01234567\", \"baselineMemberId\"",
+    );
+        assert!(serde_json::from_str::<ForgeCreateSwarmRunRequest>(&client_digest).is_err());
+
+        let missing_session = valid.replace(
+            "\"forgeSessionId\": \"0196ed00-0000-7000-8000-000000000023\",",
+            "",
+        );
+        assert!(serde_json::from_str::<ForgeCreateSwarmRunRequest>(&missing_session).is_err());
+    }
+
+    #[test]
     fn swarm_mode_wire_roundtrips_standalone_and_hybrid() -> Result<(), Box<dyn std::error::Error>>
     {
         let standalone = SwarmRunModeWire::from_domain(SwarmRunMode::Standalone);
@@ -1292,12 +1491,50 @@ mod tests {
             clean_exit_output_commit_oid: Some("a".repeat(40)),
             clean_exit_output_tree_blake3_hex: Some("b2".repeat(32)),
             forge_session_id: None,
+            allow_subagents: false,
         };
         let domain = wire
             .to_domain(ws, run_id, member_id, 9_999)
             .map_err(|e| format!("unexpected api error: {e:?}"))?
             .map_err(|rej| format!("unexpected domain rejection: {rej:?}"))?;
+        assert!(!domain.allow_subagents);
         assert_eq!(DispatchSwarmTurnRequest::from(&domain), wire);
+
+        // Omitted `"allowSubagents"` defaults to `false`; explicit `true` round-trips,
+        // and non-boolean values are rejected by strict serde deserialization.
+        let mut wire_json = serde_json::to_value(&wire)?;
+        wire_json
+            .as_object_mut()
+            .ok_or("expected JSON object")?
+            .remove("allowSubagents");
+        let omitted: DispatchSwarmTurnRequest = serde_json::from_value(wire_json.clone())?;
+        assert!(!omitted.allow_subagents);
+
+        wire_json
+            .as_object_mut()
+            .ok_or("expected JSON object")?
+            .insert("allowSubagents".to_owned(), serde_json::Value::Bool(true));
+        let enabled: DispatchSwarmTurnRequest = serde_json::from_value(wire_json.clone())?;
+        assert!(enabled.allow_subagents);
+        let enabled_domain = enabled
+            .to_domain(ws, run_id, member_id, 9_999)
+            .map_err(|e| format!("unexpected api error: {e:?}"))?
+            .map_err(|rej| format!("unexpected domain rejection: {rej:?}"))?;
+        assert!(enabled_domain.allow_subagents);
+        assert_eq!(DispatchSwarmTurnRequest::from(&enabled_domain), enabled);
+        assert_eq!(
+            serde_json::to_value(&enabled)?.get("allowSubagents"),
+            Some(&serde_json::Value::Bool(true))
+        );
+
+        wire_json
+            .as_object_mut()
+            .ok_or("expected JSON object")?
+            .insert(
+                "allowSubagents".to_owned(),
+                serde_json::Value::String("true".to_owned()),
+            );
+        assert!(serde_json::from_value::<DispatchSwarmTurnRequest>(wire_json).is_err());
 
         let mut ssd_wire = wire;
         ssd_wire.default_worktree_path = "/Volumes/256.SSD/RustBuild/bad-worktree".to_owned();

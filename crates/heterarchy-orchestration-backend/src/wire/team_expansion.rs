@@ -2,8 +2,9 @@
 
 use forge_domain::TimestampMillis;
 use heterarchy_orchestration_operations::{
-    TeamCapacityReceipt, TeamCapacitySnapshot, TeamExpansionActor, TeamExpansionDecisionReceipt,
-    TeamExpansionDecisionState, TeamExpansionRequestReceipt, TeamExpansionSlotAssignmentReceipt,
+    MAX_TEAM_LOGICAL_AGENTS, TeamCapacityReceipt, TeamCapacitySnapshot, TeamExpansionActor,
+    TeamExpansionDecisionReceipt, TeamExpansionDecisionState, TeamExpansionRequestReceipt,
+    TeamExpansionSlotAssignmentReceipt,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -433,7 +434,7 @@ pub fn valid_mutation_request(request: &TeamExpansionMutationRequest) -> bool {
                     command.expected_capacity_revision,
                 )
                 && command.expected_leadership_revision > 0
-                && command.max_members <= 8
+                && usize::from(command.max_members) <= MAX_TEAM_LOGICAL_AGENTS
         }
         TeamExpansionMutationActionWire::Request { command } => {
             !command.team_id.is_nil()
@@ -497,7 +498,7 @@ pub fn valid_readback_request(request: &TeamExpansionReadbackRequest) -> bool {
 pub fn valid_capacity_snapshot(snapshot: &TeamCapacitySnapshotWire) -> bool {
     !snapshot.workspace_id.is_nil()
         && !snapshot.team_id.is_nil()
-        && snapshot.max_members <= 8
+        && usize::from(snapshot.max_members) <= MAX_TEAM_LOGICAL_AGENTS
         && snapshot.revision > 0
         && snapshot.recorded_at_ms >= 0
 }

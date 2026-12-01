@@ -42,6 +42,13 @@ pub(super) fn map_swarm_error<T>(error: SwarmError) -> Result<SwarmReply<T>, Api
         SwarmError::VerifierMustInherit => (StatusCode::CONFLICT, "VERIFIER_MUST_INHERIT"),
         SwarmError::SpawnDepthExceeded { .. } => (StatusCode::CONFLICT, "SPAWN_DEPTH_EXCEEDED"),
         SwarmError::MaxMembersExceeded { .. } => (StatusCode::CONFLICT, "MAX_MEMBERS_EXCEEDED"),
+        SwarmError::ExcludedModelForbidden { .. } => {
+            (StatusCode::UNPROCESSABLE_ENTITY, "EXCLUDED_MODEL_FORBIDDEN")
+        }
+        SwarmError::ExcludedModelUnresolved => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "EXCLUDED_MODEL_UNRESOLVED",
+        ),
         SwarmError::TurnBudgetExceeded { .. } => (StatusCode::CONFLICT, "TURN_BUDGET_EXCEEDED"),
         SwarmError::DagNodeHybridCannotSettleDirectly => (
             StatusCode::CONFLICT,
@@ -125,6 +132,12 @@ fn map_dispatch_snapshot_validation_error<T>(
         SnapshotValidationError::ReasoningMismatch => "REASONING_MISMATCH",
         SnapshotValidationError::RolePromptMismatch => "ROLE_PROMPT_MISMATCH",
         SnapshotValidationError::IncompatibleEngineModel => "INCOMPATIBLE_ENGINE_MODEL",
+        SnapshotValidationError::ExcludedModelForbidden { .. } => {
+            return Ok(SwarmReply::DomainRejected(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                SwarmErrorResponse::permanent("EXCLUDED_MODEL_FORBIDDEN", error.to_string()),
+            ));
+        }
         SnapshotValidationError::ForbiddenSsdBuildWorktree => "FORBIDDEN_SSD_BUILD_WORKTREE",
         SnapshotValidationError::InvalidWorktreePath(_) => "INVALID_WORKTREE_PATH",
         SnapshotValidationError::InvalidIdentity(_)
@@ -176,6 +189,13 @@ fn map_dispatch_supervisor_error<T>(
                 "Execution attempt is not in Prepared state",
             ),
         )),
+        ExecutionSupervisorError::CancelledBeforeSpawn => Ok(SwarmReply::DomainRejected(
+            StatusCode::CONFLICT,
+            SwarmErrorResponse::permanent(
+                "SWARM_TURN_CANCELLED",
+                "Swarm member turn was cancelled before process spawn",
+            ),
+        )),
         ExecutionSupervisorError::InvalidCliArgument { .. }
         | ExecutionSupervisorError::InvalidExecutionContext(_)
         | ExecutionSupervisorError::InvalidConcurrencyLimit
@@ -188,6 +208,7 @@ fn map_dispatch_supervisor_error<T>(
         ExecutionSupervisorError::CatalogPoisoned
         | ExecutionSupervisorError::ConcurrencyBridgeClosed
         | ExecutionSupervisorError::BlockingTaskJoinFailed
+        | ExecutionSupervisorError::OutputCapture(_)
         | ExecutionSupervisorError::ClockBeforeUnixEpoch
         | ExecutionSupervisorError::BootIdUnavailable(_)
         | ExecutionSupervisorError::ProcessGroupNotIsolated { .. }

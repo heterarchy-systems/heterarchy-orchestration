@@ -420,22 +420,14 @@ where
                 .await?;
             // The participant selector already authenticates each Session below;
             // prove every relevant Forge Activity before and after acquiring Broker ownership.
-            for activity_id in &activities {
-                owned_state
-                    .activity_scope_proof(scope.clone(), *activity_id)
-                    .await?;
-            }
+            owned_state.prove_team_source(&scope, &activities).await?;
             owned_state
                 .runtime
                 .ensure_broker_owner()
                 .await
                 .map_err(RuntimeError::BrokerOwner)
                 .map_err(ApiError::Runtime)?;
-            for activity_id in &activities {
-                owned_state
-                    .activity_scope_proof(scope.clone(), *activity_id)
-                    .await?;
-            }
+            owned_state.prove_team_source(&scope, &activities).await?;
             owned_state
                 .catalog_job(move |runtime| {
                     runtime.require_participation(participation_target(actor), principal)?;

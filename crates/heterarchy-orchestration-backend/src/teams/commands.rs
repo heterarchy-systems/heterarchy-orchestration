@@ -17,7 +17,8 @@ use axum::{
 };
 use forge_domain::AuthenticatedPrincipal;
 use heterarchy_orchestration_operations::{
-    TeamMutationRecord, TeamMutationSourceEvidence, team_expansion::TeamExpansionSlotRef,
+    MAX_TEAM_LOGICAL_AGENTS, TeamMutationRecord, TeamMutationSourceEvidence,
+    team_expansion::TeamExpansionSlotRef,
 };
 use heterarchy_orchestration_runtime::{
     OrchestrationRuntime, RuntimeError,
@@ -212,14 +213,7 @@ async fn create_v2(
         body.request_id,
         Some(body.session_id),
     )?;
-    if body.activity_id.is_nil()
-        || body.expected_sender_leadership_revision < 1
-        || !(2..=64).contains(&body.initial_members.len())
-        || body.max_members > 8
-        || usize::from(body.max_members) < body.initial_members.len()
-    {
-        return Err(LaneError::InvalidIdentity);
-    }
+    validate_create_v2_bounds(&body)?;
     let mut activities = vec![body.activity_id];
     for member in &body.initial_members {
         if member.activity_id.is_nil() || member.session_id.is_nil() {
@@ -267,6 +261,18 @@ async fn create_v2(
         )
         .await?;
     Ok(Json(response_v2(scope, request, team, &record, None)?))
+}
+
+fn validate_create_v2_bounds(body: &TeamCreateV2Request) -> Result<(), LaneError> {
+    if body.activity_id.is_nil()
+        || body.expected_sender_leadership_revision < 1
+        || !(2..=64).contains(&body.initial_members.len())
+        || usize::from(body.max_members) > MAX_TEAM_LOGICAL_AGENTS
+        || usize::from(body.max_members) < body.initial_members.len()
+    {
+        return Err(LaneError::InvalidIdentity);
+    }
+    Ok(())
 }
 
 async fn join_v2(
@@ -613,17 +619,29 @@ impl TeamAuthority {
         }
     }
 }
+
 impl BackendState {
-    async fn prove_team_source(
+    pub(crate) async fn prove_team_source(
         &self,
         scope: &WorkspaceQueryScope,
         activities: &[Uuid],
     ) -> Result<(), ApiError> {
+        const MAX_IN_FLIGHT_SCOPE_PROOFS: usize = 8;
         if activities.is_empty() {
-            self.workspace_scope_proof(scope.clone()).await?;
+            return self.workspace_scope_proof(scope.clone()).await;
         }
-        for activity in activities {
-            self.activity_scope_proof(scope.clone(), *activity).await?;
+        let outcomes = crate::forge_read_api::join_bounded_indexed(
+            activities.to_vec(),
+            MAX_IN_FLIGHT_SCOPE_PROOFS,
+            |activity| {
+                let state = self.clone();
+                let owned_scope = scope.clone();
+                async move { state.activity_scope_proof(owned_scope, activity).await }
+            },
+        )
+        .await?;
+        for outcome in outcomes {
+            outcome?;
         }
         Ok(())
     }
@@ -676,5 +694,44 @@ impl BackendState {
                 .await
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wire::team_commands::TeamRosterMemberRequest;
+
+    fn create_request(max_members: u8, initial_member_count: usize) -> TeamCreateV2Request {
+        let member = TeamRosterMemberRequest {
+            activity_id: Uuid::from_u128(10),
+            session_id: Uuid::from_u128(11),
+            role: "worker".to_owned(),
+        };
+        TeamCreateV2Request {
+            scope: WorkspaceQueryScope {
+                workspace_id: Uuid::from_u128(1),
+                location_id: Uuid::from_u128(2),
+                location_revision: 1,
+                workspace_revision: 1,
+                locator: "workspace".to_owned(),
+            },
+            request_id: Uuid::from_u128(3),
+            team_id: Uuid::from_u128(4),
+            activity_id: Uuid::from_u128(5),
+            session_id: Uuid::from_u128(6),
+            expected_sender_leadership_revision: 1,
+            name: "capacity".to_owned(),
+            purpose: "capacity boundary".to_owned(),
+            initial_members: vec![member; initial_member_count],
+            max_members,
+        }
+    }
+
+    #[test]
+    fn v2_team_capacity_accepts_twelve_and_rejects_thirteen() {
+        assert!(validate_create_v2_bounds(&create_request(12, 12)).is_ok());
+        assert!(validate_create_v2_bounds(&create_request(13, 2)).is_err());
+        assert!(validate_create_v2_bounds(&create_request(12, 13)).is_err());
     }
 }

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use forge_domain::{ActivityId, DirectTokenId, WorkspaceId};
 use heterarchy_orchestration_operations::{
     AssignmentExecutionSnapshot, ExecutionPermissions, ExecutionTimeouts, ForgeWorktreeRef,
-    LeaseRef, McpGrant, SnapshotValidationError, SwarmTurnOutput,
+    LatestExecutionSnapshot, LeaseRef, McpGrant, SnapshotValidationError, SwarmTurnOutput,
 };
 use heterarchy_orchestration_runtime::execution_supervisor::{
     SupervisionOutcome, TerminationDisposition,
@@ -22,8 +22,8 @@ use super::{
     parse_swarm_commit_oid,
 };
 use crate::wire::autonomy_loop::{
-    ExecutionPermissionsWire, ExecutionTimeoutsWire, LaunchLedgerRecordWire, McpGrantWire,
-    encode_sha256_hex,
+    ExecutionPermissionsWire, ExecutionPreferenceWire, ExecutionTimeoutsWire,
+    LaunchLedgerRecordWire, McpGrantWire, encode_sha256_hex,
 };
 use crate::{ApiError, RuntimeError, canonical_uuid};
 
@@ -51,6 +51,8 @@ pub struct DispatchSwarmTurnRequest {
     pub clean_exit_output_tree_blake3_hex: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forge_session_id: Option<String>,
+    #[serde(default)]
+    pub allow_subagents: bool,
 }
 
 impl DispatchSwarmTurnRequest {
@@ -133,6 +135,7 @@ impl DispatchSwarmTurnRequest {
             timeouts,
             dispatched_at_ms,
             clean_exit_output,
+            allow_subagents: self.allow_subagents,
         }))
     }
 }
@@ -174,6 +177,7 @@ impl From<&SwarmDispatchTurnRequest> for DispatchSwarmTurnRequest {
             clean_exit_output_commit_oid,
             clean_exit_output_tree_blake3_hex,
             forge_session_id: None,
+            allow_subagents: req.allow_subagents,
         }
     }
 }
@@ -378,13 +382,34 @@ pub struct DispatchSwarmTurnResponse {
     pub used_parent_spawner_slot: bool,
 }
 
+impl DispatchSwarmTurnResponse {
+    /// Attach authoritative SQLite execution preferences onto both `wakeup_batch.member`
+    /// and `disposition.member`.
+    #[must_use]
+    pub fn with_member_preferences(
+        mut self,
+        wakeup_preference: Option<ExecutionPreferenceWire>,
+        disposition_preference: Option<ExecutionPreferenceWire>,
+    ) -> Self {
+        self.wakeup_batch.member.execution_preference = wakeup_preference;
+        self.disposition.member.execution_preference = disposition_preference;
+        self
+    }
+}
+
 impl From<&SwarmDispatchedTurnOutcome> for DispatchSwarmTurnResponse {
     fn from(outcome: &SwarmDispatchedTurnOutcome) -> Self {
+        let latest = LatestExecutionSnapshot {
+            snapshot_id: outcome.committed_snapshot.snapshot_id(),
+            attempt: outcome.committed_snapshot.attempt_key().attempt(),
+        };
+        let mut disposition = DispatchedTurnDispositionWire::from(&outcome.disposition);
+        disposition.member = disposition.member.with_latest_snapshot(Some(latest));
         Self {
             wakeup_batch: SwarmWakeupBatchWire::from(&outcome.wakeup_batch),
             committed_snapshot: CommittedExecutionSnapshotWire::from(&outcome.committed_snapshot),
             supervision: DispatchedTurnSupervisionWire::from(&outcome.supervision),
-            disposition: DispatchedTurnDispositionWire::from(&outcome.disposition),
+            disposition,
             used_parent_spawner_slot: outcome.used_parent_spawner_slot,
         }
     }

@@ -36,8 +36,10 @@ use super::{
 /// Bounded response byte ceiling for Swarm snapshots and incremental board pages (`2 MiB`).
 pub(super) const MAX_SWARM_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
-/// Hard upper bound (`15m`) for one supervised `swarm dispatch` HTTP exchange.
-const MAX_SWARM_DISPATCH_TIMEOUT: Duration = Duration::from_mins(15);
+/// Upper bound (`24h` domain ceiling + transport slack) for one supervised `swarm dispatch` HTTP exchange.
+const MAX_SWARM_DISPATCH_TIMEOUT: Duration = Duration::from_millis(
+    heterarchy_orchestration_operations::MAX_EXECUTION_TIMEOUT_MS + SWARM_DISPATCH_SLACK_MS,
+);
 /// Transport slack (`5s`) added on top of configured supervision timeouts during `swarm dispatch`.
 const SWARM_DISPATCH_SLACK_MS: u64 = 5_000;
 
@@ -1144,11 +1146,23 @@ fn valid_swarm_member(
     swarm_run_id: Uuid,
     member_id: Uuid,
 ) -> bool {
+    let preference_valid = member
+        .execution_preference
+        .as_ref()
+        .is_none_or(|pref| !pref.cli_engine.is_empty() && !pref.preferred_model.is_empty());
+    let latest_snapshot_valid = match (member.latest_snapshot_id, member.latest_snapshot_attempt) {
+        (None, None) => true,
+        (Some(id), None) => !id.is_nil(),
+        (Some(id), Some(attempt)) => !id.is_nil() && attempt >= 1,
+        (None, Some(_)) => false,
+    };
     member.member_id == member_id
         && member.workspace_id == workspace_id
         && member.swarm_run_id == swarm_run_id
         && !member.roster_name.is_empty()
         && !member.member_state.is_empty()
+        && preference_valid
+        && latest_snapshot_valid
 }
 
 fn validate_dispatch_turn_request(
@@ -1263,6 +1277,7 @@ mod tests {
             baseline_commit_oid: "1".repeat(40),
             baseline_tree_blake3_hex: "00".repeat(32),
             scope: None,
+            excluded_models: Vec::new(),
         };
         assert_eq!(
             client.create_swarm_run(&auth, ws, &req).await,

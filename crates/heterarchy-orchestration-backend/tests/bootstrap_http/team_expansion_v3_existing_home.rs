@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use forge_domain::AuthenticatedPrincipal;
+use heterarchy_orchestration_operations::{MAX_TEAM_LOGICAL_AGENTS, MAX_WORKSPACE_LOGICAL_AGENTS};
 use hyper::StatusCode;
 use hyper::header::HeaderValue;
 use uuid::Uuid;
@@ -29,8 +30,6 @@ use heterarchy_orchestration_backend::wire::team_permanent_transfer as transfer_
 use heterarchy_orchestration_backend::wire::teams::{TeamGetQueryRequest, TeamListQueryRequest};
 
 use super::{ForgeHost, MemberTarget, ReadyFixtureMember, TestResult, assert_ready_profile_member};
-
-const WORKSPACE_LOGICAL_AGENT_CAP: usize = 12;
 
 /// Source-backed actors and exact source/destination Teams for one v3 approval.
 pub(super) struct ExistingHomeV3FlowContext<'a> {
@@ -113,7 +112,7 @@ pub(super) async fn assert_existing_home_v3_approval_http_flow(
     let population_before = read_workspace_population(context).await?;
     assert_eq!(
         population_before.occupancy_keys.len(),
-        WORKSPACE_LOGICAL_AGENT_CAP
+        MAX_WORKSPACE_LOGICAL_AGENTS
     );
     if !population_before
         .profile_ids
@@ -201,6 +200,7 @@ pub(super) async fn assert_existing_home_v3_approval_http_flow(
         context, &request, &intent, &approved,
     ))
     .await
+    .map_err(|error| format!("V3 Home transfer preparation/readback: {error:?}").into())
 }
 
 fn assert_distinct_fixture_actors(context: &ExistingHomeV3FlowContext<'_>) {
@@ -234,11 +234,11 @@ async fn fill_workspace_to_logical_cap(
     context: &ExistingHomeV3FlowContext<'_>,
 ) -> TestResult<Vec<ReadyFixtureMember>> {
     let mut population = read_workspace_population(context).await?;
-    if population.occupancy_keys.len() > WORKSPACE_LOGICAL_AGENT_CAP {
+    if population.occupancy_keys.len() > MAX_WORKSPACE_LOGICAL_AGENTS {
         return Err("isolated Workspace already exceeds its logical Agent cap".into());
     }
     let mut added = Vec::new();
-    while population.occupancy_keys.len() < WORKSPACE_LOGICAL_AGENT_CAP {
+    while population.occupancy_keys.len() < MAX_WORKSPACE_LOGICAL_AGENTS {
         let stable_name = format!("isolated-v3-capacity-{}", Uuid::now_v7());
         let member = assert_ready_profile_member(
             context.client,
@@ -255,13 +255,16 @@ async fn fill_workspace_to_logical_cap(
         }
         added.push(member);
         population = read_workspace_population(context).await?;
-        if population.occupancy_keys.len() > WORKSPACE_LOGICAL_AGENT_CAP {
+        if population.occupancy_keys.len() > MAX_WORKSPACE_LOGICAL_AGENTS {
             return Err(
                 "source-backed registration exceeded the Workspace logical Agent cap".into(),
             );
         }
     }
-    assert_eq!(population.occupancy_keys.len(), WORKSPACE_LOGICAL_AGENT_CAP);
+    assert_eq!(
+        population.occupancy_keys.len(),
+        MAX_WORKSPACE_LOGICAL_AGENTS
+    );
     assert!(
         population
             .current_member_profiles
@@ -580,7 +583,7 @@ async fn ensure_destination_capacity_for_one_hold(
         .len()
         .checked_add(1)
         .and_then(|count| u8::try_from(count).ok())
-        .filter(|count| *count <= 8)
+        .filter(|count| usize::from(*count) <= MAX_TEAM_LOGICAL_AGENTS)
         .ok_or("destination Team cannot fit one Workspace hold")?;
     let intent = expansion_wire::TeamExpansionMutationRequest {
         actor: actor(context, context.workspace_leader),

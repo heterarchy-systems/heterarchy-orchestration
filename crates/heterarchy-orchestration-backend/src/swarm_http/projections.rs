@@ -1,23 +1,28 @@
 //! Inspection snapshot assembly, convergence quorum evaluation, and stall-policy
 //! helpers for Swarm HTTP handlers.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use forge_domain::WorkspaceId;
 use heterarchy_orchestration_operations::{
-    RecordSwarmConvergenceCommand, ReviewVerdictOutcome, SettleStandaloneSwarmCommand,
-    SwarmCommitOid, SwarmConvergenceGateOutcome, SwarmError, SwarmRunMode, SwarmRunRecord,
-    SwarmRunState, SwarmVerdictRecord, SwarmVerificationPanelRecord,
+    LatestExecutionSnapshot, RecordSwarmConvergenceCommand, ReviewVerdictOutcome,
+    SettleStandaloneSwarmCommand, SwarmCommitOid, SwarmConvergenceGateOutcome, SwarmError,
+    SwarmMemberRecord, SwarmRoleKind, SwarmRunMode, SwarmRunRecord, SwarmRunState,
+    SwarmVerdictRecord, SwarmVerificationPanelRecord, SwarmWakeupBatch,
 };
 use heterarchy_orchestration_runtime::{
-    OrchestrationRuntime, RuntimeError, SwarmStallMonitorPolicy,
+    OrchestrationRuntime, RuntimeError, SwarmDispatchedTurnOutcome, SwarmModelSwitchOutcome,
+    SwarmMonitorActionReport, SwarmStallMonitorPolicy,
 };
 use uuid::Uuid;
 
+use crate::wire::autonomy_loop::ExecutionPreferenceWire;
 use crate::wire::swarm::{
-    SwarmConvergenceTarget, SwarmRunInspectionResponse, SwarmStallCheckRequest,
+    DispatchSwarmTurnResponse, SwarmConvergenceTarget, SwarmMemberWire, SwarmModelSwitchResponse,
+    SwarmRunInspectionResponse, SwarmStallCheckRequest, SwarmStallCheckResponse,
+    SwarmWakeupBatchWire,
 };
-use crate::{ApiError, current_timestamp_millis};
+use crate::{ApiError, BackendState, current_timestamp_millis};
 
 pub(super) struct ParsedConvergenceInput {
     pub(super) request_id: Uuid,
@@ -33,6 +38,133 @@ pub(super) struct ParsedConvergenceInput {
 
 pub(super) type ConvergenceExecutionOutcome =
     Result<(SwarmRunRecord, bool, Option<SwarmConvergenceGateOutcome>), SwarmError>;
+
+fn resolve_latest_snapshots_for_members(
+    runtime: &OrchestrationRuntime,
+    members: &[SwarmMemberRecord],
+) -> Result<BTreeMap<Uuid, LatestExecutionSnapshot>, RuntimeError> {
+    let scopes: BTreeSet<(WorkspaceId, Uuid)> = members
+        .iter()
+        .filter(|member| member.active_snapshot_id().is_none() && member.attempt_epoch() > 0)
+        .map(|member| (member.workspace_id(), member.swarm_run_id()))
+        .collect();
+    let mut resolved = BTreeMap::new();
+    for (workspace_id, swarm_run_id) in scopes {
+        resolved.extend(
+            runtime.resolve_latest_swarm_member_snapshots_for_run_id(workspace_id, swarm_run_id)?,
+        );
+    }
+    Ok(resolved)
+}
+
+pub(super) fn project_member_wire(
+    runtime: &OrchestrationRuntime,
+    member: &SwarmMemberRecord,
+) -> Result<SwarmMemberWire, RuntimeError> {
+    let profile_id = member.identity().profile_id();
+    let preferences = runtime.resolve_execution_preferences([profile_id])?;
+    let latest_snapshot = if member.active_snapshot_id().is_none() && member.attempt_epoch() > 0 {
+        runtime
+            .resolve_latest_swarm_member_snapshots_for_run_id(
+                member.workspace_id(),
+                member.swarm_run_id(),
+            )?
+            .get(&member.member_id())
+            .copied()
+    } else {
+        None
+    };
+    Ok(SwarmMemberWire::from_record_with_projections(
+        member,
+        preferences.get(&profile_id),
+        latest_snapshot,
+    ))
+}
+
+pub(super) fn project_member_wires(
+    runtime: &OrchestrationRuntime,
+    members: &[SwarmMemberRecord],
+) -> Result<Vec<SwarmMemberWire>, RuntimeError> {
+    let preferences =
+        runtime.resolve_execution_preferences(members.iter().map(|m| m.identity().profile_id()))?;
+    let latest_snapshots = resolve_latest_snapshots_for_members(runtime, members)?;
+    Ok(members
+        .iter()
+        .map(|member| {
+            SwarmMemberWire::from_record_with_projections(
+                member,
+                preferences.get(&member.identity().profile_id()),
+                latest_snapshots.get(&member.member_id()).copied(),
+            )
+        })
+        .collect())
+}
+
+pub(super) fn project_model_switch_response(
+    runtime: &OrchestrationRuntime,
+    outcome: &SwarmModelSwitchOutcome,
+) -> Result<SwarmModelSwitchResponse, RuntimeError> {
+    let member = &outcome.member;
+    let latest_snapshot = if member.active_snapshot_id().is_none() && member.attempt_epoch() > 0 {
+        runtime
+            .resolve_latest_swarm_member_snapshots_for_run_id(
+                member.workspace_id(),
+                member.swarm_run_id(),
+            )?
+            .get(&member.member_id())
+            .copied()
+    } else {
+        None
+    };
+    Ok(SwarmModelSwitchResponse::from(outcome).with_member_latest_snapshot(latest_snapshot))
+}
+
+pub(super) fn project_wakeup_batch_wire(
+    runtime: &OrchestrationRuntime,
+    batch: &SwarmWakeupBatch,
+) -> Result<SwarmWakeupBatchWire, RuntimeError> {
+    let profile_id = batch.member().identity().profile_id();
+    let preferences = runtime.resolve_execution_preferences([profile_id])?;
+    Ok(SwarmWakeupBatchWire::from(batch).with_member_preference(
+        preferences
+            .get(&profile_id)
+            .map(ExecutionPreferenceWire::from_execution_preference),
+    ))
+}
+
+pub(super) fn project_stall_check_response(
+    runtime: &OrchestrationRuntime,
+    report: &SwarmMonitorActionReport,
+) -> Result<SwarmStallCheckResponse, RuntimeError> {
+    let mut response = SwarmStallCheckResponse::from(report);
+    if let SwarmMonitorActionReport::LivelockBroken { outcome, .. } = report {
+        response.stopped_members = project_member_wires(runtime, outcome.stopped_members())?;
+    }
+    Ok(response)
+}
+
+pub(super) async fn enrich_dispatch_turn_response(
+    state: &BackendState,
+    outcome: &SwarmDispatchedTurnOutcome,
+) -> Result<DispatchSwarmTurnResponse, ApiError> {
+    let wakeup_profile = outcome.wakeup_batch.member().identity().profile_id();
+    let disposition_profile = outcome.disposition.member().identity().profile_id();
+    let preferences = state
+        .run_catalog(move |runtime| {
+            runtime.resolve_execution_preferences([wakeup_profile, disposition_profile])
+        })
+        .await?;
+    Ok(
+        DispatchSwarmTurnResponse::from(outcome).with_member_preferences(
+            preferences
+                .get(&wakeup_profile)
+                .map(ExecutionPreferenceWire::from_execution_preference),
+            preferences
+                .get(&disposition_profile)
+                .map(ExecutionPreferenceWire::from_execution_preference),
+        ),
+    )
+}
 
 pub(super) fn load_full_inspection(
     runtime: &OrchestrationRuntime,
@@ -56,11 +188,30 @@ pub(super) fn load_full_inspection(
     } else {
         Vec::new()
     };
-    Ok(Ok(Some(SwarmRunInspectionResponse::from_parts(
-        &snapshot,
-        panel.as_ref(),
-        &verdicts,
-    ))))
+    let preferences = runtime.resolve_execution_preferences(
+        snapshot
+            .members()
+            .iter()
+            .map(|member| member.identity().profile_id()),
+    )?;
+    let latest_snapshots = if snapshot
+        .members()
+        .iter()
+        .any(|member| member.active_snapshot_id().is_none() && member.attempt_epoch() > 0)
+    {
+        runtime.resolve_latest_swarm_member_snapshots(snapshot.run())?
+    } else {
+        BTreeMap::new()
+    };
+    Ok(Ok(Some(
+        SwarmRunInspectionResponse::from_parts_with_preferences_and_snapshots(
+            &snapshot,
+            panel.as_ref(),
+            &verdicts,
+            &preferences,
+            &latest_snapshots,
+        ),
+    )))
 }
 
 pub(super) fn execute_converge_swarm(
@@ -99,12 +250,17 @@ pub(super) fn execute_converge_swarm(
         };
     }
 
-    if let Err(gate_err) = precheck_convergence_quorum(
-        runtime,
-        input.workspace_id,
-        input.swarm_run_id,
-        input.converged_diff_digest,
-    )? {
+    let readonly_baseline =
+        is_readonly_coordinator_only_baseline_convergence(runtime, &existing, input)?;
+
+    if !readonly_baseline
+        && let Err(gate_err) = precheck_convergence_quorum(
+            runtime,
+            input.workspace_id,
+            input.swarm_run_id,
+            input.converged_diff_digest,
+        )?
+    {
         return Ok(Err(gate_err));
     }
 
@@ -112,11 +268,14 @@ pub(super) fn execute_converge_swarm(
         Ok(run) => run,
         Err(err) => return Ok(Err(err)),
     };
-    let gate =
+    let gate = if readonly_baseline {
+        None
+    } else {
         match runtime.verify_swarm_convergence_gate(input.workspace_id, input.swarm_run_id)? {
-            Ok(gate) => gate,
+            Ok(gate) => Some(gate),
             Err(err) => return Ok(Err(err)),
-        };
+        }
+    };
 
     if matches!(candidate_run.mode(), SwarmRunMode::Standalone)
         && input.target != Some(SwarmConvergenceTarget::CandidateReady)
@@ -131,10 +290,54 @@ pub(super) fn execute_converge_swarm(
                 Ok(run) => run,
                 Err(err) => return Ok(Err(err)),
             };
-        return Ok(Ok((settled_run, true, Some(gate))));
+        return Ok(Ok((settled_run, true, gate)));
     }
 
-    Ok(Ok((candidate_run, false, Some(gate))))
+    Ok(Ok((candidate_run, false, gate)))
+}
+
+pub(super) fn is_readonly_coordinator_only_baseline_run(
+    runtime: &OrchestrationRuntime,
+    run: &SwarmRunRecord,
+) -> Result<bool, RuntimeError> {
+    if !matches!(run.mode(), SwarmRunMode::Standalone)
+        || run.converged_commit_oid() != Some(run.baseline_commit_oid())
+        || run.converged_tree_blake3() != Some(run.baseline_tree_blake3())
+    {
+        return Ok(false);
+    }
+    has_only_coordinator_or_monitor_members(runtime, run.workspace_id(), run.swarm_run_id())
+}
+
+fn is_readonly_coordinator_only_baseline_convergence(
+    runtime: &OrchestrationRuntime,
+    existing: &SwarmRunRecord,
+    input: &ParsedConvergenceInput,
+) -> Result<bool, RuntimeError> {
+    if !matches!(existing.mode(), SwarmRunMode::Standalone)
+        || input.converged_commit_oid != *existing.baseline_commit_oid()
+        || input.converged_tree_blake3 != existing.baseline_tree_blake3()
+    {
+        return Ok(false);
+    }
+    has_only_coordinator_or_monitor_members(runtime, input.workspace_id, input.swarm_run_id)
+}
+
+fn has_only_coordinator_or_monitor_members(
+    runtime: &OrchestrationRuntime,
+    workspace_id: WorkspaceId,
+    swarm_run_id: Uuid,
+) -> Result<bool, RuntimeError> {
+    let Ok(Some(snapshot)) = runtime.get_swarm_run_snapshot(workspace_id, swarm_run_id)? else {
+        return Ok(false);
+    };
+    Ok(!snapshot.members().is_empty()
+        && snapshot.members().iter().all(|member| {
+            matches!(
+                member.role_kind(),
+                SwarmRoleKind::Coordinator | SwarmRoleKind::Monitor
+            )
+        }))
 }
 
 fn replay_settled_convergence(
@@ -159,10 +362,15 @@ fn replay_settled_convergence(
     };
     let gate =
         match runtime.verify_swarm_convergence_gate(input.workspace_id, input.swarm_run_id)? {
-            Ok(gate) => gate,
+            Ok(gate) => Some(gate),
+            Err(SwarmError::ReviewNotAccepted)
+                if is_readonly_coordinator_only_baseline_run(runtime, &settled)? =>
+            {
+                None
+            }
             Err(err) => return Ok(Err(err)),
         };
-    Ok(Ok((settled, true, Some(gate))))
+    Ok(Ok((settled, true, gate)))
 }
 
 fn precheck_convergence_quorum(

@@ -17,6 +17,8 @@ use uuid::Uuid;
 
 use super::ForgeSourceError;
 
+pub mod dag_node_receipt;
+pub mod dag_node_receipt_refs;
 pub mod goal_dag;
 pub mod leases;
 pub mod workspace;

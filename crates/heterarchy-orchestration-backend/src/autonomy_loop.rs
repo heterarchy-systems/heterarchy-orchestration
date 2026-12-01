@@ -21,10 +21,10 @@ use forge_domain::{
 };
 use heterarchy_orchestration_operations::{
     AssignmentExecutionSnapshotParts, ExecutionAttemptKey, ExecutionPermissions, ExecutionTimeouts,
-    ForgeWorktreeRef, LeaseRef, MAX_REVIEWER_CANDIDATE_POOL, McpGrant, OperationalActor,
-    OperationsError, ReviewVerdictCommand, ReviewerAssignmentCommand, ReviewerAssignmentError,
-    ReviewerAssignmentRecord, ScopeRegistrationCommand, ScopeUnregisterCommand,
-    SnapshotValidationError, WorkspaceProjectScope,
+    ForgeWorktreeRef, LaunchLedgerState, LeaseRef, MAX_REVIEWER_CANDIDATE_POOL, McpGrant,
+    OperationalActor, OperationsError, ReviewVerdictCommand, ReviewerAssignmentCommand,
+    ReviewerAssignmentError, ReviewerAssignmentRecord, ScopeRegistrationCommand,
+    ScopeUnregisterCommand, SnapshotValidationError, WorkspaceProjectScope,
     reviewer_qualification_rule::QualificationDomain,
 };
 use heterarchy_orchestration_runtime::RuntimeError;
@@ -37,9 +37,11 @@ use crate::realtime::RealtimeEventKind;
 use crate::wire::autonomy_loop::{
     AssignReviewerRequest, DagSettlementAuthorityCheckRequest, DagSettlementAuthorityResponse,
     DagSettlementGovernanceQuery, DagSettlementGovernanceResponse, ExecutionAuthorWire,
-    ExecutionSnapshotOutcomeResponse, ExecutionSnapshotQuery, ExecutionSnapshotQueryResponse,
-    LaunchLedgerRecordWire, MAX_AUTONOMY_LOOP_BODY_BYTES, McpGrantWire,
-    PrepareExecutionSnapshotRequest, RecordReviewVerdictRequest, RegisteredWorkspaceScopeResponse,
+    ExecutionSnapshotOutcomeResponse, ExecutionSnapshotOutputQuery,
+    ExecutionSnapshotOutputResponse, ExecutionSnapshotQuery, ExecutionSnapshotQueryResponse,
+    LaunchLedgerRecordWire, MAX_AUTONOMY_LOOP_BODY_BYTES, MAX_PURGE_EXECUTION_SNAPSHOT_IDS,
+    McpGrantWire, PrepareExecutionSnapshotRequest, PurgeExecutionSnapshotsRequest,
+    PurgeExecutionSnapshotsResponse, RecordReviewVerdictRequest, RegisteredWorkspaceScopeResponse,
     ReviewerCandidateWire, ReviewerOperationResponse, ScopeRegisterRequest, ScopeUnregisterRequest,
     VerifyNodeCompletionGateRequest, WorkspaceScopeQueryResponse, parse_review_verdict_outcome,
     parse_sha256_hex,
@@ -78,6 +80,14 @@ pub(crate) fn routes() -> Router<BackendState> {
             get(get_execution_snapshot).post(prepare_execution_snapshot),
         )
         .route(
+            "/internal/v1/workspaces/{workspace_id}/execution-snapshots/{snapshot_id}/output",
+            get(get_execution_snapshot_output),
+        )
+        .route(
+            "/internal/v1/workspaces/{workspace_id}/execution-snapshots/purge",
+            post(purge_execution_snapshots),
+        )
+        .route(
             "/internal/v1/workspaces/{workspace_id}/dag-settlement-authority",
             post(check_dag_settlement_authority),
         )
@@ -85,7 +95,81 @@ pub(crate) fn routes() -> Router<BackendState> {
             "/internal/v1/workspaces/{workspace_id}/dag-settlement-governance",
             get(get_dag_settlement_governance),
         )
+        .route(
+            "/internal/v1/workspaces/{workspace_id}/model-policy",
+            get(get_workspace_model_policy).put(replace_workspace_model_policy),
+        )
         .layer(DefaultBodyLimit::max(MAX_AUTONOMY_LOOP_BODY_BYTES))
+}
+
+async fn get_workspace_model_policy(
+    State(state): State<BackendState>,
+    Path(workspace_path): Path<String>,
+    Extension(principal): Extension<AuthenticatedPrincipal>,
+) -> Result<Json<crate::wire::workspace_model_policy::WorkspaceModelPolicyResponse>, ApiError> {
+    let workspace_id = canonical_uuid(&workspace_path)?;
+    let snapshot = state
+        .run_catalog(move |runtime| {
+            runtime.require_operator(principal)?;
+            runtime.workspace_model_policy(WorkspaceId::from_uuid(workspace_id))
+        })
+        .await?;
+    Ok(Json(workspace_model_policy_response(
+        snapshot.workspace_id(),
+        snapshot.revision(),
+        snapshot.excluded_models().iter().cloned().collect(),
+        false,
+    )))
+}
+
+async fn replace_workspace_model_policy(
+    State(state): State<BackendState>,
+    Path(workspace_path): Path<String>,
+    Extension(principal): Extension<AuthenticatedPrincipal>,
+    Json(request): Json<crate::wire::workspace_model_policy::ReplaceWorkspaceModelPolicyRequest>,
+) -> Result<
+    (
+        StatusCode,
+        Json<crate::wire::workspace_model_policy::WorkspaceModelPolicyResponse>,
+    ),
+    ApiError,
+> {
+    let workspace_id = canonical_uuid(&workspace_path)?;
+    let command = request.into_command(workspace_id);
+    let mutation = state
+        .run_operator_mutation(principal, move |runtime| {
+            runtime.replace_workspace_model_policy(&command)
+        })
+        .await?;
+    let status = if mutation.replayed() {
+        StatusCode::OK
+    } else {
+        StatusCode::CREATED
+    };
+    let snapshot = mutation.snapshot();
+    Ok((
+        status,
+        Json(workspace_model_policy_response(
+            snapshot.workspace_id(),
+            snapshot.revision(),
+            snapshot.excluded_models().iter().cloned().collect(),
+            mutation.replayed(),
+        )),
+    ))
+}
+
+fn workspace_model_policy_response(
+    workspace_id: Uuid,
+    revision: u64,
+    excluded_models: Vec<String>,
+    replayed: bool,
+) -> crate::wire::workspace_model_policy::WorkspaceModelPolicyResponse {
+    crate::wire::workspace_model_policy::WorkspaceModelPolicyResponse {
+        workspace_id,
+        revision,
+        excluded_models,
+        replayed,
+    }
 }
 
 async fn get_scope(
@@ -435,6 +519,104 @@ async fn get_execution_snapshot(
         record: record.as_ref().map(LaunchLedgerRecordWire::from),
     }))
 }
+async fn get_execution_snapshot_output(
+    State(state): State<BackendState>,
+    Path((workspace_path, snapshot_path)): Path<(String, String)>,
+    Query(query): Query<ExecutionSnapshotOutputQuery>,
+    Extension(principal): Extension<AuthenticatedPrincipal>,
+) -> Result<Json<ExecutionSnapshotOutputResponse>, ApiError> {
+    let workspace_id = canonical_uuid(&workspace_path)?;
+    let snapshot_id = canonical_uuid(&snapshot_path)?;
+    let attempt_key = query.to_attempt_key(workspace_id)?;
+    let record = state
+        .run_catalog(move |runtime| {
+            runtime.require_operator(principal)?;
+            runtime.get_assignment_execution_snapshot(attempt_key)
+        })
+        .await?;
+    let Some(ledger) = record else {
+        return Err(ApiError::NotFound);
+    };
+    if ledger.snapshot_id() != snapshot_id || ledger.attempt_key() != attempt_key {
+        return Err(ApiError::NotFound);
+    }
+    let captured = state
+.process_runner
+.read_snapshot_output(snapshot_id, attempt_key, query.from_offset)
+.map_err(|error| match error {
+heterarchy_orchestration_runtime::execution_supervisor::SnapshotOutputError::NotFound
+| heterarchy_orchestration_runtime::execution_supervisor::SnapshotOutputError::AttemptMismatch => {
+ApiError::NotFound
+}
+heterarchy_orchestration_runtime::execution_supervisor::SnapshotOutputError::CursorAhead
+| heterarchy_orchestration_runtime::execution_supervisor::SnapshotOutputError::InvalidUtf8Boundary => {
+ApiError::InvalidIdentity
+}
+_ => ApiError::Unavailable,
+})?;
+    if let Some(chunk) = captured {
+        return Ok(Json(ExecutionSnapshotOutputResponse::from_chunk(&chunk)));
+    }
+    let (closed, truncated) = match ledger.state() {
+        LaunchLedgerState::Prepared | LaunchLedgerState::Spawned { .. } => (false, false),
+        LaunchLedgerState::NotStarted { .. } => (true, false),
+        LaunchLedgerState::Exited { .. } | LaunchLedgerState::Unknown { .. } => {
+            return Ok(Json(ExecutionSnapshotOutputResponse::empty(
+                snapshot_id,
+                query.from_offset,
+                true,
+                true,
+            )));
+        }
+    };
+    if query.from_offset != 0 {
+        return Err(ApiError::InvalidIdentity);
+    }
+    Ok(Json(ExecutionSnapshotOutputResponse::empty(
+        snapshot_id,
+        query.from_offset,
+        closed,
+        truncated,
+    )))
+}
+
+async fn purge_execution_snapshots(
+    State(state): State<BackendState>,
+    Path(workspace_path): Path<String>,
+    Extension(principal): Extension<AuthenticatedPrincipal>,
+    Json(request): Json<PurgeExecutionSnapshotsRequest>,
+) -> Result<Json<PurgeExecutionSnapshotsResponse>, ApiError> {
+    let workspace_id = canonical_uuid(&workspace_path)?;
+    if (request.snapshot_ids.is_empty() && request.swarm_run_id.is_none())
+        || request.snapshot_ids.len() > MAX_PURGE_EXECUTION_SNAPSHOT_IDS
+    {
+        return Err(ApiError::Runtime(RuntimeError::InvalidInput));
+    }
+    let mut explicit_ids = Vec::with_capacity(request.snapshot_ids.len());
+    for raw in &request.snapshot_ids {
+        explicit_ids.push(canonical_uuid(raw)?);
+    }
+    let swarm_run_id = request
+        .swarm_run_id
+        .as_deref()
+        .map(canonical_uuid)
+        .transpose()?;
+    let target_ids = state
+        .run_catalog(move |runtime| {
+            runtime.require_operator(principal)?;
+            runtime.resolve_purgeable_execution_snapshot_ids(
+                WorkspaceId::from_uuid(workspace_id),
+                &explicit_ids,
+                swarm_run_id,
+            )
+        })
+        .await?;
+    let purged_count = state
+        .process_runner
+        .purge_snapshot_outputs(&target_ids)
+        .map_err(|_| ApiError::Unavailable)?;
+    Ok(Json(PurgeExecutionSnapshotsResponse { purged_count }))
+}
 
 async fn check_dag_settlement_authority(
     State(state): State<BackendState>,
@@ -600,6 +782,15 @@ fn map_reviewer_error(
     let code = match error {
         ReviewerAssignmentError::SelfReview { reason } => classify_self_review_reason(reason),
         ReviewerAssignmentError::NoQualifiedReviewer => "NO_QUALIFIED_REVIEWER",
+        ReviewerAssignmentError::ExcludedModelForbidden { .. } => {
+            return Ok((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(ReviewerOperationResponse::rejected(
+                    "EXCLUDED_MODEL_FORBIDDEN",
+                    detail,
+                )),
+            ));
+        }
         ReviewerAssignmentError::QualificationMissing => "QUALIFICATION_MISSING",
         ReviewerAssignmentError::VerdictDiffDigestMismatch => "VERDICT_DIFF_DIGEST_MISMATCH",
         ReviewerAssignmentError::ReviewNotAccepted => "REVIEW_NOT_ACCEPTED",
@@ -670,6 +861,15 @@ fn map_snapshot_validation_error(
         SnapshotValidationError::ReasoningMismatch => "REASONING_MISMATCH",
         SnapshotValidationError::RolePromptMismatch => "ROLE_PROMPT_MISMATCH",
         SnapshotValidationError::IncompatibleEngineModel => "INCOMPATIBLE_ENGINE_MODEL",
+        SnapshotValidationError::ExcludedModelForbidden { .. } => {
+            return Ok((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(ExecutionSnapshotOutcomeResponse::rejected(
+                    "EXCLUDED_MODEL_FORBIDDEN",
+                    error.to_string(),
+                )),
+            ));
+        }
         SnapshotValidationError::ForbiddenSsdBuildWorktree => "FORBIDDEN_SSD_BUILD_WORKTREE",
         SnapshotValidationError::InvalidWorktreePath(_) => "INVALID_WORKTREE_PATH",
         SnapshotValidationError::InvalidIdentity(_)

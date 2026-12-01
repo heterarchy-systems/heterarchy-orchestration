@@ -965,7 +965,7 @@ fn valid_profile(value: &AgentProfileResponse) -> bool {
         && value
             .execution_preference
             .as_ref()
-            .is_none_or(|pref| pref.to_execution_preference().is_ok())
+            .is_none_or(crate::wire::ExecutionPreferenceWire::is_structurally_valid_readback)
 }
 
 fn valid_session(value: &AgentSessionResponse) -> bool {

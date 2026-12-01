@@ -716,6 +716,7 @@ async fn prepare_source_backed_team(
     let source_team = super::assert_team_from_source_leadership(&super::SourceLeadershipTeamCase {
         client: flow.client,
         bearer: flow.bearer,
+        backend_address: flow.backend_address,
         source: &fixture.source,
         creator: &creator,
         leader: &members.reviewer,

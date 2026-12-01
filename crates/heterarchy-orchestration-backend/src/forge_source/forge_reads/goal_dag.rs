@@ -7,13 +7,17 @@
 //! observations only — they never grant mutation rights, scope membership,
 //! or DAG authority.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
 use forge_backend::ops::{CommandOp, ScopeDto};
 use forge_domain::{
     DagHeadRevision, DagNodeId, DagNodeOrdinal, DagNodeRevision, DagRevisionId, DagRevisionNumber,
-    GoalId, GoalListLimit, GoalRevision, MAX_DAG_EDGES, MAX_DAG_NODES, TimestampMillis,
+    ExecutionCommandId, GoalId, GoalListLimit, GoalRevision, MAX_DAG_EDGES,
+    MAX_DAG_NODE_VERIFICATION_PATHS, MAX_DAG_NODES, TimestampMillis, WorkspaceRelativePath,
 };
+use heterarchy_orchestration_operations::{DagHarnessNode, compile_dag_wave_schedule};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -279,6 +283,7 @@ pub struct ForgeDagNode {
     evidence_count: u16,
     created_at_ms: i64,
     updated_at_ms: i64,
+    verification: Option<ForgeDagVerificationDeclaration>,
 }
 
 impl ForgeDagNode {
@@ -352,6 +357,43 @@ impl ForgeDagNode {
     #[must_use]
     pub const fn updated_at_ms(&self) -> i64 {
         self.updated_at_ms
+    }
+    /// Exact opt-in gate and file-footprint declaration, absent for legacy nodes.
+    #[must_use]
+    pub fn verification(&self) -> Option<&ForgeDagVerificationDeclaration> {
+        self.verification.as_ref()
+    }
+}
+
+/// Current-generation Forge verification declaration; absence remains unknown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForgeDagVerificationDeclaration {
+    version: u8,
+    read_paths: Vec<String>,
+    write_paths: Vec<String>,
+    command_id: String,
+    catalog_fingerprint: String,
+}
+impl ForgeDagVerificationDeclaration {
+    #[must_use]
+    pub const fn version(&self) -> u8 {
+        self.version
+    }
+    #[must_use]
+    pub fn read_paths(&self) -> &[String] {
+        &self.read_paths
+    }
+    #[must_use]
+    pub fn write_paths(&self) -> &[String] {
+        &self.write_paths
+    }
+    #[must_use]
+    pub fn command_id(&self) -> &str {
+        &self.command_id
+    }
+    #[must_use]
+    pub fn catalog_fingerprint(&self) -> &str {
+        &self.catalog_fingerprint
     }
 }
 
@@ -686,7 +728,7 @@ pub fn dag_current_from_wire(readback: &Value) -> Result<ForgeDagCurrent, ForgeS
             })
         })
         .collect::<Result<Vec<_>, ForgeSourceError>>()?;
-    Ok(ForgeDagCurrent {
+    let dag = ForgeDagCurrent {
         goal_id,
         revision_id,
         base_goal_revision: base_goal_revision.get(),
@@ -697,7 +739,64 @@ pub fn dag_current_from_wire(readback: &Value) -> Result<ForgeDagCurrent, ForgeS
         head_updated_at_ms: head_updated_at_ms.get(),
         nodes,
         edges,
-    })
+    };
+    validate_dag_harness_topology(&dag)?;
+    Ok(dag)
+}
+
+fn validate_dag_harness_topology(dag: &ForgeDagCurrent) -> Result<(), ForgeSourceError> {
+    let mut dependencies_by_node = dag
+        .nodes()
+        .iter()
+        .map(|node| (node.node_id(), Vec::new()))
+        .collect::<BTreeMap<&str, Vec<String>>>();
+    let mut seen_edges = BTreeSet::new();
+    for edge in dag.edges() {
+        if !seen_edges.insert((edge.upstream(), edge.downstream())) {
+            return Err(ForgeSourceError::Protocol);
+        }
+        let Some(dependencies) = dependencies_by_node.get_mut(edge.downstream()) else {
+            return Err(ForgeSourceError::Protocol);
+        };
+        dependencies.push(edge.upstream().to_owned());
+    }
+    if dag.nodes().iter().any(|node| {
+        dependencies_by_node
+            .get(node.node_id())
+            .is_none_or(|dependencies| {
+                node.waiting_on()
+                    .iter()
+                    .any(|dependency| !dependencies.contains(dependency))
+            })
+    }) {
+        return Err(ForgeSourceError::Protocol);
+    }
+
+    let mut harness_nodes = Vec::with_capacity(dag.nodes().len());
+    for node in dag.nodes() {
+        let Some(dependencies) = dependencies_by_node.remove(node.node_id()) else {
+            return Err(ForgeSourceError::Protocol);
+        };
+        let verification = node.verification();
+        harness_nodes.push(DagHarnessNode {
+            node_id: node.node_id().to_owned(),
+            title: node.title().to_owned(),
+            dependencies,
+            read_files: verification
+                .map_or_else(Vec::new, |declaration| declaration.read_paths().to_vec()),
+            write_files: verification
+                .map_or_else(Vec::new, |declaration| declaration.write_paths().to_vec()),
+            symbols: Vec::new(),
+            model: None,
+            reasoning_effort: None,
+            role: None,
+            verify_command: verification.map(|declaration| declaration.command_id().to_owned()),
+        });
+    }
+
+    compile_dag_wave_schedule(&harness_nodes, &BTreeSet::new())
+        .map_err(|_| ForgeSourceError::Protocol)?;
+    Ok(())
 }
 
 fn dag_node_from_wire(node: &Value) -> Result<ForgeDagNode, ForgeSourceError> {
@@ -715,6 +814,7 @@ fn dag_node_from_wire(node: &Value) -> Result<ForgeDagNode, ForgeSourceError> {
     if updated_at_ms.get() < created_at_ms.get() {
         return Err(ForgeSourceError::Protocol);
     }
+    let verification = verification_declaration_from_wire(node.get("verification"))?;
     Ok(ForgeDagNode {
         node_id: node_id.to_string(),
         ordinal: ordinal.get(),
@@ -756,7 +856,72 @@ fn dag_node_from_wire(node: &Value) -> Result<ForgeDagNode, ForgeSourceError> {
             .map_err(|_| ForgeSourceError::Protocol)?,
         created_at_ms: created_at_ms.get(),
         updated_at_ms: updated_at_ms.get(),
+        verification,
     })
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VerificationDeclarationDto {
+    version: u8,
+    read_paths: Vec<String>,
+    write_paths: Vec<String>,
+    command_id: String,
+    catalog_fingerprint: String,
+}
+
+fn verification_declaration_from_wire(
+    value: Option<&Value>,
+) -> Result<Option<ForgeDagVerificationDeclaration>, ForgeSourceError> {
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let dto: VerificationDeclarationDto =
+        serde_json::from_value(value.clone()).map_err(|_| ForgeSourceError::Protocol)?;
+    if dto.version != 1
+        || dto.read_paths.len() > MAX_DAG_NODE_VERIFICATION_PATHS
+        || dto.write_paths.len() > MAX_DAG_NODE_VERIFICATION_PATHS
+        || (dto.read_paths.is_empty() && dto.write_paths.is_empty())
+    {
+        return Err(ForgeSourceError::Protocol);
+    }
+    let read_paths = verification_paths(dto.read_paths)?;
+    let write_paths = verification_paths(dto.write_paths)?;
+    let command_id =
+        ExecutionCommandId::new(dto.command_id).map_err(|_| ForgeSourceError::Protocol)?;
+    let encoded_fingerprint = Value::String(dto.catalog_fingerprint);
+    let catalog_fingerprint =
+        super::leases::catalog_fingerprint_from_wire(Some(&encoded_fingerprint))?;
+    Ok(Some(ForgeDagVerificationDeclaration {
+        version: dto.version,
+        read_paths,
+        write_paths,
+        command_id: command_id.as_str().to_owned(),
+        catalog_fingerprint,
+    }))
+}
+
+fn verification_paths(paths: Vec<String>) -> Result<Vec<String>, ForgeSourceError> {
+    if paths.len() > MAX_DAG_NODE_VERIFICATION_PATHS {
+        return Err(ForgeSourceError::Protocol);
+    }
+    let mut seen = BTreeSet::new();
+    let mut output = Vec::with_capacity(paths.len());
+    for path in paths {
+        let normalized = WorkspaceRelativePath::new(PathBuf::from(&path))
+            .map_err(|_| ForgeSourceError::Protocol)?;
+        let Some(canonical) = normalized.as_path().to_str() else {
+            return Err(ForgeSourceError::Protocol);
+        };
+        if canonical != path || !seen.insert(path.clone()) {
+            return Err(ForgeSourceError::Protocol);
+        }
+        output.push(path);
+    }
+    if output.windows(2).any(|pair| pair[0] >= pair[1]) {
+        return Err(ForgeSourceError::Protocol);
+    }
+    Ok(output)
 }
 
 fn string_list(value: Option<&Value>) -> Result<Vec<String>, ForgeSourceError> {
@@ -853,9 +1018,8 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn dag_current_preserves_nodes_edges_and_generations() -> TestResult {
-        let readback = json!({
+    fn dag_current_readback() -> Value {
+        json!({
             "goal_id": "00000000-0000-0000-0000-00000000a701",
             "revision_id": "00000000-0000-0000-0000-00000000a703",
             "base_goal_revision": 2,
@@ -891,16 +1055,19 @@ mod tests {
                     "revision": 1,
                     "evidence_count": 0,
                     "created_at_ms": 33,
-                    "updated_at_ms": 33
+                    "updated_at_ms": 33,
                 }
             ],
-            "edges": [
-                {
-                    "upstream": "00000000-0000-0000-0000-00000000a704",
-                    "downstream": "00000000-0000-0000-0000-00000000a705"
-                }
-            ],
-        });
+            "edges": [{
+                "upstream": "00000000-0000-0000-0000-00000000a704",
+                "downstream": "00000000-0000-0000-0000-00000000a705"
+            }],
+        })
+    }
+
+    #[test]
+    fn dag_current_preserves_nodes_edges_and_generations() -> TestResult {
+        let readback = dag_current_readback();
         let dag = dag_current_from_wire(&readback)?;
         assert_eq!(dag.dag_revision(), 1);
         assert_eq!(dag.parent_revision(), None);
@@ -932,5 +1099,49 @@ mod tests {
             Err(ForgeSourceError::Protocol)
         );
         Ok(())
+    }
+
+    #[test]
+    fn dag_current_rejects_cycles_and_inconsistent_dependency_observations() {
+        let readback = dag_current_readback();
+        let mut cycle = readback.clone();
+        cycle["nodes"][0]["waiting_on"] = json!(["00000000-0000-0000-0000-00000000a705"]);
+        cycle["edges"] = json!([
+            {
+                "upstream": "00000000-0000-0000-0000-00000000a704",
+                "downstream": "00000000-0000-0000-0000-00000000a705"
+            },
+            {
+                "upstream": "00000000-0000-0000-0000-00000000a705",
+                "downstream": "00000000-0000-0000-0000-00000000a704"
+            }
+        ]);
+        assert_eq!(
+            dag_current_from_wire(&cycle),
+            Err(ForgeSourceError::Protocol)
+        );
+
+        let mut unrelated_wait = readback.clone();
+        unrelated_wait["nodes"][0]["waiting_on"] = json!(["00000000-0000-0000-0000-00000000a705"]);
+        assert_eq!(
+            dag_current_from_wire(&unrelated_wait),
+            Err(ForgeSourceError::Protocol)
+        );
+
+        let mut duplicate_edge = readback;
+        duplicate_edge["edges"] = json!([
+            {
+                "upstream": "00000000-0000-0000-0000-00000000a704",
+                "downstream": "00000000-0000-0000-0000-00000000a705"
+            },
+            {
+                "upstream": "00000000-0000-0000-0000-00000000a704",
+                "downstream": "00000000-0000-0000-0000-00000000a705"
+            }
+        ]);
+        assert_eq!(
+            dag_current_from_wire(&duplicate_edge),
+            Err(ForgeSourceError::Protocol)
+        );
     }
 }

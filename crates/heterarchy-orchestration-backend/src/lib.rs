@@ -11,6 +11,7 @@ pub mod autonomy_loop;
 pub mod binding_rejection_trust;
 mod broker_config;
 mod catalog_execution;
+mod cli_config;
 pub mod cli_support;
 pub mod client;
 mod connections;
@@ -18,6 +19,8 @@ pub mod coordination;
 pub mod coordinator_authority;
 mod correlation;
 mod departure;
+pub mod discussion;
+pub mod discussion_harness;
 pub mod effect_fact_http;
 pub mod forge_commands;
 pub mod forge_membership;
@@ -178,6 +181,7 @@ impl SwarmHostOptions {
 pub struct BackendConfig {
     listen: SocketAddr,
     data_root: std::path::PathBuf,
+    pepper_file: Option<std::path::PathBuf>,
     token_authority: TokenAuthorityBootstrap,
     operator_policy: heterarchy_orchestration_runtime::access::OperatorPolicy,
     coordinator_authority: Option<coordinator_authority::CoordinatorAuthority>,
@@ -242,8 +246,9 @@ impl AdmissionIssuerBootstrap {
 ///
 /// There is no "disabled" mode: an `/internal` surface without
 /// authentication is never served. Callers either share the app-global
-/// authority (the preserved Keychain pepper and token catalog identities)
-/// or inject an already-started runtime (embedded composition and tests).
+/// authority (file-backed pepper / legacy Keychain fallback and token catalog
+/// identities) or inject an already-started runtime (embedded composition and
+/// tests).
 pub enum TokenAuthorityBootstrap {
     /// Start the app-global authority under the canonical bootstrap policy.
     AppGlobal(McpTokenBootstrapMode),
@@ -280,6 +285,7 @@ impl BackendConfig {
         Ok(Self {
             listen,
             data_root,
+            pepper_file: None,
             token_authority: TokenAuthorityBootstrap::AppGlobal(
                 McpTokenBootstrapMode::ExistingAuthority,
             ),
@@ -345,6 +351,19 @@ impl BackendConfig {
         self
     }
 
+    /// Override the private file-backed MCP token pepper path, bypassing
+    /// platform Keychain storage on macOS.
+    #[must_use]
+    pub fn with_pepper_file(mut self, path: std::path::PathBuf) -> Self {
+        self.pepper_file = Some(path);
+        self
+    }
+
+    #[must_use]
+    pub fn pepper_file(&self) -> Option<&Path> {
+        self.pepper_file.as_deref()
+    }
+
     /// Override how the bearer token authority is obtained.
     #[must_use]
     pub fn with_token_authority(mut self, token_authority: TokenAuthorityBootstrap) -> Self {
@@ -405,16 +424,41 @@ impl BackendConfig {
     }
 }
 
-fn start_authorities(bootstrap: TokenAuthorityBootstrap) -> Result<McpTokenRuntime, BackendError> {
+fn start_authorities(
+    bootstrap: TokenAuthorityBootstrap,
+    data_root: &Path,
+    pepper_file: Option<std::path::PathBuf>,
+) -> Result<McpTokenRuntime, BackendError> {
     match bootstrap {
         TokenAuthorityBootstrap::AppGlobal(mode) => {
-            let paths = heterarchy_orchestration_auth::TokenAuthorityPaths::discover()
+            let mut paths = heterarchy_orchestration_auth::TokenAuthorityPaths::discover()
                 .map_err(BackendError::TokenPaths)?;
+            if let Some(pepper_file) = pepper_file {
+                paths = paths
+                    .with_pepper_file(pepper_file)
+                    .map_err(BackendError::TokenPaths)?;
+            } else if paths.pepper_file().is_none() {
+                let data_dir_pepper =
+                    data_root.join(heterarchy_orchestration_auth::DEFAULT_PEPPER_FILE_NAME);
+                if pepper_candidate_exists(&data_dir_pepper)? {
+                    paths = paths
+                        .with_pepper_file(data_dir_pepper)
+                        .map_err(BackendError::TokenPaths)?;
+                }
+            }
             let tokens =
                 McpTokenRuntime::start(&paths, mode).map_err(BackendError::TokenAuthority)?;
             Ok(tokens)
         }
         TokenAuthorityBootstrap::Runtime(tokens) => Ok(tokens),
+    }
+}
+
+fn pepper_candidate_exists(path: &Path) -> Result<bool, BackendError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(BackendError::Io(error)),
     }
 }
 
@@ -425,6 +469,10 @@ struct BackendState {
     realtime: Arc<RealtimeHub>,
     coordinator_authority: Option<coordinator_authority::CoordinatorAuthority>,
     forge_query_slots: Arc<Semaphore>,
+    discussion_harness_slots: Arc<Semaphore>,
+    discussion_harness_path: Option<std::path::PathBuf>,
+    discussion_manager: discussion::DiscussionManager,
+    process_runner: LocalProcessRunner,
     swarm_dispatcher: Arc<SwarmRuntimeDispatcher<LocalProcessRunner>>,
     autonomy_outbox: heterarchy_orchestration_runtime::AutonomyOutboxBridge,
 }
@@ -436,10 +484,16 @@ impl BackendState {
     }
 
     fn new_shared(runtime: Arc<OrchestrationRuntime>, realtime: Arc<RealtimeHub>) -> Self {
+        let process_runner = LocalProcessRunner::new(
+            LocalProcessRunnerConfig::new()
+                .with_snapshot_output_dir(Some(runtime.data_root().join("snapshot-outputs"))),
+        );
         let swarm_dispatcher = Arc::new(SwarmRuntimeDispatcher::from_runtime(
             runtime.as_ref(),
-            LocalProcessRunner::default(),
+            process_runner.clone(),
         ));
+        let discussion_manager =
+            discussion::DiscussionManager::new(runtime.data_root().to_path_buf());
         let autonomy_outbox = runtime.autonomy_outbox_bridge();
         Self {
             runtime,
@@ -447,9 +501,56 @@ impl BackendState {
             realtime,
             coordinator_authority: None,
             forge_query_slots: Arc::new(Semaphore::new(4)),
+            discussion_harness_slots: Arc::new(Semaphore::new(4)),
+            discussion_harness_path: None,
+            discussion_manager,
+            process_runner,
             swarm_dispatcher,
             autonomy_outbox,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_discussion_harness_path(mut self, path: std::path::PathBuf) -> Self {
+        self.discussion_harness_path = Some(path);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_process_runner(mut self, process_runner: LocalProcessRunner) -> Self {
+        let swarm_dispatcher = Arc::new(SwarmRuntimeDispatcher::from_runtime(
+            self.runtime.as_ref(),
+            process_runner.clone(),
+        ));
+        self.process_runner = process_runner;
+        self.swarm_dispatcher = swarm_dispatcher;
+        self
+    }
+
+    pub(crate) async fn load_discussion_harness_preset(
+        &self,
+        preset_id: Option<&str>,
+    ) -> Result<
+        discussion_harness::DiscussionHarnessResponse,
+        discussion_harness::DiscussionHarnessError,
+    > {
+        let permit = Arc::clone(&self.discussion_harness_slots)
+            .acquire_owned()
+            .await
+            .map_err(|_| discussion_harness::DiscussionHarnessError::ReadFailed)?;
+        let path_override = self.discussion_harness_path.clone();
+        let owned_preset = preset_id.map(str::to_owned);
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            match path_override {
+                Some(path) => {
+                    discussion_harness::load_from_path_preset(&path, owned_preset.as_deref())
+                }
+                None => discussion_harness::load_default_preset(owned_preset.as_deref()),
+            }
+        })
+        .await
+        .map_err(|_| discussion_harness::DiscussionHarnessError::ReadFailed)?
     }
 
     /// Runtime accessor for realtime projections wired into lane handlers.
@@ -1102,10 +1203,12 @@ impl BackendState {
 
     fn stop_admission(&self) {
         self.catalog_execution.stop_admission();
+        self.discussion_manager.stop_admission();
         self.realtime.shutdown();
     }
 
     async fn drain(&self) {
+        self.discussion_manager.drain().await;
         self.catalog_execution.drain().await;
     }
 }
@@ -1121,7 +1224,7 @@ pub async fn serve(
     let listen = config.listen();
     let data_root = config.data_root().to_path_buf();
     let admission_issuer = config.admission_issuer;
-    let token_runtime = start_authorities(config.token_authority)?;
+    let token_runtime = start_authorities(config.token_authority, &data_root, config.pepper_file)?;
     let mut runtime = match config.broker_cluster {
         Some(cluster) => OrchestrationRuntime::open_with_broker_cluster(&data_root, cluster)?,
         None => OrchestrationRuntime::open(&data_root)?,
@@ -1296,18 +1399,24 @@ pub async fn serve_with_runtime_and_swarm_options(
     };
     let listener = TcpListener::bind(listen).await?;
     let address = listener.local_addr()?;
-    let swarm_dispatcher = SwarmRuntimeDispatcher::from_runtime(
-        runtime.as_ref(),
-        LocalProcessRunner::new(swarm_options.process_runner_config),
-    )
-    .with_orchestration_backend_addr(address)
-    .map_err(|_| BackendError::SwarmDispatcherBootstrap)?
-    .with_optional_worker_bearer_file(swarm_options.worker_bearer_file)
-    .map_err(|_| BackendError::SwarmDispatcherBootstrap)?;
+    let mut process_runner_config = swarm_options.process_runner_config;
+    if process_runner_config.snapshot_output_dir().is_none() {
+        process_runner_config = process_runner_config
+            .with_snapshot_output_dir(Some(runtime.data_root().join("snapshot-outputs")));
+    }
+    let process_runner = LocalProcessRunner::new(process_runner_config);
+    let swarm_dispatcher =
+        SwarmRuntimeDispatcher::from_runtime(runtime.as_ref(), process_runner.clone())
+            .with_orchestration_backend_addr(address)
+            .map_err(|_| BackendError::SwarmDispatcherBootstrap)?
+            .with_optional_worker_bearer_file(swarm_options.worker_bearer_file)
+            .map_err(|_| BackendError::SwarmDispatcherBootstrap)?;
     let destination_id = runtime.destination_id();
     let mut state = BackendState::new_shared(runtime, Arc::new(RealtimeHub::new()));
     state.coordinator_authority = coordinator_authority;
+    state.process_runner = process_runner;
     state.swarm_dispatcher = Arc::new(swarm_dispatcher);
+    state.discussion_manager.warm_up().await;
     let authorizer = auth::BearerAuthorizer::new(token_client);
     let router = router(state.clone(), authorizer.clone());
     info!(
@@ -1367,6 +1476,9 @@ fn router(state: BackendState, authorizer: auth::BearerAuthorizer) -> Router {
         .merge(profile_config::routes())
         .merge(profile_sessions::routes())
         .merge(broker_config::routes())
+        .merge(cli_config::routes())
+        .merge(discussion_harness::routes())
+        .merge(discussion::routes())
         .merge(approval::routes())
         .merge(leadership::routes())
         .merge(provisioning::routes())
@@ -2286,6 +2398,116 @@ mod tests {
         );
         assert!(state.catalog_execution.tasks.is_empty());
         drop(state);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn start_authorities_uses_explicit_env_and_data_dir_pepper_without_keychain()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::process::Command;
+
+        const CHILD_MODE_ENV: &str = "HETERARCHY_TEST_AUTH_BOOTSTRAP_MODE";
+        const CHILD_DATA_ENV: &str = "HETERARCHY_TEST_AUTH_BOOTSTRAP_DATA";
+        const CHILD_PEPPER_ENV: &str = "HETERARCHY_TEST_AUTH_BOOTSTRAP_PEPPER";
+
+        if let (Some(mode), Some(data_dir)) = (
+            std::env::var_os(CHILD_MODE_ENV),
+            std::env::var_os(CHILD_DATA_ENV),
+        ) {
+            let data_dir = std::path::PathBuf::from(data_dir);
+            let explicit_pepper = std::env::var_os(CHILD_PEPPER_ENV).map(std::path::PathBuf::from);
+            let bootstrap = if mode == "init" {
+                TokenAuthorityBootstrap::AppGlobal(McpTokenBootstrapMode::InitializeAuthority)
+            } else {
+                TokenAuthorityBootstrap::AppGlobal(McpTokenBootstrapMode::ExistingAuthority)
+            };
+            let runtime = start_authorities(bootstrap, &data_dir, explicit_pepper)?;
+            drop(runtime);
+            return Ok(());
+        }
+
+        let root = std::env::temp_dir()
+            .canonicalize()?
+            .join(format!("backend-pepper-bootstrap-{}", Uuid::now_v7()));
+        let home = root.join("home");
+        let data_dir = root.join("data");
+        let auth_dir = root.join("auth");
+        let pepper_path = auth_dir.join(heterarchy_orchestration_auth::DEFAULT_PEPPER_FILE_NAME);
+        std::fs::create_dir_all(&home)?;
+        std::fs::create_dir_all(&data_dir)?;
+        std::fs::create_dir_all(&auth_dir)?;
+        std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o700))?;
+        std::fs::set_permissions(&auth_dir, std::fs::Permissions::from_mode(0o700))?;
+
+        let exe = std::env::current_exe()?;
+        let test_name =
+            "tests::start_authorities_uses_explicit_env_and_data_dir_pepper_without_keychain";
+
+        let init_status = Command::new(&exe)
+            .args(["--exact", test_name])
+            .env("HOME", &home)
+            .env_remove("XDG_DATA_HOME")
+            .env(
+                heterarchy_orchestration_auth::TokenAuthorityPaths::PEPPER_FILE_ENV,
+                &pepper_path,
+            )
+            .env(CHILD_MODE_ENV, "init")
+            .env(CHILD_DATA_ENV, &data_dir)
+            .status()?;
+        assert!(
+            init_status.success(),
+            "env pepper init failed: {init_status}"
+        );
+        assert_eq!(std::fs::read(&pepper_path)?.len(), 32);
+
+        let reopen_status = Command::new(&exe)
+            .args(["--exact", test_name])
+            .env("HOME", &home)
+            .env_remove("XDG_DATA_HOME")
+            .env_remove(heterarchy_orchestration_auth::TokenAuthorityPaths::PEPPER_FILE_ENV)
+            .env(CHILD_MODE_ENV, "existing")
+            .env(CHILD_DATA_ENV, &data_dir)
+            .env(CHILD_PEPPER_ENV, &pepper_path)
+            .status()?;
+        assert!(
+            reopen_status.success(),
+            "explicit BackendConfig pepper reopen failed: {reopen_status}"
+        );
+
+        let data_pepper = data_dir.join(heterarchy_orchestration_auth::DEFAULT_PEPPER_FILE_NAME);
+        std::fs::copy(&pepper_path, &data_pepper)?;
+        std::fs::set_permissions(&data_pepper, std::fs::Permissions::from_mode(0o400))?;
+        let data_dir_status = Command::new(&exe)
+            .args(["--exact", test_name])
+            .env("HOME", &home)
+            .env_remove("XDG_DATA_HOME")
+            .env_remove(heterarchy_orchestration_auth::TokenAuthorityPaths::PEPPER_FILE_ENV)
+            .env(CHILD_MODE_ENV, "existing")
+            .env(CHILD_DATA_ENV, &data_dir)
+            .status()?;
+        assert!(
+            data_dir_status.success(),
+            "data_dir 0400 pepper fallback failed: {data_dir_status}"
+        );
+
+        std::fs::set_permissions(&data_pepper, std::fs::Permissions::from_mode(0o600))?;
+        std::fs::remove_file(&data_pepper)?;
+        symlink(&pepper_path, &data_pepper)?;
+        let symlink_status = Command::new(&exe)
+            .args(["--exact", test_name])
+            .env("HOME", &home)
+            .env_remove("XDG_DATA_HOME")
+            .env_remove(heterarchy_orchestration_auth::TokenAuthorityPaths::PEPPER_FILE_ENV)
+            .env(CHILD_MODE_ENV, "existing")
+            .env(CHILD_DATA_ENV, &data_dir)
+            .status()?;
+        assert!(
+            !symlink_status.success(),
+            "symlinked data_dir pepper must fail closed instead of falling back"
+        );
+
         std::fs::remove_dir_all(root)?;
         Ok(())
     }

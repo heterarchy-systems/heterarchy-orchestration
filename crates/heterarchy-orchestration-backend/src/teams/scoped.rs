@@ -7,8 +7,8 @@ use axum::routing::post;
 use axum::{Extension, Json, Router};
 use forge_domain::{ActivityId, AgentSessionId, AuthenticatedPrincipal, TimestampMillis};
 use heterarchy_orchestration_operations::{
-    TeamCapacitySnapshot, TeamCreator, TeamMemberRecord, TeamMutationRecord, TeamRecord, TeamState,
-    WorkspaceParticipationId,
+    MAX_TEAM_LOGICAL_AGENTS, TeamCapacitySnapshot, TeamCreator, TeamMemberRecord,
+    TeamMutationRecord, TeamRecord, TeamState, WorkspaceParticipationId,
     team_expansion::{TeamMutationOwnerReadback, TeamMutationSourceEvidence},
 };
 use heterarchy_orchestration_runtime::{OrchestrationRuntime, RuntimeError};
@@ -111,7 +111,7 @@ fn validate_v2_readback_intent(intent: &TeamMutationV2Intent) -> Result<(), ApiE
                 || request.activity_id.is_nil()
                 || request.session_id.is_nil()
                 || request.expected_sender_leadership_revision < 1
-                || request.max_members > 8
+                || usize::from(request.max_members) > MAX_TEAM_LOGICAL_AGENTS
                 || usize::from(request.max_members) < request.initial_members.len()
                 || !valid_team_text(&request.name, 128)
                 || !valid_team_text(&request.purpose, 2_048)

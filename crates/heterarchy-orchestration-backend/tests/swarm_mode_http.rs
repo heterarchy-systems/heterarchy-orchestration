@@ -544,7 +544,7 @@ fn standalone_run_request(request_id: Uuid, title: &str) -> CreateSwarmRunReques
             kind: "STANDALONE".to_owned(),
             hybrid_target: None,
         },
-        max_members: 16,
+        max_members: 12,
         max_spawn_depth: 4,
         max_total_turns: 256,
         required_verifier_quorum: 1,
@@ -552,6 +552,7 @@ fn standalone_run_request(request_id: Uuid, title: &str) -> CreateSwarmRunReques
         baseline_commit_oid: oid_hex('1'),
         baseline_tree_blake3_hex: digest_hex("a1"),
         scope: None,
+        excluded_models: Vec::new(),
     }
 }
 
@@ -1181,6 +1182,7 @@ async fn setup_hybrid_run_and_triad(
         baseline_commit_oid: oid_hex('a'),
         baseline_tree_blake3_hex: digest_hex("11"),
         scope: None,
+        excluded_models: Vec::new(),
     };
     let (create_status, created): (_, CreateSwarmRunResponse) =
         request_json(backend, "POST", &create_path, &hybrid_req).await?;
@@ -2255,6 +2257,224 @@ async fn run_non_progressing_ping_pong_turn(
 }
 
 // ============================================================================
+async fn verify_workspace_model_policy_over_http(
+    backend: &RunningSwarmBackend,
+    workspace_id: Uuid,
+    create_path: &str,
+) -> TestResult<Uuid> {
+    let policy_path = format!("/internal/v1/workspaces/{workspace_id}/model-policy");
+    let policy_request =
+        heterarchy_orchestration_backend::wire::workspace_model_policy::ReplaceWorkspaceModelPolicyRequest {
+            request_id: Uuid::now_v7(),
+            expected_revision: 0,
+            excluded_models: vec![
+                " GEMINI-4-CARBON ".to_owned(),
+                "gemini-4-carbon".to_owned(),
+            ],
+        };
+    let (policy_status, policy): (_, heterarchy_orchestration_backend::wire::workspace_model_policy::WorkspaceModelPolicyResponse) =
+        request_json(backend, "PUT", &policy_path, &policy_request).await?;
+    assert_eq!(policy_status, StatusCode::CREATED);
+    assert_eq!(policy.revision, 1);
+    assert_eq!(policy.excluded_models, vec!["gemini-4-carbon"]);
+
+    let (replay_status, replayed): (_, heterarchy_orchestration_backend::wire::workspace_model_policy::WorkspaceModelPolicyResponse) =
+        request_json(backend, "PUT", &policy_path, &policy_request).await?;
+    assert_eq!(replay_status, StatusCode::OK);
+    assert!(replayed.replayed);
+    assert_eq!(replayed.revision, policy.revision);
+
+    let (stale_status, _): (_, Value) = request_json(
+        backend,
+        "PUT",
+        &policy_path,
+        &heterarchy_orchestration_backend::wire::workspace_model_policy::ReplaceWorkspaceModelPolicyRequest {
+            request_id: Uuid::now_v7(),
+            expected_revision: 0,
+            excluded_models: vec!["gpt-6-luna".to_owned()],
+        },
+    )
+    .await?;
+    assert_eq!(stale_status, StatusCode::CONFLICT);
+
+    let mut create_request = standalone_run_request(Uuid::now_v7(), "Excluded model guard");
+    create_request.excluded_models.clear();
+    let (create_status, created): (_, CreateSwarmRunResponse) =
+        request_json(backend, "POST", create_path, &create_request).await?;
+    assert_eq!(create_status, StatusCode::CREATED);
+    assert!(
+        created
+            .run
+            .excluded_models
+            .contains(&"gemini-4-carbon".to_owned())
+    );
+
+    let mut run_local_request = standalone_run_request(Uuid::now_v7(), "Run-local exclusions");
+    run_local_request.excluded_models = vec!["claude-sonnet-4-6".to_owned()];
+    let (local_status, local_run): (_, CreateSwarmRunResponse) =
+        request_json(backend, "POST", create_path, &run_local_request).await?;
+    assert_eq!(local_status, StatusCode::CREATED);
+    assert!(
+        local_run
+            .run
+            .excluded_models
+            .contains(&"claude-sonnet-4-6".to_owned())
+    );
+
+    let (read_status, unchanged): (_, heterarchy_orchestration_backend::wire::workspace_model_policy::WorkspaceModelPolicyResponse) =
+        get_json(backend, &policy_path).await?;
+    assert_eq!(read_status, StatusCode::OK);
+    assert_eq!(unchanged.revision, 1);
+    assert_eq!(unchanged.excluded_models, vec!["gemini-4-carbon"]);
+    Ok(created.run.swarm_run_id)
+}
+
+async fn create_swarm_model_profile(
+    backend: &RunningSwarmBackend,
+    stable_name: &str,
+    display_name: &str,
+    cli_engine: &str,
+    model: &str,
+) -> TestResult<Uuid> {
+    let (status, created): (_, AgentProfileCreateResponse) = request_json(
+        backend,
+        "POST",
+        "/internal/v1/agent-profiles",
+        &AgentProfileCreateRequest {
+            request_id: Uuid::now_v7().to_string(),
+            stable_name: stable_name.to_owned(),
+            display_name: display_name.to_owned(),
+            preferred_model: Some(model.to_owned()),
+            preferred_reasoning: Some("high".to_owned()),
+            base_capabilities: vec!["rust".to_owned()],
+            execution_preference: Some(ExecutionPreferenceWire {
+                cli_engine: cli_engine.to_owned(),
+                preferred_model: model.to_owned(),
+                preferred_reasoning: Some("high".to_owned()),
+                capabilities: vec!["rust".to_owned()],
+                role_prompt_digest_hex: None,
+            }),
+        },
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    Ok(created.profile.profile_id)
+}
+
+async fn assert_roster_rejects_thirteenth_member(
+    backend: &RunningSwarmBackend,
+    workspace_id: Uuid,
+    run_id: Uuid,
+    coordinator_id: Uuid,
+    allowed_profile_id: Uuid,
+) -> TestResult {
+    let member_path = format!("/v1/workspaces/{workspace_id}/swarms/{run_id}/members");
+    for offset in 0_u8..11 {
+        let mut identity = author_identity_wire(0xE530 + u128::from(offset));
+        identity.profile_id = allowed_profile_id.to_string();
+        add_member_over_http(
+            backend,
+            workspace_id,
+            run_id,
+            &AddSwarmMemberRequest {
+                member_id: Uuid::from_u128(0xE530 + u128::from(offset)).to_string(),
+                roster_name: format!("author-{offset}"),
+                role_kind: "WORKER".to_owned(),
+                parent_member_id: Some(coordinator_id.to_string()),
+                workspace_mode: "INHERIT".to_owned(),
+                worktree_path: None,
+                identity,
+                initial_channels: Vec::new(),
+            },
+        )
+        .await?;
+    }
+
+    let mut overflow_identity = author_identity_wire(0xE599);
+    overflow_identity.profile_id = allowed_profile_id.to_string();
+    let (status, error): (_, SwarmErrorResponse) = request_json(
+        backend,
+        "POST",
+        &member_path,
+        &AddSwarmMemberRequest {
+            member_id: Uuid::from_u128(0xE599).to_string(),
+            roster_name: "author-over-cap".to_owned(),
+            role_kind: "WORKER".to_owned(),
+            parent_member_id: Some(coordinator_id.to_string()),
+            workspace_mode: "INHERIT".to_owned(),
+            worktree_path: None,
+            identity: overflow_identity,
+            initial_channels: Vec::new(),
+        },
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(error.code, "MAX_MEMBERS_EXCEEDED");
+    Ok(())
+}
+
+#[tokio::test]
+async fn e2e_5_excluded_models_and_twelve_member_cap_fail_closed_over_http() -> TestResult {
+    let backend = RunningSwarmBackend::start("swarm-e2e5-governance").await?;
+    let workspace_id = Uuid::from_u128(0xE501);
+    let create_path = format!("/v1/workspaces/{workspace_id}/swarms");
+    let run_id =
+        verify_workspace_model_policy_over_http(&backend, workspace_id, &create_path).await?;
+
+    let excluded_profile_id = create_swarm_model_profile(
+        &backend,
+        "swarm-excluded-coordinator",
+        "Excluded Coordinator",
+        "agy",
+        "gemini-4-carbon-high",
+    )
+    .await?;
+    let mut excluded_identity = author_identity_wire(0xE510);
+    excluded_identity.profile_id = excluded_profile_id.to_string();
+    let blocked_member = AddSwarmMemberRequest {
+        member_id: Uuid::from_u128(0xE511).to_string(),
+        roster_name: "excluded-coordinator".to_owned(),
+        role_kind: "COORDINATOR".to_owned(),
+        parent_member_id: None,
+        workspace_mode: "INHERIT".to_owned(),
+        worktree_path: None,
+        identity: excluded_identity,
+        initial_channels: Vec::new(),
+    };
+    let member_path = format!("{create_path}/{run_id}/members");
+    let (blocked_status, blocked): (_, SwarmErrorResponse) =
+        request_json(&backend, "POST", &member_path, &blocked_member).await?;
+    assert_eq!(blocked_status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(blocked.code, "EXCLUDED_MODEL_FORBIDDEN");
+
+    let allowed_profile_id = create_live_agent_profile(&backend, "swarm-allowed-coordinator")
+        .await?
+        .0;
+    let mut allowed_identity = author_identity_wire(0xE520);
+    allowed_identity.profile_id = allowed_profile_id.to_string();
+    let coordinator = AddSwarmMemberRequest {
+        member_id: blocked_member.member_id,
+        roster_name: "coordinator".to_owned(),
+        role_kind: "COORDINATOR".to_owned(),
+        parent_member_id: None,
+        workspace_mode: "INHERIT".to_owned(),
+        worktree_path: None,
+        identity: allowed_identity,
+        initial_channels: Vec::new(),
+    };
+    let created_coordinator =
+        add_member_over_http(&backend, workspace_id, run_id, &coordinator).await?;
+    assert_roster_rejects_thirteenth_member(
+        &backend,
+        workspace_id,
+        run_id,
+        created_coordinator.member_id,
+        allowed_profile_id,
+    )
+    .await?;
+    backend.shutdown().await
+}
+
 // E2E Scenario 5: OrchestrationHttpClient + swarm_cli + autonomy_cli Live Loopback
 // ============================================================================
 
@@ -2264,7 +2484,7 @@ mod client_and_cli_e2e {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use forge_control::WorkspaceLocator;
     use forge_domain::{
@@ -2303,12 +2523,13 @@ mod client_and_cli_e2e {
     };
     use heterarchy_orchestration_operations::{DagSettledFact, EffectFactInput};
     use heterarchy_orchestration_runtime::AutonomySettlementOutboxFact;
+    use hyper::StatusCode;
     use hyper::header::HeaderValue;
     use rusqlite::{Connection, params};
     use uuid::Uuid;
 
     use super::{
-        RunningSwarmBackend, TestResult, author_identity_wire, digest_hex, oid_hex,
+        RunningSwarmBackend, TestResult, author_identity_wire, digest_hex, oid_hex, send_http_raw,
         standalone_run_request,
     };
 
@@ -3314,11 +3535,9 @@ mod client_and_cli_e2e {
 
     impl VarTmpDir {
         fn create(label: &str) -> TestResult<Self> {
-            let raw = Path::new("/var/tmp").join(format!(
-                "{label}-{}-{}",
-                std::process::id(),
-                Uuid::now_v7()
-            ));
+            let raw = std::env::var_os("HETERARCHY_TEST_WORKTREE_ROOT")
+                .map_or_else(std::env::temp_dir, PathBuf::from)
+                .join(format!("{label}-{}-{}", std::process::id(), Uuid::now_v7()));
             fs::create_dir_all(&raw)?;
             fs::set_permissions(&raw, fs::Permissions::from_mode(0o700))?;
             Ok(Self(raw.canonicalize()?))
@@ -3820,6 +4039,7 @@ mod client_and_cli_e2e {
             clean_exit_output_commit_oid: None,
             clean_exit_output_tree_blake3_hex: None,
             forge_session_id: None,
+            allow_subagents: false,
         })
     }
 
@@ -3951,6 +4171,527 @@ mod client_and_cli_e2e {
         assert_eq!(status.members.len(), 2);
         Ok(())
     }
+
+    async fn seed_profile_with_preference(
+        backend: &RunningSwarmBackend,
+        stable_name: &str,
+        display_name: &str,
+        pref: &ExecutionPreferenceWire,
+    ) -> TestResult<Uuid> {
+        let body = serde_json::to_vec(&AgentProfileCreateRequest {
+            request_id: Uuid::now_v7().to_string(),
+            stable_name: stable_name.to_owned(),
+            display_name: display_name.to_owned(),
+            preferred_model: Some(pref.preferred_model.clone()),
+            preferred_reasoning: pref.preferred_reasoning.clone(),
+            base_capabilities: pref.capabilities.clone(),
+            execution_preference: Some(pref.clone()),
+        })?;
+        let (status, bytes) = send_http_raw(
+            backend.address,
+            "POST",
+            "/internal/v1/agent-profiles",
+            Some(&backend.bearer),
+            &body,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED);
+        let created: AgentProfileCreateResponse = serde_json::from_slice(&bytes)?;
+        Ok(created.profile.profile_id)
+    }
+
+    struct PrefCheckSpec<'a> {
+        ws: Uuid,
+        run_id: Uuid,
+        worktree: &'a Path,
+        coord_profile_id: Uuid,
+        coord_pref: &'a ExecutionPreferenceWire,
+        worker_profile_id: Uuid,
+        worker_pref: &'a ExecutionPreferenceWire,
+    }
+
+    async fn verify_execution_preference_wire_projection(
+        client: &OrchestrationHttpClient,
+        auth: &HeaderValue,
+        spec: &PrefCheckSpec<'_>,
+    ) -> TestResult<SwarmMemberWire> {
+        let mut coord_ident = author_identity_wire(0xC1);
+        coord_ident.profile_id = spec.coord_profile_id.to_string();
+        let coord = client
+            .add_swarm_member(
+                auth,
+                spec.ws,
+                spec.run_id,
+                &AddSwarmMemberRequest {
+                    member_id: Uuid::now_v7().to_string(),
+                    roster_name: "coord-medium".to_owned(),
+                    role_kind: "COORDINATOR".to_owned(),
+                    parent_member_id: None,
+                    workspace_mode: "INHERIT".to_owned(),
+                    worktree_path: None,
+                    identity: coord_ident,
+                    initial_channels: Vec::new(),
+                },
+            )
+            .await?;
+        assert_eq!(coord.execution_preference.as_ref(), Some(spec.coord_pref));
+
+        let mut worker_ident = author_identity_wire(0xC2);
+        worker_ident.profile_id = spec.worker_profile_id.to_string();
+        let worker = client
+            .add_swarm_member(
+                auth,
+                spec.ws,
+                spec.run_id,
+                &AddSwarmMemberRequest {
+                    member_id: Uuid::now_v7().to_string(),
+                    roster_name: "worker-extra".to_owned(),
+                    role_kind: "WORKER".to_owned(),
+                    parent_member_id: Some(coord.member_id.to_string()),
+                    workspace_mode: "SHARE".to_owned(),
+                    worktree_path: Some(spec.worktree.to_str().ok_or("utf8 worktree")?.to_owned()),
+                    identity: worker_ident,
+                    initial_channels: Vec::new(),
+                },
+            )
+            .await?;
+        assert_eq!(worker.execution_preference.as_ref(), Some(spec.worker_pref));
+
+        let legacy_verifier = client
+            .add_swarm_member(
+                auth,
+                spec.ws,
+                spec.run_id,
+                &AddSwarmMemberRequest {
+                    member_id: Uuid::now_v7().to_string(),
+                    roster_name: "legacy-verifier".to_owned(),
+                    role_kind: "VERIFIER".to_owned(),
+                    parent_member_id: None,
+                    workspace_mode: "INHERIT".to_owned(),
+                    worktree_path: None,
+                    identity: author_identity_wire(0xC3),
+                    initial_channels: Vec::new(),
+                },
+            )
+            .await?;
+        assert_eq!(legacy_verifier.execution_preference, None);
+        assert!(
+            !serde_json::to_string(&legacy_verifier)?.contains("executionPreference"),
+            "None execution_preference must be omitted on the wire"
+        );
+
+        let inspected = client
+            .get_swarm_run_snapshot(auth, spec.ws, spec.run_id)
+            .await?;
+        let find_pref = |id: Uuid| -> Option<ExecutionPreferenceWire> {
+            inspected
+                .members
+                .iter()
+                .find(|m| m.member_id == id)
+                .and_then(|m| m.execution_preference.clone())
+        };
+        assert_eq!(find_pref(coord.member_id).as_ref(), Some(spec.coord_pref));
+        assert_eq!(find_pref(worker.member_id).as_ref(), Some(spec.worker_pref));
+        assert_eq!(find_pref(legacy_verifier.member_id), None);
+        Ok(worker)
+    }
+
+    async fn wait_until_worker_working(
+        client: &OrchestrationHttpClient,
+        auth: &HeaderValue,
+        ws: Uuid,
+        run_id: Uuid,
+        worker_id: Uuid,
+    ) -> TestResult {
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let snap = client.get_swarm_run_snapshot(auth, ws, run_id).await?;
+            let working = snap.members.iter().any(|m| {
+                m.member_id == worker_id
+                    && m.member_state == "WORKING"
+                    && m.active_snapshot_id.is_some()
+            });
+            if working {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                return Ok(());
+            }
+            assert!(
+                Instant::now() < wait_deadline,
+                "timed out waiting for worker to enter WORKING"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    fn assert_pgid_has_no_os_survivors(pgid: u32) -> TestResult {
+        let ps_out = std::process::Command::new("/bin/ps")
+            .args(["-axo", "pid=,pgid=,state="])
+            .output()?;
+        let survivors: Vec<&str> = std::str::from_utf8(&ps_out.stdout)?
+            .lines()
+            .filter(|line| {
+                line.split_whitespace()
+                    .nth(1)
+                    .and_then(|raw| raw.parse::<u32>().ok())
+                    == Some(pgid)
+            })
+            .collect();
+        assert!(
+            survivors.is_empty(),
+            "expected aborted HTTP dispatch pgid {pgid} to have zero survivors, found: {survivors:?}"
+        );
+        Ok(())
+    }
+
+    async fn verify_abort_terminates_inflight_dispatch(
+        backend: &RunningSwarmBackend,
+        client: &OrchestrationHttpClient,
+        auth: &HeaderValue,
+        spec: &PrefCheckSpec<'_>,
+        worker: &SwarmMemberWire,
+    ) -> TestResult {
+        let wake = client
+            .post_swarm_message(
+                auth,
+                spec.ws,
+                spec.run_id,
+                &PostSwarmMessageRequest {
+                    message_id: Uuid::now_v7().to_string(),
+                    channel_id: None,
+                    author_member_id: None,
+                    body: "@worker-extra start long task".to_owned(),
+                },
+            )
+            .await?;
+        assert_eq!(wake.woken_member_ids, vec![worker.member_id]);
+
+        let now_ms = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
+        let mut dispatch_req = build_dispatch_client_req(spec.worktree, now_ms)?;
+        dispatch_req.timeouts.execution_timeout_ms = 30_000;
+        dispatch_req.timeouts.termination_grace_ms = 500;
+
+        let dispatch_client =
+            OrchestrationHttpClient::new(backend.address, Duration::from_secs(35))?;
+        let dispatch_auth = auth.clone();
+        let dispatch_ws = spec.ws;
+        let dispatch_run_id = spec.run_id;
+        let dispatch_worker_id = worker.member_id;
+        let dispatch_task = tokio::spawn(async move {
+            dispatch_client
+                .dispatch_swarm_member_turn(
+                    &dispatch_auth,
+                    dispatch_ws,
+                    dispatch_run_id,
+                    dispatch_worker_id,
+                    &dispatch_req,
+                )
+                .await
+        });
+
+        wait_until_worker_working(client, auth, spec.ws, spec.run_id, worker.member_id).await?;
+
+        let abort_started = Instant::now();
+        let aborted = client
+            .abort_swarm_run(auth, spec.ws, spec.run_id, &AbortSwarmRunRequest {})
+            .await?;
+        assert_eq!(aborted.state, "ABORTED");
+        assert!(
+            abort_started.elapsed() < Duration::from_secs(5),
+            "abort should terminate child group promptly, took {:?}",
+            abort_started.elapsed()
+        );
+
+        let dispatched = dispatch_task.await??;
+        assert_eq!(dispatched.disposition.kind, "CANCELLED_WHILE_WORKING");
+        assert_eq!(dispatched.disposition.member.member_state, "KILLED");
+        assert_eq!(dispatched.supervision.status, "UNKNOWN");
+        assert_eq!(
+            dispatched.supervision.unknown_reason.as_deref(),
+            Some("FORCED_TERMINATION")
+        );
+        assert_eq!(
+            dispatched.wakeup_batch.member.execution_preference.as_ref(),
+            Some(spec.worker_pref)
+        );
+        assert_eq!(
+            dispatched.disposition.member.execution_preference.as_ref(),
+            Some(spec.worker_pref)
+        );
+        let pgid = dispatched
+            .supervision
+            .ledger
+            .state
+            .ownership
+            .as_ref()
+            .ok_or("expected spawned process ownership in ledger")?
+            .pgid;
+        assert_pgid_has_no_os_survivors(pgid)
+    }
+
+    #[tokio::test]
+    async fn swarm_http_exposes_authoritative_execution_preference_and_abort_terminates_inflight_child_group()
+    -> TestResult {
+        let non_ssd = VarTmpDir::create("swarm-pref-abort")?;
+        let worktree = non_ssd.path().join("worker-worktree");
+        fs::create_dir_all(&worktree)?;
+        let (backend, _worker_bearer_path) = RunningSwarmBackend::start_with_worker_shell(
+            "swarm-pref-abort",
+            non_ssd.path(),
+            "sleep 30 & wait",
+        )
+        .await?;
+        let client = OrchestrationHttpClient::new(backend.address, Duration::from_secs(15))?;
+        let auth = HeaderValue::from_str(&backend.bearer)?;
+        let ws = Uuid::from_u128(0xFC01);
+
+        let coord_pref = ExecutionPreferenceWire {
+            cli_engine: "agy".to_owned(),
+            preferred_model: "gemini-4-carbon".to_owned(),
+            preferred_reasoning: Some("medium".to_owned()),
+            capabilities: vec!["planning".to_owned()],
+            role_prompt_digest_hex: Some("11".repeat(32)),
+        };
+        let worker_pref = ExecutionPreferenceWire {
+            cli_engine: "agy".to_owned(),
+            preferred_model: "gemini-4-hydrogen".to_owned(),
+            preferred_reasoning: Some("extra".to_owned()),
+            capabilities: vec!["rust".to_owned(), "verification".to_owned()],
+            role_prompt_digest_hex: Some("22".repeat(32)),
+        };
+        let coord_profile_id = seed_profile_with_preference(
+            &backend,
+            "coord-carbon-medium",
+            "Coordinator Carbon Medium",
+            &coord_pref,
+        )
+        .await?;
+        let worker_profile_id = seed_profile_with_preference(
+            &backend,
+            "worker-hydrogen-extra",
+            "Worker Hydrogen Extra",
+            &worker_pref,
+        )
+        .await?;
+
+        let created = client
+            .create_swarm_run(
+                &auth,
+                ws,
+                &standalone_run_request(Uuid::now_v7(), "SQLite Pref + Abort Kill"),
+            )
+            .await?;
+        let spec = PrefCheckSpec {
+            ws,
+            run_id: created.run.swarm_run_id,
+            worktree: &worktree,
+            coord_profile_id,
+            coord_pref: &coord_pref,
+            worker_profile_id,
+            worker_pref: &worker_pref,
+        };
+        let worker = verify_execution_preference_wire_projection(&client, &auth, &spec).await?;
+        verify_abort_terminates_inflight_dispatch(&backend, &client, &auth, &spec, &worker).await?;
+        backend.shutdown().await
+    }
+
+    async fn seed_post_abort_observability_run(
+        backend: &RunningSwarmBackend,
+        client: &OrchestrationHttpClient,
+        auth: &HeaderValue,
+        ws: Uuid,
+    ) -> TestResult<(Uuid, Uuid, Uuid)> {
+        let worker_pref = ExecutionPreferenceWire {
+            cli_engine: "agy".to_owned(),
+            preferred_model: "gemini-4-hydrogen".to_owned(),
+            preferred_reasoning: Some("high".to_owned()),
+            capabilities: vec!["rust".to_owned()],
+            role_prompt_digest_hex: Some("33".repeat(32)),
+        };
+        let worker_profile_id = seed_profile_with_preference(
+            backend,
+            "worker-hydrogen-latest-snap",
+            "Worker Hydrogen Latest Snap",
+            &worker_pref,
+        )
+        .await?;
+
+        let created = client
+            .create_swarm_run(
+                auth,
+                ws,
+                &standalone_run_request(Uuid::now_v7(), "Post-Abort Snapshot Observability"),
+            )
+            .await?;
+        let run_id = created.run.swarm_run_id;
+        let coord = client
+            .add_swarm_member(
+                auth,
+                ws,
+                run_id,
+                &AddSwarmMemberRequest {
+                    member_id: Uuid::now_v7().to_string(),
+                    roster_name: "coord-idle".to_owned(),
+                    role_kind: "COORDINATOR".to_owned(),
+                    parent_member_id: None,
+                    workspace_mode: "INHERIT".to_owned(),
+                    worktree_path: None,
+                    identity: author_identity_wire(0x95),
+                    initial_channels: Vec::new(),
+                },
+            )
+            .await?;
+        let mut worker_ident = author_identity_wire(0x96);
+        worker_ident.profile_id = worker_profile_id.to_string();
+        let worker = client
+            .add_swarm_member(
+                auth,
+                ws,
+                run_id,
+                &AddSwarmMemberRequest {
+                    member_id: Uuid::now_v7().to_string(),
+                    roster_name: "worker-stream".to_owned(),
+                    role_kind: "WORKER".to_owned(),
+                    parent_member_id: Some(coord.member_id.to_string()),
+                    workspace_mode: "SHARE".to_owned(),
+                    worktree_path: None,
+                    identity: worker_ident,
+                    initial_channels: Vec::new(),
+                },
+            )
+            .await?;
+        Ok((run_id, coord.member_id, worker.member_id))
+    }
+
+    async fn assert_post_abort_latest_snapshot_and_output(
+        backend: &RunningSwarmBackend,
+        client: &OrchestrationHttpClient,
+        auth: &HeaderValue,
+        ids: (Uuid, Uuid, Uuid, Uuid, Uuid),
+    ) -> TestResult {
+        use heterarchy_orchestration_backend::wire::autonomy_loop::ExecutionSnapshotOutputResponse;
+
+        let (ws, run_id, coord_id, worker_id, expected_snapshot_id) = ids;
+        let inspect_path = format!("/v1/workspaces/{ws}/swarms/{run_id}");
+        let (inspect_status, raw_inspect): (_, serde_json::Value) =
+            super::get_json(backend, &inspect_path).await?;
+        assert_eq!(inspect_status, StatusCode::OK);
+        let raw_worker = raw_inspect["members"]
+            .as_array()
+            .and_then(|members| {
+                members
+                    .iter()
+                    .find(|m| m["memberId"].as_str() == Some(&worker_id.to_string()))
+            })
+            .ok_or("missing worker JSON in inspection")?;
+        assert!(raw_worker.get("activeSnapshotId").is_none());
+        assert_eq!(
+            raw_worker["latestSnapshotId"].as_str(),
+            Some(expected_snapshot_id.to_string().as_str())
+        );
+        assert_eq!(raw_worker["latestSnapshotAttempt"].as_u64(), Some(1));
+
+        let inspected = client.get_swarm_run_snapshot(auth, ws, run_id).await?;
+        let inspected_worker = inspected
+            .members
+            .iter()
+            .find(|m| m.member_id == worker_id)
+            .ok_or("missing aborted worker in inspection")?;
+        assert_eq!(inspected_worker.member_state, "KILLED");
+        assert_eq!(inspected_worker.active_snapshot_id, None);
+        assert_eq!(
+            inspected_worker.latest_snapshot_id,
+            Some(expected_snapshot_id)
+        );
+        assert_eq!(inspected_worker.latest_snapshot_attempt, Some(1));
+
+        let inspected_coord = inspected
+            .members
+            .iter()
+            .find(|m| m.member_id == coord_id)
+            .ok_or("missing aborted coordinator in inspection")?;
+        assert_eq!(inspected_coord.active_snapshot_id, None);
+        assert_eq!(inspected_coord.latest_snapshot_id, None);
+        assert_eq!(inspected_coord.latest_snapshot_attempt, None);
+
+        let output_path = format!(
+            "/internal/v1/workspaces/{ws}/execution-snapshots/{expected_snapshot_id}/output?goalId={run_id}&dagRevision=1&nodeId={run_id}&assignmentId={worker_id}&attempt=1&fromOffset=0"
+        );
+        let (output_status, output): (_, ExecutionSnapshotOutputResponse) =
+            super::get_json(backend, &output_path).await?;
+        assert_eq!(output_status, StatusCode::OK);
+        assert_eq!(output.snapshot_id, expected_snapshot_id);
+        assert!(output.closed);
+        assert!(
+            output.text.contains("[RESPONSE:agy] captured before abort"),
+            "expected preserved post-abort captured output, got {:?}",
+            output.text
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn swarm_http_projects_latest_snapshot_after_abort_and_serves_captured_output()
+    -> TestResult {
+        let non_ssd = VarTmpDir::create("swarm-latest-snap")?;
+        let worktree = non_ssd.path().join("worker-worktree");
+        fs::create_dir_all(&worktree)?;
+        let script = r#"printf '%s\n' '{"event":"init","conversation_id":"agy-post-abort","init":{"model":"gemini-4-hydrogen"}}' '{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"captured before abort"}}'"#;
+        let (backend, _worker_bearer_path) = RunningSwarmBackend::start_with_worker_shell(
+            "swarm-latest-snap",
+            non_ssd.path(),
+            script,
+        )
+        .await?;
+        let client = OrchestrationHttpClient::new(backend.address, Duration::from_secs(15))?;
+        let auth = HeaderValue::from_str(&backend.bearer)?;
+        let ws = Uuid::from_u128(0xFC21);
+        let (run_id, coord_id, worker_id) =
+            seed_post_abort_observability_run(&backend, &client, &auth, ws).await?;
+
+        let _ = client
+            .post_swarm_message(
+                &auth,
+                ws,
+                run_id,
+                &PostSwarmMessageRequest {
+                    message_id: Uuid::now_v7().to_string(),
+                    channel_id: None,
+                    author_member_id: None,
+                    body: "@worker-stream emit observable output".to_owned(),
+                },
+            )
+            .await?;
+
+        let now_ms = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
+        let dispatch_req = build_dispatch_client_req(&worktree, now_ms)?;
+        let dispatched = client
+            .dispatch_swarm_member_turn(&auth, ws, run_id, worker_id, &dispatch_req)
+            .await?;
+        let expected_snapshot_id = dispatched.committed_snapshot.snapshot_id;
+        assert_eq!(dispatched.disposition.member.active_snapshot_id, None);
+        assert_eq!(
+            dispatched.disposition.member.latest_snapshot_id,
+            Some(expected_snapshot_id)
+        );
+        assert_eq!(
+            dispatched.disposition.member.latest_snapshot_attempt,
+            Some(1)
+        );
+
+        let aborted = client
+            .abort_swarm_run(&auth, ws, run_id, &AbortSwarmRunRequest {})
+            .await?;
+        assert_eq!(aborted.state, "ABORTED");
+
+        assert_post_abort_latest_snapshot_and_output(
+            &backend,
+            &client,
+            &auth,
+            (ws, run_id, coord_id, worker_id, expected_snapshot_id),
+        )
+        .await?;
+        backend.shutdown().await
+    }
 }
 
 mod live_east_west_bridge_e2e {
@@ -4021,11 +4762,13 @@ mod live_east_west_bridge_e2e {
 
     impl VarTmpScratch {
         fn create(label: &str) -> TestResult<Self> {
-            let raw = PathBuf::from(format!(
-                "/var/tmp/heterarchy-{label}-{}-{}",
-                std::process::id(),
-                Uuid::now_v7()
-            ));
+            let raw = std::env::var_os("HETERARCHY_TEST_WORKTREE_ROOT")
+                .map_or_else(std::env::temp_dir, PathBuf::from)
+                .join(format!(
+                    "heterarchy-{label}-{}-{}",
+                    std::process::id(),
+                    Uuid::now_v7()
+                ));
             fs::create_dir_all(&raw)?;
             fs::set_permissions(&raw, fs::Permissions::from_mode(0o700))?;
             Ok(Self(raw.canonicalize()?))
@@ -4709,6 +5452,7 @@ mod live_east_west_bridge_e2e {
                     clean_exit_output_commit_oid: None,
                     clean_exit_output_tree_blake3_hex: None,
                     forge_session_id: Some(seeded.session_id.into_uuid().to_string()),
+                    allow_subagents: false,
                 },
             )
             .await?;

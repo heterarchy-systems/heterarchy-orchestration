@@ -90,8 +90,10 @@ use heterarchy_orchestration_backend::wire::operations_import::{
     ImportHandoffSealRequest, ImportPhaseWire, ImportPrepareRequest, ImportProgressWire,
     ImportStepRequest,
 };
+use heterarchy_orchestration_backend::wire::profiles::ProfileUpdateRequest;
 use heterarchy_orchestration_backend::wire::team_commands::{
-    TeamCreateV2Request, TeamMutationReaderV2Wire, TeamMutationV2Response, TeamRosterMemberRequest,
+    TeamCreateV2Request, TeamJoinRequest, TeamMutationReaderV2Wire, TeamMutationV2Response,
+    TeamRosterMemberRequest,
 };
 use heterarchy_orchestration_backend::wire::teams::{TeamGetQueryRequest, TeamListQueryRequest};
 use heterarchy_orchestration_backend::wire::{
@@ -776,6 +778,7 @@ async fn assert_team_leadership_and_execution(
     let leadership_case = SourceLeadershipTeamCase {
         client: flow.client,
         bearer: flow.bearer,
+        backend_address: flow.backend_address,
         source: flow.source,
         creator: target,
         leader: &members.reviewer,
@@ -1195,12 +1198,46 @@ async fn raw_post_json(
     bearer: &HeaderValue,
     value: &serde_json::Value,
 ) -> TestResult<(StatusCode, serde_json::Value)> {
-    let body = serde_json::to_vec(value)?;
+    raw_json_request(address, "POST", path, bearer, Some(value)).await
+}
+
+async fn replace_test_workspace_model_policy(
+    address: std::net::SocketAddr,
+    path: &str,
+    bearer: &HeaderValue,
+    expected_revision: u64,
+    excluded_models: &[&str],
+) -> TestResult<(StatusCode, serde_json::Value)> {
+    raw_json_request(
+        address,
+        "PUT",
+        path,
+        bearer,
+        Some(&json!({
+            "requestId": Uuid::now_v7(),
+            "expectedRevision": expected_revision,
+            "excludedModels": excluded_models,
+        })),
+    )
+    .await
+}
+
+async fn raw_json_request(
+    address: std::net::SocketAddr,
+    method: &str,
+    path: &str,
+    bearer: &HeaderValue,
+    value: Option<&serde_json::Value>,
+) -> TestResult<(StatusCode, serde_json::Value)> {
+    let body = value
+        .map(serde_json::to_vec)
+        .transpose()?
+        .unwrap_or_default();
     let mut stream = tokio::net::TcpStream::connect(address).await?;
     let request = format!(
-        "POST {path} HTTP/1.1\r\nHost: {address}\r\nAuthorization: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "{method} {path} HTTP/1.1\r\nHost: {address}\r\nAuthorization: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         bearer.to_str()?,
-        body.len()
+        body.len(),
     );
     stream.write_all(request.as_bytes()).await?;
     stream.write_all(&body).await?;
@@ -1712,35 +1749,14 @@ async fn assert_real_three_member_team(
     second: &ReadyFixtureMember,
     third: &ReadyFixtureMember,
     expected_sender_leadership_revision: i64,
+    backend_address: std::net::SocketAddr,
 ) -> TestResult<Uuid> {
-    let request = TeamCreateV2Request {
-        scope: first.scope.clone(),
-        request_id: Uuid::now_v7(),
-        team_id: Uuid::now_v7(),
-        activity_id: first.activity_id,
-        session_id: second.session_id,
+    let request = source_evidence_review_team_request(
+        first,
+        second,
+        third,
         expected_sender_leadership_revision,
-        name: "Source evidence review".to_owned(),
-        purpose: "Three real members review a bounded source-backed obligation".to_owned(),
-        initial_members: vec![
-            TeamRosterMemberRequest {
-                activity_id: first.activity_id,
-                session_id: first.session_id,
-                role: "planner".to_owned(),
-            },
-            TeamRosterMemberRequest {
-                activity_id: first.activity_id,
-                session_id: second.session_id,
-                role: "reviewer".to_owned(),
-            },
-            TeamRosterMemberRequest {
-                activity_id: first.activity_id,
-                session_id: third.session_id,
-                role: "reviewer".to_owned(),
-            },
-        ],
-        max_members: 3,
-    };
+    );
     let created = client
         .create_team_v2(bearer, &request)
         .await
@@ -1752,32 +1768,37 @@ async fn assert_real_three_member_team(
         })?;
     assert_team_create_v2_response(&created, &request, second, third)?;
     assert_team_create_v2_readback(client, bearer, &request, &created).await?;
-
-    let readback = client
-        .team_get(
+    let leadership = client
+        .leadership_view(
             bearer,
-            &TeamGetQueryRequest {
+            &LeadershipQueryRequest {
                 scope: first.scope.clone(),
                 session_id: Some(second.session_id),
-                team_id: request.team_id,
-                request_id: None,
+                activity_id: None,
+                team_id: None,
+                review_after: None,
+                limit: 10,
             },
         )
-        .await
-        .map_err(|error| {
-            format!(
-                "bootstrap H current Team/roster snapshot team_id={}: {error:?}",
-                request.team_id
-            )
-        })?;
-    assert_eq!(readback.team.as_ref(), Some(&created.mutation.team));
-    assert_eq!(readback.members.len(), 3);
-    assert!(!readback.members_truncated);
-    assert!(readback.members.iter().any(|member| {
-        member.profile_id == Some(third.profile_id)
-            && !member.participation_id.is_nil()
-            && member.state == "joined"
-    }));
+        .await?
+        .leadership
+        .ok_or("Workspace leader disappeared before the model-policy Team checks")?;
+    assert_eq!(
+        leadership.leader_participant_id,
+        Some(second.participant_id)
+    );
+    let policy_case = TeamModelPolicyTestCase {
+        client,
+        bearer,
+        leader: second,
+        reviewer: third,
+        backend_address,
+        committed_request: &request,
+        committed_response: &created,
+        current_leadership_revision: leadership.leadership_revision,
+    };
+    assert_workspace_model_policy_fences_real_team_mutations(&policy_case).await?;
+
     assert_stale_team_leadership_rejected(client, bearer, &request).await?;
     let listing = client
         .team_list(
@@ -1798,6 +1819,352 @@ async fn assert_real_three_member_team(
     assert_eq!(listing.teams.len(), 1);
     assert_eq!(listing.teams[0].team_id, request.team_id);
     Ok(request.team_id)
+}
+
+fn source_evidence_review_team_request(
+    creator: &MemberTarget,
+    leader: &ReadyFixtureMember,
+    reviewer: &ReadyFixtureMember,
+    expected_sender_leadership_revision: i64,
+) -> TeamCreateV2Request {
+    TeamCreateV2Request {
+        scope: creator.scope.clone(),
+        request_id: Uuid::now_v7(),
+        team_id: Uuid::now_v7(),
+        activity_id: creator.activity_id,
+        session_id: leader.session_id,
+        expected_sender_leadership_revision,
+        name: "Source evidence review".to_owned(),
+        purpose: "Three real members review a bounded source-backed obligation".to_owned(),
+        initial_members: vec![
+            TeamRosterMemberRequest {
+                activity_id: creator.activity_id,
+                session_id: creator.session_id,
+                role: "planner".to_owned(),
+            },
+            TeamRosterMemberRequest {
+                activity_id: creator.activity_id,
+                session_id: leader.session_id,
+                role: "reviewer".to_owned(),
+            },
+            TeamRosterMemberRequest {
+                activity_id: creator.activity_id,
+                session_id: reviewer.session_id,
+                role: "reviewer".to_owned(),
+            },
+        ],
+        max_members: 12,
+    }
+}
+
+struct TeamModelPolicyTestCase<'a> {
+    client: &'a OrchestrationHttpClient,
+    bearer: &'a HeaderValue,
+    leader: &'a ReadyFixtureMember,
+    reviewer: &'a ReadyFixtureMember,
+    backend_address: std::net::SocketAddr,
+    committed_request: &'a TeamCreateV2Request,
+    committed_response: &'a TeamMutationV2Response,
+    current_leadership_revision: i64,
+}
+
+async fn assert_workspace_model_policy_fences_real_team_mutations(
+    case: &TeamModelPolicyTestCase<'_>,
+) -> TestResult {
+    let leader_model = update_fixture_profile_model(
+        case.client,
+        case.bearer,
+        case.leader.profile_id,
+        Some("gpt-6-luna"),
+    )
+    .await?;
+    let reviewer_model = update_fixture_profile_model(
+        case.client,
+        case.bearer,
+        case.reviewer.profile_id,
+        Some("gpt-6-luna"),
+    )
+    .await?;
+    assert!(leader_model.is_none());
+    assert!(reviewer_model.is_none());
+    let policy_path = format!(
+        "/internal/v1/workspaces/{}/model-policy",
+        case.committed_request.scope.workspace_id
+    );
+    assert_empty_workspace_model_policy(case, &policy_path).await?;
+    reject_excluded_team_create(case, &policy_path).await?;
+    reject_missing_model_team_create(case, &policy_path).await?;
+    reject_excluded_team_join(case).await?;
+    clear_workspace_model_policy(case, &policy_path).await?;
+    update_fixture_profile_model(
+        case.client,
+        case.bearer,
+        case.leader.profile_id,
+        leader_model.as_deref(),
+    )
+    .await?;
+    update_fixture_profile_model(
+        case.client,
+        case.bearer,
+        case.reviewer.profile_id,
+        reviewer_model.as_deref(),
+    )
+    .await?;
+    let team = case
+        .client
+        .team_get(
+            case.bearer,
+            &TeamGetQueryRequest {
+                scope: case.committed_request.scope.clone(),
+                session_id: Some(case.leader.session_id),
+                team_id: case.committed_request.team_id,
+                request_id: None,
+            },
+        )
+        .await?;
+    assert_eq!(
+        team.team.as_ref(),
+        Some(&case.committed_response.mutation.team)
+    );
+    assert_eq!(team.members.len(), 3);
+    assert!(!team.members_truncated);
+    assert!(team.members.iter().any(|member| {
+        member.profile_id == Some(case.reviewer.profile_id)
+            && !member.participation_id.is_nil()
+            && member.state == "joined"
+    }));
+    Ok(())
+}
+
+async fn assert_empty_workspace_model_policy(
+    case: &TeamModelPolicyTestCase<'_>,
+    path: &str,
+) -> TestResult {
+    let (status, response) =
+        raw_json_request(case.backend_address, "GET", path, case.bearer, None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        response["workspaceId"],
+        json!(case.committed_request.scope.workspace_id)
+    );
+    assert_eq!(response["excludedModels"], json!([]));
+    assert_eq!(response["revision"], json!(0));
+    Ok(())
+}
+
+async fn reject_excluded_team_create(
+    case: &TeamModelPolicyTestCase<'_>,
+    policy_path: &str,
+) -> TestResult {
+    let (status, policy) = replace_test_workspace_model_policy(
+        case.backend_address,
+        policy_path,
+        case.bearer,
+        0,
+        &["gpt-6-luna"],
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(policy["revision"], json!(1));
+
+    let replay = case
+        .client
+        .create_team_v2(case.bearer, case.committed_request)
+        .await?;
+    assert!(replay.mutation.replayed);
+    assert!(replay.mutation.created);
+    assert_eq!(replay.mutation.team, case.committed_response.mutation.team);
+
+    let request = team_policy_probe_request(
+        case.committed_request,
+        case.leader,
+        case.reviewer,
+        case.current_leadership_revision,
+    );
+    assert_team_create_is_rejected(case, &request).await
+}
+
+async fn reject_missing_model_team_create(
+    case: &TeamModelPolicyTestCase<'_>,
+    policy_path: &str,
+) -> TestResult {
+    let (status, policy) = replace_test_workspace_model_policy(
+        case.backend_address,
+        policy_path,
+        case.bearer,
+        1,
+        &["claude-sonnet-4-6"],
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(policy["revision"], json!(2));
+
+    let reviewer_model =
+        update_fixture_profile_model(case.client, case.bearer, case.reviewer.profile_id, None)
+            .await?;
+    assert_eq!(reviewer_model.as_deref(), Some("gpt-6-luna"));
+    let request = team_policy_probe_request(
+        case.committed_request,
+        case.leader,
+        case.reviewer,
+        case.current_leadership_revision,
+    );
+    let result = assert_team_create_is_rejected(case, &request).await;
+    update_fixture_profile_model(
+        case.client,
+        case.bearer,
+        case.reviewer.profile_id,
+        Some("gpt-6-luna"),
+    )
+    .await?;
+    result?;
+    Ok(())
+}
+
+async fn assert_team_create_is_rejected(
+    case: &TeamModelPolicyTestCase<'_>,
+    request: &TeamCreateV2Request,
+) -> TestResult {
+    let (status, body) = raw_post_json(
+        case.backend_address,
+        &format!(
+            "/internal/v2/workspaces/{}/teams/create",
+            request.scope.workspace_id
+        ),
+        case.bearer,
+        &serde_json::to_value(request)?,
+    )
+    .await?;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "rejected Team create returned: {body:?}"
+    );
+    assert_team_absent(case, request.team_id).await
+}
+
+async fn assert_team_absent(case: &TeamModelPolicyTestCase<'_>, team_id: Uuid) -> TestResult {
+    let team = case
+        .client
+        .team_get(
+            case.bearer,
+            &TeamGetQueryRequest {
+                scope: case.committed_request.scope.clone(),
+                session_id: Some(case.leader.session_id),
+                team_id,
+                request_id: None,
+            },
+        )
+        .await?;
+    assert!(team.team.is_none());
+    assert!(team.members.is_empty());
+    Ok(())
+}
+
+async fn reject_excluded_team_join(case: &TeamModelPolicyTestCase<'_>) -> TestResult {
+    let (status, policy) = replace_test_workspace_model_policy(
+        case.backend_address,
+        &format!(
+            "/internal/v1/workspaces/{}/model-policy",
+            case.committed_request.scope.workspace_id
+        ),
+        case.bearer,
+        2,
+        &["gpt-6-luna"],
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(policy["revision"], json!(3));
+
+    let request = TeamJoinRequest {
+        scope: case.committed_request.scope.clone(),
+        request_id: Uuid::now_v7(),
+        team_id: case.committed_request.team_id,
+        activity_id: case.committed_request.activity_id,
+        session_id: case.leader.session_id,
+        expected_team_revision: case.committed_response.mutation.team.revision,
+        role: "excluded-join-policy-probe".to_owned(),
+    };
+    let (status, body) = raw_post_json(
+        case.backend_address,
+        &format!(
+            "/internal/v1/workspaces/{}/teams/{}/join",
+            request.scope.workspace_id, request.team_id
+        ),
+        case.bearer,
+        &serde_json::to_value(&request)?,
+    )
+    .await?;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "rejected Team join returned: {body:?}"
+    );
+
+    let team = case
+        .client
+        .team_get(
+            case.bearer,
+            &TeamGetQueryRequest {
+                scope: request.scope,
+                session_id: Some(case.leader.session_id),
+                team_id: request.team_id,
+                request_id: None,
+            },
+        )
+        .await?;
+    assert_eq!(
+        team.team.as_ref(),
+        Some(&case.committed_response.mutation.team)
+    );
+    assert_eq!(
+        team.members.len(),
+        case.committed_response.mutation.initial_members.len()
+    );
+    Ok(())
+}
+
+async fn clear_workspace_model_policy(
+    case: &TeamModelPolicyTestCase<'_>,
+    path: &str,
+) -> TestResult {
+    let (status, policy) =
+        replace_test_workspace_model_policy(case.backend_address, path, case.bearer, 3, &[])
+            .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(policy["revision"], json!(4));
+    Ok(())
+}
+
+fn team_policy_probe_request(
+    original: &TeamCreateV2Request,
+    leader: &ReadyFixtureMember,
+    reviewer: &ReadyFixtureMember,
+    expected_sender_leadership_revision: i64,
+) -> TeamCreateV2Request {
+    TeamCreateV2Request {
+        request_id: Uuid::now_v7(),
+        team_id: Uuid::now_v7(),
+        activity_id: original.activity_id,
+        session_id: leader.session_id,
+        expected_sender_leadership_revision,
+        name: "Workspace model policy Team admission probe".to_owned(),
+        purpose: "Verify excluded and absent models fail before Team persistence".to_owned(),
+        initial_members: vec![
+            TeamRosterMemberRequest {
+                activity_id: original.activity_id,
+                session_id: leader.session_id,
+                role: "coordinator".to_owned(),
+            },
+            TeamRosterMemberRequest {
+                activity_id: original.activity_id,
+                session_id: reviewer.session_id,
+                role: "reviewer".to_owned(),
+            },
+        ],
+        max_members: 2,
+        ..original.clone()
+    }
 }
 
 fn assert_team_create_v2_response(
@@ -1935,6 +2302,7 @@ async fn assert_stale_team_leadership_rejected(
 struct SourceLeadershipTeamCase<'a> {
     client: &'a OrchestrationHttpClient,
     bearer: &'a HeaderValue,
+    backend_address: std::net::SocketAddr,
     source: &'a ForgeHost,
     creator: &'a MemberTarget,
     leader: &'a ReadyFixtureMember,
@@ -1980,6 +2348,7 @@ async fn assert_team_from_source_leadership(
         case.leader,
         case.third,
         revision,
+        case.backend_address,
     )
     .await?;
     let mission_assignment_id = temporary_dispatch_lifecycle::offer_team_affined_assignment(
@@ -3149,6 +3518,37 @@ async fn bind_fixture_profile_session(
     assert_eq!(observed.request_id, binding.request_id);
     assert!(!observed.created);
     Ok(created.profile.profile_id)
+}
+
+async fn update_fixture_profile_model(
+    client: &OrchestrationHttpClient,
+    bearer: &HeaderValue,
+    profile_id: Uuid,
+    model: Option<&str>,
+) -> TestResult<Option<String>> {
+    let profiles = client.profile_list(bearer, 64).await?;
+    let profile = profiles
+        .iter()
+        .find(|profile| profile.profile_id == profile_id)
+        .ok_or("fixture Profile is missing from the global Profile catalog")?;
+    let previous_model = profile.preferred_model.clone();
+    let updated = client
+        .update_profile(
+            bearer,
+            profile_id,
+            &ProfileUpdateRequest {
+                request_id: Uuid::now_v7().to_string(),
+                expected_revision: profile.revision,
+                display_name: profile.display_name.clone(),
+                preferred_model: model.map(str::to_owned),
+                preferred_reasoning: profile.preferred_reasoning.clone(),
+                base_capabilities: profile.base_capabilities.clone(),
+                execution_preference: profile.execution_preference.clone(),
+            },
+        )
+        .await?;
+    assert_eq!(updated.profile.preferred_model.as_deref(), model);
+    Ok(previous_model)
 }
 
 fn current_test_time() -> TestResult<i64> {

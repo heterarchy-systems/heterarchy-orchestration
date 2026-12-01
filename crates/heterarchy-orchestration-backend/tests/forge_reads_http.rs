@@ -29,6 +29,8 @@ use uuid::Uuid;
 
 #[path = "../../heterarchy-orchestration-runtime/tests/support/broker_cluster.rs"]
 mod broker_cluster;
+#[path = "forge_reads_http/dag_progress.rs"]
+mod dag_progress;
 
 const OPERATOR_SECRET: [u8; 32] = [0xA7; 32];
 const FORGE_BEARER_SECRET: &str = "forge-reads-fixture-secret";
@@ -102,6 +104,8 @@ struct StubState {
     /// Per-op canned results; `workspace.resolve` can be swapped at runtime
     /// to prove the stale path.
     results: Mutex<BTreeMap<&'static str, Value>>,
+    /// Optional per-node overrides for `dag.node_receipt.get`.
+    receipts_by_node: Mutex<BTreeMap<String, Value>>,
 }
 
 impl StubState {
@@ -110,6 +114,13 @@ impl StubState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(op, result);
+    }
+
+    fn set_node_receipt(&self, node_id: Uuid, result: Value) {
+        self.receipts_by_node
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(node_id.to_string(), result);
     }
 
     fn captured(&self) -> Vec<(String, Value)> {
@@ -137,6 +148,7 @@ async fn serve_stub(listener: tokio::net::TcpListener, state: std::sync::Arc<Stu
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn handle_stub_connection(
     socket: &mut tokio::net::TcpStream,
     state: &StubState,
@@ -192,12 +204,29 @@ async fn handle_stub_connection(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push((path.clone(), body.clone()));
         let op = path.rsplit('/').next().unwrap_or_default().to_owned();
-        let result = state
-            .results
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(op.as_str())
-            .cloned();
+        let node_override = if op == "dag.node_receipt.get" {
+            body.get("payload")
+                .and_then(|payload| payload.get("node_id"))
+                .and_then(Value::as_str)
+                .and_then(|node_id| {
+                    state
+                        .receipts_by_node
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .get(node_id)
+                        .cloned()
+                })
+        } else {
+            None
+        };
+        let result = node_override.or_else(|| {
+            state
+                .results
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(op.as_str())
+                .cloned()
+        });
         let (status, response) = match result {
             Some(result) => (
                 200,
@@ -967,6 +996,248 @@ async fn forge_reads_parity_denial_and_source_loss_over_real_http() -> TestResul
         ));
     }
 
+    // --- Exact authenticated node receipt source read ---
+    let completion_request_id = Uuid::from_u128(0xA80B);
+    let node_id = Uuid::from_u128(0xA80C);
+    fixture.stub.set(
+        "dag.node_receipt.get",
+        json!({
+            "schema_version":1,
+            "identity":{
+                "scope":fixture_scope(),
+                "activity_id":ACTIVITY_ID,
+                "goal_id":GOAL_ID,
+                "expected_goal_created_at_ms":11,
+                "expected_goal_revision":2,
+                "dag_revision":4,
+                "node_id":node_id,
+                "expected_node_revision":3,
+                "completion_request_id":completion_request_id,
+                "execution_id":null,
+                "provider_snapshot_id":null
+            },
+            "receipt":{"kind":"absent"},
+            "node_state":{"kind":"unknown","reason":"no_forge_receipt"},
+            "attempt":{"kind":"unknown","reason":"no_forge_receipt"},
+            "execution":{"kind":"unknown","reason":"no_forge_receipt"},
+            "handoff":{"kind":"unknown","reason":"no_forge_receipt"},
+            "node_acceptance":{"kind":"unknown","reason":"no_node_scoped_gate_receipt"},
+            "goal_settlement":{"kind":"absent","scope":"goal_dag_revision","attempt_proof":false}
+        }),
+    );
+    let receipt_request =
+        heterarchy_orchestration_backend::wire::forge_reads::DagNodeReceiptQueryRequest {
+            scope: scope.clone(),
+            session_id: None,
+            activity_id: ACTIVITY_ID,
+            goal_id: GOAL_ID,
+            expected_goal_created_at_ms: 11,
+            expected_goal_revision: 2,
+            dag_revision: 4,
+            node_id,
+            expected_node_revision: 3,
+            completion_request_id,
+            execution_id: None,
+            provider_snapshot_id: None,
+        };
+    let receipt_result = fixture
+        .client
+        .dag_node_receipt_get(&bearer, &receipt_request)
+        .await;
+    if let Err(error) = &receipt_result {
+        let captured = fixture.stub.captured();
+        let ops = captured
+            .iter()
+            .map(|(_, body)| {
+                body.get("op")
+                    .and_then(Value::as_str)
+                    .unwrap_or("<missing>")
+            })
+            .collect::<Vec<_>>();
+        let paths = captured
+            .iter()
+            .map(|(path, _)| path.as_str())
+            .collect::<Vec<_>>();
+        let receipt_payload = captured
+            .iter()
+            .find(|(_, body)| {
+                body.get("op").and_then(Value::as_str) == Some("dag.node_receipt.get")
+            })
+            .map(|(_, body)| body["payload"].clone());
+        eprintln!(
+            "receipt query failed: {error:?}; paths={paths:?}; ops={ops:?}; payload={receipt_payload:?}"
+        );
+    }
+    let receipt = receipt_result?;
+    assert_eq!(
+        receipt.receipt,
+        heterarchy_orchestration_backend::wire::forge_reads::DagNodeReceiptWire::Absent
+    );
+    assert_eq!(
+        receipt.node_progress.state,
+        heterarchy_orchestration_backend::wire::forge_reads::DagNodeProgressStateWire::Unknown
+    );
+    assert!(matches!(
+        receipt.goal_settlement,
+        heterarchy_orchestration_backend::wire::forge_reads::DagGoalSettlementWire::Absent {
+            attempt_proof: false,
+            ..
+        }
+    ));
+    let captured = fixture.stub.captured();
+    let receipt_call = captured
+        .iter()
+        .find(|(path, _)| path.rsplit('/').next() == Some("dag.node_receipt.get"))
+        .ok_or("receipt operation not captured")?;
+    assert_eq!(receipt_call.1["payload"]["schema_version"], json!(1));
+    assert_eq!(receipt_call.1["payload"]["scope"], fixture_scope());
+    assert_eq!(
+        receipt_call.1["payload"]["completion_request_id"],
+        json!(completion_request_id)
+    );
+    assert_eq!(receipt_call.1["payload"]["execution_id"], Value::Null);
+    assert_eq!(
+        receipt_call.1["payload"]["provider_snapshot_id"],
+        Value::Null
+    );
+    let unbound_snapshot_id = Uuid::from_u128(0xA810);
+    let absent_with_unbound_selector = json!({
+        "schema_version":1,
+        "identity":{
+            "scope":fixture_scope(),"activity_id":ACTIVITY_ID,"goal_id":GOAL_ID,
+            "expected_goal_created_at_ms":11,"expected_goal_revision":2,"dag_revision":4,
+            "node_id":node_id,"expected_node_revision":3,"completion_request_id":completion_request_id,
+            "execution_id":null,"provider_snapshot_id":unbound_snapshot_id
+        },
+        "receipt":{"kind":"absent"},
+        "node_state":{"kind":"unknown","reason":"legacy_generation_unavailable"},
+        "attempt":{"kind":"unknown","reason":"legacy_generation_unavailable"},
+        "execution":{"kind":"unknown","reason":"legacy_generation_unavailable"},
+        "handoff":{"kind":"unknown","reason":"legacy_generation_unavailable"},
+        "node_acceptance":{"kind":"unknown","reason":"no_node_scoped_gate_receipt"},
+        "goal_settlement":{"kind":"absent","scope":"goal_dag_revision","attempt_proof":false}
+    });
+    fixture
+        .stub
+        .set("dag.node_receipt.get", absent_with_unbound_selector);
+    let unbound_request =
+        heterarchy_orchestration_backend::wire::forge_reads::DagNodeReceiptQueryRequest {
+            provider_snapshot_id: Some(unbound_snapshot_id),
+            ..receipt_request.clone()
+        };
+    let unbound = fixture
+        .client
+        .dag_node_receipt_get(&bearer, &unbound_request)
+        .await?;
+    assert!(matches!(
+        unbound.provider_observation,
+        heterarchy_orchestration_backend::wire::forge_reads::ProviderModelObservationWire::Unbound { snapshot_id }
+            if snapshot_id == unbound_snapshot_id
+    ));
+    assert_eq!(
+        unbound.node_progress.state,
+        heterarchy_orchestration_backend::wire::forge_reads::DagNodeProgressStateWire::Unknown
+    );
+
+    let before_forbidden = fixture
+        .stub
+        .captured()
+        .iter()
+        .filter(|(path, _)| path.rsplit('/').next() == Some("dag.node_receipt.get"))
+        .count();
+    let forbidden_receipt = fixture
+        .client
+        .dag_node_receipt_get(&fixture.foreign_bearer, &receipt_request)
+        .await;
+    assert!(matches!(
+        forbidden_receipt,
+        Err(ClientError::Rejected {
+            status: 403,
+            code: ServiceCode::Forbidden
+        })
+    ));
+    let after_forbidden = fixture
+        .stub
+        .captured()
+        .iter()
+        .filter(|(path, _)| path.rsplit('/').next() == Some("dag.node_receipt.get"))
+        .count();
+    assert_eq!(
+        before_forbidden, after_forbidden,
+        "unauthorized receipt query never reaches Forge"
+    );
+    // A Forge-bound provider snapshot with no O ledger receipt remains Unknown.
+    let receipt_execution_id = Uuid::from_u128(0xA80D);
+    let receipt_snapshot_id = Uuid::from_u128(0xA80E);
+    let sealed_completion_request_id = Uuid::from_u128(0xA80F);
+    fixture.stub.set(
+    "dag.node_receipt.get",
+    json!({
+        "schema_version":1,
+        "identity":{
+            "scope":fixture_scope(),
+            "activity_id":ACTIVITY_ID,
+            "goal_id":GOAL_ID,
+            "expected_goal_created_at_ms":11,
+            "expected_goal_revision":2,
+            "dag_revision":4,
+            "node_id":node_id,
+            "expected_node_revision":3,
+            "completion_request_id":sealed_completion_request_id,
+            "execution_id":receipt_execution_id,
+            "provider_snapshot_id":receipt_snapshot_id
+        },
+        "receipt":{"kind":"found","state":"sealed","request_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "observed_at_ms":31,"completed_node_revision":4},
+        "node_state":{"kind":"found","node":{"node_id":node_id,"state":"Completed","goal_id":GOAL_ID,
+            "dag_revision":4,"node_revision":4,"lifecycle":"completed","lifecycle_reason":null,"updated_at_ms":32}},
+        "attempt":{"kind":"forge_execution","execution_id":receipt_execution_id,
+            "provider_snapshot":{"kind":"caller_correlation","snapshot_id":receipt_snapshot_id,"trust":"unverified"}},
+        "execution":{"kind":"unknown","reason":"durable_execution_unavailable"},
+        "handoff":{"kind":"unknown","reason":"sealed_handoff_unavailable"},
+        "node_acceptance":{"kind":"unknown","reason":"no_node_scoped_gate_receipt"},
+        "goal_settlement":{"kind":"found","scope":"goal_dag_revision","attempt_proof":false,
+            "settlement_id":Uuid::from_u128(0xA811),"state":"settled","settled_at_ms":33,
+            "terminal_sink_node_ids":[node_id],"requested_node_is_terminal_sink":true,
+            "settled_tree_blake3":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","settled_file_count":1}
+    }),
+);
+    let sealed_request =
+        heterarchy_orchestration_backend::wire::forge_reads::DagNodeReceiptQueryRequest {
+            scope: scope.clone(),
+            session_id: None,
+            activity_id: ACTIVITY_ID,
+            goal_id: GOAL_ID,
+            expected_goal_created_at_ms: 11,
+            expected_goal_revision: 2,
+            dag_revision: 4,
+            node_id,
+            expected_node_revision: 3,
+            completion_request_id: sealed_completion_request_id,
+            execution_id: Some(receipt_execution_id),
+            provider_snapshot_id: Some(receipt_snapshot_id),
+        };
+    let sealed = fixture
+        .client
+        .dag_node_receipt_get(&bearer, &sealed_request)
+        .await?;
+    assert!(matches!(sealed.provider_observation,
+    heterarchy_orchestration_backend::wire::forge_reads::ProviderModelObservationWire::Missing { snapshot_id }
+    if snapshot_id == receipt_snapshot_id));
+    assert_eq!(
+        sealed.node_progress.state,
+        heterarchy_orchestration_backend::wire::forge_reads::DagNodeProgressStateWire::Unknown
+    );
+    assert!(matches!(
+        sealed.goal_settlement,
+        heterarchy_orchestration_backend::wire::forge_reads::DagGoalSettlementWire::Found {
+            attempt_proof: false,
+            ..
+        }
+    ));
+    assert!(sealed.node_progress.diagnostics.contains(
+    &heterarchy_orchestration_backend::wire::forge_reads::DagNodeProgressDiagnosticWire::ProviderObservationMissing
+));
     // --- Parity: command list ---
     let commands = fixture
         .client

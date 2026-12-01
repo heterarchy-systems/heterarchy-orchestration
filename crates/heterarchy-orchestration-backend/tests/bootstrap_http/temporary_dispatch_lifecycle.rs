@@ -659,6 +659,7 @@ pub(super) async fn assert_temporary_dispatch_http_flow(
     );
     super::team_expansion::assert_team_expansion_http_flow(
         &super::team_expansion::TeamExpansionFlowContext {
+            backend_address: context.backend_address,
             client: context.client,
             bearer: context.bearer,
             source: context.source,

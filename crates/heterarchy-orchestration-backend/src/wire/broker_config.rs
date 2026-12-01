@@ -63,6 +63,14 @@ pub struct BrokerConfigResponse {
     pub probe: Option<BrokerClusterProbeWire>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrokerOwnerRecoveryResponse {
+    pub owner_epoch: u64,
+    pub owner_instance_id: String,
+    pub config: BrokerConfigResponse,
+}
+
 impl BrokerConfigResponse {
     #[must_use]
     pub fn from_config_and_probe(

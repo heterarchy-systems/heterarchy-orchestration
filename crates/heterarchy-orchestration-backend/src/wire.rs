@@ -44,6 +44,7 @@ pub mod provisioning_operations;
 pub mod swarm;
 pub mod work_credit;
 pub mod workspace_chat;
+pub mod workspace_model_policy;
 pub use autonomy_loop::ExecutionPreferenceWire;
 pub use forge_reads::{
     DagCurrentQueryRequest, DagCurrentQueryResponse, DagCurrentWire, DagEdgeWire, DagLifecycleWire,
@@ -78,6 +79,7 @@ pub use leadership::{
 };
 pub mod approval;
 pub mod broker_config;
+pub mod cli_config;
 pub use approval::{
     ApprovalAdmissionWire, ApprovalAutoScopeWire, ApprovalDecideRequest, ApprovalDecideResponse,
     ApprovalListQueryRequest, ApprovalPermissionWire, ApprovalPolicyQueryRequest,
@@ -88,6 +90,10 @@ pub use approval::{
 pub use broker_config::{
     BrokerClusterProbeWire, BrokerConfigResponse, BrokerConfigUpdateRequest, BrokerNodeAddressWire,
     BrokerNodeConfigWire, BrokerNodeProbeWire,
+};
+pub use cli_config::{
+    CliConfigResponse, CliConfigUpdateRequest, CliJsonStreamEvent, parse_agy_stream_json_line,
+    parse_codex_jsonl_line,
 };
 
 pub use crate::profile_sessions::{ProfileSessionBindRequest, ProfileSessionBindResponse};

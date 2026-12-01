@@ -12,6 +12,8 @@ mod error_mapping;
 mod forge_bridge;
 mod projections;
 
+use std::time::Duration;
+
 use axum::{
     Extension, Json, Router,
     extract::{DefaultBodyLimit, Path, Query, State},
@@ -22,38 +24,52 @@ use forge_domain::{AuthenticatedPrincipal, WorkspaceId};
 use heterarchy_orchestration_operations::{
     AddSwarmMemberCommand, ClaimSwarmWakeupCommand, CompleteSwarmTurnCommand,
     CreateSwarmChannelCommand, CreateSwarmRunCommand, CreateSwarmVerificationPanelCommand,
-    FailOrSuspendSwarmTurnCommand, KillSwarmMemberCommand, MAX_SWARM_BOARD_PAGE_SIZE,
-    MessageContext, PostSwarmMessageCommand, ReadSwarmBoardQuery, RecordSwarmVerdictCommand,
-    SWARM_MAIN_CHANNEL_NAME, SettleStandaloneSwarmCommand, SubscribeSwarmChannelCommand,
-    SwarmError, SwarmMemberIdentity, SwarmMemberState, SwarmMessageAuthor, SwarmRunState,
+    FailOrSuspendSwarmTurnCommand, ForgeSwarmRunCreatePreflight, ForgeSwarmRunCreateSpec,
+    KillSwarmMemberCommand, MAX_EXCLUDED_MODEL_ID_BYTES, MAX_EXCLUDED_MODELS,
+    MAX_SWARM_BOARD_PAGE_SIZE, MessageContext, PostSwarmMessageCommand, ReadSwarmBoardQuery,
+    RecordSwarmVerdictCommand, SWARM_MAIN_CHANNEL_NAME, SettleStandaloneSwarmCommand,
+    SubscribeSwarmChannelCommand, SwarmError, SwarmMemberIdentity, SwarmMemberState,
+    SwarmMessageAuthor, SwarmRunState, SwarmWorkspaceMode,
 };
-use heterarchy_orchestration_runtime::{RuntimeError, SwitchSwarmMemberModelCommand};
+use heterarchy_orchestration_runtime::{
+    RuntimeError, SwarmMonitorActionReport, SwitchSwarmMemberModelCommand,
+};
 use uuid::Uuid;
 
+use crate::coordinator_authority::ForgeSwarmProvisionInput;
 use crate::realtime::RealtimeEventKind;
-use crate::wire::autonomy_loop::parse_review_verdict_outcome;
+use crate::wire::WorkspaceQueryScope;
+use crate::wire::autonomy_loop::{PrincipalIdentityWire, parse_review_verdict_outcome};
 use crate::wire::swarm::{
     AbortSwarmRunRequest, AddSwarmMemberRequest, ClaimSwarmWakeupRequest, CompleteSwarmTurnRequest,
     ConvergeSwarmRequest, ConvergeSwarmResponse, CreateSwarmChannelRequest, CreateSwarmRunRequest,
     CreateSwarmRunResponse, CreateSwarmVerificationPanelRequest, DispatchSwarmTurnRequest,
-    DispatchSwarmTurnResponse, FailSwarmTurnRequest, KillSwarmMemberRequest,
-    KillSwarmMemberResponse, ListSwarmRunsQuery, MAX_SWARM_HTTP_BODY_BYTES,
-    PostSwarmMessageRequest, PostSwarmMessageResponse, ReadSwarmMessagesQuery,
-    RecordSwarmVerdictRequest, SettleSwarmRequest, SubscribeSwarmChannelRequest,
-    SubscribeSwarmChannelResponse, SwarmBoardPageResponse, SwarmChannelWire,
-    SwarmConvergenceGateWire, SwarmConvergenceTarget, SwarmMemberWire, SwarmModelSwitchResponse,
-    SwarmRunInspectionResponse, SwarmRunListResponse, SwarmRunWire, SwarmStallCheckRequest,
-    SwarmStallCheckResponse, SwarmVerdictWire, SwarmVerificationPanelWire, SwarmWakeupBatchWire,
-    SwitchSwarmMemberModelRequest, parse_non_zero_digest_hex, parse_optional_worktree,
-    parse_swarm_commit_oid, parse_swarm_convergence_target, parse_swarm_role_kind,
-    parse_swarm_turn_failure_disposition, parse_swarm_workspace_mode,
+    DispatchSwarmTurnResponse, FailSwarmTurnRequest, ForgeCreateSwarmRunRequest,
+    ForgeCreateSwarmRunResponse, KillSwarmMemberRequest, KillSwarmMemberResponse,
+    ListSwarmRunsQuery, MAX_SWARM_HTTP_BODY_BYTES, PostSwarmMessageRequest,
+    PostSwarmMessageResponse, ReadSwarmMessagesQuery, RecordSwarmVerdictRequest,
+    SettleSwarmRequest, SubscribeSwarmChannelRequest, SubscribeSwarmChannelResponse,
+    SwarmBoardPageResponse, SwarmChannelWire, SwarmConvergenceGateWire, SwarmConvergenceTarget,
+    SwarmMemberWire, SwarmModelSwitchResponse, SwarmRunInspectionResponse, SwarmRunListResponse,
+    SwarmRunWire, SwarmStallCheckRequest, SwarmStallCheckResponse, SwarmVerdictWire,
+    SwarmVerificationPanelWire, SwarmWakeupBatchWire, SwitchSwarmMemberModelRequest,
+    parse_non_zero_digest_hex, parse_optional_worktree, parse_swarm_commit_oid,
+    parse_swarm_convergence_target, parse_swarm_role_kind, parse_swarm_turn_failure_disposition,
+    parse_swarm_workspace_mode,
 };
 use crate::{ApiError, BackendState, canonical_uuid, current_timestamp_millis};
 use error_mapping::{SwarmReply, map_swarm_dispatch_error, map_swarm_error};
+pub use forge_bridge::{ForgeMaterializeHybridRequest, ForgeMaterializeHybridResponse};
 use projections::{
-    ParsedConvergenceInput, build_stall_policy_and_timestamp, execute_converge_swarm,
-    load_full_inspection,
+    ParsedConvergenceInput, build_stall_policy_and_timestamp, enrich_dispatch_turn_response,
+    execute_converge_swarm, is_readonly_coordinator_only_baseline_run, load_full_inspection,
+    project_member_wire, project_member_wires, project_model_switch_response,
+    project_stall_check_response, project_wakeup_batch_wire,
 };
+
+/// Bounded wait budget for active supervised process groups to finish `SIGTERM -> SIGKILL`
+/// termination and reaping before `/abort` or `/kill` returns its HTTP response.
+const SWARM_ABORT_TERMINATION_WAIT: Duration = Duration::from_secs(5);
 
 /// Register strict bearer-authenticated, operator-gated Swarm HTTP endpoints.
 pub(crate) fn routes() -> Router<BackendState> {
@@ -61,6 +77,10 @@ pub(crate) fn routes() -> Router<BackendState> {
         .route(
             "/v1/workspaces/{workspace_id}/swarms",
             get(list_swarms).post(create_swarm),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/swarms/forge-create",
+            post(create_swarm_from_forge),
         )
         .route(
             "/v1/workspaces/{workspace_id}/swarms/{swarm_run_id}",
@@ -131,6 +151,10 @@ pub(crate) fn routes() -> Router<BackendState> {
             post(forge_bridge::forge_settle_swarm),
         )
         .route(
+            "/v1/workspaces/{workspace_id}/swarms/{swarm_run_id}/forge-materialize-hybrid",
+            post(forge_bridge::forge_materialize_hybrid),
+        )
+        .route(
             "/v1/workspaces/{workspace_id}/swarms/{swarm_run_id}/abort",
             post(abort_swarm),
         )
@@ -187,6 +211,14 @@ async fn create_swarm(
     Extension(principal): Extension<AuthenticatedPrincipal>,
     Json(request): Json<CreateSwarmRunRequest>,
 ) -> Result<SwarmReply<CreateSwarmRunResponse>, ApiError> {
+    if request.excluded_models.len() > MAX_EXCLUDED_MODELS
+        || request
+            .excluded_models
+            .iter()
+            .any(|model| model.trim().is_empty() || model.len() > MAX_EXCLUDED_MODEL_ID_BYTES)
+    {
+        return Err(ApiError::Runtime(RuntimeError::InvalidInput));
+    }
     let workspace_id = authorize_workspace_scope(&state, principal, &workspace_path)?;
     let workspace_uuid = workspace_id.into_uuid();
     if let Some(scope) = &request.scope {
@@ -211,6 +243,7 @@ async fn create_swarm(
         max_total_turns: request.max_total_turns,
         required_verifier_quorum: request.required_verifier_quorum,
         allow_worker_all_mention: request.allow_worker_all_mention,
+        excluded_models: request.excluded_models.into_iter().collect(),
         baseline_commit_oid,
         baseline_tree_blake3,
         created_at_ms,
@@ -259,6 +292,262 @@ async fn create_swarm(
         }
         Err(err) => map_swarm_error(err),
     }
+}
+
+async fn create_swarm_from_forge(
+    State(state): State<BackendState>,
+    Path(workspace_path): Path<String>,
+    Extension(principal): Extension<AuthenticatedPrincipal>,
+    Json(request): Json<ForgeCreateSwarmRunRequest>,
+) -> Result<SwarmReply<ForgeCreateSwarmRunResponse>, ApiError> {
+    let ValidatedForgeSwarmCreateRequest { scope, spec } =
+        validate_forge_swarm_create_request(&state, &workspace_path, principal, request)?;
+    let workspace_id = spec.workspace_id;
+    let workspace_uuid = workspace_id.into_uuid();
+    let session_id = spec.session_id;
+    let baseline_member_id = spec.baseline_member_id;
+    let mode = spec.mode;
+
+    require_forge_swarm_create_access(&state, principal, session_id, scope).await?;
+
+    let preflight =
+        match preflight_forge_swarm_create(&state, principal, workspace_id, &spec).await? {
+            Ok(preflight) => preflight,
+            Err(reply) => return Ok(reply),
+        };
+
+    let observed_at_ms = current_timestamp_millis()?;
+    let authority = state
+        .coordinator_authority
+        .clone()
+        .ok_or(ApiError::Unavailable)?;
+    let permit = std::sync::Arc::clone(&state.forge_query_slots)
+        .acquire_owned()
+        .await
+        .map_err(|_| ApiError::Unavailable)?;
+    let provisioned = match authority
+        .swarm_workspace_provision(
+            ForgeSwarmProvisionInput {
+                workspace_id: workspace_uuid,
+                session_id,
+                principal,
+                swarm_run_id: preflight.swarm_run_id(),
+                member_id: baseline_member_id,
+                mode: SwarmWorkspaceMode::Inherit,
+                run_mode: mode,
+                candidate_commit_oid: None,
+                observed_at_ms,
+            },
+            permit,
+        )
+        .await
+    {
+        Ok(provisioned) => provisioned,
+        Err(error) => return forge_bridge::map_coordinator_bridge_error(error),
+    };
+
+    state
+        .runtime
+        .require_operator(principal)
+        .map_err(ApiError::Runtime)?;
+    let publisher = state.clone();
+    let expected_run_id = preflight.swarm_run_id();
+    let baseline_commit_oid = provisioned.baseline_commit_oid;
+    let baseline_tree_blake3 = provisioned.baseline_tree_blake3;
+    let spec_for_commit = spec.clone();
+    let outcome = state
+        .run_session_mutation(session_id, principal, move |runtime| {
+            let run = match runtime.create_forge_swarm_run(
+                &spec_for_commit,
+                baseline_commit_oid,
+                baseline_tree_blake3,
+                observed_at_ms,
+            )? {
+                Ok(run) => run,
+                Err(error) => return Ok(Err(error)),
+            };
+            if run.swarm_run_id() != expected_run_id {
+                return Ok(Err(SwarmError::InvalidStateTransition(
+                    "Operations run identity did not match Forge provision identity",
+                )));
+            }
+            let main_channel = match runtime.get_swarm_channel_by_name(
+                workspace_id,
+                run.swarm_run_id(),
+                SWARM_MAIN_CHANNEL_NAME,
+            )? {
+                Ok(Some(channel)) => channel,
+                Ok(None) => return Ok(Err(SwarmError::NotFound("swarm main channel"))),
+                Err(error) => return Ok(Err(error)),
+            };
+            if !run.replayed() {
+                publisher.publish_state_changed(
+                    RealtimeEventKind::SwarmRunChanged,
+                    run.swarm_run_id(),
+                    run.revision(),
+                    Some(workspace_uuid),
+                );
+            }
+            Ok(Ok((run, main_channel)))
+        })
+        .await?;
+
+    match outcome {
+        Ok((run, main_channel)) => Ok(forge_create_success(principal, &run, &main_channel)),
+        Err(error) => map_swarm_error(error),
+    }
+}
+
+struct ValidatedForgeSwarmCreateRequest {
+    scope: WorkspaceQueryScope,
+    spec: ForgeSwarmRunCreateSpec,
+}
+
+fn validate_forge_swarm_create_request(
+    state: &BackendState,
+    workspace_path: &str,
+    principal: AuthenticatedPrincipal,
+    request: ForgeCreateSwarmRunRequest,
+) -> Result<ValidatedForgeSwarmCreateRequest, ApiError> {
+    if request.excluded_models.len() > MAX_EXCLUDED_MODELS
+        || request
+            .excluded_models
+            .iter()
+            .any(|model| model.trim().is_empty() || model.len() > MAX_EXCLUDED_MODEL_ID_BYTES)
+    {
+        return Err(ApiError::Runtime(RuntimeError::InvalidInput));
+    }
+
+    let workspace_id = authorize_workspace_scope(state, principal, workspace_path)?;
+    let workspace_uuid = workspace_id.into_uuid();
+    let request_id = canonical_uuid(&request.request_id)?;
+    let session_id = canonical_uuid(&request.forge_session_id)?;
+    let baseline_member_id = canonical_uuid(&request.baseline_member_id)?;
+    let mode = request.mode.to_domain()?;
+    let scope = request.scope;
+    crate::app_support::validate_workspace_reference(&scope, Some(session_id))?;
+    if scope.workspace_id != workspace_uuid {
+        return Err(ApiError::InvalidIdentity);
+    }
+
+    let spec = ForgeSwarmRunCreateSpec {
+        request_id,
+        workspace_id,
+        session_id,
+        baseline_member_id,
+        title: request.title,
+        mode,
+        max_members: request.max_members,
+        max_spawn_depth: request.max_spawn_depth,
+        max_total_turns: request.max_total_turns,
+        required_verifier_quorum: request.required_verifier_quorum,
+        allow_worker_all_mention: request.allow_worker_all_mention,
+        excluded_models: request.excluded_models.into_iter().collect(),
+    };
+
+    Ok(ValidatedForgeSwarmCreateRequest { scope, spec })
+}
+
+async fn require_forge_swarm_create_access(
+    state: &BackendState,
+    principal: AuthenticatedPrincipal,
+    session_id: Uuid,
+    scope: WorkspaceQueryScope,
+) -> Result<(), ApiError> {
+    state
+        .run_catalog(move |runtime| runtime.require_open_session(session_id, principal))
+        .await?;
+    state.workspace_scope_proof(scope.clone()).await?;
+    state
+        .runtime
+        .ensure_broker_owner()
+        .await
+        .map_err(RuntimeError::BrokerOwner)
+        .map_err(ApiError::Runtime)?;
+    state
+        .run_catalog(move |runtime| runtime.require_open_session(session_id, principal))
+        .await?;
+    state.workspace_scope_proof(scope).await?;
+    Ok(())
+}
+
+async fn replay_forge_swarm_create(
+    state: &BackendState,
+    principal: AuthenticatedPrincipal,
+    workspace_id: WorkspaceId,
+    preflight: &ForgeSwarmRunCreatePreflight,
+) -> Result<Option<SwarmReply<ForgeCreateSwarmRunResponse>>, ApiError> {
+    let Some(run) = preflight.replay().cloned() else {
+        return Ok(None);
+    };
+    let main_channel =
+        match load_swarm_main_channel(state, workspace_id, run.swarm_run_id()).await? {
+            Ok(channel) => channel,
+            Err(error) => return map_swarm_error(error).map(Some),
+        };
+    Ok(Some(forge_create_success(principal, &run, &main_channel)))
+}
+
+async fn preflight_forge_swarm_create(
+    state: &BackendState,
+    principal: AuthenticatedPrincipal,
+    workspace_id: WorkspaceId,
+    spec: &ForgeSwarmRunCreateSpec,
+) -> Result<Result<ForgeSwarmRunCreatePreflight, SwarmReply<ForgeCreateSwarmRunResponse>>, ApiError>
+{
+    let preflight = state
+        .run_catalog({
+            let spec = spec.clone();
+            move |runtime| runtime.preflight_forge_swarm_run_create(&spec)
+        })
+        .await?;
+    let preflight = match preflight {
+        Ok(preflight) => preflight,
+        Err(error) => return map_swarm_error(error).map(Err),
+    };
+    if let Some(reply) =
+        replay_forge_swarm_create(state, principal, workspace_id, &preflight).await?
+    {
+        return Ok(Err(reply));
+    }
+    Ok(Ok(preflight))
+}
+
+async fn load_swarm_main_channel(
+    state: &BackendState,
+    workspace_id: WorkspaceId,
+    swarm_run_id: Uuid,
+) -> Result<Result<heterarchy_orchestration_operations::SwarmChannelRecord, SwarmError>, ApiError> {
+    match state
+        .run_catalog(move |runtime| {
+            runtime.get_swarm_channel_by_name(workspace_id, swarm_run_id, SWARM_MAIN_CHANNEL_NAME)
+        })
+        .await?
+    {
+        Ok(Some(channel)) => Ok(Ok(channel)),
+        Ok(None) => Ok(Err(SwarmError::NotFound("swarm main channel"))),
+        Err(error) => Ok(Err(error)),
+    }
+}
+
+fn forge_create_success(
+    principal: AuthenticatedPrincipal,
+    run: &heterarchy_orchestration_operations::SwarmRunRecord,
+    main_channel: &heterarchy_orchestration_operations::SwarmChannelRecord,
+) -> SwarmReply<ForgeCreateSwarmRunResponse> {
+    let status = if run.replayed() {
+        StatusCode::OK
+    } else {
+        StatusCode::CREATED
+    };
+    SwarmReply::Success(
+        status,
+        ForgeCreateSwarmRunResponse {
+            run: SwarmRunWire::from(run),
+            main_channel: SwarmChannelWire::from(main_channel),
+            principal: PrincipalIdentityWire::from_principal(principal),
+        },
+    )
 }
 
 async fn list_swarms(
@@ -455,24 +744,24 @@ async fn add_member(
                     if snap.members().iter().any(|m| m.member_id() == command.member_id)
             );
             let added = runtime.add_swarm_member(&command)?;
-            if let Ok(ref member) = added
-                && !already_existed
-            {
-                publisher.publish_state_changed(
-                    RealtimeEventKind::SwarmMemberStateChanged,
-                    member.member_id(),
-                    member.attempt_epoch().max(1),
-                    Some(ws_uuid),
-                );
+            match added {
+                Ok(member) => {
+                    if !already_existed {
+                        publisher.publish_state_changed(
+                            RealtimeEventKind::SwarmMemberStateChanged,
+                            member.member_id(),
+                            member.attempt_epoch().max(1),
+                            Some(ws_uuid),
+                        );
+                    }
+                    Ok(Ok(project_member_wire(runtime, &member)?))
+                }
+                Err(err) => Ok(Err(err)),
             }
-            Ok(added)
         })
         .await?;
     match outcome {
-        Ok(member) => Ok(SwarmReply::Success(
-            StatusCode::CREATED,
-            SwarmMemberWire::from(&member),
-        )),
+        Ok(member) => Ok(SwarmReply::Success(StatusCode::CREATED, member)),
         Err(err) => map_swarm_error(err),
     }
 }
@@ -507,28 +796,41 @@ async fn kill_member(
                     _ => std::collections::BTreeSet::new(),
                 };
             let result = runtime.kill_swarm_member(command)?;
-            if let Ok(ref killed) = result {
-                for member in killed {
-                    if !previously_killed.contains(&member.member_id()) {
-                        publisher.publish_state_changed(
-                            RealtimeEventKind::SwarmMemberStateChanged,
-                            member.member_id(),
-                            member.attempt_epoch().max(1),
-                            Some(ws_uuid),
-                        );
+            match result {
+                Ok(killed) => {
+                    for member in &killed {
+                        if !previously_killed.contains(&member.member_id()) {
+                            publisher.publish_state_changed(
+                                RealtimeEventKind::SwarmMemberStateChanged,
+                                member.member_id(),
+                                member.attempt_epoch().max(1),
+                                Some(ws_uuid),
+                            );
+                        }
                     }
+                    Ok(Ok(project_member_wires(runtime, &killed)?))
                 }
+                Err(err) => Ok(Err(err)),
             }
-            Ok(result)
         })
         .await?;
     match outcome {
-        Ok(killed) => Ok(SwarmReply::Success(
-            StatusCode::OK,
-            KillSwarmMemberResponse {
-                killed_members: killed.iter().map(SwarmMemberWire::from).collect(),
-            },
-        )),
+        Ok(killed_members) => {
+            for member in &killed_members {
+                let _ = state
+                    .swarm_dispatcher
+                    .cancel_and_wait_inflight_member(
+                        swarm_run_id,
+                        member.member_id,
+                        SWARM_ABORT_TERMINATION_WAIT,
+                    )
+                    .await;
+            }
+            Ok(SwarmReply::Success(
+                StatusCode::OK,
+                KillSwarmMemberResponse { killed_members },
+            ))
+        }
         Err(err) => map_swarm_error(err),
     }
 }
@@ -669,22 +971,22 @@ async fn claim_wakeup_turn(
     let outcome = state
         .run_operator_mutation(principal, move |runtime| {
             let claimed = runtime.claim_swarm_wakeup_batch(command)?;
-            if let Ok(ref batch) = claimed {
-                publisher.publish_state_changed(
-                    RealtimeEventKind::SwarmMemberStateChanged,
-                    batch.member().member_id(),
-                    batch.member().attempt_epoch().max(1),
-                    Some(ws_uuid),
-                );
+            match claimed {
+                Ok(batch) => {
+                    publisher.publish_state_changed(
+                        RealtimeEventKind::SwarmMemberStateChanged,
+                        batch.member().member_id(),
+                        batch.member().attempt_epoch().max(1),
+                        Some(ws_uuid),
+                    );
+                    Ok(Ok(project_wakeup_batch_wire(runtime, &batch)?))
+                }
+                Err(err) => Ok(Err(err)),
             }
-            Ok(claimed)
         })
         .await?;
     match outcome {
-        Ok(batch) => Ok(SwarmReply::Success(
-            StatusCode::OK,
-            SwarmWakeupBatchWire::from(&batch),
-        )),
+        Ok(batch) => Ok(SwarmReply::Success(StatusCode::OK, batch)),
         Err(err) => map_swarm_error(err),
     }
 }
@@ -713,22 +1015,22 @@ async fn complete_member_turn(
     let outcome = state
         .run_operator_mutation(principal, move |runtime| {
             let completed = runtime.complete_swarm_member_turn(&command)?;
-            if let Ok(ref member) = completed {
-                publisher.publish_state_changed(
-                    RealtimeEventKind::SwarmMemberStateChanged,
-                    member.member_id(),
-                    member.attempt_epoch().max(1),
-                    Some(ws_uuid),
-                );
+            match completed {
+                Ok(member) => {
+                    publisher.publish_state_changed(
+                        RealtimeEventKind::SwarmMemberStateChanged,
+                        member.member_id(),
+                        member.attempt_epoch().max(1),
+                        Some(ws_uuid),
+                    );
+                    Ok(Ok(project_member_wire(runtime, &member)?))
+                }
+                Err(err) => Ok(Err(err)),
             }
-            Ok(completed)
         })
         .await?;
     match outcome {
-        Ok(member) => Ok(SwarmReply::Success(
-            StatusCode::OK,
-            SwarmMemberWire::from(&member),
-        )),
+        Ok(member) => Ok(SwarmReply::Success(StatusCode::OK, member)),
         Err(err) => map_swarm_error(err),
     }
 }
@@ -758,22 +1060,22 @@ async fn fail_or_suspend_member_turn(
     let outcome = state
         .run_operator_mutation(principal, move |runtime| {
             let released = runtime.fail_or_suspend_swarm_member_turn(command)?;
-            if let Ok(ref member) = released {
-                publisher.publish_state_changed(
-                    RealtimeEventKind::SwarmMemberStateChanged,
-                    member.member_id(),
-                    member.attempt_epoch().max(1),
-                    Some(ws_uuid),
-                );
+            match released {
+                Ok(member) => {
+                    publisher.publish_state_changed(
+                        RealtimeEventKind::SwarmMemberStateChanged,
+                        member.member_id(),
+                        member.attempt_epoch().max(1),
+                        Some(ws_uuid),
+                    );
+                    Ok(Ok(project_member_wire(runtime, &member)?))
+                }
+                Err(err) => Ok(Err(err)),
             }
-            Ok(released)
         })
         .await?;
     match outcome {
-        Ok(member) => Ok(SwarmReply::Success(
-            StatusCode::OK,
-            SwarmMemberWire::from(&member),
-        )),
+        Ok(member) => Ok(SwarmReply::Success(StatusCode::OK, member)),
         Err(err) => map_swarm_error(err),
     }
 }
@@ -807,7 +1109,7 @@ async fn dispatch_member_turn(
     {
         Ok(outcome) => Ok(SwarmReply::Success(
             StatusCode::OK,
-            DispatchSwarmTurnResponse::from(&outcome),
+            enrich_dispatch_turn_response(&state, &outcome).await?,
         )),
         Err(err) => map_swarm_dispatch_error(err),
     }
@@ -835,22 +1137,22 @@ async fn switch_member_model(
     let outcome = state
         .run_operator_mutation(principal, move |runtime| {
             let switched = runtime.switch_swarm_member_model_and_requeue(&command)?;
-            if let Ok(ref res) = switched {
-                publisher.publish_state_changed(
-                    RealtimeEventKind::SwarmMemberStateChanged,
-                    res.member.member_id(),
-                    res.member.attempt_epoch().max(1),
-                    Some(ws_uuid),
-                );
+            match switched {
+                Ok(res) => {
+                    publisher.publish_state_changed(
+                        RealtimeEventKind::SwarmMemberStateChanged,
+                        res.member.member_id(),
+                        res.member.attempt_epoch().max(1),
+                        Some(ws_uuid),
+                    );
+                    Ok(Ok(project_model_switch_response(runtime, &res)?))
+                }
+                Err(err) => Ok(Err(err)),
             }
-            Ok(switched)
         })
         .await?;
     match outcome {
-        Ok(switched) => Ok(SwarmReply::Success(
-            StatusCode::OK,
-            SwarmModelSwitchResponse::from(&switched),
-        )),
+        Ok(switched) => Ok(SwarmReply::Success(StatusCode::OK, switched)),
         Err(err) => map_swarm_error(err),
     }
 }
@@ -1056,7 +1358,12 @@ async fn settle_swarm(
                 Err(err) => return Ok(Err(err)),
             };
             let gate = match runtime.verify_swarm_convergence_gate(workspace_id, swarm_run_id)? {
-                Ok(gate) => gate,
+                Ok(gate) => Some(gate),
+                Err(SwarmError::ReviewNotAccepted)
+                    if is_readonly_coordinator_only_baseline_run(runtime, &settled_run)? =>
+                {
+                    None
+                }
                 Err(err) => return Ok(Err(err)),
             };
             if !settled_run.replayed() {
@@ -1076,7 +1383,7 @@ async fn settle_swarm(
             ConvergeSwarmResponse {
                 run: SwarmRunWire::from(&run),
                 settled: true,
-                gate: Some(SwarmConvergenceGateWire::from(&gate)),
+                gate: gate.as_ref().map(SwarmConvergenceGateWire::from),
             },
         )),
         Err(err) => map_swarm_error(err),
@@ -1115,10 +1422,16 @@ async fn abort_swarm(
         })
         .await?;
     match outcome {
-        Ok(aborted) => Ok(SwarmReply::Success(
-            StatusCode::OK,
-            SwarmRunWire::from(&aborted),
-        )),
+        Ok(aborted) => {
+            let _ = state
+                .swarm_dispatcher
+                .cancel_and_wait_inflight_run(swarm_run_id, SWARM_ABORT_TERMINATION_WAIT)
+                .await;
+            Ok(SwarmReply::Success(
+                StatusCode::OK,
+                SwarmRunWire::from(&aborted),
+            ))
+        }
         Err(err) => map_swarm_error(err),
     }
 }
@@ -1142,27 +1455,56 @@ async fn check_stall(
                 policy,
                 observed_at_ms,
             )?;
-            if let Ok(ref _report) = evaluated {
-                let rev = runtime
-                    .get_swarm_run(workspace_id, swarm_run_id)?
-                    .ok()
-                    .flatten()
-                    .map_or(1, |run| run.revision().max(1));
-                publisher.publish_state_changed(
-                    RealtimeEventKind::SwarmStallEvaluated,
-                    swarm_run_id,
-                    rev,
-                    Some(ws_uuid),
-                );
+            match evaluated {
+                Ok(report) => {
+                    let rev = runtime
+                        .get_swarm_run(workspace_id, swarm_run_id)?
+                        .ok()
+                        .flatten()
+                        .map_or(1, |run| run.revision().max(1));
+                    publisher.publish_state_changed(
+                        RealtimeEventKind::SwarmStallEvaluated,
+                        swarm_run_id,
+                        rev,
+                        Some(ws_uuid),
+                    );
+                    let abort_run = matches!(report, SwarmMonitorActionReport::StallAborted { .. });
+                    let stopped_ids: Vec<Uuid> = match &report {
+                        SwarmMonitorActionReport::LivelockBroken { outcome, .. } => outcome
+                            .stopped_members()
+                            .iter()
+                            .map(heterarchy_orchestration_operations::SwarmMemberRecord::member_id)
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    let response = project_stall_check_response(runtime, &report)?;
+                    Ok(Ok((response, abort_run, stopped_ids)))
+                }
+                Err(err) => Ok(Err(err)),
             }
-            Ok(evaluated)
         })
         .await?;
     match outcome {
-        Ok(report) => Ok(SwarmReply::Success(
-            StatusCode::OK,
-            SwarmStallCheckResponse::from(&report),
-        )),
+        Ok((response, abort_run, stopped_ids)) => {
+            if abort_run {
+                let _ = state
+                    .swarm_dispatcher
+                    .cancel_and_wait_inflight_run(swarm_run_id, SWARM_ABORT_TERMINATION_WAIT)
+                    .await;
+            } else {
+                for stopped_member_id in stopped_ids {
+                    let _ = state
+                        .swarm_dispatcher
+                        .cancel_and_wait_inflight_member(
+                            swarm_run_id,
+                            stopped_member_id,
+                            SWARM_ABORT_TERMINATION_WAIT,
+                        )
+                        .await;
+                }
+            }
+            Ok(SwarmReply::Success(StatusCode::OK, response))
+        }
         Err(err) => map_swarm_error(err),
     }
 }

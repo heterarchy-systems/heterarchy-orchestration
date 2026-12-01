@@ -43,17 +43,17 @@ use crate::forge_source::forge_reads::workspace::{
 };
 use crate::wire::forge_reads::{
     CommandListQueryRequest, CommandListQueryResponse, DagCurrentQueryRequest,
-    DagCurrentQueryResponse, DagCurrentWire, DagEdgeWire, DagLifecycleWire, DagNodeWire,
-    DagStatusWire, DiffArtifactHealthWire, DiffChangeKindWire, DiffDoctorQueryRequest,
-    DiffDoctorQueryResponse, DiffEntrySubjectWire, DiffEntryWire, DiffEvidenceStateWire,
-    DiffEvidenceWire, DiffListQueryRequest, DiffListQueryResponse, DiffOriginWire,
-    DiffReadQueryRequest, DiffReadQueryResponse, DiffRenderKindWire, GoalGetQueryRequest,
-    GoalGetQueryResponse, GoalListQueryRequest, GoalListQueryResponse, GoalStatusKindWire,
-    GoalStatusWire, GoalVerificationKindWire, GoalVerificationWire, GoalWire,
-    ProjectCommandClassWire, ProjectCommandWire, WriterLeaseGetQueryRequest,
-    WriterLeaseGetQueryResponse, WriterLeaseListQueryRequest, WriterLeaseListQueryResponse,
-    WriterLeaseProjectionWire, WriterLeaseScopeKindWire, WriterLeaseScopeWire,
-    WriterLeaseStateWire, WriterLeaseStatusWire,
+    DagCurrentQueryResponse, DagCurrentWire, DagEdgeWire, DagLifecycleWire,
+    DagNodeVerificationDeclarationWire, DagNodeWire, DagStatusWire, DiffArtifactHealthWire,
+    DiffChangeKindWire, DiffDoctorQueryRequest, DiffDoctorQueryResponse, DiffEntrySubjectWire,
+    DiffEntryWire, DiffEvidenceStateWire, DiffEvidenceWire, DiffListQueryRequest,
+    DiffListQueryResponse, DiffOriginWire, DiffReadQueryRequest, DiffReadQueryResponse,
+    DiffRenderKindWire, GoalGetQueryRequest, GoalGetQueryResponse, GoalListQueryRequest,
+    GoalListQueryResponse, GoalStatusKindWire, GoalStatusWire, GoalVerificationKindWire,
+    GoalVerificationWire, GoalWire, ProjectCommandClassWire, ProjectCommandWire,
+    WriterLeaseGetQueryRequest, WriterLeaseGetQueryResponse, WriterLeaseListQueryRequest,
+    WriterLeaseListQueryResponse, WriterLeaseProjectionWire, WriterLeaseScopeKindWire,
+    WriterLeaseScopeWire, WriterLeaseStateWire, WriterLeaseStatusWire,
 };
 use crate::wire::forge_reads::{
     DiscoveryDispositionWire, DiscoveryKindWire, DiscoveryReasonWire, DiscoverySignalWire,
@@ -62,6 +62,10 @@ use crate::wire::forge_reads::{
     WorkspaceDiscoverResponse, WorkspaceDiscoveryEntryWire, WorkspaceListRequest,
     WorkspaceListResponse, WorkspaceResolveRequest, WorkspaceResolveResponse,
 };
+
+mod dag_node_receipt;
+mod dag_progress;
+pub(crate) use dag_progress::join_bounded_indexed;
 
 /// Forge source read routes; merge before the router takes its state.
 pub(crate) fn routes() -> Router<BackendState> {
@@ -88,6 +92,14 @@ pub(crate) fn routes() -> Router<BackendState> {
         .route(
             "/internal/v1/workspaces/{workspace_id}/forge/dag-get-current",
             post(dag_get_current),
+        )
+        .route(
+            "/internal/v1/workspaces/{workspace_id}/forge/dag-node-receipt-get",
+            post(dag_node_receipt::get),
+        )
+        .route(
+            "/internal/v1/workspaces/{workspace_id}/forge/dag-progress",
+            post(dag_progress::get),
         )
         .route(
             "/internal/v1/workspaces/{workspace_id}/forge/command-list",
@@ -443,6 +455,15 @@ fn dag_wire(dag: &ForgeDagCurrent) -> DagCurrentWire {
                 evidence_count: node.evidence_count(),
                 created_at_ms: node.created_at_ms(),
                 updated_at_ms: node.updated_at_ms(),
+                verification: node.verification().map(|declaration| {
+                    DagNodeVerificationDeclarationWire {
+                        version: declaration.version(),
+                        read_paths: declaration.read_paths().to_vec(),
+                        write_paths: declaration.write_paths().to_vec(),
+                        command_id: declaration.command_id().to_owned(),
+                        catalog_fingerprint: declaration.catalog_fingerprint().to_owned(),
+                    }
+                }),
             })
             .collect(),
         edges: dag

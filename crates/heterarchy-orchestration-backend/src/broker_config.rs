@@ -3,21 +3,28 @@
 use std::net::SocketAddr;
 
 use axum::extract::{Extension, Query, State};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use forge_domain::AuthenticatedPrincipal;
 use heterarchy_orchestration_operations::BrokerClusterConfig;
 use serde::Deserialize;
 
 use crate::app_support::LaneError;
-use crate::wire::broker_config::{BrokerConfigResponse, BrokerConfigUpdateRequest};
+use crate::wire::broker_config::{
+    BrokerConfigResponse, BrokerConfigUpdateRequest, BrokerOwnerRecoveryResponse,
+};
 use crate::{ApiError, BackendState};
 
 pub(crate) fn routes() -> Router<BackendState> {
-    Router::new().route(
-        "/internal/v1/broker-config",
-        get(get_broker_config).put(put_broker_config),
-    )
+    Router::new()
+        .route(
+            "/internal/v1/broker-config",
+            get(get_broker_config).put(put_broker_config),
+        )
+        .route(
+            "/internal/v1/broker-config/recover-owner",
+            post(recover_broker_owner),
+        )
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -72,6 +79,33 @@ async fn put_broker_config(
         config,
         Some(probe),
     )))
+}
+
+async fn recover_broker_owner(
+    State(state): State<BackendState>,
+    Extension(principal): Extension<AuthenticatedPrincipal>,
+) -> Result<Json<BrokerOwnerRecoveryResponse>, LaneError> {
+    let config = state
+        .run_catalog(move |runtime| {
+            runtime.require_operator(principal)?;
+            Ok(runtime.broker_cluster_config())
+        })
+        .await?;
+    let lease = state
+        .runtime
+        .force_resync_broker_owner()
+        .await
+        .map_err(ApiError::Runtime)?;
+    let probe = state
+        .runtime
+        .probe_broker_cluster()
+        .await
+        .map_err(ApiError::Runtime)?;
+    Ok(Json(BrokerOwnerRecoveryResponse {
+        owner_epoch: lease.owner_epoch(),
+        owner_instance_id: lease.owner_instance_id().to_owned(),
+        config: BrokerConfigResponse::from_config_and_probe(config, Some(probe)),
+    }))
 }
 
 fn parse_update_request(

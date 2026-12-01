@@ -316,6 +316,7 @@ fn build_create_request(flags: CreateFlags) -> Result<CreateSwarmRunRequest, Cli
             .baseline_tree_blake3_hex
             .ok_or(CliSupportError::InvalidArguments)?,
         scope: None,
+        excluded_models: Vec::new(),
     })
 }
 

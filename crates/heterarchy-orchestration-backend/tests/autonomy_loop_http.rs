@@ -22,6 +22,9 @@ use heterarchy_orchestration_auth::{
     McpTokenCatalog, McpTokenIssueRequest, McpTokenLabel, McpTokenRuntime, McpTokenService,
     McpTokenWorker,
 };
+use heterarchy_orchestration_backend::wire::workspace_model_policy::{
+    ReplaceWorkspaceModelPolicyRequest, WorkspaceModelPolicyResponse,
+};
 use heterarchy_orchestration_backend::{
     BackendConfig, BackendError, CoordinatorAuthority, TokenAuthorityBootstrap,
     forge_commands::ForgeCommandHttpClient,
@@ -34,8 +37,10 @@ use heterarchy_orchestration_backend::{
         ProfileMutationResponse, ProfileUpdateRequest, WorkspaceQueryScope,
         autonomy_loop::{
             AssignReviewerRequest, ExecutionAuthorWire, ExecutionPermissionsWire,
-            ExecutionSnapshotOutcomeResponse, ExecutionTimeoutsWire, McpGrantWire,
-            PrepareExecutionSnapshotRequest, PrincipalIdentityWire, RecordReviewVerdictRequest,
+            ExecutionSnapshotOutcomeResponse, ExecutionSnapshotOutputResponse,
+            ExecutionTimeoutsWire, MAX_PURGE_EXECUTION_SNAPSHOT_IDS, McpGrantWire,
+            PrepareExecutionSnapshotRequest, PrincipalIdentityWire, PurgeExecutionSnapshotsRequest,
+            PurgeExecutionSnapshotsResponse, RecordReviewVerdictRequest,
             RegisteredWorkspaceScopeResponse, ReviewerCandidateWire, ReviewerOperationResponse,
             ScopeRegisterRequest, ScopeUnregisterRequest, VerifyNodeCompletionGateRequest,
             WorkCorrelationWire,
@@ -75,6 +80,17 @@ impl TempDir {
     fn create(label: &str) -> TestResult<Self> {
         let raw =
             std::env::temp_dir().join(format!("{label}-{}-{}", std::process::id(), Uuid::now_v7()));
+        fs::create_dir_all(&raw)?;
+        fs::set_permissions(&raw, fs::Permissions::from_mode(0o700))?;
+        Ok(Self(raw.canonicalize()?))
+    }
+
+    fn create_non_ssd(label: &str) -> TestResult<Self> {
+        let base = std::env::var_os("HETERARCHY_TEST_WORKTREE_ROOT")
+            .map(PathBuf::from)
+            .filter(|path| !path.starts_with("/Volumes/256.SSD/RustBuild"))
+            .unwrap_or_else(|| PathBuf::from("/var/tmp"));
+        let raw = base.join(format!("{label}-{}-{}", std::process::id(), Uuid::now_v7()));
         fs::create_dir_all(&raw)?;
         fs::set_permissions(&raw, fs::Permissions::from_mode(0o700))?;
         Ok(Self(raw.canonicalize()?))
@@ -400,7 +416,7 @@ fn reserve_loopback_addr() -> TestResult<SocketAddr> {
 }
 
 struct RunningBackend {
-    _dir: TempDir,
+    dir: TempDir,
     _broker: FakeSingleNodeBroker,
     _forge_stub: Option<FakeForgeHttpStub>,
     token_runtime: McpTokenRuntime,
@@ -421,7 +437,11 @@ fn build_http_coordinator_authority(stub: &FakeForgeHttpStub) -> TestResult<Coor
 
 impl RunningBackend {
     async fn start_basic(label: &str) -> TestResult<Self> {
-        Self::start_internal(label, None, None).await
+        Self::start_internal(TempDir::create(label)?, None, None).await
+    }
+
+    async fn start_non_ssd(label: &str) -> TestResult<Self> {
+        Self::start_internal(TempDir::create_non_ssd(label)?, None, None).await
     }
 
     async fn start_with_empty_http_scopes(
@@ -431,15 +451,14 @@ impl RunningBackend {
         pre_serve_seed: Option<&(dyn Fn(&Path) -> TestResult + Sync)>,
     ) -> TestResult<Self> {
         let forge_stub = FakeForgeHttpStub::start(workspace_id, workspace_revision).await?;
-        Self::start_internal(label, Some(forge_stub), pre_serve_seed).await
+        Self::start_internal(TempDir::create(label)?, Some(forge_stub), pre_serve_seed).await
     }
 
     async fn start_internal(
-        label: &str,
+        dir: TempDir,
         forge_stub: Option<FakeForgeHttpStub>,
         pre_serve_seed: Option<&(dyn Fn(&Path) -> TestResult + Sync)>,
     ) -> TestResult<Self> {
-        let dir = TempDir::create(label)?;
         let broker = FakeSingleNodeBroker::start().await?;
         let auth = start_operator_auth(&dir.path().join("auth"))?;
         let runtime_root = dir.path().join("runtime");
@@ -467,7 +486,7 @@ impl RunningBackend {
         ));
         wait_for_ready(address).await?;
         Ok(Self {
-            _dir: dir,
+            dir,
             _broker: broker,
             _forge_stub: forge_stub,
             token_runtime: auth.token_runtime,
@@ -476,6 +495,10 @@ impl RunningBackend {
             cancellation,
             server,
         })
+    }
+
+    fn snapshot_outputs_dir(&self) -> PathBuf {
+        self.dir.path().join("runtime").join("snapshot-outputs")
     }
 
     async fn shutdown(self) -> TestResult {
@@ -1397,6 +1420,32 @@ async fn slice_5_execution_snapshot_rejects_secret_fields_ssd_worktree_mismatche
     assert_eq!(record.state.status, "PREPARED");
     assert!(record.state.ownership.is_none());
 
+    let policy = ReplaceWorkspaceModelPolicyRequest {
+        request_id: Uuid::now_v7(),
+        expected_revision: 0,
+        excluded_models: vec!["gpt-6-astra".to_owned()],
+    };
+    let (status, stored): (_, WorkspaceModelPolicyResponse) = request_json(
+        &backend,
+        "PUT",
+        &format!("/internal/v1/workspaces/{workspace_id}/model-policy"),
+        &policy,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(stored.workspace_id, workspace_id);
+    assert_eq!(stored.excluded_models, policy.excluded_models);
+    let excluded_req = sample_snapshot_request(profile_id, profile_rev, &prompt_digest, 5);
+    let (status, rejected): (_, ExecutionSnapshotOutcomeResponse) =
+        request_json(&backend, "POST", &path, &excluded_req).await?;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(!rejected.committed);
+    assert!(rejected.record.is_none());
+    assert_eq!(
+        rejected.rejection_code.as_deref(),
+        Some("EXCLUDED_MODEL_FORBIDDEN")
+    );
+
     backend.shutdown().await
 }
 
@@ -1452,4 +1501,237 @@ async fn assert_secret_grant_and_validation_rejections(
         assert!(outcome.record.is_none());
     }
     Ok(())
+}
+
+struct PurgeFixtureProfile<'a> {
+    id: Uuid,
+    revision: i64,
+    prompt_digest: &'a str,
+}
+
+struct PersistedFixtureSpec<'a> {
+    workspace_id: Uuid,
+    goal_id: Uuid,
+    node_id: Uuid,
+    assignment_id: Uuid,
+    attempt: u32,
+    snapshot_id: Uuid,
+    output_text: &'a str,
+}
+
+fn write_persisted_snapshot_fixture(
+    snapshot_dir: &Path,
+    spec: &PersistedFixtureSpec<'_>,
+) -> TestResult {
+    let payload = json!({
+        "snapshotId": spec.snapshot_id,
+        "attemptKey": {
+            "workspaceId": spec.workspace_id,
+            "goalId": spec.goal_id,
+            "dagRevision": 1,
+            "nodeId": spec.node_id,
+            "assignmentId": spec.assignment_id,
+            "attempt": spec.attempt,
+        },
+        "output": spec.output_text,
+        "diagnostics": "",
+        "diagnosticTruncated": false,
+        "truncated": false,
+        "closed": true,
+        "events": [],
+    });
+    fs::write(
+        snapshot_dir.join(format!("{}.json", spec.snapshot_id)),
+        serde_json::to_vec(&payload)?,
+    )?;
+    Ok(())
+}
+
+async fn commit_purge_fixture_snapshot(
+    backend: &RunningBackend,
+    workspace_id: Uuid,
+    profile: &PurgeFixtureProfile<'_>,
+    goal_id: Uuid,
+    node_id: Uuid,
+) -> TestResult<(Uuid, Uuid)> {
+    let mut req = sample_snapshot_request(profile.id, profile.revision, profile.prompt_digest, 1);
+    req.goal_id = goal_id.to_string();
+    req.node_id = node_id.to_string();
+    let assignment_id = Uuid::now_v7();
+    req.assignment_id = assignment_id.to_string();
+    let snapshot_id = Uuid::parse_str(&req.snapshot_id)?;
+    let (status, outcome): (_, ExecutionSnapshotOutcomeResponse) = request_json(
+        backend,
+        "POST",
+        &format!("/internal/v1/workspaces/{workspace_id}/execution-snapshots"),
+        &req,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(outcome.committed);
+    Ok((snapshot_id, assignment_id))
+}
+
+async fn assert_purge_validation_rejections(
+    backend: &RunningBackend,
+    purge_path: &str,
+) -> TestResult {
+    let (empty_status, _) = send_http_raw(
+        backend.address,
+        "POST",
+        purge_path,
+        Some(&backend.bearer),
+        b"{}",
+    )
+    .await?;
+    assert_eq!(empty_status, StatusCode::BAD_REQUEST);
+
+    let oversized = PurgeExecutionSnapshotsRequest {
+        snapshot_ids: (0..=MAX_PURGE_EXECUTION_SNAPSHOT_IDS)
+            .map(|_| Uuid::now_v7().to_string())
+            .collect(),
+        swarm_run_id: None,
+    };
+    let (oversized_status, _) = send_http_raw(
+        backend.address,
+        "POST",
+        purge_path,
+        Some(&backend.bearer),
+        &serde_json::to_vec(&oversized)?,
+    )
+    .await?;
+    assert_eq!(oversized_status, StatusCode::BAD_REQUEST);
+    Ok(())
+}
+
+async fn create_purge_fixture_profile<'a>(
+    backend: &RunningBackend,
+    prompt_digest: &'a str,
+) -> TestResult<PurgeFixtureProfile<'a>> {
+    let (_, created): (_, AgentProfileCreateResponse) = request_json(
+        backend,
+        "POST",
+        "/internal/v1/agent-profiles",
+        &AgentProfileCreateRequest {
+            request_id: Uuid::now_v7().to_string(),
+            stable_name: "purge-worker".to_owned(),
+            display_name: "Purge Worker".to_owned(),
+            preferred_model: Some("gpt-6-astra".to_owned()),
+            preferred_reasoning: Some("high".to_owned()),
+            base_capabilities: vec!["rust".to_owned()],
+            execution_preference: Some(ExecutionPreferenceWire {
+                cli_engine: "codex".to_owned(),
+                preferred_model: "gpt-6-astra".to_owned(),
+                preferred_reasoning: Some("high".to_owned()),
+                capabilities: vec!["rust".to_owned()],
+                role_prompt_digest_hex: Some(prompt_digest.to_owned()),
+            }),
+        },
+    )
+    .await?;
+    Ok(PurgeFixtureProfile {
+        id: created.profile.profile_id,
+        revision: created.profile.revision,
+        prompt_digest,
+    })
+}
+
+#[tokio::test]
+async fn execution_snapshots_purge_deletes_run_and_explicit_files_and_fences_workspaces()
+-> TestResult {
+    let backend = RunningBackend::start_non_ssd("autonomy-snapshot-purge").await?;
+    let snapshot_dir = backend.snapshot_outputs_dir();
+    assert!(snapshot_dir.is_dir());
+
+    let prompt_digest = "a5".repeat(32);
+    let profile = create_purge_fixture_profile(&backend, &prompt_digest).await?;
+    let (ws_a, ws_b) = (Uuid::from_u128(0xF101), Uuid::from_u128(0xF102));
+    let (run_id, other_goal, orphan_id) = (
+        Uuid::from_u128(0xF201),
+        Uuid::from_u128(0xF202),
+        Uuid::now_v7(),
+    );
+    let (run_snap, run_assignment) =
+        commit_purge_fixture_snapshot(&backend, ws_a, &profile, run_id, run_id).await?;
+    let (other_ws_snap, other_ws_assignment) =
+        commit_purge_fixture_snapshot(&backend, ws_b, &profile, other_goal, other_goal).await?;
+    for spec in [
+        PersistedFixtureSpec {
+            workspace_id: ws_a,
+            goal_id: run_id,
+            node_id: run_id,
+            assignment_id: run_assignment,
+            attempt: 1,
+            snapshot_id: run_snap,
+            output_text: "[RESPONSE:codex] run-a output\n",
+        },
+        PersistedFixtureSpec {
+            workspace_id: ws_b,
+            goal_id: other_goal,
+            node_id: other_goal,
+            assignment_id: other_ws_assignment,
+            attempt: 1,
+            snapshot_id: other_ws_snap,
+            output_text: "[RESPONSE:codex] ws-b output\n",
+        },
+        PersistedFixtureSpec {
+            workspace_id: ws_a,
+            goal_id: other_goal,
+            node_id: other_goal,
+            assignment_id: Uuid::now_v7(),
+            attempt: 1,
+            snapshot_id: orphan_id,
+            output_text: "[RESPONSE:codex] orphan output\n",
+        },
+    ] {
+        write_persisted_snapshot_fixture(&snapshot_dir, &spec)?;
+    }
+
+    let output_path = format!(
+        "/internal/v1/workspaces/{ws_a}/execution-snapshots/{run_snap}/output?goalId={run_id}&dagRevision=1&nodeId={run_id}&assignmentId={run_assignment}&attempt=1&fromOffset=0"
+    );
+    let (read_status, read_body) = send_http_raw(
+        backend.address,
+        "GET",
+        &output_path,
+        Some(&backend.bearer),
+        b"",
+    )
+    .await?;
+    assert_eq!(read_status, StatusCode::OK);
+    let before_purge: ExecutionSnapshotOutputResponse = serde_json::from_slice(&read_body)?;
+    assert_eq!(before_purge.text, "[RESPONSE:codex] run-a output\n");
+
+    let purge_path = format!("/internal/v1/workspaces/{ws_a}/execution-snapshots/purge");
+    assert_purge_validation_rejections(&backend, &purge_path).await?;
+
+    let (purge_status, purge_res): (_, PurgeExecutionSnapshotsResponse) = request_json(
+        &backend,
+        "POST",
+        &purge_path,
+        &PurgeExecutionSnapshotsRequest {
+            snapshot_ids: vec![orphan_id.to_string(), other_ws_snap.to_string()],
+            swarm_run_id: Some(run_id.to_string()),
+        },
+    )
+    .await?;
+    assert_eq!(purge_status, StatusCode::OK);
+    assert_eq!(purge_res.purged_count, 2);
+    assert!(!snapshot_dir.join(format!("{run_snap}.json")).exists());
+    assert!(!snapshot_dir.join(format!("{orphan_id}.json")).exists());
+    assert!(snapshot_dir.join(format!("{other_ws_snap}.json")).exists());
+
+    let (after_status, after_body) = send_http_raw(
+        backend.address,
+        "GET",
+        &output_path,
+        Some(&backend.bearer),
+        b"",
+    )
+    .await?;
+    assert_eq!(after_status, StatusCode::OK);
+    let after_purge: ExecutionSnapshotOutputResponse = serde_json::from_slice(&after_body)?;
+    assert!(after_purge.text.is_empty());
+
+    backend.shutdown().await
 }

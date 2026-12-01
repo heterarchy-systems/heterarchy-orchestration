@@ -12,6 +12,9 @@ use heterarchy_orchestration_backend::{
 };
 use heterarchy_orchestration_operations::BrokerClusterConfig;
 use heterarchy_orchestration_runtime::access::OperatorPolicy;
+use heterarchy_orchestration_runtime::execution_supervisor::{
+    LocalProcessRunnerConfig, default_runner_addr, validate_runner_addr,
+};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -33,6 +36,7 @@ const SESSION_AUTHORITY_CATALOG_ENV: &str = "HETERARCHY_ORCHESTRATION_SESSION_AU
 const SESSION_AUTHORITY_SECRET_FILE_ENV: &str =
     "HETERARCHY_ORCHESTRATION_SESSION_AUTHORITY_SECRET_FILE";
 const WORKER_BEARER_FILE_ENV: &str = "HETERARCHY_ORCHESTRATION_WORKER_BEARER_FILE";
+const RUNNER_ADDR_ENV: &str = "HETERARCHY_RUNNER_ADDR";
 
 #[derive(Debug)]
 enum TopLevelCommand {
@@ -211,6 +215,13 @@ async fn run_daemon_from_env() -> Result<(), MainError> {
         }
         config = config.with_worker_bearer_file(PathBuf::from(worker_bearer));
     }
+    let runner_addr = parse_runner_addr_env()?;
+    config = config.with_process_runner_config(
+        LocalProcessRunnerConfig::new()
+            .with_json_stream(true)
+            .with_runner_addr(Some(runner_addr))
+            .with_snapshot_output_dir(Some(data_root.join("snapshot-outputs"))),
+    );
     serve_until_shutdown(config).await
 }
 
@@ -316,9 +327,13 @@ fn usage_text() -> String {
         out,
         "  HETERARCHY_ORCHESTRATION_BROKER_ADDR: single-node Broker address (e.g. 127.0.0.1:8811 or 127.0.0.1:8811@127.0.0.1:9811)"
     );
-    let _ = write!(
+    let _ = writeln!(
         out,
         "  HETERARCHY_ORCHESTRATION_SESSION_AUTHORITY_ADDR / _CATALOG / _SECRET_FILE: optional in-process loopback Session Authority supervision"
+    );
+    let _ = write!(
+        out,
+        "  HETERARCHY_RUNNER_ADDR: optional loopback heterarchy-runner address, default 127.0.0.1:8800"
     );
     out
 }
@@ -474,6 +489,25 @@ fn parse_embedded_session_authority_values(
     .map_err(|_| MainError::InvalidEmbeddedSessionAuthority)
 }
 
+fn parse_runner_addr_env() -> Result<SocketAddr, MainError> {
+    let raw = optional_utf8_env(RUNNER_ADDR_ENV, || MainError::InvalidRunnerAddr)?;
+    parse_runner_addr_value(raw.as_deref())
+}
+
+fn parse_runner_addr_value(raw: Option<&str>) -> Result<SocketAddr, MainError> {
+    let Some(raw) = raw else {
+        return Ok(default_runner_addr());
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(MainError::InvalidRunnerAddr);
+    }
+    let addr = trimmed
+        .parse::<SocketAddr>()
+        .map_err(|_| MainError::InvalidRunnerAddr)?;
+    validate_runner_addr(addr).map_err(|_| MainError::InvalidRunnerAddr)
+}
+
 #[derive(Debug, Error)]
 enum MainError {
     #[error("session authority host failed: {0}")]
@@ -506,6 +540,8 @@ enum MainError {
     InvalidForgeSource,
     #[error("HETERARCHY_ORCHESTRATION_WORKER_BEARER_FILE is invalid")]
     InvalidWorkerBearerFile,
+    #[error("HETERARCHY_RUNNER_ADDR is invalid or non-loopback")]
+    InvalidRunnerAddr,
     #[error(
         "HETERARCHY_ORCHESTRATION_SESSION_AUTHORITY_ADDR, HETERARCHY_ORCHESTRATION_SESSION_AUTHORITY_CATALOG, and HETERARCHY_ORCHESTRATION_SESSION_AUTHORITY_SECRET_FILE must be supplied together with loopback and absolute paths"
     )]
@@ -674,5 +710,35 @@ mod tests {
         assert!(rendered.contains(autonomy_cli::AUTONOMY_CLI_USAGE));
         assert!(rendered.contains("HETERARCHY_ORCHESTRATION_BEARER_FILE"));
         assert!(rendered.contains("HETERARCHY_ORCHESTRATION_WORKER_BEARER_FILE"));
+        assert!(rendered.contains("HETERARCHY_RUNNER_ADDR"));
+    }
+
+    #[test]
+    fn runner_addr_env_defaults_to_loopback_8800_and_rejects_non_loopback()
+    -> Result<(), &'static str> {
+        assert_eq!(
+            parse_runner_addr_value(None).map_err(|_| "default rejected")?,
+            SocketAddr::from(([127, 0, 0, 1], 8800))
+        );
+        assert_eq!(
+            parse_runner_addr_value(Some("127.0.0.1:9900")).map_err(|_| "custom rejected")?,
+            SocketAddr::from(([127, 0, 0, 1], 9900))
+        );
+        assert_eq!(
+            parse_runner_addr_value(Some("[::1]:8800")).map_err(|_| "ipv6 loopback rejected")?,
+            "[::1]:8800"
+                .parse::<SocketAddr>()
+                .map_err(|_| "literal parse")?
+        );
+        for bad in ["", "   ", "127.0.0.1:0", "192.0.2.1:8800", "not-an-addr"] {
+            assert!(
+                matches!(
+                    parse_runner_addr_value(Some(bad)),
+                    Err(MainError::InvalidRunnerAddr)
+                ),
+                "unexpectedly accepted {bad:?}"
+            );
+        }
+        Ok(())
     }
 }

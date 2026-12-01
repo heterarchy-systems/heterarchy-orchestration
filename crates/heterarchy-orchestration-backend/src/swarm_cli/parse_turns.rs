@@ -272,6 +272,7 @@ struct DispatchFlags {
     clean_exit_output_commit_oid: Option<String>,
     clean_exit_output_tree_blake3_hex: Option<String>,
     forge_session_id: Option<String>,
+    allow_subagents: bool,
 }
 
 fn parse_dispatch<F>(
@@ -416,6 +417,11 @@ fn consume_dispatch_grant_and_timeout_flag(
         "--forge-session-id" => {
             set_canonical_uuid_string(&mut flags.forge_session_id, arguments, index)
         }
+        "--allow-subagents" if !flags.allow_subagents => {
+            flags.allow_subagents = true;
+            *index += 1;
+            Ok(())
+        }
         _ => Err(CliSupportError::InvalidArguments),
     }
 }
@@ -481,6 +487,7 @@ fn build_dispatch_request(
         clean_exit_output_commit_oid: flags.clean_exit_output_commit_oid,
         clean_exit_output_tree_blake3_hex: flags.clean_exit_output_tree_blake3_hex,
         forge_session_id: flags.forge_session_id,
+        allow_subagents: flags.allow_subagents,
     })
 }
 

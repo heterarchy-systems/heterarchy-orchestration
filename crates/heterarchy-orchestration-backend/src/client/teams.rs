@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 
+use heterarchy_orchestration_operations::MAX_TEAM_LOGICAL_AGENTS;
 use hyper::Method;
 use hyper::header::HeaderValue;
 use uuid::Uuid;
@@ -443,7 +444,7 @@ pub(super) fn valid_v2_mutation(
         && mutation.capacity.as_ref().is_none_or(|capacity| {
             capacity.workspace_id == workspace_id
                 && capacity.team_id == team_id
-                && capacity.max_members <= 8
+                && usize::from(capacity.max_members) <= MAX_TEAM_LOGICAL_AGENTS
                 && capacity.revision > 0
                 && capacity.leadership_revision > 0
                 && capacity.recorded_at_ms >= mutation.team.created_at_ms

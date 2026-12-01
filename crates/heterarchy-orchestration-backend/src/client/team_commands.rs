@@ -9,6 +9,7 @@ use crate::wire::team_commands::{
     TeamMutationResponse, TeamMutationV2Response, TeamRetireRequest, TeamRosterMemberRequest,
 };
 use crate::wire::teams::TeamMutationWire;
+use heterarchy_orchestration_operations::MAX_TEAM_LOGICAL_AGENTS;
 
 use super::teams::{valid_mutation, valid_scope, valid_v2_mutation};
 use super::{ClientError, OrchestrationHttpClient, ReadbackTarget, require_identity};
@@ -287,7 +288,9 @@ pub(super) fn validate_create_v2_request(request: &TeamCreateV2Request) -> Resul
         initial_members: request.initial_members.clone(),
     };
     validate_create_request(&v1_shape)?;
-    if request.max_members > 8 || usize::from(request.max_members) < request.initial_members.len() {
+    if usize::from(request.max_members) > MAX_TEAM_LOGICAL_AGENTS
+        || usize::from(request.max_members) < request.initial_members.len()
+    {
         return Err(ClientError::InvalidRequest);
     }
     expected_roster_digest_v1(request).map(|_| ())
@@ -1088,6 +1091,22 @@ mod tests {
         substituted.mutation.initial_roster_digest_v1 = Some(swapped_digest);
 
         assert!(!valid_create_v2_response(&substituted, &request));
+        Ok(())
+    }
+
+    #[test]
+    fn v2_create_accepts_the_logical_team_cap_and_rejects_the_next_member()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut request = create_v2_request();
+        let cap = u8::try_from(MAX_TEAM_LOGICAL_AGENTS)?;
+        request.max_members = cap;
+        assert!(validate_create_v2_request(&request).is_ok());
+
+        request.max_members = cap + 1;
+        assert_eq!(
+            validate_create_v2_request(&request).err(),
+            Some(ClientError::InvalidRequest)
+        );
         Ok(())
     }
 

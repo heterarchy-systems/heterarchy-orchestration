@@ -61,6 +61,126 @@ fn parser_requires_explicit_bootstrap_and_complete_output_contract() -> Result<(
         ])),
         Err(TokenCliError::InvalidLabel)
     ));
+
+    let with_pepper = parse(&arguments(&[
+        "token",
+        "issue",
+        "--initialize-authority",
+        "--label",
+        "local operator",
+        "--output",
+        "/tmp/orchestration-token",
+        "--pepper-file",
+        "/var/lib/heterarchy/auth/mcp-token-pepper-v1",
+    ]))?;
+    let TokenCliCommand::Issue(with_pepper_options) = with_pepper else {
+        return Err("expected token issue command with pepper file".into());
+    };
+    assert_eq!(
+        with_pepper_options.pepper_file(),
+        Some(std::path::Path::new(
+            "/var/lib/heterarchy/auth/mcp-token-pepper-v1"
+        ))
+    );
+
+    for bad_pepper in [
+        "",
+        "relative/pepper",
+        "/tmp/dir/",
+        "/tmp/../pepper",
+        "/pepper",
+    ] {
+        assert!(
+            matches!(
+                parse(&arguments(&[
+                    "token",
+                    "issue",
+                    "--initialize-authority",
+                    "--label",
+                    "local operator",
+                    "--output",
+                    "/tmp/orchestration-token",
+                    "--pepper-file",
+                    bad_pepper,
+                ])),
+                Err(TokenCliError::InvalidPepperFile)
+            ),
+            "unexpectedly accepted --pepper-file {bad_pepper:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn execute_initializes_file_backed_pepper_via_cli_and_env_without_keychain()
+-> Result<(), Box<dyn Error>> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    const CHILD_HOME_ENV: &str = "HETERARCHY_TEST_TOKEN_CLI_HOME";
+    const CHILD_PEPPER_ENV: &str = "HETERARCHY_TEST_TOKEN_CLI_PEPPER";
+    const CHILD_OUT_ENV: &str = "HETERARCHY_TEST_TOKEN_CLI_OUT";
+
+    if let (Some(pepper), Some(output)) = (
+        std::env::var_os(CHILD_PEPPER_ENV),
+        std::env::var_os(CHILD_OUT_ENV),
+    ) {
+        let _home = std::env::var_os(CHILD_HOME_ENV).ok_or("missing child home")?;
+        let options = TokenIssueOptions {
+            label: McpTokenLabel::new("isolated-operator".to_owned())?,
+            output_path: PathBuf::from(output),
+            pepper_file: Some(PathBuf::from(pepper)),
+        };
+        let metadata = super::execute(&options)?;
+        assert_eq!(metadata.label(), "isolated-operator");
+        return Ok(());
+    }
+
+    let root = std::env::temp_dir()
+        .canonicalize()?
+        .join(format!("heterarchy-token-cli-exec-{}", Uuid::now_v7()));
+    let home = root.join("home");
+    let auth_dir = root.join("auth");
+    let pepper_file = auth_dir.join("mcp-token-pepper-v1");
+    let token_output = auth_dir.join("operator.token");
+    fs::create_dir_all(&home)?;
+    fs::create_dir_all(&auth_dir)?;
+    fs::set_permissions(&auth_dir, fs::Permissions::from_mode(0o700))?;
+
+    let status = Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "token_cli::tests::execute_initializes_file_backed_pepper_via_cli_and_env_without_keychain",
+        ])
+        .env("HOME", &home)
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("HETERARCHY_ORCHESTRATION_PEPPER_FILE")
+        .env_remove("HETERARCHY_ORCHESTRATION_DATA_DIR")
+        .env(CHILD_HOME_ENV, &home)
+        .env(CHILD_PEPPER_ENV, &pepper_file)
+        .env(CHILD_OUT_ENV, &token_output)
+        .status()?;
+    assert!(
+        status.success(),
+        "isolated token CLI child failed: {status}"
+    );
+    assert_eq!(fs::read(&pepper_file)?.len(), 32);
+    assert_eq!(
+        fs::metadata(&pepper_file)?.permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::metadata(&token_output)?.permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::read_to_string(&token_output)?
+            .trim_end_matches('\n')
+            .len(),
+        43
+    );
+
+    fs::remove_dir_all(root)?;
     Ok(())
 }
 
@@ -237,6 +357,7 @@ fn options(
     Ok(TokenIssueOptions {
         label: McpTokenLabel::new(label.to_owned())?,
         output_path: path.to_path_buf(),
+        pepper_file: None,
     })
 }
 

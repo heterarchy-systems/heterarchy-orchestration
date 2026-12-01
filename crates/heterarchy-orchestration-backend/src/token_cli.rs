@@ -21,7 +21,7 @@ use heterarchy_orchestration_auth::{
 use thiserror::Error;
 
 /// Usage text for the explicit token bootstrap command.
-pub const TOKEN_ISSUE_USAGE: &str = "usage: heterarchy-orchestration-backend token issue --initialize-authority --label <label> --output <new-private-file>";
+pub const TOKEN_ISSUE_USAGE: &str = "usage: heterarchy-orchestration-backend token issue --initialize-authority --label <label> --output <new-private-file> [--pepper-file <private-file>]";
 
 /// Parsed backend command. Non-token arguments remain owned by the daemon CLI.
 #[derive(Debug, PartialEq, Eq)]
@@ -39,6 +39,7 @@ pub enum TokenCliCommand {
 pub struct TokenIssueOptions {
     label: McpTokenLabel,
     output_path: PathBuf,
+    pepper_file: Option<PathBuf>,
 }
 
 impl TokenIssueOptions {
@@ -52,6 +53,12 @@ impl TokenIssueOptions {
     #[must_use]
     pub fn output_path(&self) -> &Path {
         &self.output_path
+    }
+
+    /// Optional explicit private pepper file overriding environment/default discovery.
+    #[must_use]
+    pub fn pepper_file(&self) -> Option<&Path> {
+        self.pepper_file.as_deref()
     }
 }
 
@@ -88,14 +95,18 @@ pub enum TokenCliError {
     InvalidLabel,
     #[error("token issue requires a non-empty --output path")]
     MissingOutput,
+    #[error("token --pepper-file must be a canonical absolute file path")]
+    InvalidPepperFile,
     #[error("token output must be a new private file; an existing path is never overwritten")]
     OutputAlreadyExists,
     #[error("could not create the private token output file")]
     OutputCreate(#[source] io::Error),
     #[error("could not prepare and sync the private token output file")]
     OutputPrepare(#[source] io::Error),
+    #[error("token authority paths could not be resolved")]
+    AuthorityPaths(#[source] heterarchy_orchestration_auth::TokenPathError),
     #[error("the app-global token authority could not be initialized")]
-    AuthorityBootstrap,
+    AuthorityBootstrap(#[source] heterarchy_orchestration_auth::McpTokenRuntimeError),
     #[error("token metadata could not be read before issue; no token was issued")]
     ReadBeforeIssue,
     #[error(
@@ -149,6 +160,7 @@ pub fn parse(arguments: &[OsString]) -> Result<TokenCliCommand, TokenCliError> {
     let mut initialize_authority = false;
     let mut label = None;
     let mut output_path = None;
+    let mut pepper_file = None;
     let mut index = 2;
     while index < arguments.len() {
         match arguments[index].to_str() {
@@ -177,6 +189,19 @@ pub fn parse(arguments: &[OsString]) -> Result<TokenCliCommand, TokenCliError> {
                 output_path = Some(PathBuf::from(value));
                 index += 2;
             }
+            Some("--pepper-file") if pepper_file.is_none() => {
+                let value = arguments
+                    .get(index + 1)
+                    .ok_or(TokenCliError::InvalidPepperFile)?;
+                if value.is_empty() {
+                    return Err(TokenCliError::InvalidPepperFile);
+                }
+                let path = PathBuf::from(value);
+                TokenAuthorityPaths::validate_pepper_file_path(&path)
+                    .map_err(|_| TokenCliError::InvalidPepperFile)?;
+                pepper_file = Some(path);
+                index += 2;
+            }
             _ => return Err(TokenCliError::InvalidArguments),
         }
     }
@@ -187,22 +212,28 @@ pub fn parse(arguments: &[OsString]) -> Result<TokenCliCommand, TokenCliError> {
     Ok(TokenCliCommand::Issue(TokenIssueOptions {
         label: label.ok_or(TokenCliError::InvalidLabel)?,
         output_path: output_path.ok_or(TokenCliError::MissingOutput)?,
+        pepper_file,
     }))
 }
 
 /// Initialize the existing native token authority and issue exactly once.
 ///
 /// The output path is created with mode `0600` and held open before app paths,
-/// Keychain state, or the catalog are touched. The returned value contains
+/// pepper storage, or the catalog are touched. The returned value contains
 /// only non-secret metadata for the operator's principal policy.
 ///
 /// # Errors
 /// Returns a redacted bootstrap, durable readback, worker, or output-file error.
 pub fn execute(options: &TokenIssueOptions) -> Result<TokenIssueMetadata, TokenCliError> {
     let mut output = PrivateTokenOutput::reserve(&options.output_path)?;
-    let paths = TokenAuthorityPaths::discover().map_err(|_| TokenCliError::AuthorityBootstrap)?;
+    let mut paths = TokenAuthorityPaths::discover().map_err(TokenCliError::AuthorityPaths)?;
+    if let Some(pepper_file) = &options.pepper_file {
+        paths = paths
+            .with_pepper_file(pepper_file.clone())
+            .map_err(|_| TokenCliError::InvalidPepperFile)?;
+    }
     let mut runtime = McpTokenRuntime::start(&paths, McpTokenBootstrapMode::InitializeAuthority)
-        .map_err(|_| TokenCliError::AuthorityBootstrap)?;
+        .map_err(TokenCliError::AuthorityBootstrap)?;
     let result = issue_reserved(&mut runtime, &mut output, &options.label);
     match (result, runtime.shutdown()) {
         (Ok(metadata), Ok(())) => Ok(metadata),

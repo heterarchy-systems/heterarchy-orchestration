@@ -17,7 +17,9 @@ use heterarchy_orchestration_operations::{
     ReviewerCandidateIdentity, WorkCorrelationKey, WorkspaceDagSettlementAuthority,
     WorkspaceParticipationId,
 };
-use heterarchy_orchestration_runtime::ExecutionPreferenceSummary;
+use heterarchy_orchestration_runtime::{
+    ExecutionPreferenceSummary, execution_supervisor::SnapshotOutputChunk,
+};
 use heterarchy_orchestration_sessions::{
     AgentProfileError, AgentProfileId, CliEngine, ExecutionPreference, RolePromptDigest,
 };
@@ -60,6 +62,42 @@ impl ExecutionPreferenceWire {
             self.capabilities.clone(),
             role_prompt_ref,
         )
+    }
+
+    /// Check structural wire validity for readback snapshots (allowing historical
+    /// retired model identifiers to deserialize losslessly).
+    #[must_use]
+    pub(crate) fn is_structurally_valid_readback(&self) -> bool {
+        if CliEngine::parse(&self.cli_engine).is_err() {
+            return false;
+        }
+        if self.preferred_model.trim().is_empty() || self.preferred_model.len() > 128 {
+            return false;
+        }
+        if self
+            .preferred_reasoning
+            .as_deref()
+            .is_some_and(|value| value.trim().is_empty() || value.len() > 128)
+        {
+            return false;
+        }
+        if self
+            .role_prompt_digest_hex
+            .as_deref()
+            .is_some_and(|hex| RolePromptDigest::from_hex(hex).is_err())
+        {
+            return false;
+        }
+        let mut sorted = self.capabilities.clone();
+        if sorted.len() > 32
+            || sorted
+                .iter()
+                .any(|cap| cap.trim().is_empty() || cap.len() > 64)
+        {
+            return false;
+        }
+        sorted.sort();
+        !sorted.windows(2).any(|pair| pair[0] == pair[1])
     }
 
     /// Project a validated domain [`ExecutionPreference`] into wire form.
@@ -765,6 +803,96 @@ impl ExecutionSnapshotQuery {
         )
         .map_err(|_| ApiError::Runtime(crate::RuntimeError::InvalidInput))
     }
+}
+/// Query parameters selecting one exact snapshot output byte range.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExecutionSnapshotOutputQuery {
+    pub goal_id: String,
+    pub dag_revision: i64,
+    pub node_id: String,
+    pub assignment_id: String,
+    pub attempt: u32,
+    pub from_offset: u64,
+}
+impl ExecutionSnapshotOutputQuery {
+    pub(crate) fn to_attempt_key(
+        &self,
+        workspace_id: Uuid,
+    ) -> Result<heterarchy_orchestration_operations::ExecutionAttemptKey, ApiError> {
+        ExecutionSnapshotQuery {
+            goal_id: self.goal_id.clone(),
+            dag_revision: self.dag_revision,
+            node_id: self.node_id.clone(),
+            assignment_id: self.assignment_id.clone(),
+            attempt: self.attempt,
+        }
+        .to_attempt_key(workspace_id)
+    }
+}
+/// Bounded output readback for `GET .../execution-snapshots/{snapshot_id}/output`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExecutionSnapshotOutputResponse {
+    pub snapshot_id: Uuid,
+    pub start_offset: u64,
+    pub offset: u64,
+    pub text: String,
+    pub closed: bool,
+    pub truncated: bool,
+    pub diagnostic_text: String,
+    pub diagnostic_truncated: bool,
+}
+impl ExecutionSnapshotOutputResponse {
+    pub(crate) fn from_chunk(chunk: &SnapshotOutputChunk) -> Self {
+        Self {
+            snapshot_id: chunk.snapshot_id(),
+            start_offset: chunk.start_offset(),
+            offset: chunk.offset(),
+            text: chunk.text().to_owned(),
+            closed: chunk.closed(),
+            truncated: chunk.truncated(),
+            diagnostic_text: chunk.diagnostic_text().to_owned(),
+            diagnostic_truncated: chunk.diagnostic_truncated(),
+        }
+    }
+    pub(crate) fn empty(
+        snapshot_id: Uuid,
+        from_offset: u64,
+        closed: bool,
+        truncated: bool,
+    ) -> Self {
+        Self {
+            snapshot_id,
+            start_offset: from_offset,
+            offset: from_offset,
+            text: String::new(),
+            closed,
+            truncated,
+            diagnostic_text: String::new(),
+            diagnostic_truncated: false,
+        }
+    }
+}
+
+/// Maximum explicit `snapshotIds` permitted in one execution-snapshot purge request.
+pub const MAX_PURGE_EXECUTION_SNAPSHOT_IDS: usize = 256;
+
+/// Request body for `POST /internal/v1/workspaces/{workspace_id}/execution-snapshots/purge`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PurgeExecutionSnapshotsRequest {
+    #[serde(default)]
+    pub snapshot_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swarm_run_id: Option<String>,
+}
+
+/// Response body for `POST /internal/v1/workspaces/{workspace_id}/execution-snapshots/purge`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PurgeExecutionSnapshotsResponse {
+    pub purged_count: usize,
 }
 
 /// Readback response for `GET /internal/v1/workspaces/{workspace_id}/execution-snapshots`.

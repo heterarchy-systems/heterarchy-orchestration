@@ -23,6 +23,7 @@ use super::{ForgeHost, MemberTarget, ReadyFixtureMember, TestResult, assert_read
 /// initial cap. The bootstrap uses one `DirectToken` principal across distinct
 /// logical Sessions; role receipts must still identify the correct actors.
 pub(super) struct TeamExpansionFlowContext<'a> {
+    pub(super) backend_address: std::net::SocketAddr,
     pub(super) client: &'a OrchestrationHttpClient,
     pub(super) bearer: &'a HeaderValue,
     pub(super) source: &'a ForgeHost,
@@ -49,6 +50,8 @@ struct TeamCoordinates {
     capacity_revision: u64,
     max_members: u8,
 }
+
+const TEAM_CAPACITY_BEFORE_V3_TRANSFER: u8 = 4;
 
 /// Exercise cap increase, request, V2 approval, cooldown, slot assignment, and
 /// Session-bound self-join over the real isolated HTTP services.
@@ -418,11 +421,11 @@ async fn raise_capacity_for_reserved_occupancy(
         context,
         &actors.workspace_orchestrator,
         initial,
-        4,
+        12,
         request_id,
     );
     let response = stage_result(
-        &format!("TeamExpansion SetCapacity(4) mutation request_id={request_id}"),
+        &format!("TeamExpansion SetCapacity(12) mutation request_id={request_id}"),
         context
             .client
             .mutate_team_expansion(context.bearer, &request)
@@ -438,7 +441,7 @@ async fn raise_capacity_for_reserved_occupancy(
         receipt.expected_capacity_revision,
         initial.capacity_revision
     );
-    assert_eq!(receipt.snapshot.max_members, 4);
+    assert_eq!(receipt.snapshot.max_members, 12);
     assert_eq!(receipt.snapshot.revision, initial.capacity_revision + 1);
     assert_expansion_actor(&receipt.actor, context, context.workspace_leader);
 
@@ -446,7 +449,7 @@ async fn raise_capacity_for_reserved_occupancy(
         context,
         &request,
         &actors.workspace_orchestrator,
-        "TeamExpansion SetCapacity(4) exact receipt readback",
+        "TeamExpansion SetCapacity(12) exact receipt readback",
     )
     .await?;
     let Some(wire::TeamExpansionMutationResultWire::CapacitySet { receipt: stored }) = readback
@@ -455,15 +458,100 @@ async fn raise_capacity_for_reserved_occupancy(
     };
     assert_eq!(stored.request_id, receipt.request_id);
     assert_eq!(stored.snapshot.team_id, context.team_id);
-    assert_eq!(stored.snapshot.max_members, 4);
+    assert_eq!(stored.snapshot.max_members, 12);
     assert_eq!(stored.snapshot.revision, receipt.snapshot.revision);
     assert_expansion_actor(&stored.actor, context, context.workspace_leader);
 
     let current = read_team_coordinates(context, &actors.workspace_orchestrator).await?;
     assert_eq!(current.team_revision, receipt.result_team_revision);
     assert_eq!(current.capacity_revision, receipt.snapshot.revision);
-    assert_eq!(current.max_members, 4);
-    Ok(current)
+    assert_eq!(current.max_members, 12);
+
+    assert_capacity_above_limit_rejected(context, actors, current).await?;
+    restore_capacity(context, actors, current, TEAM_CAPACITY_BEFORE_V3_TRANSFER).await
+}
+
+async fn assert_capacity_above_limit_rejected(
+    context: &TeamExpansionFlowContext<'_>,
+    actors: &ExpansionActors,
+    current: TeamCoordinates,
+) -> TestResult {
+    let over_limit = capacity_set_intent(
+        context,
+        &actors.workspace_orchestrator,
+        current,
+        13,
+        Uuid::now_v7(),
+    );
+    let path = format!(
+        "/internal/v1/workspaces/{}/teams/capacity/set",
+        over_limit.actor.scope.workspace_id
+    );
+    let (status, _) = super::raw_post_json(
+        context.backend_address,
+        &path,
+        context.bearer,
+        &serde_json::to_value(&over_limit)?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let unchanged = read_team_coordinates(context, &actors.workspace_orchestrator).await?;
+    assert_eq!(unchanged.team_revision, current.team_revision);
+    assert_eq!(unchanged.capacity_revision, current.capacity_revision);
+    assert_eq!(unchanged.max_members, 12);
+    Ok(())
+}
+
+async fn restore_capacity(
+    context: &TeamExpansionFlowContext<'_>,
+    actors: &ExpansionActors,
+    current: TeamCoordinates,
+    max_members: u8,
+) -> TestResult<TeamCoordinates> {
+    let request = capacity_set_intent(
+        context,
+        &actors.workspace_orchestrator,
+        current,
+        max_members,
+        Uuid::now_v7(),
+    );
+    let response = stage_result(
+        &format!("TeamExpansion restore fixture capacity to {max_members}"),
+        context
+            .client
+            .mutate_team_expansion(context.bearer, &request)
+            .await,
+    )?;
+    let wire::TeamExpansionMutationResultWire::CapacitySet { receipt } = response.result else {
+        return Err("capacity restoration returned a non-capacity receipt".into());
+    };
+    assert_eq!(receipt.expected_team_revision, current.team_revision);
+    assert_eq!(
+        receipt.expected_capacity_revision,
+        current.capacity_revision
+    );
+    assert_eq!(receipt.snapshot.max_members, max_members);
+
+    let readback = read_expansion(
+        context,
+        &request,
+        &actors.workspace_orchestrator,
+        "TeamExpansion restored fixture capacity receipt readback",
+    )
+    .await?;
+    let Some(wire::TeamExpansionMutationResultWire::CapacitySet { receipt: stored }) = readback
+    else {
+        return Err("restored capacity receipt is absent".into());
+    };
+    assert_eq!(stored.request_id, receipt.request_id);
+    assert_eq!(stored.snapshot.max_members, max_members);
+    assert_eq!(stored.snapshot.revision, receipt.snapshot.revision);
+
+    let restored = read_team_coordinates(context, &actors.workspace_orchestrator).await?;
+    assert_eq!(restored.team_revision, receipt.result_team_revision);
+    assert_eq!(restored.capacity_revision, receipt.snapshot.revision);
+    assert_eq!(restored.max_members, max_members);
+    Ok(restored)
 }
 
 fn capacity_set_intent(

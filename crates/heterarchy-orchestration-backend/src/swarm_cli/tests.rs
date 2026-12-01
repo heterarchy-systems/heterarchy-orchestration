@@ -3,6 +3,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::PathBuf;
 
+use heterarchy_orchestration_operations::{SwarmRoleKind, SwarmWorkspaceMode};
 use uuid::Uuid;
 
 use super::{SwarmAction, SwarmCliCommand, SwarmCliError, SwarmPayload, execute, parse_with_env};
@@ -10,6 +11,7 @@ use crate::cli_support::{
     BACKEND_ADDR_ENV, BEARER_FILE_ENV, CliSupportError, MAX_BEARER_FILE_BYTES, SWARM_MEMBER_ID_ENV,
     SWARM_RUN_ID_ENV, WORKSPACE_ID_ENV,
 };
+use crate::wire::swarm::{parse_swarm_role_kind, parse_swarm_workspace_mode};
 
 fn args(items: &[&str]) -> Vec<OsString> {
     items.iter().map(OsString::from).collect()
@@ -17,6 +19,96 @@ fn args(items: &[&str]) -> Vec<OsString> {
 
 fn no_env(_key: &str) -> Option<OsString> {
     None
+}
+
+#[test]
+fn worker_guide_examples_match_the_cli_and_api_contract() -> Result<(), Box<dyn Error>> {
+    const GUIDE: &str = include_str!(
+        "../../../heterarchy-orchestration-runtime/src/swarm_dispatcher/dispatcher/swarm_board_cli.md"
+    );
+    let coordinator_id = Uuid::from_u128(0x701).to_string();
+    let verifier_id = Uuid::from_u128(0x702).to_string();
+    let profile_id = Uuid::from_u128(0x703).to_string();
+    let participant_id = Uuid::from_u128(0x704).to_string();
+    let principal_id = Uuid::from_u128(0x705).to_string();
+    let worker_env = |key: &str| match key {
+        WORKSPACE_ID_ENV | SWARM_RUN_ID_ENV | SWARM_MEMBER_ID_ENV => {
+            Some(OsString::from(&coordinator_id))
+        }
+        BACKEND_ADDR_ENV => Some(OsString::from("127.0.0.1:9200")),
+        BEARER_FILE_ENV => Some(OsString::from("/tmp/worker-bearer")),
+        _ => None,
+    };
+    let parse_example = |prefix| -> Result<_, Box<dyn Error>> {
+        let command = GUIDE
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("- `heterarchy-orchestration-backend ")
+                    .and_then(|line| line.strip_suffix('`'))
+                    .filter(|command| command.starts_with(prefix))
+            })
+            .ok_or("missing Swarm guide example")?;
+        let argv: Vec<OsString> = command
+            .split_whitespace()
+            .map(|arg| {
+                OsString::from(match arg {
+                    "<member-id>" => verifier_id.as_str(),
+                    "<profile-id>" => profile_id.as_str(),
+                    "<participant-id>" => participant_id.as_str(),
+                    "<principal-id>" => principal_id.as_str(),
+                    "<name>" => "reviewer",
+                    "<channel>" => "main",
+                    "<cursor>" => "7",
+                    other => other,
+                })
+            })
+            .collect();
+        let SwarmCliCommand::Run(options) = parse_with_env(&argv, worker_env)? else {
+            return Err("expected runnable Swarm CLI example".into());
+        };
+        Ok(options)
+    };
+
+    let member_add = parse_example("swarm member-add ")?;
+    let SwarmAction::MemberAdd {
+        payload: SwarmPayload::Inline(request),
+        ..
+    } = member_add.action()
+    else {
+        return Err("expected inline member-add request".into());
+    };
+    assert_eq!(
+        parse_swarm_role_kind(&request.role_kind).map_err(|_| "invalid example role")?,
+        SwarmRoleKind::Verifier
+    );
+    assert_eq!(
+        parse_swarm_workspace_mode(&request.workspace_mode)
+            .map_err(|_| "invalid example workspace mode")?,
+        SwarmWorkspaceMode::Inherit
+    );
+    assert_eq!(request.member_id, verifier_id);
+    assert_eq!(
+        request.parent_member_id.as_deref(),
+        Some(coordinator_id.as_str())
+    );
+    let _identity = request
+        .identity
+        .to_author_identity()
+        .map_err(|_| "invalid example member identity")?;
+
+    let read = parse_example("swarm read --channel <channel> ")?;
+    let SwarmAction::Read {
+        channel_name,
+        payload: SwarmPayload::Inline(query),
+        ..
+    } = read.action()
+    else {
+        return Err("expected inline board read".into());
+    };
+    assert_eq!(channel_name.as_deref(), Some("main"));
+    assert_eq!(query.since_sequence, Some(7));
+    assert_eq!(query.limit, Some(1));
+    Ok(())
 }
 
 struct TempPath(PathBuf);
@@ -598,6 +690,63 @@ fn outbox_sync_and_dispatch_forge_session_id_parse_cleanly() -> Result<(), Box<d
             ..
         } if req.forge_session_id.as_deref() == Some(session_id.to_string().as_str())
             && req.default_worktree_path.is_empty()
+            && !req.allow_subagents
+    ));
+    Ok(())
+}
+
+#[test]
+fn dispatch_allow_subagents_flag_parses_true_and_rejects_duplicate() -> Result<(), Box<dyn Error>> {
+    let ws = Uuid::from_u128(0x521);
+    let run_id = Uuid::from_u128(0x522);
+    let member_id = Uuid::from_u128(0x523);
+    let session_id = Uuid::from_u128(0x524);
+    let base = [
+        "swarm",
+        "dispatch",
+        "--bearer-file",
+        "/var/tmp/tok",
+        "--workspace-id",
+        &ws.to_string(),
+        "--swarm-run-id",
+        &run_id.to_string(),
+        "--member-id",
+        &member_id.to_string(),
+        "--snapshot-id",
+        &Uuid::from_u128(0x525).to_string(),
+        "--activity-id",
+        &Uuid::from_u128(0x526).to_string(),
+        "--lease-id",
+        &Uuid::from_u128(0x527).to_string(),
+        "--lease-revision",
+        "1",
+        "--lease-expires-at-ms",
+        "10000",
+        "--startup-timeout-ms",
+        "1000",
+        "--execution-timeout-ms",
+        "5000",
+        "--termination-grace-ms",
+        "1000",
+        "--forge-session-id",
+        &session_id.to_string(),
+        "--allow-subagents",
+    ];
+    let SwarmCliCommand::Run(disp_sub) = parse_with_env(&args(&base), no_env)? else {
+        return Err("expected dispatch Run with --allow-subagents".into());
+    };
+    assert!(matches!(
+        disp_sub.action(),
+        SwarmAction::Dispatch {
+            payload: SwarmPayload::Inline(req),
+            ..
+        } if req.allow_subagents
+    ));
+    let mut dup = base.to_vec();
+    dup.push("--allow-subagents");
+    assert!(matches!(
+        parse_with_env(&args(&dup), no_env),
+        Err(SwarmCliError(CliSupportError::InvalidArguments))
     ));
     Ok(())
 }

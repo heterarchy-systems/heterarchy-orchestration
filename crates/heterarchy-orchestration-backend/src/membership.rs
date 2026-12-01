@@ -325,7 +325,9 @@ async fn binding_rejection_settle(
     Json(body): Json<MemberBindingRejectRequest>,
 ) -> Result<Json<MemberBindingRejectResponse>, LaneError> {
     let _target = validate(&path, &body.target, Some(body.request_id))?;
-    state.reject_member_binding(principal, body).await.map(Json)
+    Box::pin(state.reject_member_binding(principal, body))
+        .await
+        .map(Json)
 }
 
 async fn binding_rejection_reconcile(

@@ -216,6 +216,12 @@ fn runtime_classification(error: &RuntimeError) -> (StatusCode, &'static str, &'
             "The caller is not authorized for this operation.",
             false,
         ),
+        RuntimeError::TeamModelForbidden => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "EXCLUDED_MODEL_FORBIDDEN",
+            "The Team member has no allowed model under the Workspace policy.",
+            false,
+        ),
         RuntimeError::InvalidInput => (
             StatusCode::BAD_REQUEST,
             LaneError::INVALID_INPUT,
@@ -259,23 +265,7 @@ fn runtime_classification(error: &RuntimeError) -> (StatusCode, &'static str, &'
             false,
         ),
         RuntimeError::BrokerOwner(source) => broker_owner_classification(source),
-        RuntimeError::Persistence(source) => {
-            if operations_commit_unconfirmed(source) {
-                (
-                    StatusCode::CONFLICT,
-                    LaneError::COMMITTED_BUT_UNCONFIRMED,
-                    "The commit outcome is unconfirmed; read back the same identity before retrying.",
-                    false,
-                )
-            } else {
-                match source.as_ref() {
-                    OperationsError::Conflict(_) => runtime_classification(&RuntimeError::Conflict),
-                    OperationsError::Bounds(_) => runtime_classification(&RuntimeError::InvalidInput),
-                    OperationsError::ResyncRequired(_) => runtime_classification(&RuntimeError::ResyncRequired),
-                    _ => persistence_unavailable(),
-                }
-            }
-        }
+        RuntimeError::Persistence(source) => operations_classification(source),
         RuntimeError::InvalidDataRoot
         | RuntimeError::CorruptDestinationIdentity
         | RuntimeError::DestinationIdentityConflict
@@ -283,6 +273,25 @@ fn runtime_classification(error: &RuntimeError) -> (StatusCode, &'static str, &'
         | RuntimeError::ProfileCatalog(_)
         | RuntimeError::SessionCatalog(_)
         | RuntimeError::Io(_) => persistence_unavailable(),
+    }
+}
+
+fn operations_classification(
+    error: &OperationsError,
+) -> (StatusCode, &'static str, &'static str, bool) {
+    if operations_commit_unconfirmed(error) {
+        return (
+            StatusCode::CONFLICT,
+            LaneError::COMMITTED_BUT_UNCONFIRMED,
+            "The commit outcome is unconfirmed; read back the same identity before retrying.",
+            false,
+        );
+    }
+    match error {
+        OperationsError::Conflict(_) => runtime_classification(&RuntimeError::Conflict),
+        OperationsError::Bounds(_) => runtime_classification(&RuntimeError::InvalidInput),
+        OperationsError::ResyncRequired(_) => runtime_classification(&RuntimeError::ResyncRequired),
+        _ => persistence_unavailable(),
     }
 }
 
