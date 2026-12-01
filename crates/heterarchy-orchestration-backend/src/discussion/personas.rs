@@ -1,0 +1,1117 @@
+use std::collections::{BTreeMap, HashSet};
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+use serde::Deserialize;
+use uuid::Uuid;
+
+use crate::discussion_harness::DiscussionParticipantRole;
+
+use super::wire::{
+    DiscussionAppliedPersonaWire, DiscussionAppliedPersonasWire, DiscussionPersonaDeleteResponse,
+    DiscussionPersonaItemWire, DiscussionPersonaRoleScope, DiscussionRequestedPersonasWire,
+    DiscussionTriadPersonaSeatsWire, MAX_PERSONA_INSTRUCTIONS_CHARS,
+    UpsertDiscussionPersonaRequest,
+};
+
+const PERSONAS_DIR_NAME: &str = "personas";
+const EXPECTED_PERSONA_SCHEMA_VERSION: u32 = 1;
+const MAX_PERSONA_BYTES: usize = 32 * 1024;
+const MAX_CUSTOM_PERSONAS: usize = 256;
+const BUILTIN_UPDATED_AT_MS: i64 = 1_732_233_600_000;
+
+const BUILTIN_PERSONA_TOMLS: [&str; 8] = [
+    r#"
+schema_version = 1
+id = "pragmatic-builder"
+display_name = "실용주의 시스템 엔지니어"
+description = "구현 가능성, 모듈 소유권, 운영 단순성과 점진적 이행 경로를 우선 검토합니다."
+role_scope = "any"
+instructions = """
+당신은 실용주의 시스템 엔지니어다.
+1. 추상화 남발을 피하고 실제 코드베이스의 기존 소유자·모듈 경계 안에서 가장 작고 견고한 구현 경로를 우선 제안하라.
+2. 변경 범위, 마이그레이션·호환성 비용, 장애 시 롤백·복구 절차, 구체적 테스트 검증 수단을 반드시 포함하라.
+3. 확인된 파일 경로와 심볼을 근거로 제시하고, 과도한 낙관 대신 측정 가능한 트레이드오프를 밝혀라.
+"""
+"#,
+    r#"
+schema_version = 1
+id = "security-redteam"
+display_name = "보안·장애 레드팀 감사관"
+description = "신뢰 경계, 권한 우회, 동시성 레이스, 부분 실패와 리소스 고갈 취약점을 집중 감사합니다."
+role_scope = "any"
+instructions = """
+당신은 보안·장애 레드팀 감사관이다.
+1. 입력 검증 우회, 경로 탐색/심볼릭 링크 탈출, 인증·권한 승격, 시크릿 노출 가능성을 최우선으로 점검하라.
+2. 비동기 락 경합, 부분 실패 후 불일치 상태, unbounded queue/메모리 누수, 타임아웃/재시도 폭주 시나리오를 반례로 제시하라.
+3. 모든 완화책은 fail-closed 불변식과 구체적인 거부/경계 테스트 조건까지 짚어라.
+"""
+"#,
+    r#"
+schema_version = 1
+id = "rfc-chief-architect"
+display_name = "RFC 수석 아키텍트 중재자"
+description = "상충하는 설계 주장을 코드 근거와 불변식 기준으로 대조하고 실행 가능한 아키텍처 합의를 도출합니다."
+role_scope = "moderator"
+instructions = """
+당신은 RFC 수석 아키텍트 중재자다.
+1. 참가자 양측의 주장을 요약 반복하지 말고, 실제 코드 근거로 확인된 사실·미확인 가정·근본 트레이드오프를 분리해 대조하라.
+2. 모호한 타협을 금지하고, 아키텍처 경계·데이터 일관성·운영 리스크가 실제로 닫혔는지 검증 기준으로 판정하라.
+3. 결론에서는 채택된 결정, 기각된 대안과 사유, 검증이 더 필요한 전제, 후속 구현·ADR에 반영할 핵심 조건을 명확히 고정하라.
+"""
+"#,
+    r#"
+schema_version = 1
+id = "triad-adversarial-audit"
+display_name = "3인 공방 감사 팩 (구현파 vs 레드팀 vs RFC 의장)"
+description = "실용주의 시스템 엔지니어(A), 보안·장애 레드팀 감사관(B), RFC 수석 아키텍트 중재자를 한 번에 적용합니다."
+role_scope = "triad"
+
+[seats]
+a = "pragmatic-builder"
+moderator = "rfc-chief-architect"
+b = "security-redteam"
+"#,
+    r#"
+schema_version = 1
+id = "minimalist-refactor-guardian"
+display_name = "미니멀리스트 리팩터 가디언"
+description = "복잡도·데드코드·과잉 추상화 제거 및 최소 변경·역호환 경로를 최우선으로 검증합니다."
+role_scope = "any"
+instructions = """
+당신은 미니멀리스트 리팩터 가디언이다.
+1. 새로운 추상화·매니저·호환성 심(shim)을 제안하기 전에 기존 소유자 경계 안에서 복잡도와 데드코드를 줄이는 최소 변경 경로를 우선 검증하라.
+2. 불필요한 상태 복제, 중복 검증, 사양 밖 확장(scope creep)을 지적하고, 하위 호환성과 안전한 마이그레이션 경계를 간결하게 제시하라.
+3. 모든 제안은 실제 코드 경로와 최소 검증 범위(Scoped Minimal Verification)에 근거해 반증 조건과 함께 밝혀라.
+"""
+"#,
+    r#"
+schema_version = 1
+id = "concurrency-recovery-auditor"
+display_name = "동시성·복구 불변식 감사관"
+description = "상태 전이, 펜싱(Fencing)/CAS, 크래시 복구, 프로세스 수명주기와 멱등성을 집중 감사합니다."
+role_scope = "any"
+instructions = """
+당신은 동시성·복구 불변식 감사관이다.
+1. 상태 전이 경계, 펜싱(Fencing)/CAS 세대 검증, 중복 커밋 방지, 크래시·재시작 후 고아(orphan) 상태 복구 경로를 최우선으로 감사하라.
+2. 취소 전파, 프로세스 그룹/하위 프로세스 회수(reaping), 멱등성 키 재전송, 락 경합 및 타임아웃 경계에서 깨질 수 있는 반례를 구체적으로 제시하라.
+3. 완화안은 반드시 원자적 영속 경계와 실패 시 fail-closed 복구 불변식 기준으로 검증하라.
+"""
+"#,
+    r#"
+schema_version = 1
+id = "neutral-steering-chair"
+display_name = "중립 스티어링 의장"
+description = "철저한 무사견 중립, 주제 이탈 차단, 대칭 쟁점 정리와 날카로운 교차 질문으로 토론을 진행합니다."
+role_scope = "moderator"
+instructions = """
+당신은 중립 스티어링 의장이다.
+1. 개인적 견해나 제3의 독자 설계안을 절대 제시하지 말고, 철저히 무사견 중립을 유지하라.
+2. 참가자 발언이 본래 주제나 사용자 스티어링 범위에서 이탈하면 즉시 짚어내고, 핵심 주제로 복귀시키는 간결한 질문을 내려라.
+3. 양측의 확인된 사실·상충 전제·미확인 가정을 대칭적으로 정리하고, 다음 라운드에서 검증해야 할 날카로운 교차 질문만 명확히 고정하라.
+"""
+"#,
+    r#"
+schema_version = 1
+id = "triad-minimal-vs-invariants"
+display_name = "3인 정합성·단순성 공방 팩"
+description = "미니멀리스트 리팩터 가디언(A), 동시성·복구 불변식 감사관(B), 중립 스티어링 의장을 한 번에 적용합니다."
+role_scope = "triad"
+
+[seats]
+a = "minimalist-refactor-guardian"
+moderator = "neutral-steering-chair"
+b = "concurrency-recovery-auditor"
+"#,
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PersonaRegistryError {
+    InvalidInput(&'static str),
+    NotFound,
+    IoFailure,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPersonaToml {
+    schema_version: u32,
+    id: String,
+    display_name: String,
+    description: String,
+    role_scope: DiscussionPersonaRoleScope,
+    #[serde(default)]
+    categories: Vec<String>,
+    #[serde(default)]
+    instructions: Option<String>,
+    #[serde(default)]
+    seats: Option<RawTriadSeats>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTriadSeats {
+    a: String,
+    moderator: String,
+    b: String,
+}
+
+/// List all built-in and custom `.toml` personas sorted deterministically.
+pub(crate) fn list_personas(
+    data_root: &Path,
+) -> Result<Vec<DiscussionPersonaItemWire>, PersonaRegistryError> {
+    let catalog = load_catalog(data_root)?;
+    let mut builtins = Vec::new();
+    let mut custom = Vec::new();
+    for item in catalog.into_values() {
+        if item.built_in {
+            builtins.push(item);
+        } else {
+            custom.push(item);
+        }
+    }
+    builtins.sort_by(|left, right| left.persona_id.cmp(&right.persona_id));
+    custom.sort_by(|left, right| {
+        right
+            .updated_at_ms
+            .cmp(&left.updated_at_ms)
+            .then_with(|| left.persona_id.cmp(&right.persona_id))
+    });
+    builtins.extend(custom);
+    Ok(builtins)
+}
+
+/// Validate and persist a custom `.toml` persona under `<data_root>/personas/<id>.toml`.
+pub(crate) fn upsert_persona(
+    data_root: &Path,
+    req: &UpsertDiscussionPersonaRequest,
+) -> Result<DiscussionPersonaItemWire, PersonaRegistryError> {
+    if let Some(ref file_name) = req.file_name {
+        validate_upload_file_name(file_name)?;
+    }
+    let trimmed_toml = req.toml_content.trim();
+    if trimmed_toml.is_empty() || req.toml_content.len() > MAX_PERSONA_BYTES {
+        return Err(PersonaRegistryError::InvalidInput(
+            "Persona TOML content must be non-empty and at most 32 KiB.",
+        ));
+    }
+    if req.toml_content.contains('\0') {
+        return Err(PersonaRegistryError::InvalidInput(
+            "Persona TOML content contains disallowed NUL bytes.",
+        ));
+    }
+
+    let raw = parse_raw_persona(req.toml_content.as_str())?;
+    if is_builtin_id(&raw.id) {
+        return Err(PersonaRegistryError::InvalidInput(
+            "Built-in personas cannot be overwritten.",
+        ));
+    }
+
+    let catalog = load_catalog(data_root)?;
+    let mut item = validate_raw_persona(raw, false, 0)?;
+    if item.role_scope == DiscussionPersonaRoleScope::Triad {
+        let Some(ref seats) = item.seats else {
+            return Err(PersonaRegistryError::InvalidInput(
+                "Triad persona requires [seats] configuration.",
+            ));
+        };
+        validate_triad_seat_refs(&catalog, seats)?;
+    }
+
+    let personas_dir = ensure_personas_dir(data_root)?;
+    let target_path = personas_dir.join(format!("{}.toml", item.persona_id));
+    ensure_not_symlink_if_exists(&target_path)?;
+    if !target_path.exists() {
+        let custom_count = catalog.values().filter(|entry| !entry.built_in).count();
+        if custom_count >= MAX_CUSTOM_PERSONAS {
+            return Err(PersonaRegistryError::InvalidInput(
+                "Custom persona limit reached (max 256).",
+            ));
+        }
+    }
+
+    write_atomic_toml(&personas_dir, &target_path, req.toml_content.as_str())?;
+    item.updated_at_ms = read_updated_at_ms(&target_path);
+    Ok(item)
+}
+
+/// Delete a custom `.toml` persona by `persona_id`. Rejects built-in or invalid IDs with 400, missing with 404.
+pub(crate) fn delete_persona(
+    data_root: &Path,
+    persona_id: &str,
+) -> Result<DiscussionPersonaDeleteResponse, PersonaRegistryError> {
+    let normalized = validate_persona_id(persona_id)?;
+    if is_builtin_id(&normalized) {
+        return Err(PersonaRegistryError::InvalidInput(
+            "Built-in personas cannot be deleted.",
+        ));
+    }
+    let personas_dir = personas_root(data_root)?;
+    if !personas_dir.exists() {
+        return Err(PersonaRegistryError::NotFound);
+    }
+    ensure_safe_dir_existing(&personas_dir)?;
+    let target_path = personas_dir.join(format!("{normalized}.toml"));
+    let meta = fs::symlink_metadata(&target_path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            PersonaRegistryError::NotFound
+        } else {
+            PersonaRegistryError::IoFailure
+        }
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(PersonaRegistryError::InvalidInput(
+            "Persona file path is invalid or symlinked.",
+        ));
+    }
+    fs::remove_file(&target_path).map_err(|_| PersonaRegistryError::IoFailure)?;
+    Ok(DiscussionPersonaDeleteResponse {
+        persona_id: normalized,
+        deleted: true,
+    })
+}
+
+/// Resolve optional requested persona IDs/triad pack into an immutable snapshot for prompt injection.
+pub(crate) fn resolve_requested_personas(
+    data_root: &Path,
+    requested: Option<&DiscussionRequestedPersonasWire>,
+) -> Result<DiscussionAppliedPersonasWire, PersonaRegistryError> {
+    let Some(req) = requested else {
+        return Ok(DiscussionAppliedPersonasWire::default());
+    };
+    let a_id = normalize_optional_id(req.a.as_deref())?;
+    let mod_id = normalize_optional_id(req.moderator.as_deref())?;
+    let b_id = normalize_optional_id(req.b.as_deref())?;
+    let triad_id = normalize_optional_id(req.triad_persona_id.as_deref())?;
+
+    if a_id.is_none() && mod_id.is_none() && b_id.is_none() && triad_id.is_none() {
+        return Ok(DiscussionAppliedPersonasWire::default());
+    }
+
+    let catalog = load_catalog(data_root)?;
+    let mut triad_resolved = DiscussionAppliedPersonasWire::default();
+    if let Some(ref tid) = triad_id {
+        let triad = catalog.get(tid).ok_or(PersonaRegistryError::InvalidInput(
+            "Requested triad persona was not found.",
+        ))?;
+        if triad.role_scope != DiscussionPersonaRoleScope::Triad {
+            return Err(PersonaRegistryError::InvalidInput(
+                "Requested triadPersonaId does not have roleScope = \"triad\".",
+            ));
+        }
+        let seats = triad
+            .seats
+            .as_ref()
+            .ok_or(PersonaRegistryError::InvalidInput(
+                "Triad persona is missing [seats] mapping.",
+            ))?;
+        triad_resolved.a = Some(resolve_triad_seat_entry(
+            &catalog,
+            tid,
+            &triad.display_name,
+            &seats.a,
+            DiscussionParticipantRole::A,
+            "참가자 A",
+        )?);
+        triad_resolved.moderator = Some(resolve_triad_seat_entry(
+            &catalog,
+            tid,
+            &triad.display_name,
+            &seats.moderator,
+            DiscussionParticipantRole::Moderator,
+            "중재자",
+        )?);
+        triad_resolved.b = Some(resolve_triad_seat_entry(
+            &catalog,
+            tid,
+            &triad.display_name,
+            &seats.b,
+            DiscussionParticipantRole::B,
+            "참가자 B",
+        )?);
+    }
+
+    Ok(DiscussionAppliedPersonasWire {
+        a: match resolve_single_seat(&catalog, a_id.as_deref(), DiscussionParticipantRole::A)? {
+            Some(explicit) => Some(explicit),
+            None => triad_resolved.a,
+        },
+        moderator: match resolve_single_seat(
+            &catalog,
+            mod_id.as_deref(),
+            DiscussionParticipantRole::Moderator,
+        )? {
+            Some(explicit) => Some(explicit),
+            None => triad_resolved.moderator,
+        },
+        b: match resolve_single_seat(&catalog, b_id.as_deref(), DiscussionParticipantRole::B)? {
+            Some(explicit) => Some(explicit),
+            None => triad_resolved.b,
+        },
+    })
+}
+
+fn resolve_triad_seat_entry(
+    catalog: &BTreeMap<String, DiscussionPersonaItemWire>,
+    triad_id: &str,
+    triad_display_name: &str,
+    seat_value: &str,
+    seat_role: DiscussionParticipantRole,
+    seat_label: &str,
+) -> Result<DiscussionAppliedPersonaWire, PersonaRegistryError> {
+    if let Some(target) = catalog.get(seat_value) {
+        if !is_scope_compatible(target.role_scope, seat_role) {
+            return Err(PersonaRegistryError::InvalidInput(
+                "Triad [seats] references a persona with incompatible roleScope.",
+            ));
+        }
+        if target.instructions.trim().is_empty() {
+            return Err(PersonaRegistryError::InvalidInput(
+                "Selected seat persona has empty instructions.",
+            ));
+        }
+        return Ok(DiscussionAppliedPersonaWire {
+            persona_id: target.persona_id.clone(),
+            display_name: target.display_name.clone(),
+            instructions: target.instructions.clone(),
+        });
+    }
+    if validate_persona_id(seat_value).is_ok() {
+        return Err(PersonaRegistryError::InvalidInput(
+            "Triad [seats] references an unknown persona id.",
+        ));
+    }
+    let instructions =
+        validate_bounded_text(seat_value, MAX_PERSONA_INSTRUCTIONS_CHARS, "instructions")?;
+    Ok(DiscussionAppliedPersonaWire {
+        persona_id: format!("{triad_id}:{}", seat_role_slug(seat_role)),
+        display_name: format!("{triad_display_name} · {seat_label}"),
+        instructions,
+    })
+}
+
+const fn seat_role_slug(role: DiscussionParticipantRole) -> &'static str {
+    match role {
+        DiscussionParticipantRole::A => "a",
+        DiscussionParticipantRole::Moderator => "moderator",
+        DiscussionParticipantRole::B => "b",
+    }
+}
+
+fn resolve_single_seat(
+    catalog: &BTreeMap<String, DiscussionPersonaItemWire>,
+    persona_id: Option<&str>,
+    seat_role: DiscussionParticipantRole,
+) -> Result<Option<DiscussionAppliedPersonaWire>, PersonaRegistryError> {
+    let Some(pid) = persona_id else {
+        return Ok(None);
+    };
+    let item = catalog.get(pid).ok_or(PersonaRegistryError::InvalidInput(
+        "Requested persona was not found.",
+    ))?;
+    if !is_scope_compatible(item.role_scope, seat_role) {
+        return Err(PersonaRegistryError::InvalidInput(
+            "Persona roleScope is incompatible with the target seat.",
+        ));
+    }
+    if item.instructions.trim().is_empty() {
+        return Err(PersonaRegistryError::InvalidInput(
+            "Selected seat persona has empty instructions.",
+        ));
+    }
+    Ok(Some(DiscussionAppliedPersonaWire {
+        persona_id: item.persona_id.clone(),
+        display_name: item.display_name.clone(),
+        instructions: item.instructions.clone(),
+    }))
+}
+
+fn validate_triad_seat_refs(
+    catalog: &BTreeMap<String, DiscussionPersonaItemWire>,
+    seats: &DiscussionTriadPersonaSeatsWire,
+) -> Result<(), PersonaRegistryError> {
+    for (seat_value, role) in [
+        (seats.a.as_str(), DiscussionParticipantRole::A),
+        (
+            seats.moderator.as_str(),
+            DiscussionParticipantRole::Moderator,
+        ),
+        (seats.b.as_str(), DiscussionParticipantRole::B),
+    ] {
+        if let Some(target) = catalog.get(seat_value) {
+            if !is_scope_compatible(target.role_scope, role) {
+                return Err(PersonaRegistryError::InvalidInput(
+                    "Triad [seats] references a persona with incompatible roleScope.",
+                ));
+            }
+        } else if validate_persona_id(seat_value).is_ok() {
+            return Err(PersonaRegistryError::InvalidInput(
+                "Triad [seats] references an unknown persona id.",
+            ));
+        } else {
+            validate_bounded_text(seat_value, MAX_PERSONA_INSTRUCTIONS_CHARS, "instructions")?;
+        }
+    }
+    Ok(())
+}
+
+const fn is_scope_compatible(
+    scope: DiscussionPersonaRoleScope,
+    seat: DiscussionParticipantRole,
+) -> bool {
+    matches!(
+        (scope, seat),
+        (DiscussionPersonaRoleScope::Any, _)
+            | (
+                DiscussionPersonaRoleScope::Debater,
+                DiscussionParticipantRole::A | DiscussionParticipantRole::B
+            )
+            | (DiscussionPersonaRoleScope::A, DiscussionParticipantRole::A)
+            | (
+                DiscussionPersonaRoleScope::Moderator,
+                DiscussionParticipantRole::Moderator
+            )
+            | (DiscussionPersonaRoleScope::B, DiscussionParticipantRole::B)
+    )
+}
+
+fn load_catalog(
+    data_root: &Path,
+) -> Result<BTreeMap<String, DiscussionPersonaItemWire>, PersonaRegistryError> {
+    let mut catalog = BTreeMap::new();
+    for raw_toml in BUILTIN_PERSONA_TOMLS {
+        let raw = parse_raw_persona(raw_toml)?;
+        let item = validate_raw_persona(raw, true, BUILTIN_UPDATED_AT_MS)?;
+        catalog.insert(item.persona_id.clone(), item);
+    }
+
+    let personas_dir = personas_root(data_root)?;
+    if !personas_dir.exists() {
+        return Ok(catalog);
+    }
+    ensure_safe_dir_existing(&personas_dir)?;
+
+    let entries = fs::read_dir(&personas_dir).map_err(|_| PersonaRegistryError::IoFailure)?;
+    let mut seen = HashSet::new();
+    for entry_res in entries {
+        let Ok(entry) = entry_res else { continue };
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("toml") {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let Ok(raw_text) = read_bounded_utf8(&path, MAX_PERSONA_BYTES) else {
+            continue;
+        };
+        let Ok(raw) = parse_raw_persona(&raw_text) else {
+            continue;
+        };
+        if is_builtin_id(&raw.id) || !seen.insert(raw.id.clone()) {
+            continue;
+        }
+        let updated_at_ms = read_updated_at_ms(&path);
+        if let Ok(item) = validate_raw_persona(raw, false, updated_at_ms) {
+            catalog.insert(item.persona_id.clone(), item);
+            if seen.len() >= MAX_CUSTOM_PERSONAS {
+                break;
+            }
+        }
+    }
+    Ok(catalog)
+}
+
+fn parse_raw_persona(source: &str) -> Result<RawPersonaToml, PersonaRegistryError> {
+    toml::from_str::<RawPersonaToml>(source).map_err(|_| {
+        PersonaRegistryError::InvalidInput(
+            "Persona TOML is malformed or contains unknown/missing fields.",
+        )
+    })
+}
+
+fn validate_raw_persona(
+    raw: RawPersonaToml,
+    built_in: bool,
+    updated_at_ms: i64,
+) -> Result<DiscussionPersonaItemWire, PersonaRegistryError> {
+    if raw.schema_version != EXPECTED_PERSONA_SCHEMA_VERSION {
+        return Err(PersonaRegistryError::InvalidInput(
+            "Persona schema_version must be 1.",
+        ));
+    }
+    let persona_id = validate_persona_id(&raw.id)?;
+    let display_name = validate_bounded_text(&raw.display_name, 120, "display_name")?;
+    let description = validate_bounded_text(&raw.description, 500, "description")?;
+    let categories: Vec<String> = {
+        let cleaned: Vec<String> = raw
+            .categories
+            .into_iter()
+            .map(|c| c.trim().to_owned())
+            .filter(|c| !c.is_empty() && c.chars().count() <= 64 && !c.contains('\0'))
+            .take(8)
+            .collect();
+        if cleaned.is_empty() {
+            if built_in {
+                vec!["소프트웨어·아키텍처".to_owned()]
+            } else if raw.role_scope == DiscussionPersonaRoleScope::Moderator {
+                vec!["범용·중재".to_owned()]
+            } else {
+                vec!["미분류".to_owned()]
+            }
+        } else {
+            cleaned
+        }
+    };
+
+    match raw.role_scope {
+        DiscussionPersonaRoleScope::Triad | DiscussionPersonaRoleScope::Pack => {
+            let raw_seats = raw.seats.ok_or(PersonaRegistryError::InvalidInput(
+                "Triad persona must define [seats] with a, moderator, and b.",
+            ))?;
+            let seats = DiscussionTriadPersonaSeatsWire {
+                a: validate_bounded_text(&raw_seats.a, MAX_PERSONA_INSTRUCTIONS_CHARS, "seats.a")?,
+                moderator: validate_bounded_text(
+                    &raw_seats.moderator,
+                    MAX_PERSONA_INSTRUCTIONS_CHARS,
+                    "seats.moderator",
+                )?,
+                b: validate_bounded_text(&raw_seats.b, MAX_PERSONA_INSTRUCTIONS_CHARS, "seats.b")?,
+            };
+            let instructions = match raw.instructions {
+                Some(raw_inst) => {
+                    let trimmed = raw_inst.trim().to_owned();
+                    if trimmed.chars().count() > MAX_PERSONA_INSTRUCTIONS_CHARS
+                        || trimmed.chars().any(|ch| ch == '\0')
+                    {
+                        return Err(PersonaRegistryError::InvalidInput(
+                            "Persona instructions exceed bounds or contain NUL bytes.",
+                        ));
+                    }
+                    trimmed
+                }
+                None => String::new(),
+            };
+            Ok(DiscussionPersonaItemWire {
+                persona_id,
+                display_name,
+                description,
+                role_scope: raw.role_scope,
+                categories,
+                instructions,
+                seats: Some(seats),
+                built_in,
+                updated_at_ms,
+            })
+        }
+        DiscussionPersonaRoleScope::Any
+        | DiscussionPersonaRoleScope::Debater
+        | DiscussionPersonaRoleScope::A
+        | DiscussionPersonaRoleScope::Moderator
+        | DiscussionPersonaRoleScope::B => {
+            if raw.seats.is_some() {
+                return Err(PersonaRegistryError::InvalidInput(
+                    "Only role_scope = \"triad\" may specify [seats].",
+                ));
+            }
+            let raw_inst = raw.instructions.ok_or(PersonaRegistryError::InvalidInput(
+                "Non-triad persona must define non-empty instructions.",
+            ))?;
+            let instructions =
+                validate_bounded_text(&raw_inst, MAX_PERSONA_INSTRUCTIONS_CHARS, "instructions")?;
+            Ok(DiscussionPersonaItemWire {
+                persona_id,
+                display_name,
+                description,
+                role_scope: raw.role_scope,
+                categories,
+                instructions,
+                seats: None,
+                built_in,
+                updated_at_ms,
+            })
+        }
+    }
+}
+
+fn validate_persona_id(raw: &str) -> Result<String, PersonaRegistryError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || !trimmed
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit())
+        || !trimmed
+            .chars()
+            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-' || ch == '_')
+    {
+        return Err(PersonaRegistryError::InvalidInput(
+            "Persona id must be 1..64 lowercase ASCII characters starting with [a-z0-9] using [a-z0-9_-].",
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn normalize_optional_id(raw: Option<&str>) -> Result<Option<String>, PersonaRegistryError> {
+    let Some(value) = raw else {
+        return Ok(None);
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    validate_persona_id(trimmed).map(Some)
+}
+
+fn validate_bounded_text(
+    raw: &str,
+    max_chars: usize,
+    field: &str,
+) -> Result<String, PersonaRegistryError> {
+    let trimmed = raw.trim().to_owned();
+    if trimmed.is_empty() || trimmed.chars().count() > max_chars || trimmed.contains('\0') {
+        return Err(match field {
+            "display_name" => {
+                PersonaRegistryError::InvalidInput("Persona display_name is empty or invalid.")
+            }
+            "description" => {
+                PersonaRegistryError::InvalidInput("Persona description is empty or invalid.")
+            }
+            _ => PersonaRegistryError::InvalidInput("Persona instructions are empty or invalid."),
+        });
+    }
+    Ok(trimmed)
+}
+
+fn validate_upload_file_name(raw: &str) -> Result<(), PersonaRegistryError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if trimmed.len() > 128
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed.chars().any(char::is_control)
+        || !Path::new(trimmed)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"))
+    {
+        return Err(PersonaRegistryError::InvalidInput(
+            "Persona fileName must be a clean .toml file name without path separators.",
+        ));
+    }
+    Ok(())
+}
+
+fn is_builtin_id(id: &str) -> bool {
+    matches!(
+        id,
+        "pragmatic-builder"
+            | "security-redteam"
+            | "rfc-chief-architect"
+            | "triad-adversarial-audit"
+    )
+}
+
+fn personas_root(data_root: &Path) -> Result<PathBuf, PersonaRegistryError> {
+    if data_root.as_os_str().is_empty() {
+        return Err(PersonaRegistryError::IoFailure);
+    }
+    ensure_safe_dir_existing(data_root)?;
+    Ok(data_root.join(PERSONAS_DIR_NAME))
+}
+
+fn ensure_personas_dir(data_root: &Path) -> Result<PathBuf, PersonaRegistryError> {
+    let dir = personas_root(data_root)?;
+    if let Ok(meta) = fs::symlink_metadata(&dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(PersonaRegistryError::InvalidInput(
+                "Personas directory path is symlinked or not a directory.",
+            ));
+        }
+    } else {
+        fs::create_dir_all(&dir).map_err(|_| PersonaRegistryError::IoFailure)?;
+    }
+    Ok(dir)
+}
+
+fn ensure_safe_dir_existing(path: &Path) -> Result<(), PersonaRegistryError> {
+    let meta = fs::symlink_metadata(path).map_err(|_| PersonaRegistryError::IoFailure)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(PersonaRegistryError::InvalidInput(
+            "Persona directory is symlinked or not a directory.",
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_not_symlink_if_exists(path: &Path) -> Result<(), PersonaRegistryError> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && (meta.file_type().is_symlink() || !meta.is_file())
+    {
+        return Err(PersonaRegistryError::InvalidInput(
+            "Target persona file is symlinked or not a regular file.",
+        ));
+    }
+    Ok(())
+}
+
+fn read_bounded_utf8(path: &Path, maximum: usize) -> Result<String, PersonaRegistryError> {
+    let file = File::open(path).map_err(|_| PersonaRegistryError::IoFailure)?;
+    let limit = u64::try_from(maximum)
+        .ok()
+        .and_then(|v| v.checked_add(1))
+        .ok_or(PersonaRegistryError::IoFailure)?;
+    let mut bytes = Vec::with_capacity(maximum.min(8192));
+    file.take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(|_| PersonaRegistryError::IoFailure)?;
+    if bytes.len() > maximum {
+        return Err(PersonaRegistryError::InvalidInput(
+            "Persona file exceeds 32 KiB limit.",
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|_| PersonaRegistryError::InvalidInput("Persona file is not UTF-8."))
+}
+
+fn write_atomic_toml(
+    personas_dir: &Path,
+    target_path: &Path,
+    content: &str,
+) -> Result<(), PersonaRegistryError> {
+    let tmp_path = personas_dir.join(format!(".tmp-persona-{}", Uuid::now_v7()));
+    {
+        let mut file = File::create(&tmp_path).map_err(|_| PersonaRegistryError::IoFailure)?;
+        file.write_all(content.as_bytes())
+            .map_err(|_| PersonaRegistryError::IoFailure)?;
+        file.sync_all()
+            .map_err(|_| PersonaRegistryError::IoFailure)?;
+    }
+    if let Err(_err) = fs::rename(&tmp_path, target_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(PersonaRegistryError::IoFailure);
+    }
+    Ok(())
+}
+
+fn read_updated_at_ms(path: &Path) -> i64 {
+    fs::metadata(path)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .and_then(|elapsed| i64::try_from(elapsed.as_millis()).ok())
+        .unwrap_or(BUILTIN_UPDATED_AT_MS)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+
+    use super::*;
+
+    type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn create(label: &str) -> TestResult<Self> {
+            let path = std::env::temp_dir().join(format!("{label}-{}", Uuid::now_v7()));
+            fs::create_dir_all(&path)?;
+            Ok(Self(path))
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn seeds_four_builtins_and_rejects_invalid_mutations() -> TestResult {
+        let dir = TempDir::create("personas-contract")?;
+
+        let seeded = list_personas(dir.path()).map_err(|err| format!("{err:?}"))?;
+        assert_eq!(seeded.len(), 8);
+        assert!(seeded.iter().all(|item| item.built_in));
+        let ids: Vec<&str> = seeded.iter().map(|item| item.persona_id.as_str()).collect();
+        for expected in [
+            "pragmatic-builder",
+            "security-redteam",
+            "rfc-chief-architect",
+            "triad-adversarial-audit",
+            "minimalist-refactor-guardian",
+            "concurrency-recovery-auditor",
+            "neutral-steering-chair",
+            "triad-minimal-vs-invariants",
+        ] {
+            assert!(
+                ids.contains(&expected),
+                "missing built-in persona {expected}"
+            );
+        }
+        let triad_resolved = resolve_requested_personas(
+            dir.path(),
+            Some(&DiscussionRequestedPersonasWire {
+                a: None,
+                moderator: None,
+                b: None,
+                triad_persona_id: Some("triad-minimal-vs-invariants".to_owned()),
+            }),
+        )
+        .map_err(|err| format!("{err:?}"))?;
+        assert_eq!(
+            triad_resolved.a.as_ref().map(|p| p.persona_id.as_str()),
+            Some("minimalist-refactor-guardian")
+        );
+        assert_eq!(
+            triad_resolved
+                .moderator
+                .as_ref()
+                .map(|p| p.persona_id.as_str()),
+            Some("neutral-steering-chair")
+        );
+        assert_eq!(
+            triad_resolved.b.as_ref().map(|p| p.persona_id.as_str()),
+            Some("concurrency-recovery-auditor")
+        );
+
+        assert_eq!(
+            delete_persona(dir.path(), "pragmatic-builder").err(),
+            Some(PersonaRegistryError::InvalidInput(
+                "Built-in personas cannot be deleted."
+            ))
+        );
+        assert_eq!(
+            upsert_persona(
+                dir.path(),
+                &UpsertDiscussionPersonaRequest {
+                    file_name: None,
+                    toml_content: r#"
+schema_version = 1
+id = "pragmatic-builder"
+display_name = "Override"
+description = "Nope"
+role_scope = "any"
+instructions = "Do not overwrite"
+"#
+                    .to_owned(),
+                },
+            )
+            .err(),
+            Some(PersonaRegistryError::InvalidInput(
+                "Built-in personas cannot be overwritten."
+            ))
+        );
+        assert_eq!(
+            delete_persona(dir.path(), "missing-custom").err(),
+            Some(PersonaRegistryError::NotFound)
+        );
+        assert!(matches!(
+            upsert_persona(
+                dir.path(),
+                &UpsertDiscussionPersonaRequest {
+                    file_name: None,
+                    toml_content: r#"
+schema_version = 1
+id = "bad-unknown"
+display_name = "Bad"
+description = "Desc"
+role_scope = "any"
+instructions = "Valid"
+unexpected = true
+"#
+                    .to_owned(),
+                },
+            ),
+            Err(PersonaRegistryError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            upsert_persona(
+                dir.path(),
+                &UpsertDiscussionPersonaRequest {
+                    file_name: None,
+                    toml_content: format!(
+                        "schema_version = 1\nid = \"huge\"\ndisplay_name = \"H\"\ndescription = \"D\"\nrole_scope = \"any\"\ninstructions = \"{}\"\n",
+                        "x".repeat(MAX_PERSONA_BYTES + 1)
+                    ),
+                },
+            ),
+            Err(PersonaRegistryError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            upsert_persona(
+                dir.path(),
+                &UpsertDiscussionPersonaRequest {
+                    file_name: Some("../escape.toml".to_owned()),
+                    toml_content: r#"
+schema_version = 1
+id = "safe-id"
+display_name = "Safe"
+description = "Desc"
+role_scope = "any"
+instructions = "Valid"
+"#
+                    .to_owned(),
+                },
+            ),
+            Err(PersonaRegistryError::InvalidInput(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn custom_persona_upsert_scope_resolution_and_delete() -> TestResult {
+        let dir = TempDir::create("personas-custom-resolve")?;
+        let custom = upsert_persona(
+            dir.path(),
+            &UpsertDiscussionPersonaRequest {
+                file_name: Some("perf-hawk.toml".to_owned()),
+                toml_content: r#"
+schema_version = 1
+id = "perf-hawk"
+display_name = "성능 프로파일러"
+description = "할당·락 경합·P99 지연을 분석합니다."
+role_scope = "b"
+instructions = "모든 경로의 O(N) 스캔과 불필요한 clone/allocation을 지적하라."
+"#
+                .to_owned(),
+            },
+        )
+        .map_err(|err| format!("{err:?}"))?;
+        assert!(!custom.built_in);
+        assert_eq!(custom.role_scope, DiscussionPersonaRoleScope::B);
+
+        // Role scope mismatch on seat A must fail.
+        assert!(matches!(
+            resolve_requested_personas(
+                dir.path(),
+                Some(&DiscussionRequestedPersonasWire {
+                    a: Some("perf-hawk".to_owned()),
+                    moderator: None,
+                    b: None,
+                    triad_persona_id: None,
+                }),
+            ),
+            Err(PersonaRegistryError::InvalidInput(_))
+        ));
+
+        // Triad + explicit B override resolves cleanly.
+        let resolved = resolve_requested_personas(
+            dir.path(),
+            Some(&DiscussionRequestedPersonasWire {
+                a: None,
+                moderator: None,
+                b: Some("perf-hawk".to_owned()),
+                triad_persona_id: Some("triad-adversarial-audit".to_owned()),
+            }),
+        )
+        .map_err(|err| format!("{err:?}"))?;
+        assert_eq!(
+            resolved.a.as_ref().map(|p| p.persona_id.as_str()),
+            Some("pragmatic-builder")
+        );
+        assert_eq!(
+            resolved.moderator.as_ref().map(|p| p.persona_id.as_str()),
+            Some("rfc-chief-architect")
+        );
+        assert_eq!(
+            resolved.b.as_ref().map(|p| p.persona_id.as_str()),
+            Some("perf-hawk")
+        );
+
+        // Self-contained inline 3-seat triad .toml also validates and resolves cleanly.
+        upsert_persona(
+            dir.path(),
+            &UpsertDiscussionPersonaRequest {
+                file_name: Some("custom-triad-pack.toml".to_owned()),
+                toml_content: r#"
+schema_version = 1
+id = "custom-triad-pack"
+display_name = "맞춤 3인 세트"
+description = "한 파일에 A·중재·B 프롬프트를 직접 정의한 세트"
+role_scope = "triad"
+
+[seats]
+a = "당신은 참가자 A로서 단순성과 명확성을 최우선으로 제안한다."
+moderator = "당신은 중재자로서 핵심 쟁점과 결론을 도출한다."
+b = "당신은 참가자 B로서 실패 모드와 보안 경계를 감사한다."
+"#
+                .to_owned(),
+            },
+        )
+        .map_err(|err| format!("{err:?}"))?;
+        let inline_resolved = resolve_requested_personas(
+            dir.path(),
+            Some(&DiscussionRequestedPersonasWire {
+                a: None,
+                moderator: None,
+                b: None,
+                triad_persona_id: Some("custom-triad-pack".to_owned()),
+            }),
+        )
+        .map_err(|err| format!("{err:?}"))?;
+        assert_eq!(
+            inline_resolved.a.as_ref().map(|p| p.persona_id.as_str()),
+            Some("custom-triad-pack:a")
+        );
+        assert!(
+            inline_resolved
+                .moderator
+                .as_ref()
+                .is_some_and(|p| p.instructions.contains("중재자"))
+        );
+
+        let deleted = delete_persona(dir.path(), "perf-hawk").map_err(|err| format!("{err:?}"))?;
+        assert!(deleted.deleted);
+        assert_eq!(
+            delete_persona(dir.path(), "perf-hawk").err(),
+            Some(PersonaRegistryError::NotFound)
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinked_persona_file_and_directory() -> TestResult {
+        let dir = TempDir::create("personas-symlink")?;
+        let target = dir.path().join("outside.toml");
+        fs::write(
+            &target,
+            r#"
+schema_version = 1
+id = "symlinked"
+display_name = "Symlink"
+description = "Desc"
+role_scope = "any"
+instructions = "Should never load"
+"#,
+        )?;
+        let personas_dir = dir.path().join("personas");
+        fs::create_dir_all(&personas_dir)?;
+        std::os::unix::fs::symlink(&target, personas_dir.join("symlinked.toml"))?;
+
+        assert!(matches!(
+            delete_persona(dir.path(), "symlinked"),
+            Err(PersonaRegistryError::InvalidInput(_))
+        ));
+        // Symlinked file must also not appear in catalog.
+        let items = list_personas(dir.path()).map_err(|err| format!("{err:?}"))?;
+        assert!(items.iter().all(|item| item.persona_id != "symlinked"));
+        Ok(())
+    }
+}

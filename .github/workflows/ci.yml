@@ -15,8 +15,8 @@ permissions:
   contents: read
 
 env:
-  FORGE_SOURCE_REF: c850f30ca3eb5ea455ddd613d0cd5456da4422c9
-  BROKER_SOURCE_REF: 17eb66ad47b284384aee6a77d2945fe09825220d
+  FORGE_SOURCE_REF: 0e90331766beea58d70717f09a49119df846493b
+  BROKER_SOURCE_REF: c61c9bf185399777f3791a9f6a9aaaf4a7ecb313
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}

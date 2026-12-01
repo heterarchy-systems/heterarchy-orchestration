@@ -1,0 +1,600 @@
+use std::net::SocketAddr;
+use std::path::Path;
+
+use rusqlite::Connection;
+use serde_json::{Value, json};
+
+use super::*;
+use crate::discussion::prompt::{
+    MAX_PROMPT_BYTES, MAX_PROMPT_CHARS, inspect_prompt_compaction_metrics,
+    synthesize_auto_compactions,
+};
+use crate::discussion::wire::{
+    DiscussionAppliedPersonasWire, DiscussionCompactionSource, DiscussionRole, DiscussionStatus,
+    DiscussionStepStatus, DiscussionTurnWire,
+};
+
+fn make_turn(
+    turn_seq: u32,
+    role: DiscussionRole,
+    round_index: u32,
+    text: String,
+    created_at_ms: i64,
+) -> DiscussionTurnWire {
+    DiscussionTurnWire {
+        turn_seq,
+        role,
+        model: match role {
+            DiscussionRole::Human => "user".to_owned(),
+            DiscussionRole::B => "gemini-4-hydrogen".to_owned(),
+            DiscussionRole::A => "gpt-6.2-sol".to_owned(),
+            DiscussionRole::Moderator => "gpt-6.2-astra".to_owned(),
+        },
+        text,
+        reasoning_summary: None,
+        job_id: format!("job-{turn_seq}"),
+        round_index,
+        step_label: Some(format!("R{round_index}")),
+        is_steering: role == DiscussionRole::Human,
+        events: Vec::new(),
+        latency_ms: Some(25),
+        created_at_ms,
+    }
+}
+
+fn create_v2_schema_tables(conn: &Connection) -> TestResult {
+    conn.execute_batch(
+        r"
+        PRAGMA journal_mode = WAL;
+        PRAGMA foreign_keys = ON;
+        CREATE TABLE discussion_sessions (
+            session_id TEXT PRIMARY KEY,
+            request_id TEXT NOT NULL,
+            title TEXT NOT NULL,
+            goal TEXT NOT NULL,
+            preset_id TEXT NOT NULL,
+            harness_version TEXT NOT NULL,
+            status TEXT NOT NULL,
+            workspace_id TEXT NULL,
+            workspace_name TEXT NULL,
+            workspace_path TEXT NULL,
+            models_json TEXT NOT NULL,
+            attached_skills_json TEXT NOT NULL,
+            skill_instructions_json TEXT NOT NULL,
+            enable_web_search INTEGER NOT NULL,
+            round_counter INTEGER NOT NULL,
+            max_rounds INTEGER NOT NULL,
+            steps_json TEXT NOT NULL,
+            active_step_json TEXT NULL,
+            unavailable_message TEXT NULL,
+            stopped_by_user INTEGER NOT NULL,
+            favorite INTEGER NOT NULL,
+            revision INTEGER NOT NULL,
+            started_at_ms INTEGER NOT NULL,
+            step_started_at_ms INTEGER NULL,
+            created_at_ms INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL,
+            personas_json TEXT NOT NULL DEFAULT '{}',
+            parent_session_id TEXT NULL,
+            forked_from_turn_seq INTEGER NULL,
+            branch_label TEXT NULL,
+            quota_exhausted_role TEXT NULL,
+            adr_receipt_json TEXT NULL
+        );
+        CREATE TABLE discussion_turns (
+            session_id TEXT NOT NULL REFERENCES discussion_sessions(session_id) ON DELETE CASCADE,
+            turn_seq INTEGER NOT NULL,
+            role TEXT NOT NULL,
+            model TEXT NOT NULL,
+            text TEXT NOT NULL,
+            reasoning_summary TEXT NULL,
+            job_id TEXT NOT NULL,
+            round_index INTEGER NOT NULL,
+            step_label TEXT NULL,
+            is_steering INTEGER NOT NULL,
+            events_json TEXT NOT NULL,
+            created_at_ms INTEGER NOT NULL,
+            latency_ms INTEGER NULL,
+            PRIMARY KEY (session_id, turn_seq)
+        );
+        PRAGMA application_id = 1212437315;
+        PRAGMA user_version = 2;
+        ",
+    )?;
+    Ok(())
+}
+
+fn seed_v2_schema_and_rows(db_path: &Path) -> TestResult {
+    let conn = Connection::open(db_path)?;
+    create_v2_schema_tables(&conn)?;
+    let models_json = sample_create_payload("v2")["models"].to_string();
+    let step_template = |status: &str| {
+        json!([{
+            "stepIndex": 0,
+            "round": 1,
+            "role": "a",
+            "opening": true,
+            "convergenceGate": false,
+            "isSteering": false,
+            "shortLabel": "A 의견",
+            "title": "A",
+            "instruction": "A",
+            "status": status
+        }])
+        .to_string()
+    };
+
+    let insert_session = r"
+        INSERT INTO discussion_sessions (
+            session_id, request_id, title, goal, preset_id, harness_version,
+            status, workspace_id, workspace_name, workspace_path,
+            models_json, attached_skills_json, skill_instructions_json,
+            enable_web_search, round_counter, max_rounds, steps_json,
+            active_step_json, unavailable_message, stopped_by_user, favorite,
+            revision, started_at_ms, step_started_at_ms, created_at_ms, updated_at_ms
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, NULL, ?8, '[]', '[]', 1, 1, 4, ?9, NULL, NULL, 0, 0, 2, ?10, NULL, ?10, ?11)
+    ";
+    conn.execute(
+        insert_session,
+        rusqlite::params![
+            "disc-v2-done",
+            "req-v2-done",
+            "v2 완료 세션",
+            "v2 압축 복원 목표",
+            "standard-debate",
+            "2026.11.1",
+            "completed",
+            models_json,
+            step_template("completed"),
+            100_i64,
+            200_i64,
+        ],
+    )?;
+    for (seq, role, text) in [
+        (1_i64, "a", "## A 주장\nSQLite WAL 동시성 경계 분리"),
+        (2_i64, "b", "## B 반론\n체크포인트 지연 리스크 검증 필요"),
+        (
+            3_i64,
+            "moderator",
+            "[DEBATE_STATUS: CONCLUDED]\nWAL 패시브 체크포인트와 락 범위 축소 합의",
+        ),
+    ] {
+        conn.execute(
+            r"
+            INSERT INTO discussion_turns (
+                session_id, turn_seq, role, model, text, reasoning_summary,
+                job_id, round_index, step_label, is_steering, events_json, created_at_ms, latency_ms
+            ) VALUES ('disc-v2-done', ?1, ?2, 'gpt-6.2-astra', ?3, NULL, ?4, 1, '단계', 0, '[]', ?5, 18)
+            ",
+            rusqlite::params![seq, role, text, format!("job-v2-{seq}"), 100 + seq * 10],
+        )?;
+    }
+
+    conn.execute(
+        insert_session,
+        rusqlite::params![
+            "disc-v2-running",
+            "req-v2-running",
+            "v2 진행중 세션",
+            "중단 복구",
+            "standard-debate",
+            "2026.11.1",
+            "running",
+            models_json,
+            step_template("running"),
+            300_i64,
+            310_i64,
+        ],
+    )?;
+    Ok(())
+}
+
+#[test]
+fn prompt_compaction_metrics_reflects_budgets_anchors_and_synthesizes_rounds() {
+    let empty_metrics = inspect_prompt_compaction_metrics("빈 토론", &[]);
+    assert_eq!(empty_metrics.budget_chars, MAX_PROMPT_CHARS);
+    assert_eq!(empty_metrics.budget_bytes, MAX_PROMPT_BYTES);
+    assert!(empty_metrics.anchored_turn_seqs.is_empty());
+    assert!(empty_metrics.omitted_turn_seqs.is_empty());
+    assert!(synthesize_auto_compactions("빈 토론", &[]).is_empty());
+
+    let small_turns = vec![
+        make_turn(
+            1,
+            DiscussionRole::A,
+            1,
+            "### A 핵심 제안\n비동기 채널 유한 큐 유지".to_owned(),
+            1_000,
+        ),
+        make_turn(
+            2,
+            DiscussionRole::B,
+            1,
+            "### B 반론\n재시도 백오프 지터 필요".to_owned(),
+            2_000,
+        ),
+        make_turn(
+            3,
+            DiscussionRole::Moderator,
+            1,
+            "[DEBATE_STATUS: CONTINUE_ROUND]\n1라운드 쟁점 대조 완료".to_owned(),
+            3_000,
+        ),
+        make_turn(
+            4,
+            DiscussionRole::Human,
+            2,
+            "메모리 상한을 우선 확인해 주세요.".to_owned(),
+            4_000,
+        ),
+        make_turn(
+            5,
+            DiscussionRole::A,
+            2,
+            "### A 2R 검증\n최대 8개 동시 슬롯 제한".to_owned(),
+            5_000,
+        ),
+    ];
+    let small_metrics = inspect_prompt_compaction_metrics("유한 큐 검증", &small_turns);
+    assert_eq!(small_metrics.anchored_turn_seqs, vec![1, 3, 4]);
+    assert!(small_metrics.omitted_turn_seqs.is_empty());
+
+    let auto_items = synthesize_auto_compactions("유한 큐 검증", &small_turns);
+    assert_eq!(auto_items.len(), 2);
+    assert_eq!(auto_items[0].source, DiscussionCompactionSource::Auto);
+    assert_eq!(auto_items[0].round_index, 1);
+    assert_eq!(auto_items[0].up_to_turn_seq, 3);
+    assert_eq!(auto_items[0].headline, "1라운드 쟁점 대조 완료");
+    assert!(
+        auto_items[0]
+            .summary_markdown
+            .contains("### 중재자 종합 (#3)")
+    );
+    assert!(auto_items[0].summary_markdown.contains("참가자 A (#1)"));
+    assert!(auto_items[0].summary_markdown.contains("참가자 B (#2)"));
+    assert_eq!(auto_items[0].anchored_turn_seqs, vec![1, 3]);
+    assert!(auto_items[0].omitted_turn_seqs.is_empty());
+
+    assert_eq!(auto_items[1].round_index, 2);
+    assert_eq!(auto_items[1].up_to_turn_seq, 5);
+    assert!(auto_items[1].headline.contains("Round 2 진행 스냅샷"));
+    assert!(auto_items[1].summary_markdown.contains("사용자 개입 (#4)"));
+    assert!(auto_items[1].summary_markdown.contains("참가자 A (#5)"));
+    assert_eq!(auto_items[1].anchored_turn_seqs, vec![1, 3, 4]);
+
+    assert_byte_and_char_budget_omissions();
+}
+
+fn assert_byte_and_char_budget_omissions() {
+    let mut byte_heavy = Vec::new();
+    for seq in 1_u32..=9_u32 {
+        let (role, text) = match seq {
+            1 => (DiscussionRole::A, "ANCHOR_1".to_owned()),
+            3 => (DiscussionRole::Moderator, "MOD_3".to_owned()),
+            5 => (DiscussionRole::Human, "HUMAN_5".to_owned()),
+            _ => (
+                if seq % 2 == 0 {
+                    DiscussionRole::B
+                } else {
+                    DiscussionRole::A
+                },
+                format!("TURN_{seq}_{}", "가나다라".repeat(8_000)),
+            ),
+        };
+        byte_heavy.push(make_turn(seq, role, 1, text, i64::from(seq) * 1_000));
+    }
+    let byte_metrics = inspect_prompt_compaction_metrics("바이트 예산 테스트", &byte_heavy);
+    assert!(byte_metrics.prompt_bytes <= MAX_PROMPT_BYTES);
+    assert!(byte_metrics.prompt_chars <= MAX_PROMPT_CHARS);
+    assert_eq!(byte_metrics.anchored_turn_seqs, vec![1, 3, 5]);
+    assert!(byte_metrics.omitted_turn_seqs.contains(&2));
+    assert!(byte_metrics.omitted_turn_seqs.contains(&4));
+    assert!(!byte_metrics.omitted_turn_seqs.contains(&9));
+
+    let ascii_turns = vec![
+        make_turn(1, DiscussionRole::A, 1, "A1".to_owned(), 1_000),
+        make_turn(2, DiscussionRole::B, 1, "B".repeat(50_000), 2_000),
+        make_turn(3, DiscussionRole::Moderator, 1, "M3".to_owned(), 3_000),
+        make_turn(4, DiscussionRole::A, 2, "A".repeat(50_000), 4_000),
+        make_turn(5, DiscussionRole::B, 2, "B".repeat(50_000), 5_000),
+        make_turn(6, DiscussionRole::A, 2, "A".repeat(50_000), 6_000),
+    ];
+    let char_metrics = inspect_prompt_compaction_metrics("문자 예산 테스트", &ascii_turns);
+    assert!(char_metrics.prompt_chars <= MAX_PROMPT_CHARS);
+    assert!(char_metrics.prompt_bytes <= MAX_PROMPT_BYTES);
+    assert_eq!(char_metrics.anchored_turn_seqs, vec![1, 3]);
+    assert_eq!(char_metrics.omitted_turn_seqs, vec![2]);
+}
+
+#[test]
+fn schema_v2_migrates_in_place_to_v3_and_synthesizes_compactions_on_load() -> TestResult {
+    let dir = TempDir::create("discussion-v2-v3-migrate")?;
+    let db_path = dir.path().join("discussions.sqlite3");
+    seed_v2_schema_and_rows(&db_path)?;
+
+    let store = DiscussionStore::open(dir.path(), 1_700_000_500_000)?;
+    let verify_conn = Connection::open(&db_path)?;
+    let ver: i32 = verify_conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    assert_eq!(ver, 6);
+
+    let done = store
+        .get_session("disc-v2-done")?
+        .ok_or("missing migrated v2 completed session")?;
+    assert_eq!(done.response.status, DiscussionStatus::Completed);
+    assert_eq!(done.response.turns.len(), 3);
+    assert_eq!(done.response.compactions.len(), 1);
+    let compact = &done.response.compactions[0];
+    assert_eq!(compact.source, DiscussionCompactionSource::Auto);
+    assert_eq!(compact.round_index, 1);
+    assert_eq!(compact.up_to_turn_seq, 3);
+    assert_eq!(compact.budget_chars, MAX_PROMPT_CHARS);
+    assert_eq!(compact.budget_bytes, MAX_PROMPT_BYTES);
+    assert_eq!(compact.anchored_turn_seqs, vec![1, 3]);
+    assert!(compact.omitted_turn_seqs.is_empty());
+
+    let reconciled = store
+        .get_session("disc-v2-running")?
+        .ok_or("missing migrated v2 running session")?;
+    assert_eq!(reconciled.response.status, DiscussionStatus::Unavailable);
+    assert_eq!(
+        reconciled.response.steps[0].status,
+        DiscussionStepStatus::Stopped
+    );
+    assert!(reconciled.response.compactions.is_empty());
+    Ok(())
+}
+
+async fn assert_manual_and_replace_compactions(
+    addr: SocketAddr,
+    token: &str,
+    sid: &str,
+    runner: &MockRunnerServer,
+) -> TestResult {
+    let (bad_req_status, _) = http_json(
+        addr,
+        "POST",
+        &format!("/v1/discussions/{sid}/compactions"),
+        Some(token),
+        Some(&json!({ "unknownField": true })),
+    )
+    .await?;
+    assert_eq!(bad_req_status, StatusCode::BAD_REQUEST);
+
+    let (_, completed) = http_json(
+        addr,
+        "GET",
+        &format!("/v1/discussions/{sid}"),
+        Some(token),
+        None,
+    )
+    .await?;
+    assert_eq!(completed["status"], "completed");
+    let auto_compactions = completed["compactions"]
+        .as_array()
+        .ok_or("missing compactions array")?;
+    assert_eq!(auto_compactions.len(), 2);
+    assert_eq!(auto_compactions[0]["source"], "auto");
+    assert_eq!(auto_compactions[0]["roundIndex"], 1);
+    assert_eq!(auto_compactions[0]["upToTurnSeq"], 3);
+    assert_eq!(auto_compactions[1]["source"], "auto");
+    assert_eq!(auto_compactions[1]["roundIndex"], 2);
+    assert_eq!(auto_compactions[1]["upToTurnSeq"], 6);
+
+    let (first_status, after_first) = http_json(
+        addr,
+        "POST",
+        &format!("/v1/discussions/{sid}/compactions"),
+        Some(token),
+        Some(&json!({ "focusNote": "WAL 및 락 경합 위주" })),
+    )
+    .await?;
+    assert_eq!(first_status, StatusCode::OK);
+    let compactions_after_first = after_first["compactions"]
+        .as_array()
+        .ok_or("missing compactions after manual")?;
+    assert_eq!(compactions_after_first.len(), 3);
+    let mod_entry = &compactions_after_first[2];
+    assert_eq!(mod_entry["source"], "moderator");
+    assert_eq!(mod_entry["roundIndex"], 2);
+    assert_eq!(mod_entry["upToTurnSeq"], 6);
+    assert_eq!(mod_entry["headline"], "WAL 및 락 경합 중심 압축");
+    assert!(mod_entry["summaryMarkdown"].as_str().is_some_and(|text| {
+        text.contains("## 합의된 핵심 결정")
+            && text.contains("## 핵심 쟁점 및 기각된 대안")
+            && text.contains("## 남은 검증 전제")
+    }));
+    assert_eq!(mod_entry["anchoredTurnSeqs"], json!([1, 3, 6]));
+    assert_eq!(mod_entry["omittedTurnSeqs"], json!([]));
+
+    let (replace_status, after_replace) = http_json(
+        addr,
+        "POST",
+        &format!("/v1/discussions/{sid}/compactions"),
+        Some(token),
+        Some(&json!({})),
+    )
+    .await?;
+    assert_eq!(replace_status, StatusCode::OK);
+    let compactions_after_replace = after_replace["compactions"]
+        .as_array()
+        .ok_or("missing compactions after second manual")?;
+    assert_eq!(compactions_after_replace.len(), 3);
+    assert_eq!(compactions_after_replace[2]["source"], "moderator");
+    assert_eq!(compactions_after_replace[2]["headline"], "재압축 결정 갱신");
+
+    let calls = runner.calls.lock().map_err(|_| "lock poisoned")?;
+    let focused_call = calls
+        .iter()
+        .find(|c| c.prompt.contains("[COMPACTION FOCUS NOTE]"))
+        .ok_or("missing focused compaction prompt")?;
+    assert!(focused_call.prompt.contains("WAL 및 락 경합 위주"));
+    assert!(focused_call.prompt.contains("Turn 1"));
+    assert!(focused_call.prompt.contains("Turn 6"));
+    Ok(())
+}
+
+async fn assert_fork_and_empty_compaction_rejection(
+    addr: SocketAddr,
+    token: &str,
+    sid: &str,
+    dir: &Path,
+) -> TestResult {
+    let (fork_status, forked) = http_json(
+        addr,
+        "POST",
+        &format!("/v1/discussions/{sid}/fork"),
+        Some(token),
+        Some(&json!({ "upToTurnSeq": 3, "branchLabel": "1R 분기" })),
+    )
+    .await?;
+    assert_eq!(fork_status, StatusCode::CREATED);
+    let forked_compactions = forked["compactions"]
+        .as_array()
+        .ok_or("missing forked compactions")?;
+    assert_eq!(forked_compactions.len(), 1);
+    assert_eq!(forked_compactions[0]["upToTurnSeq"], 3);
+    assert_eq!(forked_compactions[0]["source"], "auto");
+
+    let empty_sid = "disc-zero-turns";
+    {
+        let mut raw_store = DiscussionStore::open(dir, 1_700_000_900_000)?;
+        let harness = load_default_preset(None)?;
+        let empty_models: Value = sample_create_payload("x")["models"].clone();
+        raw_store.create_session(&NewSessionRecord {
+            session_id: empty_sid,
+            request_id: "req-empty",
+            title: "빈 세션",
+            goal: "0턴",
+            preset_id: &harness.active_preset_id,
+            harness_version: &harness.version,
+            workspace_id: None,
+            workspace_name: None,
+            workspace_path: None,
+            models: &serde_json::from_value(empty_models)?,
+            attached_skills: &[],
+            skill_instructions: &[],
+            image_paths: &[],
+            personas: &DiscussionAppliedPersonasWire::default(),
+            enable_web_search: false,
+            round_counter: 1,
+            max_rounds: 2,
+            steps: &[],
+            now_ms: 1_700_000_900_000,
+        })?;
+        raw_store.update_progress(&crate::discussion::store::ProgressUpdateParams {
+            session_id: empty_sid,
+            status: DiscussionStatus::Unavailable,
+            round_counter: 1,
+            max_rounds: 2,
+            steps: &[],
+            active_step: None,
+            unavailable_message: Some("0턴 실패 세션"),
+            quota_exhausted_role: None,
+            stopped_by_user: false,
+            step_started_at_ms: None,
+            now_ms: 1_700_000_900_100,
+        })?;
+    }
+    let (zero_turns_status, _) = http_json(
+        addr,
+        "POST",
+        &format!("/v1/discussions/{empty_sid}/compactions"),
+        Some(token),
+        Some(&json!({})),
+    )
+    .await?;
+    assert_eq!(zero_turns_status, StatusCode::CONFLICT);
+    Ok(())
+}
+
+#[tokio::test]
+async fn compaction_auto_append_manual_endpoint_and_fork_slicing_contracts() -> TestResult {
+    let dir = TempDir::create("discussion-compaction-http")?;
+    let step1_started = Arc::new(Notify::new());
+    let release_step1 = Arc::new(Notify::new());
+    let step1_started_ref = Arc::clone(&step1_started);
+    let release_step1_ref = Arc::clone(&release_step1);
+
+    let runner = MockRunnerServer::start(move |call_idx, call| {
+        if call.prompt.contains("[OUTPUT CONTRACT]") && call.prompt.contains("summaryMarkdown") {
+            if call.prompt.contains("[COMPACTION FOCUS NOTE]") {
+                return MockRunnerReply::Immediate {
+                    reply: json!({
+                        "headline": "WAL 및 락 경합 중심 압축",
+                        "summaryMarkdown": "## 합의된 핵심 결정\nWAL 패시브 체크포인트 채택\n\n## 핵심 쟁점 및 기각된 대안\n동기 전역 락 기각\n\n## 남은 검증 전제\n부하 테스트 확인 필요"
+                    })
+                    .to_string(),
+                    emit_live_thinking: false,
+                };
+            }
+            return MockRunnerReply::Immediate {
+                reply: "## 합의된 핵심 결정\n재압축 결정 갱신\n\n## 핵심 쟁점 및 기각된 대안\n단순 폴링 기각\n\n## 남은 검증 전제\n재시작 복구 확인".to_owned(),
+                emit_live_thinking: false,
+            };
+        }
+
+        match call_idx {
+            0 => MockRunnerReply::HoldUntilReleased {
+                notify_started: Arc::clone(&step1_started_ref),
+                release: Arc::clone(&release_step1_ref),
+                reply: "1R A 핵심 제안".to_owned(),
+            },
+            5 => MockRunnerReply::Immediate {
+                reply: "[DEBATE_STATUS: CONCLUDED]\n2R 중재자 최종 결론".to_owned(),
+                emit_live_thinking: false,
+            },
+            _ => MockRunnerReply::Immediate {
+                reply: format!("단계 {} 발언", call_idx + 1),
+                emit_live_thinking: false,
+            },
+        }
+    })
+    .await?;
+
+    let (addr, token, state, _worker, shutdown, server) =
+        start_backend(dir.path(), Some(runner.addr)).await?;
+
+    let (missing_status, _) = http_json(
+        addr,
+        "POST",
+        "/v1/discussions/disc-does-not-exist/compactions",
+        Some(&token),
+        Some(&json!({})),
+    )
+    .await?;
+    assert_eq!(missing_status, StatusCode::NOT_FOUND);
+
+    let (_, created) = http_json(
+        addr,
+        "POST",
+        "/v1/discussions",
+        Some(&token),
+        Some(&sample_create_payload("Compaction 통합 계약 테스트")),
+    )
+    .await?;
+    let sid = created["sessionId"].as_str().ok_or("missing sessionId")?;
+    step1_started.notified().await;
+
+    let (running_status, _) = http_json(
+        addr,
+        "POST",
+        &format!("/v1/discussions/{sid}/compactions"),
+        Some(&token),
+        Some(&json!({})),
+    )
+    .await?;
+    assert_eq!(running_status, StatusCode::CONFLICT);
+
+    release_step1.notify_waiters();
+    let _frames =
+        collect_sse_until_done(addr, &format!("/v1/discussions/{sid}/stream"), &token).await?;
+
+    assert_manual_and_replace_compactions(addr, &token, sid, &runner).await?;
+    assert_fork_and_empty_compaction_rejection(addr, &token, sid, dir.path()).await?;
+
+    shutdown.cancel();
+    server.await??;
+    state.stop_admission();
+    state.drain().await;
+    Ok(())
+}

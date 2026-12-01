@@ -42,6 +42,7 @@ Never create a second Orchestration DAG source of truth. Orchestration stores op
 - Do not claim success from intent, logs alone, or manifest presence. PASS requires executed verification evidence.
 - Keep identifiers/revisions/fences exact. After an unknown outcome, read durable state before retrying a mutation.
 - For async/concurrent work, use bounded admission and queues, structured task ownership, explicit cancellation, and no blocking/lock-held-across-await paths.
+- **No trivial tests**: Do not write trivial or redundant tests (such as simple constructors/getters/setters, field assignments, compiler-guaranteed behavior, framework defaults, or repetitive cases). Focus tests strictly on contract boundaries, rejection semantics, authority/lifecycle invariants, and regression-prone behavior.
 
 ## Source mutation authority
 
