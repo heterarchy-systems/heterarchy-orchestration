@@ -6,7 +6,8 @@ mod path_guard;
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
@@ -23,11 +24,19 @@ use environment::{
     build_scrubbed_environment, resolve_effective_search_path, sanitize_ambient_host_env,
 };
 use path_guard::{
-    is_allowed_tmpdir, resolve_executable_target, validate_bearer_file,
-    validate_search_path_entries,
+    is_allowed_tmpdir_with_excluded, resolve_executable_target,
+    validate_attached_image_paths_with_excluded, validate_bearer_file,
+    validate_bearer_file_with_excluded, validate_search_path_entries,
 };
 
-pub use path_guard::validate_worktree_dir;
+pub use path_guard::{
+    MAX_ATTACHED_IMAGES, MAX_IMAGE_FILE_BYTES, MAX_TOTAL_IMAGE_BYTES, is_path_under_excluded_root,
+    is_supported_image_magic, parse_excluded_build_root_spec, validate_attached_image_paths,
+    validate_worktree_dir, validate_worktree_dir_with_excluded,
+};
+pub(super) use path_guard::{
+    is_allowed_snapshot_persistence_dir, is_allowed_tmpdir, is_inside_worktree,
+};
 #[cfg(test)]
 pub(super) use path_guard::{is_forbidden_ssd_path, validate_worktree_dir_with_forbidden};
 
@@ -35,8 +44,24 @@ pub(super) use path_guard::{is_forbidden_ssd_path, validate_worktree_dir_with_fo
 /// agent execution worktree, executable target, bearer-file location, or child `TMPDIR`.
 pub const FORBIDDEN_SSD_BUILD_PREFIX: &str = "/Volumes/256.SSD/RustBuild";
 
+/// Environment variable configuring an additional runtime-excluded build root.
+pub const EXCLUDED_BUILD_ROOT_ENV: &str = "HETERARCHY_EXCLUDED_BUILD_ROOT";
+
 /// Bounded host environment variable allowlist retained after `env_clear()`.
-pub const ALLOWLISTED_HOST_ENV_KEYS: [&str; 4] = ["HOME", "LANG", "PATH", "TMPDIR"];
+///
+/// Includes non-secret POSIX/macOS user identity and CoreFoundation text-encoding
+/// keys (`USER`, `LOGNAME`, `__CF_USER_TEXT_ENCODING`) needed by macOS Keychain
+/// and local CLI auth while continuing to scrub all secrets and
+/// `/Volumes/256.SSD/RustBuild` paths.
+pub const ALLOWLISTED_HOST_ENV_KEYS: [&str; 7] = [
+    "HOME",
+    "LANG",
+    "LOGNAME",
+    "PATH",
+    "TMPDIR",
+    "USER",
+    "__CF_USER_TEXT_ENCODING",
+];
 
 /// Maximum UTF-8 byte length permitted for a single worker `CLI` prompt payload (`128 KiB`).
 pub const MAX_CLI_PROMPT_BYTES: usize = 128 * 1024;
@@ -47,15 +72,44 @@ const DEFAULT_SAFE_SEARCH_PATH: &str = "/usr/bin:/bin";
 const MAX_MODEL_TOKEN_BYTES: usize = 128;
 const MAX_REASONING_TIER_BYTES: usize = 64;
 
+/// Per-node policy governing native CLI subagent spawning (`codex` / `agy`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SubagentExecutionPolicy {
+    /// Subagent definition, invocation, and workflow fan-out are disabled.
+    #[default]
+    Disabled,
+    /// Read-only research mode for Coordinator/Verifier/Monitor nodes.
+    ReadOnlyResearch,
+    /// Scoped workspace-write mode for Worker/Helper nodes (clamped to
+    /// [`Self::ReadOnlyResearch`] whenever workspace writes are disallowed).
+    ScopedWorkspaceWrite,
+}
+
+const fn clamp_subagent_policy(
+    requested: SubagentExecutionPolicy,
+    allow_workspace_write: bool,
+) -> SubagentExecutionPolicy {
+    match requested {
+        SubagentExecutionPolicy::ScopedWorkspaceWrite if !allow_workspace_write => {
+            SubagentExecutionPolicy::ReadOnlyResearch
+        }
+        other => other,
+    }
+}
+
 /// Bounded, non-secret runtime execution context forwarded to a local `CLI` worker.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct CliExecutionContext {
     prompt: Option<String>,
+    image_paths: Vec<String>,
     workspace_id: Option<WorkspaceId>,
     swarm_run_id: Option<Uuid>,
     swarm_member_id: Option<Uuid>,
     orchestration_backend_addr: Option<SocketAddr>,
     bearer_file: Option<PathBuf>,
+    subagent_policy: SubagentExecutionPolicy,
+    unsandboxed_full_access: bool,
+    allow_ssd_build_dir: bool,
 }
 
 impl fmt::Debug for CliExecutionContext {
@@ -63,6 +117,7 @@ impl fmt::Debug for CliExecutionContext {
         formatter
             .debug_struct("CliExecutionContext")
             .field("prompt", &self.prompt)
+            .field("image_paths", &self.image_paths)
             .field("workspace_id", &self.workspace_id)
             .field("swarm_run_id", &self.swarm_run_id)
             .field("swarm_member_id", &self.swarm_member_id)
@@ -74,6 +129,9 @@ impl fmt::Debug for CliExecutionContext {
                 "bearer_file",
                 &self.bearer_file.as_ref().map(|_| "[REDACTED_PATH]"),
             )
+            .field("subagent_policy", &self.subagent_policy)
+            .field("unsandboxed_full_access", &self.unsandboxed_full_access)
+            .field("allow_ssd_build_dir", &self.allow_ssd_build_dir)
             .finish()
     }
 }
@@ -84,18 +142,22 @@ impl CliExecutionContext {
     pub const fn new() -> Self {
         Self {
             prompt: None,
+            image_paths: Vec::new(),
             workspace_id: None,
             swarm_run_id: None,
             swarm_member_id: None,
             orchestration_backend_addr: None,
             bearer_file: None,
+            subagent_policy: SubagentExecutionPolicy::Disabled,
+            unsandboxed_full_access: false,
+            allow_ssd_build_dir: false,
         }
     }
 
     /// Attach a bounded worker prompt payload (`1..=MAX_CLI_PROMPT_BYTES` non-whitespace, NUL-free).
     ///
-    /// Prompts are always appended after `"--"` on the child command line so a prompt
-    /// starting with `-` can never be parsed as an option flag.
+    /// The Codex runner appends prompts after `"--"`, while Agy carries its prompt
+    /// in `--print=<prompt>` so a leading dash cannot be parsed as another option.
     ///
     /// # Errors
     /// Rejects empty/whitespace-only prompts, NUL bytes, and payloads exceeding [`MAX_CLI_PROMPT_BYTES`].
@@ -106,6 +168,21 @@ impl CliExecutionContext {
         let prompt = prompt.into();
         validate_prompt(&prompt)?;
         self.prompt = Some(prompt);
+        Ok(self)
+    }
+
+    /// Attach validated local image file paths (`0..=4` regular PNG/JPEG/WebP/GIF files
+    /// outside `/Volumes/256.SSD/RustBuild`, `1..=10 MiB` each, `<= 20 MiB` total).
+    ///
+    /// # Errors
+    /// Rejects excessive counts, non-absolute/symlink/`..`/SSD paths, invalid byte bounds,
+    /// or non-PNG/JPEG/WebP/GIF magic headers.
+    pub fn with_image_paths(
+        mut self,
+        image_paths: &[String],
+    ) -> Result<Self, ExecutionSupervisorError> {
+        self.image_paths = validate_attached_image_paths(image_paths)
+            .map_err(ExecutionSupervisorError::InvalidExecutionContext)?;
         Ok(self)
     }
 
@@ -195,6 +272,11 @@ impl CliExecutionContext {
     }
 
     #[must_use]
+    pub fn image_paths(&self) -> &[String] {
+        &self.image_paths
+    }
+
+    #[must_use]
     pub const fn workspace_id(&self) -> Option<WorkspaceId> {
         self.workspace_id
     }
@@ -214,18 +296,62 @@ impl CliExecutionContext {
         self.orchestration_backend_addr
     }
 
+    /// Configure the per-node native CLI subagent execution policy.
+    #[must_use]
+    pub const fn with_subagent_policy(mut self, policy: SubagentExecutionPolicy) -> Self {
+        self.subagent_policy = policy;
+        self
+    }
+
+    /// Enable unsandboxed Full Access CLI flags even when the sealed snapshot keeps
+    /// `allow_workspace_write == false` (e.g. Swarm Coordinator/Verifier turns under
+    /// user-selected Full Access so verification tools run freely while prompt and
+    /// subagent policies enforce source-read-only discipline).
+    #[must_use]
+    pub const fn with_unsandboxed_full_access(mut self, enabled: bool) -> Self {
+        self.unsandboxed_full_access = enabled;
+        self
+    }
+
+    /// Allow read-only sandboxed Agy turns (e.g. Swarm Verifier under Approve for me)
+    /// to mount `/Volumes/256.SSD/RustBuild` via `--add-dir` for Rust build/test caches
+    /// while keeping source file writes denied.
+    #[must_use]
+    pub const fn with_allow_ssd_build_dir(mut self, enabled: bool) -> Self {
+        self.allow_ssd_build_dir = enabled;
+        self
+    }
+
     #[must_use]
     pub fn bearer_file(&self) -> Option<&Path> {
         self.bearer_file.as_deref()
     }
 
+    #[must_use]
+    pub const fn subagent_policy(&self) -> SubagentExecutionPolicy {
+        self.subagent_policy
+    }
+
+    #[must_use]
+    pub const fn unsandboxed_full_access(&self) -> bool {
+        self.unsandboxed_full_access
+    }
+
+    #[must_use]
+    pub const fn allow_ssd_build_dir(&self) -> bool {
+        self.allow_ssd_build_dir
+    }
+
     pub(super) fn validate_against_snapshot(
         &self,
         snapshot: &AssignmentExecutionSnapshot,
+        excluded_root: Option<&Path>,
     ) -> Result<(), ExecutionSupervisorError> {
         if let Some(prompt) = &self.prompt {
             validate_prompt(prompt)?;
         }
+        validate_attached_image_paths_with_excluded(&self.image_paths, excluded_root)
+            .map_err(ExecutionSupervisorError::InvalidExecutionContext)?;
         if let Some(workspace_id) = self.workspace_id {
             if workspace_id.into_uuid().is_nil() {
                 return Err(ExecutionSupervisorError::InvalidExecutionContext(
@@ -256,7 +382,7 @@ impl CliExecutionContext {
             validate_backend_addr(addr)?;
         }
         if let Some(bearer_file) = &self.bearer_file {
-            validate_bearer_file(bearer_file)?;
+            validate_bearer_file_with_excluded(bearer_file, excluded_root)?;
         }
         Ok(())
     }
@@ -294,6 +420,7 @@ fn validate_model_token(model: &str) -> Result<&str, ExecutionSupervisorError> {
     if model.is_empty()
         || model.len() > MAX_MODEL_TOKEN_BYTES
         || model.starts_with('-')
+        || heterarchy_orchestration_sessions::is_retired_model_id(model)
         || !model
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/' | b':'))
@@ -314,6 +441,80 @@ fn validate_reasoning_tier(tier: &str) -> Result<&str, ExecutionSupervisorError>
         return Err(ExecutionSupervisorError::InvalidCliArgument { field: "reasoning" });
     }
     Ok(tier)
+}
+
+fn normalize_codex_reasoning_tier(tier: &str) -> &str {
+    if tier.eq_ignore_ascii_case("ultra") || tier.eq_ignore_ascii_case("extra") {
+        "xhigh"
+    } else {
+        tier
+    }
+}
+
+const AGY_KNOWN_BASE_FAMILIES: [&str; 6] = [
+    "claude-opus-5-5",
+    "claude-sonnet-5-5",
+    "gemini-4-neon",
+    "gemini-4-hydrogen",
+    "gemini-4-carbon",
+    "gemini-4-argon",
+];
+
+const AGY_EFFORT_SUFFIXES: [&str; 4] = ["low", "medium", "high", "xhigh"];
+
+fn strip_ascii_prefix_ignore_case<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = value.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &value[prefix.len()..])
+}
+
+fn normalize_agy_model_id(raw: &str, has_explicit_reasoning: bool) -> Cow<'_, str> {
+    if has_explicit_reasoning {
+        for family in AGY_KNOWN_BASE_FAMILIES {
+            if raw.eq_ignore_ascii_case(family) {
+                return Cow::Borrowed(family);
+            }
+            if let Some(rest) = strip_ascii_prefix_ignore_case(raw, family)
+                && let Some(suffix) = rest.strip_prefix('-')
+                && AGY_EFFORT_SUFFIXES
+                    .iter()
+                    .any(|tier| suffix.eq_ignore_ascii_case(tier))
+            {
+                return Cow::Borrowed(family);
+            }
+        }
+    }
+    Cow::Borrowed(raw)
+}
+
+fn agy_model_supports_xhigh(base_model: &str) -> bool {
+    ["gemini-4-hydrogen", "gemini-4-neon"].iter().any(|family| {
+        base_model.eq_ignore_ascii_case(family)
+            || strip_ascii_prefix_ignore_case(base_model, family)
+                .is_some_and(|rest| rest.starts_with('-'))
+    })
+}
+
+fn normalize_agy_reasoning_tier<'a>(tier: &'a str, base_model: &str) -> &'a str {
+    if tier.eq_ignore_ascii_case("low") {
+        "low"
+    } else if tier.eq_ignore_ascii_case("medium") {
+        "medium"
+    } else if tier.eq_ignore_ascii_case("high") {
+        "high"
+    } else if tier.eq_ignore_ascii_case("extra")
+        || tier.eq_ignore_ascii_case("ultra")
+        || tier.eq_ignore_ascii_case("max")
+        || tier.eq_ignore_ascii_case("xhigh")
+    {
+        if agy_model_supports_xhigh(base_model) {
+            "xhigh"
+        } else {
+            "high"
+        }
+    } else {
+        tier
+    }
 }
 
 /// Explicit command override used by deterministic process-group supervision
@@ -360,6 +561,8 @@ pub struct CliInvocationPlan {
     args: Vec<OsString>,
     env: BTreeMap<String, OsString>,
     current_dir: PathBuf,
+    subagent_policy: SubagentExecutionPolicy,
+    excluded_build_root: Option<PathBuf>,
 }
 
 impl CliInvocationPlan {
@@ -383,6 +586,17 @@ impl CliInvocationPlan {
         &self.current_dir
     }
 
+    #[must_use]
+    pub const fn subagent_policy(&self) -> SubagentExecutionPolicy {
+        self.subagent_policy
+    }
+
+    pub(super) fn prepend_args(&mut self, prefix: impl IntoIterator<Item = OsString>) {
+        let mut combined: Vec<OsString> = prefix.into_iter().collect();
+        combined.append(&mut self.args);
+        self.args = combined;
+    }
+
     /// Re-validate `current_dir`, `PATH`, `TMPDIR`, and `executable` right
     /// before OS process spawn, returning the concrete canonical executable
     /// path outside `/Volumes/256.SSD/RustBuild` and outside `current_dir`.
@@ -391,10 +605,11 @@ impl CliInvocationPlan {
     /// Rejects mutated/symlinked worktrees, forbidden or empty `PATH` entries,
     /// mutable worktree executables, or missing/broken executable targets.
     pub fn revalidate_before_spawn(&self) -> Result<PathBuf, ExecutionSupervisorError> {
-        validate_worktree_dir(&self.current_dir)?;
+        let excluded_root = self.excluded_build_root.as_deref();
+        validate_worktree_dir_with_excluded(&self.current_dir, excluded_root)?;
         let canonical_worktree = fs::canonicalize(&self.current_dir)?;
         if let Some(tmpdir) = self.env.get("TMPDIR")
-            && !is_allowed_tmpdir(Path::new(tmpdir))
+            && !is_allowed_tmpdir_with_excluded(Path::new(tmpdir), excluded_root)
         {
             return Err(ExecutionSupervisorError::ForbiddenSsdBuildWorktree(
                 PathBuf::from(tmpdir),
@@ -405,13 +620,19 @@ impl CliInvocationPlan {
             .get("PATH")
             .cloned()
             .unwrap_or_else(|| OsString::from(DEFAULT_SAFE_SEARCH_PATH));
-        validate_search_path_entries(&search_path, &self.current_dir, &canonical_worktree)?;
+        validate_search_path_entries(
+            &search_path,
+            &self.current_dir,
+            &canonical_worktree,
+            excluded_root,
+        )?;
         resolve_executable_target(
             &self.executable,
             &self.current_dir,
             &canonical_worktree,
             &search_path,
             true,
+            excluded_root,
         )
     }
 }
@@ -421,7 +642,9 @@ impl CliInvocationPlan {
 pub struct CliExecutableResolver {
     codex_binary: PathBuf,
     agy_binary: PathBuf,
+    json_stream: bool,
     command_override: Option<CommandOverride>,
+    excluded_build_root: Option<PathBuf>,
 }
 
 impl Default for CliExecutableResolver {
@@ -432,13 +655,18 @@ impl Default for CliExecutableResolver {
 
 impl CliExecutableResolver {
     /// Create a resolver using default `PATH`-resolved `codex` and `agy` binary
-    /// names.
+    /// names and any valid `HETERARCHY_EXCLUDED_BUILD_ROOT` override.
     #[must_use]
     pub fn new() -> Self {
+        let excluded_build_root = std::env::var_os(EXCLUDED_BUILD_ROOT_ENV)
+            .and_then(|val| val.into_string().ok())
+            .and_then(|raw| parse_excluded_build_root_spec(&raw).ok().flatten());
         Self {
             codex_binary: PathBuf::from(DEFAULT_CODEX_BINARY),
             agy_binary: PathBuf::from(DEFAULT_AGY_BINARY),
+            json_stream: false,
             command_override: None,
+            excluded_build_root,
         }
     }
 
@@ -456,11 +684,26 @@ impl CliExecutableResolver {
         self
     }
 
+    /// Enable or disable structured JSON event streaming on `CLI` invocations
+    /// (`codex exec --json` and `agy --output-format stream-json --print=<prompt>`).
+    #[must_use]
+    pub const fn with_json_stream(mut self, json_stream: bool) -> Self {
+        self.json_stream = json_stream;
+        self
+    }
+
     /// Override the resolved command and arguments while preserving worktree
     /// and environment scrubbing checks.
     #[must_use]
     pub fn with_command_override(mut self, command_override: CommandOverride) -> Self {
         self.command_override = Some(command_override);
+        self
+    }
+
+    /// Configure or clear the runtime-excluded build root (`None` clears).
+    #[must_use]
+    pub fn with_excluded_build_root(mut self, excluded_build_root: Option<PathBuf>) -> Self {
+        self.excluded_build_root = excluded_build_root;
         self
     }
 
@@ -475,8 +718,18 @@ impl CliExecutableResolver {
     }
 
     #[must_use]
+    pub const fn json_stream(&self) -> bool {
+        self.json_stream
+    }
+
+    #[must_use]
     pub const fn command_override(&self) -> Option<&CommandOverride> {
         self.command_override.as_ref()
+    }
+
+    #[must_use]
+    pub fn excluded_build_root(&self) -> Option<&Path> {
+        self.excluded_build_root.as_deref()
     }
 
     /// Resolve a [`CliInvocationPlan`] using the current process environment
@@ -505,11 +758,16 @@ impl CliExecutableResolver {
         snapshot: &AssignmentExecutionSnapshot,
         context: &CliExecutionContext,
     ) -> Result<CliInvocationPlan, ExecutionSupervisorError> {
+        let excluded_root = self.excluded_build_root();
         let worktree = snapshot.worktree().as_path();
-        validate_worktree_dir(worktree)?;
+        validate_worktree_dir_with_excluded(worktree, excluded_root)?;
         let canonical_worktree = fs::canonicalize(worktree)?;
-        let sanitized_host_env =
-            sanitize_ambient_host_env(std::env::vars_os(), worktree, &canonical_worktree);
+        let sanitized_host_env = sanitize_ambient_host_env(
+            std::env::vars_os(),
+            worktree,
+            &canonical_worktree,
+            excluded_root,
+        );
         self.resolve_with_env_and_context(snapshot, sanitized_host_env, context)
     }
 
@@ -554,9 +812,10 @@ impl CliExecutableResolver {
         K: AsRef<OsStr>,
         V: Into<OsString>,
     {
+        let excluded_root = self.excluded_build_root();
         let worktree = snapshot.worktree().as_path();
-        validate_worktree_dir(worktree)?;
-        context.validate_against_snapshot(snapshot)?;
+        validate_worktree_dir_with_excluded(worktree, excluded_root)?;
+        context.validate_against_snapshot(snapshot, excluded_root)?;
         let canonical_worktree = fs::canonicalize(worktree)?;
 
         let collected_env: Vec<(OsString, OsString)> = host_env
@@ -564,22 +823,41 @@ impl CliExecutableResolver {
             .map(|(key, val)| (key.as_ref().to_os_string(), val.into()))
             .collect();
         let effective_path = resolve_effective_search_path(&collected_env);
-        validate_search_path_entries(&effective_path, worktree, &canonical_worktree)?;
+        validate_search_path_entries(
+            &effective_path,
+            worktree,
+            &canonical_worktree,
+            excluded_root,
+        )?;
 
-        let (raw_executable, args) = self.build_command_parts(snapshot, context)?;
+        let effective_subagent_policy = clamp_subagent_policy(
+            context.subagent_policy(),
+            snapshot.permissions().allow_workspace_write(),
+        );
+        let (raw_executable, args) =
+            self.build_command_parts(snapshot, context, effective_subagent_policy)?;
         let executable = resolve_executable_target(
             &raw_executable,
             worktree,
             &canonical_worktree,
             &effective_path,
             false,
+            excluded_root,
         )?;
-        let env = build_scrubbed_environment(snapshot, context, collected_env, effective_path);
+        let env = build_scrubbed_environment(
+            snapshot,
+            context,
+            collected_env,
+            effective_path,
+            excluded_root,
+        );
         Ok(CliInvocationPlan {
             executable,
             args,
             env,
             current_dir: worktree.to_path_buf(),
+            subagent_policy: effective_subagent_policy,
+            excluded_build_root: self.excluded_build_root.clone(),
         })
     }
 
@@ -587,6 +865,7 @@ impl CliExecutableResolver {
         &self,
         snapshot: &AssignmentExecutionSnapshot,
         context: &CliExecutionContext,
+        subagent_policy: SubagentExecutionPolicy,
     ) -> Result<(PathBuf, Vec<OsString>), ExecutionSupervisorError> {
         if let Some(command_override) = &self.command_override {
             return Ok((
@@ -595,31 +874,68 @@ impl CliExecutableResolver {
             ));
         }
         let model = validate_model_token(snapshot.resolved_model())?;
+        let canonical_images = validate_attached_image_paths_with_excluded(
+            context.image_paths(),
+            self.excluded_build_root(),
+        )
+        .map_err(ExecutionSupervisorError::InvalidExecutionContext)?;
         let permissions = snapshot.permissions();
+        let effective_allow_write = permissions.allow_workspace_write()
+            && subagent_policy != SubagentExecutionPolicy::ReadOnlyResearch;
+        let is_full_access = (effective_allow_write || context.unsandboxed_full_access())
+            && permissions.allow_local_shell()
+            && permissions.allow_network();
         match snapshot.resolved_engine() {
             CliEngine::Codex => {
-                let mut args = vec![
-                    OsString::from("exec"),
-                    OsString::from("-m"),
-                    OsString::from(model),
-                ];
+                let mut args = vec![OsString::from("exec")];
+                if self.json_stream {
+                    args.push(OsString::from("--json"));
+                }
+                // Forge can materialize a read-only source tree without Git metadata.
+                args.push(OsString::from("--skip-git-repo-check"));
+                args.push(OsString::from("--ephemeral"));
+                args.push(OsString::from("-m"));
+                args.push(OsString::from(model));
                 if let Some(reasoning) = snapshot.resolved_reasoning() {
-                    let tier = validate_reasoning_tier(reasoning)?;
+                    let tier = normalize_codex_reasoning_tier(validate_reasoning_tier(reasoning)?);
                     args.push(OsString::from("-c"));
                     args.push(OsString::from(format!("model_reasoning_effort={tier:?}")));
                 }
-                let sandbox_mode = if permissions.allow_workspace_write() {
-                    "workspace-write"
-                } else {
-                    "read-only"
+                // Scrub ambient proxy overrides (`headroom` `<<ccr:...>>` tokens that require
+                // `headroom_retrieve` MCP), desktop GUI/browser/app plugins (`cua_repl`),
+                // notify/user hooks, and MCP servers that hang under scrubbed PATH, while
+                // keeping `code_mode_host` available for GPT-6 tool routing and gating
+                // sub-agent spawning and web_search explicitly.
+                let agents_cfg = match subagent_policy {
+                    SubagentExecutionPolicy::Disabled => "agents.enabled=false",
+                    SubagentExecutionPolicy::ReadOnlyResearch
+                    | SubagentExecutionPolicy::ScopedWorkspaceWrite => "agents.enabled=true",
                 };
-                args.push(OsString::from("-s"));
-                args.push(OsString::from(sandbox_mode));
-                if !permissions.allow_network() {
+                let web_search_cfg = if permissions.allow_network() {
+                    "web_search=\"live\""
+                } else {
+                    "web_search=\"disabled\""
+                };
+                for cfg in [
+                    "model_provider=\"openai\"",
+                    "openai_base_url=\"\"",
+                    "notify=[]",
+                    "features.hooks=false",
+                    "features.plugin_hooks=false",
+                    "features.computer_use=false",
+                    "features.browser_use=false",
+                    "features.apps=false",
+                    agents_cfg,
+                    "mcp_servers={}",
+                    web_search_cfg,
+                ] {
                     args.push(OsString::from("-c"));
-                    args.push(OsString::from(
-                        "sandbox_workspace_write.network_access=false",
-                    ));
+                    args.push(OsString::from(cfg));
+                }
+                append_codex_sandbox_args(&mut args, is_full_access, effective_allow_write);
+                for image_path in &canonical_images {
+                    args.push(OsString::from("-i"));
+                    args.push(OsString::from(image_path));
                 }
                 if let Some(prompt) = context.prompt() {
                     // Always place `--` before the positional prompt so prompts starting with `-`
@@ -630,38 +946,212 @@ impl CliExecutableResolver {
                 Ok((self.codex_binary.clone(), args))
             }
             CliEngine::Agy => {
-                let mut args = vec![
-                    OsString::from("--print"),
-                    OsString::from("--disable-slash-commands"),
-                    OsString::from("--model"),
-                    OsString::from(model),
-                ];
-                if let Some(reasoning) = snapshot.resolved_reasoning() {
-                    let tier = validate_reasoning_tier(reasoning)?;
-                    args.push(OsString::from("--effort"));
-                    args.push(OsString::from(tier));
+                let prompt =
+                    context
+                        .prompt()
+                        .ok_or(ExecutionSupervisorError::InvalidExecutionContext(
+                            "Agy print mode requires an explicit prompt",
+                        ))?;
+                let mut args = Vec::new();
+                if self.json_stream {
+                    args.push(OsString::from("--output-format"));
+                    args.push(OsString::from("stream-json"));
                 }
-                let mode = if permissions.allow_workspace_write() {
-                    "accept-edits"
-                } else {
-                    "plan"
-                };
-                args.push(OsString::from("--mode"));
-                args.push(OsString::from(mode));
-                if !permissions.allow_workspace_write()
-                    || !permissions.allow_local_shell()
-                    || !permissions.allow_network()
-                {
-                    args.push(OsString::from("--sandbox"));
-                }
-                if let Some(prompt) = context.prompt() {
-                    // Always place `--` before the positional prompt so prompts starting with `-`
-                    // cannot be parsed as `agy` flags.
-                    args.push(OsString::from("--"));
-                    args.push(OsString::from(prompt));
-                }
+                args.push(OsString::from("--disable-slash-commands"));
+                append_agy_model_and_effort_args(&mut args, model, snapshot.resolved_reasoning())?;
+                append_agy_permission_args(
+                    &mut args,
+                    permissions,
+                    effective_allow_write,
+                    is_full_access,
+                    context.allow_ssd_build_dir(),
+                );
+                append_agy_image_dirs(&mut args, &canonical_images);
+                let effective_prompt = format_agy_prompt_with_images(prompt, &canonical_images);
+                // Agy's --print option can consume the next flag as its prompt. Keep
+                // every option first and attach the prompt to --print as one argv value.
+                args.push(OsString::from(format!("--print={effective_prompt}")));
                 Ok((self.agy_binary.clone(), args))
             }
         }
     }
+}
+
+fn append_agy_image_dirs(args: &mut Vec<OsString>, image_paths: &[String]) {
+    let mut dirs = BTreeSet::new();
+    for image_path in image_paths {
+        if let Some(parent) = Path::new(image_path).parent() {
+            dirs.insert(parent.to_path_buf());
+        }
+    }
+    for dir in dirs {
+        args.push(OsString::from("--add-dir"));
+        args.push(dir.as_os_str().to_os_string());
+    }
+}
+
+fn format_agy_prompt_with_images<'a>(prompt: &'a str, image_paths: &[String]) -> Cow<'a, str> {
+    if image_paths.is_empty() {
+        return Cow::Borrowed(prompt);
+    }
+    let mut out = String::from(
+        "[ATTACHED_IMAGES]\nThe user attached local image file(s). Inspect each image path directly with read_file before answering:\n",
+    );
+    for path in image_paths {
+        out.push_str("- ");
+        out.push_str(path);
+        out.push('\n');
+    }
+    out.push('\n');
+    out.push_str(prompt);
+    Cow::Owned(out)
+}
+
+fn ssd_build_writable_dir_if_present() -> Option<&'static Path> {
+    let ssd_root = Path::new(FORBIDDEN_SSD_BUILD_PREFIX);
+    ssd_root.is_dir().then_some(ssd_root)
+}
+
+fn append_codex_sandbox_args(
+    args: &mut Vec<OsString>,
+    is_full_access: bool,
+    effective_allow_write: bool,
+) {
+    if is_full_access {
+        args.push(OsString::from("--dangerously-bypass-approvals-and-sandbox"));
+        args.push(OsString::from("-s"));
+        args.push(OsString::from("danger-full-access"));
+    } else if effective_allow_write {
+        // `--approve-for-me` implies `workspace-write` internally and
+        // conflicts with `-s <SANDBOX_MODE>` in `codex exec`.
+        args.push(OsString::from("--approve-for-me"));
+        if let Some(ssd_dir) = ssd_build_writable_dir_if_present() {
+            args.push(OsString::from("--add-dir"));
+            args.push(ssd_dir.as_os_str().to_os_string());
+        }
+    } else {
+        args.push(OsString::from("-s"));
+        args.push(OsString::from("read-only"));
+    }
+}
+
+fn append_agy_model_and_effort_args(
+    args: &mut Vec<OsString>,
+    model: &str,
+    resolved_reasoning: Option<&str>,
+) -> Result<(), ExecutionSupervisorError> {
+    let effective_model = normalize_agy_model_id(model, resolved_reasoning.is_some());
+    args.push(OsString::from("--model"));
+    args.push(OsString::from(effective_model.as_ref()));
+    if let Some(reasoning) = resolved_reasoning {
+        let tier = normalize_agy_reasoning_tier(
+            validate_reasoning_tier(reasoning)?,
+            effective_model.as_ref(),
+        );
+        args.push(OsString::from("--effort"));
+        args.push(OsString::from(tier));
+    }
+    Ok(())
+}
+
+fn append_agy_permission_args(
+    args: &mut Vec<OsString>,
+    permissions: heterarchy_orchestration_operations::ExecutionPermissions,
+    effective_allow_write: bool,
+    is_full_access: bool,
+    allow_ssd_build_dir: bool,
+) {
+    if is_full_access {
+        args.push(OsString::from("--dangerously-skip-permissions"));
+    } else if effective_allow_write {
+        args.push(OsString::from("--mode"));
+        args.push(OsString::from("accept-edits"));
+        args.push(OsString::from("--sandbox"));
+        if let Some(ssd_dir) = ssd_build_writable_dir_if_present() {
+            args.push(OsString::from("--add-dir"));
+            args.push(ssd_dir.as_os_str().to_os_string());
+        }
+        if permissions.allow_local_shell() {
+            let settings_json =
+                build_agy_workspace_write_settings_json(permissions.allow_network());
+            args.push(OsString::from("--settings"));
+            args.push(OsString::from(settings_json));
+        }
+    } else {
+        let settings_json = build_agy_read_only_settings_json(permissions.allow_network());
+        args.push(OsString::from("--sandbox"));
+        if allow_ssd_build_dir
+            && permissions.allow_local_shell()
+            && let Some(ssd_dir) = ssd_build_writable_dir_if_present()
+        {
+            args.push(OsString::from("--add-dir"));
+            args.push(ssd_dir.as_os_str().to_os_string());
+        }
+        args.push(OsString::from("--settings"));
+        args.push(OsString::from(settings_json));
+    }
+}
+
+fn build_agy_workspace_write_settings_json(allow_network: bool) -> String {
+    let mut deny = Vec::new();
+    let mut allow = vec!["command(*)"];
+    if allow_network {
+        allow.push("read_url(*)");
+    } else {
+        deny.push("download_url(*)");
+        deny.push("execute_url(*)");
+    }
+    serde_json::json!({
+        "permissions": {
+            "deny": deny,
+            "allow": allow,
+        }
+    })
+    .to_string()
+}
+
+fn build_agy_read_only_settings_json(allow_network: bool) -> String {
+    const ALLOW_BASE: [&str; 24] = [
+        "command(ls)",
+        "command(find)",
+        "command(rg)",
+        "command(grep)",
+        "command(cat)",
+        "command(head)",
+        "command(tail)",
+        "command(wc)",
+        "command(tree)",
+        "command(pwd)",
+        "command(git status)",
+        "command(git log)",
+        "command(git diff)",
+        "command(git show)",
+        "command(git branch)",
+        "command(codegraph *)",
+        "command(.codex/rust-ssd *)",
+        "command(cargo test*)",
+        "command(cargo check*)",
+        "command(cargo clippy*)",
+        "command(npm test*)",
+        "command(npm run *)",
+        "command(uv run pytest*)",
+        "command(python3 *)",
+    ];
+    const DENY_RULES: [&str; 4] = [
+        "write_file(*)",
+        "download_url(*)",
+        "execute_url(*)",
+        "unsandboxed(*)",
+    ];
+    let mut allow: Vec<&str> = ALLOW_BASE.to_vec();
+    if allow_network {
+        allow.push("read_url(*)");
+    }
+    serde_json::json!({
+        "permissions": {
+            "deny": DENY_RULES,
+            "allow": allow,
+        }
+    })
+    .to_string()
 }

@@ -1,15 +1,14 @@
 mod guards;
 mod prompt;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use forge_domain::{
-    ActivityId, AgentAssignmentId, DagNodeId, DagRevisionNumber, GoalId, WorkspaceId,
-};
+use forge_domain::{ActivityId, AgentAssignmentId, WorkspaceId};
 use heterarchy_orchestration_operations::{
     AssignmentExecutionSnapshot, AssignmentExecutionSnapshotParts, ClaimSwarmWakeupCommand,
     CompleteSwarmTurnCommand, ExecutionAttemptKey, ExecutionPermissions, ExecutionTimeouts,
@@ -25,12 +24,15 @@ use heterarchy_orchestration_sessions::{
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
-use self::guards::InflightMemberGuard;
 pub(super) use self::guards::WorkingTurnDropGuard;
+use self::guards::{
+    InflightMemberGuard, InflightMembersMap, InflightTurnEntry, inflight_entry_still_present,
+    wait_for_inflight_entry_removal,
+};
 use self::prompt::build_swarm_execution_context;
 use crate::execution_supervisor::{
-    CliExecutionContext, ExecutionRunner, ExecutionSupervisor, ExecutionSupervisorError,
-    LocalProcessRunner, SupervisionOutcome,
+    CliExecutionContext, ExecutionCancellation, ExecutionRunner, ExecutionSupervisor,
+    ExecutionSupervisorError, LocalProcessRunner, SupervisionOutcome,
 };
 use crate::{CatalogHandle, OrchestrationRuntime};
 
@@ -38,6 +40,8 @@ use super::{
     DEFAULT_QUOTA_EXIT_CODE, DEFAULT_SWARM_SUPERVISION_SLOTS, MAX_SPAWNING_PARENT_SLOTS,
     SwarmDispatchError, member_requires_parent_spawner_slot,
 };
+
+const OUT_OF_BAND_TERMINATION_GRACE: Duration = Duration::from_millis(250);
 
 /// Classification of a spawned `CLI` exit code at an attempt boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,6 +122,7 @@ pub struct SwarmDispatchTurnRequest {
     pub timeouts: ExecutionTimeouts,
     pub dispatched_at_ms: i64,
     pub clean_exit_output: Option<SwarmTurnOutput>,
+    pub allow_subagents: bool,
 }
 
 /// Durable member-state transition applied when a supervised Swarm turn finishes.
@@ -179,7 +184,7 @@ pub struct SwarmRuntimeDispatcher<R = LocalProcessRunner> {
     pub(super) supervisor: ExecutionSupervisor<R>,
     total_dispatch_slots: Arc<Semaphore>,
     parent_spawner_slots: Arc<Semaphore>,
-    inflight_members: Arc<Mutex<BTreeSet<(Uuid, Uuid)>>>,
+    inflight_members: InflightMembersMap,
     exit_policy: SwarmExitPolicy,
     orchestration_backend_addr: Option<SocketAddr>,
     worker_bearer_file: Option<PathBuf>,
@@ -249,7 +254,7 @@ impl<R: ExecutionRunner + 'static> SwarmRuntimeDispatcher<R> {
             supervisor,
             total_dispatch_slots: Arc::new(Semaphore::new(DEFAULT_SWARM_SUPERVISION_SLOTS)),
             parent_spawner_slots: Arc::new(Semaphore::new(MAX_SPAWNING_PARENT_SLOTS)),
-            inflight_members: Arc::new(Mutex::new(BTreeSet::new())),
+            inflight_members: Arc::new(Mutex::new(BTreeMap::new())),
             exit_policy: SwarmExitPolicy::default(),
             orchestration_backend_addr: None,
             worker_bearer_file: None,
@@ -274,7 +279,7 @@ impl<R: ExecutionRunner + 'static> SwarmRuntimeDispatcher<R> {
             supervisor,
             total_dispatch_slots: Arc::new(Semaphore::new(DEFAULT_SWARM_SUPERVISION_SLOTS)),
             parent_spawner_slots: Arc::new(Semaphore::new(MAX_SPAWNING_PARENT_SLOTS)),
-            inflight_members: Arc::new(Mutex::new(BTreeSet::new())),
+            inflight_members: Arc::new(Mutex::new(BTreeMap::new())),
             exit_policy: SwarmExitPolicy::default(),
             orchestration_backend_addr: None,
             worker_bearer_file: None,
@@ -405,6 +410,144 @@ impl<R: ExecutionRunner + 'static> SwarmRuntimeDispatcher<R> {
             .saturating_sub(self.parent_spawner_slots.available_permits())
     }
 
+    /// Signal cooperative cancellation for every in-flight dispatched turn belonging to
+    /// `swarm_run_id`, causing supervised child process groups to receive `SIGTERM -> SIGKILL`
+    /// and be reaped without leaking slots or orphaned workers.
+    #[must_use]
+    pub fn cancel_inflight_run(&self, swarm_run_id: Uuid) -> usize {
+        let cancellations: Vec<ExecutionCancellation> = self
+            .inflight_members
+            .lock()
+            .map(|guard| {
+                guard
+                    .iter()
+                    .filter(|((run_id, _), _)| *run_id == swarm_run_id)
+                    .map(|(_, entry)| entry.cancellation.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let count = cancellations.len();
+        for cancellation in cancellations {
+            cancellation.cancel();
+        }
+        count
+    }
+
+    /// Signal cancellation for all in-flight turns of `swarm_run_id` and await their
+    /// process-group termination and reaping up to `wait_budget`.
+    ///
+    /// Returns the number of in-flight turns signalled. If `wait_budget` elapses while
+    /// an entry is still in-flight with a prepared snapshot, invokes an ownership-verified
+    /// out-of-band `-pgid` termination fallback via [`ExecutionSupervisor`].
+    pub async fn cancel_and_wait_inflight_run(
+        &self,
+        swarm_run_id: Uuid,
+        wait_budget: Duration,
+    ) -> usize {
+        let targets: Vec<((Uuid, Uuid), InflightTurnEntry)> = self
+            .inflight_members
+            .lock()
+            .map(|guard| {
+                guard
+                    .iter()
+                    .filter(|((run_id, _), _)| *run_id == swarm_run_id)
+                    .map(|(&key, entry)| (key, entry.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let count = targets.len();
+        for (_, entry) in &targets {
+            entry.cancellation.cancel();
+        }
+        if targets.is_empty() || wait_budget.is_zero() {
+            return count;
+        }
+        let inflight = Arc::clone(&self.inflight_members);
+        let wait_result = tokio::time::timeout(wait_budget, async {
+            for (key, entry) in &targets {
+                wait_for_inflight_entry_removal(&inflight, *key, &entry.completed).await;
+            }
+        })
+        .await;
+        if wait_result.is_err() {
+            for (key, entry) in &targets {
+                if inflight_entry_still_present(&self.inflight_members, *key, &entry.completed)
+                    && let Some(snapshot_id) = entry.prepared_snapshot_id()
+                {
+                    let _ = self
+                        .supervisor
+                        .terminate_spawned_snapshot_out_of_band(
+                            snapshot_id,
+                            OUT_OF_BAND_TERMINATION_GRACE,
+                        )
+                        .await;
+                }
+            }
+        }
+        count
+    }
+
+    /// Signal cooperative cancellation for a single in-flight dispatched member turn.
+    #[must_use]
+    pub fn cancel_inflight_member(&self, swarm_run_id: Uuid, member_id: Uuid) -> bool {
+        let cancellation = self
+            .inflight_members
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(&(swarm_run_id, member_id)).cloned())
+            .map(|entry| entry.cancellation);
+        if let Some(cancellation) = cancellation {
+            cancellation.cancel();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Signal cancellation for a single in-flight member turn and await its termination
+    /// and reaping up to `wait_budget`.
+    ///
+    /// If `wait_budget` elapses while the entry is still in-flight with a prepared
+    /// snapshot, invokes an ownership-verified out-of-band `-pgid` termination fallback
+    /// via [`ExecutionSupervisor`].
+    pub async fn cancel_and_wait_inflight_member(
+        &self,
+        swarm_run_id: Uuid,
+        member_id: Uuid,
+        wait_budget: Duration,
+    ) -> bool {
+        let key = (swarm_run_id, member_id);
+        let target = self
+            .inflight_members
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(&key).cloned());
+        let Some(entry) = target else {
+            return false;
+        };
+        entry.cancellation.cancel();
+        if !wait_budget.is_zero() {
+            let wait_result = tokio::time::timeout(
+                wait_budget,
+                wait_for_inflight_entry_removal(&self.inflight_members, key, &entry.completed),
+            )
+            .await;
+            if wait_result.is_err()
+                && inflight_entry_still_present(&self.inflight_members, key, &entry.completed)
+                && let Some(snapshot_id) = entry.prepared_snapshot_id()
+            {
+                let _ = self
+                    .supervisor
+                    .terminate_spawned_snapshot_out_of_band(
+                        snapshot_id,
+                        OUT_OF_BAND_TERMINATION_GRACE,
+                    )
+                    .await;
+            }
+        }
+        true
+    }
+
     /// Dispatch one `WakeQueued` Swarm member turn:
     /// 1. Enforces single-flight per `(swarm_run_id, member_id)`.
     /// 2. Acquires a parent-spawner permit first (if `member_requires_parent_spawner_slot`)
@@ -456,7 +599,7 @@ impl<R: ExecutionRunner + 'static> SwarmRuntimeDispatcher<R> {
         F: FnOnce(&SwarmDispatchTurnRequest, &AssignmentExecutionSnapshot) -> Fut + Send + 'static,
         Fut: Future<Output = Result<Option<SwarmTurnOutput>, SwarmDispatchError>> + Send + 'static,
     {
-        let inflight_guard = InflightMemberGuard::try_acquire(
+        let (inflight_guard, cancellation) = InflightMemberGuard::try_acquire(
             &self.inflight_members,
             request.swarm_run_id,
             request.member_id,
@@ -469,31 +612,50 @@ impl<R: ExecutionRunner + 'static> SwarmRuntimeDispatcher<R> {
         )?;
 
         let parent_permit = if needs_parent_slot {
-            Some(
-                Arc::clone(&self.parent_spawner_slots)
-                    .acquire_owned()
-                    .await
-                    .map_err(|_| SwarmDispatchError::SemaphoreClosed)?,
-            )
+            let permit = tokio::select! {
+                biased;
+                () = cancellation.cancelled() => {
+                    return Err(SwarmDispatchError::Supervisor(
+                        ExecutionSupervisorError::CancelledBeforeSpawn,
+                    ));
+                }
+                acquired = Arc::clone(&self.parent_spawner_slots).acquire_owned() => {
+                    acquired.map_err(|_| SwarmDispatchError::SemaphoreClosed)?
+                }
+            };
+            Some(permit)
         } else {
             None
         };
 
-        let total_permit = Arc::clone(&self.total_dispatch_slots)
-            .acquire_owned()
-            .await
-            .map_err(|_| SwarmDispatchError::SemaphoreClosed)?;
+        let total_permit = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => {
+                return Err(SwarmDispatchError::Supervisor(
+                    ExecutionSupervisorError::CancelledBeforeSpawn,
+                ));
+            }
+            acquired = Arc::clone(&self.total_dispatch_slots).acquire_owned() => {
+                acquired.map_err(|_| SwarmDispatchError::SemaphoreClosed)?
+            }
+        };
+
+        if cancellation.is_cancelled() {
+            return Err(SwarmDispatchError::Supervisor(
+                ExecutionSupervisorError::CancelledBeforeSpawn,
+            ));
+        }
 
         let guards = ClaimedTurnGuards {
             needs_parent_slot,
-            _inflight_guard: inflight_guard,
+            inflight_guard,
             _parent_permit: parent_permit,
             _total_permit: total_permit,
         };
         let dispatcher = self.clone();
         tokio::spawn(async move {
             dispatcher
-                .execute_claimed_turn_owned(request, guards, on_clean_exit)
+                .execute_claimed_turn_owned(request, guards, cancellation, on_clean_exit)
                 .await
         })
         .await
@@ -506,6 +668,7 @@ impl<R: ExecutionRunner + 'static> SwarmRuntimeDispatcher<R> {
         self,
         mut request: SwarmDispatchTurnRequest,
         guards: ClaimedTurnGuards,
+        cancellation: ExecutionCancellation,
         on_clean_exit: F,
     ) -> Result<SwarmDispatchedTurnOutcome, SwarmDispatchError>
     where
@@ -513,9 +676,22 @@ impl<R: ExecutionRunner + 'static> SwarmRuntimeDispatcher<R> {
         Fut: Future<Output = Result<Option<SwarmTurnOutput>, SwarmDispatchError>> + Send + 'static,
     {
         let needs_parent_slot = guards.needs_parent_slot;
-        let _keep_guards = guards;
 
+        if cancellation.is_cancelled() {
+            return Err(SwarmDispatchError::Supervisor(
+                ExecutionSupervisorError::CancelledBeforeSpawn,
+            ));
+        }
         let (wakeup_batch, committed_snapshot) = self.claim_and_seal_snapshot(&request)?;
+        guards
+            .inflight_guard
+            .record_prepared_snapshot_id(committed_snapshot.snapshot_id());
+        let _keep_guards = guards;
+        let turn_policy = self.load_turn_policy_context(
+            request.workspace_id,
+            request.swarm_run_id,
+            &wakeup_batch,
+        )?;
         let attempt_key = committed_snapshot.attempt_key();
         let mut working_guard = WorkingTurnDropGuard::arm(
             Arc::clone(&self.operations),
@@ -529,12 +705,17 @@ impl<R: ExecutionRunner + 'static> SwarmRuntimeDispatcher<R> {
         let supervision_result = match build_swarm_execution_context(
             &request,
             &wakeup_batch,
+            Some(&turn_policy),
             self.orchestration_backend_addr,
             self.worker_bearer_file.as_deref(),
         ) {
             Ok(context) => {
                 self.supervisor
-                    .supervise_attempt_with_context(attempt_key, context)
+                    .supervise_attempt_with_context_and_cancellation(
+                        attempt_key,
+                        context,
+                        cancellation,
+                    )
                     .await
             }
             Err(context_err) => Err(context_err),
@@ -623,6 +804,108 @@ impl<R: ExecutionRunner + 'static> SwarmRuntimeDispatcher<R> {
         Ok((preference, profile.revision()))
     }
 
+    fn load_turn_policy_context(
+        &self,
+        workspace_id: WorkspaceId,
+        swarm_run_id: Uuid,
+        wakeup_batch: &SwarmWakeupBatch,
+    ) -> Result<prompt::SwarmTurnPolicyContext, SwarmDispatchError> {
+        let current_member = wakeup_batch.member();
+        let current_role = current_member.role_kind();
+        let batch_authors: BTreeSet<&str> = wakeup_batch
+            .messages()
+            .iter()
+            .map(heterarchy_orchestration_operations::SwarmBoardMessage::author_roster_name)
+            .collect();
+
+        let (
+            max_members,
+            active_member_count,
+            max_spawn_depth,
+            required_verifier_quorum,
+            excluded_models,
+            converged_commit_oid,
+            converged_diff_digest_hex,
+            upstream_candidates,
+        ) = {
+            let catalog = self.lock_operations()?;
+            let snapshot = catalog
+                .get_swarm_run_snapshot(workspace_id, swarm_run_id)?
+                .ok_or(SwarmError::NotFound("swarm run"))?;
+            let run = snapshot.run();
+            let active_count = snapshot
+                .members()
+                .iter()
+                .filter(|member| member.member_state() != SwarmMemberState::Killed)
+                .count();
+            let excluded =
+                catalog.effective_swarm_excluded_models(workspace_id, Some(swarm_run_id))?;
+            let converged_oid = run
+                .converged_commit_oid()
+                .map(|oid| oid.as_str().to_owned());
+            let converged_digest = run.converged_diff_digest().map(encode_lower_hex_32);
+            let candidates = collect_upstream_snapshot_targets(
+                &catalog,
+                &snapshot,
+                current_member.member_id(),
+                current_role,
+                &batch_authors,
+            )?;
+            (
+                run.max_members(),
+                active_count,
+                run.max_spawn_depth(),
+                run.required_verifier_quorum(),
+                excluded,
+                converged_oid,
+                converged_digest,
+                candidates,
+            )
+        };
+
+        let upstream_turn_outputs =
+            collect_upstream_turn_summaries(self.supervisor.runner(), upstream_candidates);
+
+        let allowed_profiles = {
+            let profiles_guard = self.lock_profiles()?;
+            profiles_guard
+                .list_profiles(64)?
+                .into_iter()
+                .filter(|profile| profile.lifecycle_state() == AgentProfileLifecycleState::Active)
+                .filter_map(|profile| {
+                    let pref = profile.execution_preference()?;
+                    if heterarchy_orchestration_sessions::is_retired_model_id(pref.preferred_model())
+                        || heterarchy_orchestration_policy::organization_governance::is_model_excluded_in_set(
+                            pref.preferred_model(),
+                            &excluded_models,
+                        )
+                    {
+                        return None;
+                    }
+                    Some(prompt::AllowedSwarmProfileSummary {
+                        profile_id: profile.id(),
+                        display_name: profile.display_name().to_owned(),
+                        cli_engine: pref.cli_engine().as_str(),
+                        model_id: pref.preferred_model().to_owned(),
+                        reasoning: pref.preferred_reasoning().map(str::to_owned),
+                    })
+                })
+                .collect()
+        };
+
+        Ok(prompt::SwarmTurnPolicyContext {
+            max_members,
+            active_member_count,
+            max_spawn_depth,
+            required_verifier_quorum,
+            excluded_models,
+            allowed_profiles,
+            converged_commit_oid,
+            converged_diff_digest_hex,
+            upstream_turn_outputs,
+        })
+    }
+
     pub(super) fn claim_and_seal_snapshot(
         &self,
         request: &SwarmDispatchTurnRequest,
@@ -649,6 +932,11 @@ impl<R: ExecutionRunner + 'static> SwarmRuntimeDispatcher<R> {
         let (preference, profile_revision) = self.resolve_live_profile(profile_id)?;
 
         let mut catalog = self.lock_operations()?;
+        catalog.ensure_swarm_model_allowed(
+            request.workspace_id,
+            Some(request.swarm_run_id),
+            preference.preferred_model(),
+        )?;
         let wakeup_batch = catalog.claim_swarm_wakeup_batch(ClaimSwarmWakeupCommand {
             workspace_id: request.workspace_id,
             swarm_run_id: request.swarm_run_id,
@@ -720,6 +1008,7 @@ impl<R: ExecutionRunner + 'static> SwarmRuntimeDispatcher<R> {
                 let failure_disposition = if matches!(
                     supervisor_err,
                     ExecutionSupervisorError::OwnershipMismatch { .. }
+                        | ExecutionSupervisorError::CancelledBeforeSpawn
                 ) {
                     SwarmTurnFailureDisposition::Stopped
                 } else {
@@ -893,19 +1182,7 @@ fn build_and_commit_member_snapshot(
     let attempt = u32::try_from(claimed_member.attempt_epoch()).map_err(|_| {
         SnapshotValidationError::InvalidIdentity("swarm member attempt_epoch exceeds u32::MAX")
     })?;
-    let (goal_id, dag_revision, node_id) = match run_mode {
-        SwarmRunMode::DagNodeHybrid {
-            goal_id,
-            dag_revision,
-            node_id,
-            ..
-        } => (goal_id, dag_revision, node_id),
-        SwarmRunMode::Standalone => (
-            GoalId::from_uuid(request.swarm_run_id),
-            DagRevisionNumber::INITIAL,
-            DagNodeId::from_uuid(request.swarm_run_id),
-        ),
-    };
+    let (goal_id, dag_revision, node_id) = run_mode.execution_snapshot_scope(request.swarm_run_id);
     let attempt_key = ExecutionAttemptKey::new(
         request.workspace_id,
         goal_id,
@@ -920,7 +1197,10 @@ fn build_and_commit_member_snapshot(
         .unwrap_or_else(|| request.default_worktree.clone());
     let allow_write = request.permissions.allow_workspace_write()
         && claimed_member.workspace_mode() != SwarmWorkspaceMode::Inherit
-        && claimed_member.role_kind() != SwarmRoleKind::Verifier;
+        && matches!(
+            claimed_member.role_kind(),
+            SwarmRoleKind::Worker | SwarmRoleKind::Helper
+        );
     let effective_permissions = ExecutionPermissions::new(
         allow_write,
         request.permissions.allow_local_shell(),
@@ -943,10 +1223,13 @@ fn build_and_commit_member_snapshot(
         timeouts: request.timeouts,
         committed_at_ms: request.dispatched_at_ms,
     };
-    let snapshot = AssignmentExecutionSnapshot::resolve_from_profile(
+    let excluded_models = catalog
+        .effective_swarm_excluded_models(request.workspace_id, Some(request.swarm_run_id))?;
+    let snapshot = AssignmentExecutionSnapshot::resolve_from_profile_with_exclusions(
         parts,
         Some(preference),
         profile_revision,
+        &excluded_models,
     )?;
     let (committed, _ledger) =
         catalog.commit_assignment_execution_snapshot(request.snapshot_request_id, &snapshot)?;
@@ -955,7 +1238,7 @@ fn build_and_commit_member_snapshot(
 
 struct ClaimedTurnGuards {
     needs_parent_slot: bool,
-    _inflight_guard: InflightMemberGuard,
+    inflight_guard: InflightMemberGuard,
     _parent_permit: Option<tokio::sync::OwnedSemaphorePermit>,
     _total_permit: tokio::sync::OwnedSemaphorePermit,
 }
@@ -974,4 +1257,141 @@ fn find_concurrently_killed_member(
         .iter()
         .find(|m| m.member_id() == member_id && m.member_state() == SwarmMemberState::Killed)
         .cloned())
+}
+
+struct UpstreamSnapshotTarget {
+    roster_name: String,
+    role_kind: SwarmRoleKind,
+    snapshot_id: Uuid,
+    attempt_key: ExecutionAttemptKey,
+}
+
+fn is_upstream_role_for(downstream: SwarmRoleKind, candidate: SwarmRoleKind) -> bool {
+    match downstream {
+        SwarmRoleKind::Monitor => false,
+        SwarmRoleKind::Coordinator => matches!(
+            candidate,
+            SwarmRoleKind::Worker | SwarmRoleKind::Helper | SwarmRoleKind::Verifier
+        ),
+        SwarmRoleKind::Worker | SwarmRoleKind::Helper => candidate == SwarmRoleKind::Coordinator,
+        SwarmRoleKind::Verifier => matches!(
+            candidate,
+            SwarmRoleKind::Coordinator | SwarmRoleKind::Worker | SwarmRoleKind::Helper
+        ),
+    }
+}
+
+fn collect_upstream_snapshot_targets(
+    catalog: &OperationsCatalog,
+    snapshot: &heterarchy_orchestration_operations::SwarmRunSnapshot,
+    current_member_id: Uuid,
+    current_role: SwarmRoleKind,
+    batch_authors: &BTreeSet<&str>,
+) -> Result<Vec<UpstreamSnapshotTarget>, SwarmDispatchError> {
+    if current_role == SwarmRoleKind::Monitor {
+        return Ok(Vec::new());
+    }
+    let eligible: Vec<&SwarmMemberRecord> = snapshot
+        .members()
+        .iter()
+        .filter(|member| {
+            member.member_id() != current_member_id
+                && member.member_state() == SwarmMemberState::Waiting
+                && member.turns_used() > 0
+                && is_upstream_role_for(current_role, member.role_kind())
+                && !batch_authors.contains(member.roster_name())
+        })
+        .collect();
+    if eligible.is_empty() {
+        return Ok(Vec::new());
+    }
+    let run = snapshot.run();
+    let latest_map = catalog.list_latest_swarm_member_snapshots(run)?;
+    let (goal_id, dag_revision, node_id) = run.mode().execution_snapshot_scope(run.swarm_run_id());
+    let mut targets = Vec::with_capacity(eligible.len());
+    for member in eligible {
+        let Some(latest) = latest_map.get(&member.member_id()) else {
+            continue;
+        };
+        let Ok(attempt_key) = ExecutionAttemptKey::new(
+            run.workspace_id(),
+            goal_id,
+            dag_revision,
+            node_id,
+            AgentAssignmentId::from_uuid(member.member_id()),
+            latest.attempt,
+        ) else {
+            continue;
+        };
+        targets.push(UpstreamSnapshotTarget {
+            roster_name: member.roster_name().to_owned(),
+            role_kind: member.role_kind(),
+            snapshot_id: latest.snapshot_id,
+            attempt_key,
+        });
+    }
+    Ok(targets)
+}
+
+fn collect_upstream_turn_summaries<R: ExecutionRunner>(
+    runner: &R,
+    upstream_candidates: Vec<UpstreamSnapshotTarget>,
+) -> Vec<prompt::CompletedUpstreamTurnSummary> {
+    const MAX_UPSTREAM_MEMBER_SUMMARY_BYTES: usize = 40_960;
+    const MAX_TOTAL_UPSTREAM_SUMMARY_BYTES: usize = 81_920;
+
+    let mut outputs = Vec::new();
+    let mut total_bytes: usize = 0;
+    for target in upstream_candidates {
+        if total_bytes >= MAX_TOTAL_UPSTREAM_SUMMARY_BYTES {
+            break;
+        }
+        let remaining = MAX_TOTAL_UPSTREAM_SUMMARY_BYTES
+            .saturating_sub(total_bytes)
+            .min(MAX_UPSTREAM_MEMBER_SUMMARY_BYTES);
+        if let Some(raw_text) =
+            read_bounded_runner_output(runner, target.snapshot_id, target.attempt_key)
+            && let Some(summary) = prompt::extract_clean_upstream_turn_summary(&raw_text, remaining)
+        {
+            total_bytes = total_bytes.saturating_add(summary.len());
+            outputs.push(prompt::CompletedUpstreamTurnSummary {
+                roster_name: target.roster_name,
+                role_kind: target.role_kind,
+                attempt: target.attempt_key.attempt(),
+                summary,
+            });
+        }
+    }
+    outputs
+}
+
+fn read_bounded_runner_output<R: ExecutionRunner>(
+    runner: &R,
+    snapshot_id: Uuid,
+    attempt_key: ExecutionAttemptKey,
+) -> Option<String> {
+    const MAX_SCAN_BYTES: usize = 1_048_576;
+    let mut offset: u64 = 0;
+    let mut collected = String::new();
+    for _ in 0..32 {
+        let chunk = runner
+            .read_captured_snapshot_output(snapshot_id, attempt_key, offset)
+            .ok()??;
+        if !chunk.text().is_empty() {
+            collected.push_str(chunk.text());
+        }
+        if chunk.closed() || chunk.offset() <= offset || collected.len() >= MAX_SCAN_BYTES {
+            break;
+        }
+        offset = chunk.offset();
+    }
+    (!collected.is_empty()).then_some(collected)
+}
+
+fn encode_lower_hex_32(bytes: [u8; 32]) -> String {
+    let mut out = String::with_capacity(64);
+    for byte in bytes {
+        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{byte:02x}"));
+    }
+    out
 }

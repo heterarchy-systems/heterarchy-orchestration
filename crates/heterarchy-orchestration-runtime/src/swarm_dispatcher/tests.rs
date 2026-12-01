@@ -59,12 +59,8 @@ struct TestNonSsdScratch(PathBuf);
 
 impl TestNonSsdScratch {
     fn new(label: &str) -> Result<Self, std::io::Error> {
-        let ambient = std::env::temp_dir();
-        let base = if ambient.starts_with(crate::execution_supervisor::FORBIDDEN_SSD_BUILD_PREFIX) {
-            PathBuf::from("/var/tmp")
-        } else {
-            ambient
-        };
+        let base = std::env::var_os("HETERARCHY_TEST_WORKTREE_ROOT")
+            .map_or_else(std::env::temp_dir, PathBuf::from);
         let path = base.join(format!("swarm-disp-{label}-{}", Uuid::now_v7()));
         std::fs::create_dir_all(&path)?;
         Ok(Self(path))
@@ -293,6 +289,7 @@ fn sample_dispatch_request(
         timeouts: ExecutionTimeouts::new(2_000, 10_000, 500)?,
         dispatched_at_ms,
         clean_exit_output: None,
+        allow_subagents: false,
     })
 }
 
@@ -306,11 +303,12 @@ fn setup_swarm_run_with_coordinator(
             workspace_id,
             title: "Swarm Slice 4 Test".to_owned(),
             mode: SwarmRunMode::Standalone,
-            max_members: 32,
+            max_members: 12,
             max_spawn_depth: 2,
             max_total_turns: 500,
             required_verifier_quorum: 1,
             allow_worker_all_mention: false,
+            excluded_models: std::collections::BTreeSet::new(),
             baseline_commit_oid: SwarmCommitOid::new("0123456789abcdef0123456789abcdef01234567")?,
             baseline_tree_blake3: [0x11; 32],
             created_at_ms: 100,
@@ -558,22 +556,47 @@ fn verify_dispatched_codex_plan(
         plan.env().get("HETERARCHY_ORCHESTRATION_BEARER_FILE"),
         Some(&bearer_file.as_os_str().to_os_string())
     );
-    assert_eq!(
-        plan.args(),
-        &[
-            OsString::from("exec"),
-            OsString::from("-m"),
-            OsString::from("gpt-6-luna"),
-            OsString::from("-c"),
-            OsString::from("model_reasoning_effort=\"high\""),
-            OsString::from("-s"),
-            OsString::from("workspace-write"),
-            OsString::from("-c"),
-            OsString::from("sandbox_workspace_write.network_access=false"),
-            OsString::from("--"),
-            OsString::from(prompt),
-        ]
-    );
+    let mut expected_codex_args = vec![
+        OsString::from("exec"),
+        OsString::from("--skip-git-repo-check"),
+        OsString::from("--ephemeral"),
+        OsString::from("-m"),
+        OsString::from("gpt-6-luna"),
+        OsString::from("-c"),
+        OsString::from("model_reasoning_effort=\"high\""),
+        OsString::from("-c"),
+        OsString::from("model_provider=\"openai\""),
+        OsString::from("-c"),
+        OsString::from("openai_base_url=\"\""),
+        OsString::from("-c"),
+        OsString::from("notify=[]"),
+        OsString::from("-c"),
+        OsString::from("features.hooks=false"),
+        OsString::from("-c"),
+        OsString::from("features.plugin_hooks=false"),
+        OsString::from("-c"),
+        OsString::from("features.computer_use=false"),
+        OsString::from("-c"),
+        OsString::from("features.browser_use=false"),
+        OsString::from("-c"),
+        OsString::from("features.apps=false"),
+        OsString::from("-c"),
+        OsString::from("agents.enabled=false"),
+        OsString::from("-c"),
+        OsString::from("mcp_servers={}"),
+        OsString::from("-c"),
+        OsString::from("web_search=\"disabled\""),
+        OsString::from("--approve-for-me"),
+    ];
+    if std::path::Path::new(crate::execution_supervisor::FORBIDDEN_SSD_BUILD_PREFIX).is_dir() {
+        expected_codex_args.push(OsString::from("--add-dir"));
+        expected_codex_args.push(OsString::from(
+            crate::execution_supervisor::FORBIDDEN_SSD_BUILD_PREFIX,
+        ));
+    }
+    expected_codex_args.push(OsString::from("--"));
+    expected_codex_args.push(OsString::from(prompt));
+    assert_eq!(plan.args(), expected_codex_args.as_slice());
     Ok(())
 }
 
@@ -619,20 +642,55 @@ async fn agy_verifier_dispatch_snapshot_guards_flag_like_prompt_with_double_dash
         [("PATH", "/usr/bin:/bin")],
         &flag_like_ctx,
     )?;
+    let expected_read_only_settings = serde_json::json!({
+        "permissions": {
+            "deny": [
+                "write_file(*)",
+                "download_url(*)",
+                "execute_url(*)",
+                "unsandboxed(*)"
+            ],
+            "allow": [
+                "command(ls)",
+                "command(find)",
+                "command(rg)",
+                "command(grep)",
+                "command(cat)",
+                "command(head)",
+                "command(tail)",
+                "command(wc)",
+                "command(tree)",
+                "command(pwd)",
+                "command(git status)",
+                "command(git log)",
+                "command(git diff)",
+                "command(git show)",
+                "command(git branch)",
+                "command(codegraph *)",
+                "command(.codex/rust-ssd *)",
+                "command(cargo test*)",
+                "command(cargo check*)",
+                "command(cargo clippy*)",
+                "command(npm test*)",
+                "command(npm run *)",
+                "command(uv run pytest*)",
+                "command(python3 *)"
+            ]
+        }
+    })
+    .to_string();
     assert_eq!(
         agy_plan.args(),
         &[
-            OsString::from("--print"),
             OsString::from("--disable-slash-commands"),
             OsString::from("--model"),
-            OsString::from("claude-opus-5-5-medium"),
+            OsString::from("claude-opus-5-5"),
             OsString::from("--effort"),
             OsString::from("high"),
-            OsString::from("--mode"),
-            OsString::from("plan"),
             OsString::from("--sandbox"),
-            OsString::from("--"),
-            OsString::from("--dangerously-skip-permissions"),
+            OsString::from("--settings"),
+            OsString::from(expected_read_only_settings),
+            OsString::from("--print=--dangerously-skip-permissions"),
         ]
     );
     Ok(())
@@ -885,6 +943,50 @@ async fn dispatch_turn_at(
         .await?)
 }
 
+fn assert_crash_and_quota_state(crashed: &SwarmTurnDisposition, quota_hit: &SwarmTurnDisposition) {
+    assert!(matches!(
+        crashed,
+        SwarmTurnDisposition::TransientFailed {
+            exit_code: Some(1),
+            ..
+        }
+    ));
+    assert_eq!(crashed.member().committed_seen_seq(), 0);
+    assert_eq!(
+        crashed.member().member_state(),
+        SwarmMemberState::WakeQueued
+    );
+    assert_eq!(quota_hit.member().committed_seen_seq(), 0);
+    assert_eq!(
+        quota_hit.member().member_state(),
+        SwarmMemberState::SuspendedQuota
+    );
+}
+
+fn assert_quota_recovery(
+    recovered: &SwarmDispatchedTurnOutcome,
+    quota_hit: &SwarmDispatchedTurnOutcome,
+    runner: &ScriptedRunner,
+) -> TestResult {
+    assert_eq!(recovered.wakeup_batch.messages().len(), 2);
+    assert_eq!(
+        recovered.committed_snapshot.resolved_engine(),
+        CliEngine::Codex
+    );
+    assert_eq!(recovered.committed_snapshot.resolved_model(), "gpt-6-luna");
+    assert!(
+        recovered.committed_snapshot.attempt_key().attempt()
+            > quota_hit.committed_snapshot.attempt_key().attempt()
+    );
+    assert_ne!(
+        recovered.committed_snapshot.snapshot_id(),
+        quota_hit.committed_snapshot.snapshot_id()
+    );
+    assert_eq!(recovered.disposition.member().committed_seen_seq(), 2);
+    assert_eq!(runner.recorded_snapshots()?.len(), 3);
+    Ok(())
+}
+
 #[tokio::test]
 async fn crash_watermark_preservation_and_attempt_boundary_quota_failover_lose_zero_messages()
 -> TestResult {
@@ -924,30 +1026,6 @@ async fn crash_watermark_preservation_and_attempt_boundary_quota_failover_lose_z
     runner.push_exit(DEFAULT_QUOTA_EXIT_CODE)?;
     runner.push_exit(0)?;
     let dispatcher = runtime.swarm_dispatcher(runner.clone());
-
-    let crashed =
-        dispatch_turn_at(&dispatcher, workspace_id, run_id, worker.member_id(), 200).await?;
-    assert!(matches!(
-        crashed.disposition,
-        SwarmTurnDisposition::TransientFailed {
-            exit_code: Some(1),
-            ..
-        }
-    ));
-    assert_eq!(crashed.disposition.member().committed_seen_seq(), 0);
-    assert_eq!(
-        crashed.disposition.member().member_state(),
-        SwarmMemberState::WakeQueued
-    );
-
-    let quota_hit =
-        dispatch_turn_at(&dispatcher, workspace_id, run_id, worker.member_id(), 250).await?;
-    assert_eq!(quota_hit.disposition.member().committed_seen_seq(), 0);
-    assert_eq!(
-        quota_hit.disposition.member().member_state(),
-        SwarmMemberState::SuspendedQuota
-    );
-
     let fallback_pref = ExecutionPreference::new(
         CliEngine::Codex,
         "gpt-6-luna".to_owned(),
@@ -955,7 +1033,39 @@ async fn crash_watermark_preservation_and_attempt_boundary_quota_failover_lose_z
         vec!["rust".to_owned()],
         Some(RolePromptDigest::new([0x5A; 32])?),
     )?;
-    let switched = dispatcher.switch_member_model_and_requeue(&SwitchSwarmMemberModelCommand {
+    let rejected_before_quota =
+        dispatcher.switch_member_model_and_requeue(&SwitchSwarmMemberModelCommand {
+            workspace_id,
+            swarm_run_id: run_id,
+            member_id: worker.member_id(),
+            target: SwarmModelSwitchTarget::UpdateProfilePreference {
+                request_id: Uuid::from_u128(0x7201),
+                profile_id: worker_prof,
+                expected_profile_revision: initial_rev,
+                new_preference: fallback_pref.clone(),
+            },
+            updated_at_ms: 190,
+        });
+    assert!(matches!(
+        rejected_before_quota,
+        Err(SwarmDispatchError::Swarm(
+            heterarchy_orchestration_operations::SwarmError::InvalidStateTransition(_)
+        ))
+    ));
+    let unchanged_profile = runtime
+        .profile_catalog_guard()?
+        .resolve(worker_prof)?
+        .ok_or("worker profile disappeared")?;
+    assert_eq!(unchanged_profile.revision(), initial_rev);
+
+    let crashed =
+        dispatch_turn_at(&dispatcher, workspace_id, run_id, worker.member_id(), 200).await?;
+
+    let quota_hit =
+        dispatch_turn_at(&dispatcher, workspace_id, run_id, worker.member_id(), 250).await?;
+    assert_crash_and_quota_state(&crashed.disposition, &quota_hit.disposition);
+
+    let switch_command = SwitchSwarmMemberModelCommand {
         workspace_id,
         swarm_run_id: run_id,
         member_id: worker.member_id(),
@@ -966,28 +1076,17 @@ async fn crash_watermark_preservation_and_attempt_boundary_quota_failover_lose_z
             new_preference: fallback_pref,
         },
         updated_at_ms: 300,
-    })?;
+    };
+    let switched = dispatcher.switch_member_model_and_requeue(&switch_command)?;
     assert_eq!(switched.member.member_state(), SwarmMemberState::WakeQueued);
     assert_eq!(switched.member.committed_seen_seq(), 0);
+    let replayed_switch = dispatcher.switch_member_model_and_requeue(&switch_command)?;
+    assert_eq!(replayed_switch.member, switched.member);
+    assert_eq!(replayed_switch.profile_revision, switched.profile_revision);
 
     let recovered =
         dispatch_turn_at(&dispatcher, workspace_id, run_id, worker.member_id(), 350).await?;
-    assert_eq!(recovered.wakeup_batch.messages().len(), 2);
-    assert_eq!(
-        recovered.committed_snapshot.resolved_engine(),
-        CliEngine::Codex
-    );
-    assert_eq!(recovered.committed_snapshot.resolved_model(), "gpt-6-luna");
-    assert!(
-        recovered.committed_snapshot.attempt_key().attempt()
-            > quota_hit.committed_snapshot.attempt_key().attempt()
-    );
-    assert_ne!(
-        recovered.committed_snapshot.snapshot_id(),
-        quota_hit.committed_snapshot.snapshot_id()
-    );
-    assert_eq!(recovered.disposition.member().committed_seen_seq(), 2);
-    assert_eq!(runner.recorded_snapshots()?.len(), 3);
+    assert_quota_recovery(&recovered, &quota_hit, &runner)?;
     Ok(())
 }
 
@@ -1785,5 +1884,408 @@ async fn clean_exit_hook_captures_output_on_zero_exit_skips_nonzero_and_recovers
         .ok_or("missing worker")?;
     assert_eq!(recovered_member.member_state(), SwarmMemberState::Stopped);
     assert_eq!(recovered_member.committed_seen_seq(), 1);
+    Ok(())
+}
+
+async fn wait_for_spawned_pgid(
+    runtime: &OrchestrationRuntime,
+    workspace_id: WorkspaceId,
+    swarm_run_id: Uuid,
+    member_id: Uuid,
+) -> TestResult<u32> {
+    use forge_domain::{AgentAssignmentId, DagNodeId, DagRevisionNumber};
+    use heterarchy_orchestration_operations::{ExecutionAttemptKey, LaunchLedgerState};
+
+    let attempt_key = ExecutionAttemptKey::new(
+        workspace_id,
+        GoalId::from_uuid(swarm_run_id),
+        DagRevisionNumber::INITIAL,
+        DagNodeId::from_uuid(swarm_run_id),
+        AgentAssignmentId::from_uuid(member_id),
+        1,
+    )?;
+    let wait_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let ops_handle = runtime.operations_catalog();
+        let maybe_pgid = {
+            let guard = ops_handle.catalog.lock().map_err(|_| "ops poisoned")?;
+            guard
+                .get_assignment_execution_snapshot(attempt_key)?
+                .and_then(|(_, ledger)| match ledger.state() {
+                    LaunchLedgerState::Spawned { ownership, .. } => Some(ownership.pgid()),
+                    _ => None,
+                })
+        };
+        if let Some(pgid) = maybe_pgid {
+            return Ok(pgid);
+        }
+        assert!(
+            std::time::Instant::now() < wait_deadline,
+            "timed out waiting for Spawned launch ledger"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+}
+
+fn assert_pgid_terminated(pgid: u32) -> TestResult {
+    let ps_out = std::process::Command::new("/bin/ps")
+        .args(["-axo", "pid=,pgid=,state="])
+        .output()?;
+    let survivors: Vec<&str> = std::str::from_utf8(&ps_out.stdout)?
+        .lines()
+        .filter(|line| {
+            line.split_whitespace()
+                .nth(1)
+                .and_then(|raw| raw.parse::<u32>().ok())
+                == Some(pgid)
+        })
+        .collect();
+    assert!(
+        survivors.is_empty(),
+        "expected process group {pgid} to be fully terminated and reaped, found: {survivors:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn abort_cancels_inflight_process_group_reaps_descendants_and_restores_slots() -> TestResult {
+    use crate::execution_supervisor::{
+        CommandOverride, LocalProcessRunner, LocalProcessRunnerConfig,
+    };
+    use heterarchy_orchestration_operations::LaunchUnknownReason;
+
+    let dir = TestRuntimeDir::new("abort-cancels-pgid")?;
+    let runtime = OrchestrationRuntime::open(&dir.0)?;
+    let workspace_id = WorkspaceId::from_uuid(Uuid::from_u128(0x7099));
+    let (run, main_channel, coordinator) =
+        setup_swarm_run_with_coordinator(&runtime, workspace_id)?;
+    let (worker, _, _) = add_share_worker(
+        &runtime,
+        workspace_id,
+        run.swarm_run_id(),
+        coordinator.member_id(),
+        &ShareWorkerSeed {
+            seed: 0x70A0,
+            name: "abort-worker",
+            engine: CliEngine::Codex,
+            model: "gpt-6-luna",
+            added_at_ms: 120,
+        },
+    )?;
+
+    let runner = LocalProcessRunner::new(
+        LocalProcessRunnerConfig::new()
+            .with_command_override(CommandOverride::new("/bin/sh", ["-c", "sleep 30 & wait"])),
+    );
+    let dispatcher = runtime.swarm_dispatcher(runner);
+    let initial_total = dispatcher.available_total_slots();
+    let initial_parent = dispatcher.available_parent_spawner_slots();
+
+    post_board_msg(
+        &runtime,
+        workspace_id,
+        run.swarm_run_id(),
+        main_channel.channel_id(),
+        coordinator.member_id(),
+        "@abort-worker run long job",
+        200,
+    )?;
+
+    let mut req =
+        sample_dispatch_request(workspace_id, run.swarm_run_id(), worker.member_id(), 250)?;
+    req.timeouts = ExecutionTimeouts::new(2_000, 30_000, 500)?;
+    let dispatch_handle = {
+        let dispatcher_clone = dispatcher.clone();
+        tokio::spawn(async move { dispatcher_clone.dispatch_member_turn(req).await })
+    };
+
+    let pgid = wait_for_spawned_pgid(
+        &runtime,
+        workspace_id,
+        run.swarm_run_id(),
+        worker.member_id(),
+    )
+    .await?;
+
+    // Abort in SQLite and cancel in-flight turns via dispatcher.
+    let aborted = runtime
+        .abort_swarm_run(workspace_id, run.swarm_run_id(), 300)?
+        .map_err(|e| format!("abort_swarm_run: {e}"))?;
+    assert_eq!(aborted.state(), SwarmRunState::Aborted);
+    let signalled = dispatcher
+        .cancel_and_wait_inflight_run(run.swarm_run_id(), Duration::from_secs(5))
+        .await;
+    assert_eq!(signalled, 1);
+
+    let outcome = dispatch_handle.await??;
+    assert!(matches!(
+        outcome.supervision,
+        crate::execution_supervisor::SupervisionOutcome::Unknown {
+            reason: LaunchUnknownReason::ForcedTermination,
+            ..
+        }
+    ));
+    assert!(matches!(
+        outcome.disposition,
+        SwarmTurnDisposition::CancelledWhileWorking { .. }
+    ));
+    assert_eq!(dispatcher.available_total_slots(), initial_total);
+    assert_eq!(dispatcher.available_parent_spawner_slots(), initial_parent);
+    assert_pgid_terminated(pgid)
+}
+
+fn live_pgid_members(pgid: u32) -> TestResult<Vec<u32>> {
+    let ps_out = std::process::Command::new("/bin/ps")
+        .args(["-axo", "pid=,pgid=,state="])
+        .output()?;
+    let mut live = Vec::new();
+    for line in std::str::from_utf8(&ps_out.stdout)?.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(process_id_raw), Some(group_id_raw), Some(state)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if group_id_raw.parse::<u32>().ok() == Some(pgid)
+            && !state.starts_with('Z')
+            && !state.starts_with('z')
+            && let Ok(pid) = process_id_raw.parse::<u32>()
+        {
+            live.push(pid);
+        }
+    }
+    Ok(live)
+}
+
+struct StalledPollRunner {
+    inner: crate::execution_supervisor::LocalProcessRunner,
+    release_gate: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+}
+
+impl crate::execution_supervisor::ExecutionRunner for StalledPollRunner {
+    fn current_boot_id(&self) -> Result<String, ExecutionSupervisorError> {
+        self.inner.current_boot_id()
+    }
+
+    fn spawn_prepared(
+        &self,
+        snapshot: &AssignmentExecutionSnapshot,
+    ) -> Result<SpawnedProcessHandle, ExecutionSupervisorError> {
+        self.inner.spawn_prepared(snapshot)
+    }
+
+    fn spawn_prepared_with_context_and_cancellation(
+        &self,
+        snapshot: &AssignmentExecutionSnapshot,
+        context: &crate::execution_supervisor::CliExecutionContext,
+        cancellation: &crate::execution_supervisor::ExecutionCancellation,
+    ) -> Result<SpawnedProcessHandle, ExecutionSupervisorError> {
+        self.inner
+            .spawn_prepared_with_context_and_cancellation(snapshot, context, cancellation)
+    }
+
+    fn poll_leader_exited(
+        &self,
+        handle: &mut SpawnedProcessHandle,
+    ) -> Result<bool, ExecutionSupervisorError> {
+        let (lock, cvar) = &*self.release_gate;
+        if let Ok(guard) = lock.lock() {
+            let _ = cvar.wait_timeout_while(guard, Duration::from_secs(3), |released| !*released);
+        }
+        self.inner.poll_leader_exited(handle)
+    }
+
+    fn verify_ownership(
+        &self,
+        ownership: &ProcessOwnershipIdentity,
+    ) -> Result<OwnershipVerification, ExecutionSupervisorError> {
+        self.inner.verify_ownership(ownership)
+    }
+
+    fn terminate_owned_group(
+        &self,
+        handle: &mut SpawnedProcessHandle,
+        grace_period: Duration,
+    ) -> Result<TerminationDisposition, ExecutionSupervisorError> {
+        self.inner.terminate_owned_group(handle, grace_period)
+    }
+
+    fn terminate_verified_group_out_of_band(
+        &self,
+        ownership: &ProcessOwnershipIdentity,
+        grace_period: Duration,
+    ) -> Result<TerminationDisposition, ExecutionSupervisorError> {
+        self.inner
+            .terminate_verified_group_out_of_band(ownership, grace_period)
+    }
+}
+
+#[tokio::test]
+async fn cancel_and_wait_out_of_band_fallback_terminates_verified_group_on_budget_expiry()
+-> TestResult {
+    use crate::execution_supervisor::{
+        CommandOverride, LocalProcessRunner, LocalProcessRunnerConfig,
+    };
+
+    let dir = TestRuntimeDir::new("oob-abort-fallback")?;
+    let runtime = OrchestrationRuntime::open(&dir.0)?;
+    let workspace_id = WorkspaceId::from_uuid(Uuid::from_u128(0x70B0));
+    let (run, main_channel, coordinator) =
+        setup_swarm_run_with_coordinator(&runtime, workspace_id)?;
+    let (worker, _, _) = add_share_worker(
+        &runtime,
+        workspace_id,
+        run.swarm_run_id(),
+        coordinator.member_id(),
+        &ShareWorkerSeed {
+            seed: 0x70B1,
+            name: "stalled-worker",
+            engine: CliEngine::Codex,
+            model: "gpt-6-luna",
+            added_at_ms: 120,
+        },
+    )?;
+
+    let release_gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let runner = StalledPollRunner {
+        inner: LocalProcessRunner::new(
+            LocalProcessRunnerConfig::new()
+                .with_command_override(CommandOverride::new("/bin/sh", ["-c", "sleep 30 & wait"])),
+        ),
+        release_gate: Arc::clone(&release_gate),
+    };
+    let dispatcher = runtime.swarm_dispatcher(runner);
+    let initial_total = dispatcher.available_total_slots();
+
+    post_board_msg(
+        &runtime,
+        workspace_id,
+        run.swarm_run_id(),
+        main_channel.channel_id(),
+        coordinator.member_id(),
+        "@stalled-worker run stalled job",
+        200,
+    )?;
+
+    let mut req =
+        sample_dispatch_request(workspace_id, run.swarm_run_id(), worker.member_id(), 250)?;
+    req.timeouts = ExecutionTimeouts::new(2_000, 30_000, 300)?;
+    let dispatch_handle = {
+        let dispatcher_clone = dispatcher.clone();
+        tokio::spawn(async move { dispatcher_clone.dispatch_member_turn(req).await })
+    };
+
+    let pgid = wait_for_spawned_pgid(
+        &runtime,
+        workspace_id,
+        run.swarm_run_id(),
+        worker.member_id(),
+    )
+    .await?;
+    let _ = runtime
+        .abort_swarm_run(workspace_id, run.swarm_run_id(), 300)?
+        .map_err(|e| format!("abort_swarm_run: {e}"))?;
+
+    // Short wait_budget expires while `poll_leader_exited` is blocked on `release_gate`,
+    // triggering the ownership-verified out-of-band `-pgid` termination fallback.
+    let signalled = dispatcher
+        .cancel_and_wait_inflight_run(run.swarm_run_id(), Duration::from_millis(80))
+        .await;
+    assert_eq!(signalled, 1);
+
+    let live_after_oob = live_pgid_members(pgid)?;
+    assert!(
+        live_after_oob.is_empty(),
+        "expected out-of-band fallback to kill all live processes in pgid {pgid}, found {live_after_oob:?}"
+    );
+
+    if let Ok(mut released) = release_gate.0.lock() {
+        *released = true;
+        release_gate.1.notify_all();
+    }
+    let _ = dispatch_handle.await??;
+    assert_eq!(dispatcher.available_total_slots(), initial_total);
+    assert_pgid_terminated(pgid)
+}
+
+#[tokio::test]
+async fn verifier_full_access_dispatch_unlocks_unsandboxed_execution_while_snapshot_keeps_write_false()
+-> TestResult {
+    let dir = TestRuntimeDir::new("verifier-full-access")?;
+    let runtime = OrchestrationRuntime::open(&dir.0)?;
+    let ws = WorkspaceId::from_uuid(Uuid::from_u128(0x70E1));
+    let (run, ch, coord) = setup_swarm_run_with_coordinator(&runtime, ws)?;
+    let runner = ScriptedRunner::new();
+    let dispatcher = runtime.swarm_dispatcher(runner.clone());
+    let ver = add_inherit_verifier(&runtime, ws, run.swarm_run_id(), 0xD900, "verifier-1", 210)?;
+
+    for (ts, body, perms) in [
+        (
+            215,
+            "@verifier-1 run full verification",
+            ExecutionPermissions::new(true, true, true),
+        ),
+        (
+            230,
+            "@verifier-1 run approve-for-me verification",
+            ExecutionPermissions::new(true, true, false),
+        ),
+    ] {
+        post_board_msg(
+            &runtime,
+            ws,
+            run.swarm_run_id(),
+            ch.channel_id(),
+            coord.member_id(),
+            body,
+            ts,
+        )?;
+        let mut req = sample_dispatch_request(ws, run.swarm_run_id(), ver.member_id(), ts + 5)?;
+        req.permissions = perms;
+        let _ = dispatcher.dispatch_member_turn(req).await?;
+    }
+
+    let invocations = runner.recorded_invocations()?;
+    assert_eq!(invocations.len(), 2);
+    let resolver = CliExecutableResolver::new().with_agy_binary("/usr/local/bin/agy");
+
+    let (full_snap, full_ctx) = &invocations[0];
+    assert!(!full_snap.permissions().allow_workspace_write());
+    assert!(full_snap.permissions().allow_local_shell() && full_snap.permissions().allow_network());
+    assert!(full_ctx.unsandboxed_full_access() && full_ctx.allow_ssd_build_dir());
+    let full_plan =
+        resolver.resolve_with_env_and_context(full_snap, [("PATH", "/usr/bin:/bin")], full_ctx)?;
+    assert!(
+        full_plan
+            .args()
+            .iter()
+            .any(|a| a == "--dangerously-skip-permissions")
+    );
+    assert!(
+        !full_plan
+            .args()
+            .iter()
+            .any(|a| a == "--sandbox" || a == "auto")
+    );
+
+    let (approve_snap, approve_ctx) = &invocations[1];
+    assert!(!approve_snap.permissions().allow_workspace_write());
+    assert!(
+        approve_snap.permissions().allow_local_shell()
+            && !approve_snap.permissions().allow_network()
+    );
+    assert!(!approve_ctx.unsandboxed_full_access() && approve_ctx.allow_ssd_build_dir());
+    let approve_plan = resolver.resolve_with_env_and_context(
+        approve_snap,
+        [("PATH", "/usr/bin:/bin")],
+        approve_ctx,
+    )?;
+    assert!(approve_plan.args().iter().any(|a| a == "--sandbox"));
+    assert!(
+        !approve_plan
+            .args()
+            .iter()
+            .any(|a| a == "--dangerously-skip-permissions")
+    );
     Ok(())
 }

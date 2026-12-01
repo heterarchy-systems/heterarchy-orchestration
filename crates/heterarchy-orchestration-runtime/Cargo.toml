@@ -11,7 +11,12 @@ forge-domain = { path = "../../../heterarchy-forge/crates/forge-domain" }
 heterarchy-orchestration-operations = { path = "../heterarchy-orchestration-operations" }
 heterarchy-orchestration-policy = { path = "../heterarchy-orchestration-policy" }
 heterarchy-orchestration-sessions = { path = "../heterarchy-orchestration-sessions" }
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
 rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 uuid.workspace = true

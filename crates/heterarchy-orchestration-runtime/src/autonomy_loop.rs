@@ -6,10 +6,10 @@ use forge_domain::{GoalId, TimestampMillis, WorkspaceId};
 use heterarchy_orchestration_operations::{
     AssignmentExecutionSnapshot, AssignmentExecutionSnapshotParts, DagSettledProjectionRow,
     DagSettlementGovernanceLink, ExecutionAttemptKey, LaunchLedgerRecord, NodeLifecycleAuthority,
-    NodeTeamBindingScope, OperationalActor, OperationsError, RegisteredWorkspaceScopeRecord,
-    ReviewVerdictCommand, ReviewerAssignmentCommand, ReviewerAssignmentError,
-    ReviewerAssignmentRecord, ScopeRegistrationCommand, ScopeResolutionError,
-    ScopeUnregisterCommand, SnapshotValidationError, WorkCorrelationKey,
+    NodeTeamBindingScope, OperationalActor, OperationsError, ProviderModelReceipt,
+    RegisteredWorkspaceScopeRecord, ReviewVerdictCommand, ReviewerAssignmentCommand,
+    ReviewerAssignmentError, ReviewerAssignmentRecord, ScopeRegistrationCommand,
+    ScopeResolutionError, ScopeUnregisterCommand, SnapshotValidationError, WorkCorrelationKey,
     WorkspaceDagSettlementAuthority, WorkspaceParticipationId, WorkspaceProjectScope,
 };
 use heterarchy_orchestration_sessions::{
@@ -181,7 +181,30 @@ impl OrchestrationRuntime {
         &self,
         command: &ReviewerAssignmentCommand,
     ) -> Result<Result<ReviewerAssignmentRecord, ReviewerAssignmentError>, RuntimeError> {
-        let outcome = self.catalog()?.assign_independent_reviewer(command);
+        let candidate_models = {
+            let guard = self.profile_catalog_guard()?;
+            let mut map = std::collections::BTreeMap::new();
+            for candidate in &command.candidates {
+                if let Some(profile) = guard
+                    .resolve(candidate.profile_id())
+                    .map_err(profile_error_to_runtime)?
+                    && let Some(model) = profile
+                        .execution_preference()
+                        .map(|pref| pref.preferred_model().to_owned())
+                        .or_else(|| profile.preferred_model().map(str::to_owned))
+                {
+                    map.insert(candidate.profile_id(), model);
+                }
+            }
+            map
+        };
+        let mut catalog = self.catalog()?;
+        let excluded = catalog.get_workspace_excluded_models(command.correlation.workspace_id())?;
+        let outcome = catalog.assign_independent_reviewer_with_exclusions(
+            command,
+            &candidate_models,
+            &excluded,
+        );
         split_reviewer_assignment_result(outcome)
     }
 
@@ -326,7 +349,8 @@ impl OrchestrationRuntime {
     /// Lock discipline: acquires `self.profiles` briefly to inspect lifecycle
     /// state and clone `(execution_preference, revision)`, drops the profile
     /// guard before resolving or acquiring `self.operations`, and never holds
-    /// both catalog mutexes simultaneously.
+    /// both catalog mutexes simultaneously. The operations guard covers both
+    /// exclusion validation and snapshot commit so policy updates cannot race sealing.
     ///
     /// # Errors
     /// Returns [`RuntimeError::NotFound`] for unknown profiles,
@@ -350,18 +374,20 @@ impl OrchestrationRuntime {
             (profile.execution_preference().cloned(), profile.revision());
         drop(profile_guard);
 
-        let snapshot = match AssignmentExecutionSnapshot::resolve_from_profile(
+        let mut catalog = self.catalog()?;
+        let excluded = catalog.get_workspace_excluded_models(parts.attempt_key.workspace_id())?;
+        let snapshot = match AssignmentExecutionSnapshot::resolve_from_profile_with_exclusions(
             parts,
             pref.as_ref(),
             current_revision,
+            &excluded,
         ) {
             Ok(snapshot) => snapshot,
             Err(validation_err) => return Ok(Err(validation_err)),
         };
 
-        let (_committed_snapshot, ledger) = self
-            .catalog()?
-            .commit_assignment_execution_snapshot(request_id, &snapshot)?;
+        let (_committed_snapshot, ledger) =
+            catalog.commit_assignment_execution_snapshot(request_id, &snapshot)?;
         Ok(Ok(ledger))
     }
 
@@ -378,6 +404,39 @@ impl OrchestrationRuntime {
             .catalog()?
             .get_assignment_execution_snapshot(attempt_key)?;
         Ok(pair.map(|(_snapshot, ledger)| ledger))
+    }
+
+    /// Read the durable provider model receipt for one exact execution snapshot.
+    ///
+    /// The returned receipt includes the persisted attempt key and process state;
+    /// consumers must match both snapshot and attempt identity to the bound node.
+    ///
+    /// # Errors
+    /// Returns [`RuntimeError`] on poisoned catalog ownership, corrupt state, or
+    /// persistence read failures.
+    pub fn get_provider_model_receipt(
+        &self,
+        snapshot_id: Uuid,
+    ) -> Result<Option<ProviderModelReceipt>, RuntimeError> {
+        Ok(self.catalog()?.get_provider_model_receipt(snapshot_id)?)
+    }
+
+    /// Resolve the deduplicated, workspace-fenced execution snapshot identifiers
+    /// eligible for output purge from explicit `snapshot_ids` and/or `swarm_run_id`.
+    ///
+    /// # Errors
+    /// Rejects nil identifiers or catalog read/corruption failures.
+    pub fn resolve_purgeable_execution_snapshot_ids(
+        &self,
+        workspace_id: WorkspaceId,
+        explicit_ids: &[Uuid],
+        swarm_run_id: Option<Uuid>,
+    ) -> Result<Vec<Uuid>, RuntimeError> {
+        Ok(self.catalog()?.resolve_purgeable_execution_snapshot_ids(
+            workspace_id,
+            explicit_ids,
+            swarm_run_id,
+        )?)
     }
 }
 
@@ -537,6 +596,14 @@ mod tests {
             runtime.get_assignment_execution_snapshot(first_attempt)?,
             Some(ledger)
         );
+        let receipt = runtime
+            .get_provider_model_receipt(Uuid::from_u128(0xB301))?
+            .ok_or("expected prepared provider model receipt")?;
+        assert_eq!(receipt.snapshot_id(), Uuid::from_u128(0xB301));
+        assert_eq!(receipt.attempt_key(), first_attempt);
+        assert_eq!(receipt.requested_model(), "gpt-6-luna");
+        assert!(!receipt.capture_closed());
+        assert!(receipt.observed_model().is_none());
 
         let stale_parts = build_snapshot_parts(
             Uuid::from_u128(0xB302),
@@ -894,6 +961,48 @@ mod tests {
             .verify_node_completion_review_gate(fixture.correlation, accepted_digest)?
             .map_err(|err| format!("expected gate acceptance, got {err:?}"))?;
         assert_eq!(gated.revision(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn excluded_models_block_snapshot_sealing_without_committing_a_launch() -> TestResult {
+        let root = TestRoot::new("autonomy-excluded-models")?;
+        let runtime = OrchestrationRuntime::open(&root.0)?;
+        let (pref, prompt_digest) = codex_preference()?;
+
+        let created = runtime.create_agent_profile_with_execution_preference(
+            profile_command(Uuid::from_u128(0xE101), "excluded-codex-worker"),
+            Some(pref),
+        )?;
+        let worker_id = AgentProfileId::from_uuid(created.profile.profile_id)?;
+        let attempt_key = sample_attempt_key(1)?;
+        runtime.replace_workspace_model_policy(
+            &heterarchy_orchestration_operations::ReplaceWorkspaceModelPolicyCommand {
+                request_id: Uuid::from_u128(0xE104),
+                workspace_id: attempt_key.workspace_id(),
+                expected_revision: 0,
+                excluded_models: vec!["gpt-6-luna".to_owned()],
+            },
+        )?;
+
+        let parts = build_snapshot_parts(
+            Uuid::from_u128(0xE102),
+            attempt_key,
+            worker_id,
+            AgentProfileRevision::new(created.profile.revision)?,
+            Some(prompt_digest),
+        )?;
+        assert_eq!(
+            runtime.prepare_assignment_execution_snapshot(Uuid::from_u128(0xE103), parts)?,
+            Err(SnapshotValidationError::ExcludedModelForbidden {
+                model: "gpt-6-luna".to_owned(),
+            })
+        );
+        assert!(
+            runtime
+                .get_assignment_execution_snapshot(attempt_key)?
+                .is_none()
+        );
         Ok(())
     }
 }

@@ -67,21 +67,26 @@ impl OrchestrationRuntime {
         let workspace = WorkspaceId::from_uuid(workspace_id);
         let participation = self.workspace_profile_participation(workspace)?;
         let session_profiles = session_profiles(&participation)?;
+        let profile_ids = participation
+            .participation
+            .participations()
+            .iter()
+            .map(heterarchy_orchestration_operations::WorkspaceParticipationSnapshot::profile_id)
+            .collect::<Vec<_>>();
         let profiles = {
             let catalog = self
                 .profiles
                 .lock()
                 .map_err(|_| WorkspaceProfileQueryError::LockPoisoned("Agent Profile catalog"))?;
-            participation
-                .participation
-                .participations()
-                .iter()
-                .map(|entry| {
-                    let (profile, state) = catalog
-                        .resolve_with_operational_state(entry.profile_id())?
-                        .ok_or(WorkspaceProfileQueryError::Inconsistent(
+            let mut resolved = catalog.resolve_many_with_operational_state(&profile_ids)?;
+            profile_ids
+                .into_iter()
+                .map(|profile_id| {
+                    let (profile, state) = resolved.remove(&profile_id).ok_or(
+                        WorkspaceProfileQueryError::Inconsistent(
                             "Workspace participation references a missing Agent Profile",
-                        ))?;
+                        ),
+                    )?;
                     Ok(WorkspaceProfileItem {
                         profile: agent_profile_summary(&profile),
                         state,
@@ -104,27 +109,19 @@ impl OrchestrationRuntime {
             .operations
             .lock()
             .map_err(|_| WorkspaceProfileQueryError::LockPoisoned("operations catalog"))?;
-        let read = catalog.workspace_participations(workspace)?;
+        let (read, expectations) = catalog.workspace_participations_with_sessions(workspace)?;
         if read.truncated() {
             return Err(WorkspaceProfileQueryError::Inconsistent(
                 "Workspace Agent participation read is truncated",
             ));
         }
-        let current_sessions = read
-            .participations()
-            .iter()
-            .map(|entry| {
-                let current = catalog
-                    .workspace_participation_session_expectation(workspace, entry.profile_id())?
-                    .ok_or(WorkspaceProfileQueryError::Inconsistent(
-                        "Workspace participation current Session is missing",
-                    ))?;
-                Ok(WorkspaceSessionProfile {
-                    session_id: current.current_session_id().into_uuid(),
-                    profile_id: entry.profile_id().into_uuid(),
-                })
+        let current_sessions = expectations
+            .into_iter()
+            .map(|current| WorkspaceSessionProfile {
+                session_id: current.current_session_id().into_uuid(),
+                profile_id: current.profile_id().into_uuid(),
             })
-            .collect::<Result<Vec<_>, WorkspaceProfileQueryError>>()?;
+            .collect::<Vec<_>>();
         Ok(WorkspaceProfileObservation {
             participation: read,
             current_sessions,
@@ -287,7 +284,7 @@ mod tests {
                 request_id: Uuid::from_u128(0xA201),
                 stable_name: "projection-agent".to_owned(),
                 display_name: "Projection Agent".to_owned(),
-                preferred_model: Some("gpt-5.6-luna".to_owned()),
+                preferred_model: Some("gpt-6-luna".to_owned()),
                 preferred_reasoning: Some("max".to_owned()),
                 base_capabilities: vec!["backend".to_owned(), "rust".to_owned()],
                 created_at_ms: 1,
@@ -356,6 +353,105 @@ mod tests {
             ))
         ));
 
+        drop(runtime);
+        Ok(())
+    }
+
+    #[test]
+    fn batched_workspace_projection_handles_empty_and_multi_profile_ordering()
+    -> Result<(), Box<dyn Error>> {
+        let root = TestRoot::new("batched-workspace-projection")?;
+        let runtime = OrchestrationRuntime::open(&root.0)?;
+        let workspace_id = Uuid::from_u128(0xA301);
+
+        let empty = runtime.workspace_profile_projection(workspace_id)?;
+        assert!(empty.profiles.is_empty());
+        assert!(empty.session_profiles.is_empty());
+
+        let first = runtime
+            .create_agent_profile(AgentProfileCreateCommand {
+                request_id: Uuid::from_u128(0xA310),
+                stable_name: "agent-b".to_owned(),
+                display_name: "Agent B".to_owned(),
+                preferred_model: Some("gpt-6-luna".to_owned()),
+                preferred_reasoning: None,
+                base_capabilities: vec!["rust".to_owned()],
+                created_at_ms: 1,
+            })?
+            .profile;
+        let second = runtime
+            .create_agent_profile(AgentProfileCreateCommand {
+                request_id: Uuid::from_u128(0xA311),
+                stable_name: "agent-a".to_owned(),
+                display_name: "Agent A".to_owned(),
+                preferred_model: None,
+                preferred_reasoning: Some("high".to_owned()),
+                base_capabilities: vec!["docs".to_owned(), "audit".to_owned()],
+                created_at_ms: 2,
+            })?
+            .profile;
+        let profile_low = if first.profile_id < second.profile_id {
+            &first
+        } else {
+            &second
+        };
+        let profile_high = if first.profile_id < second.profile_id {
+            &second
+        } else {
+            &first
+        };
+
+        let seed = rusqlite::Connection::open(root.0.join("agent-operations.sqlite3"))?;
+        seed_participation(
+            &seed,
+            ParticipationSeed {
+                workspace_id,
+                profile_id: profile_high.profile_id,
+                profile_revision: profile_high.revision,
+                participation_id: Uuid::from_u128(0xA321),
+                participant_id: Uuid::from_u128(0xA331),
+                session_id: Uuid::from_u128(0xA341),
+                request_id: Uuid::from_u128(0xA351),
+                principal_id: Uuid::from_u128(0xA361),
+            },
+        )?;
+        seed_participation(
+            &seed,
+            ParticipationSeed {
+                workspace_id,
+                profile_id: profile_low.profile_id,
+                profile_revision: profile_low.revision,
+                participation_id: Uuid::from_u128(0xA322),
+                participant_id: Uuid::from_u128(0xA332),
+                session_id: Uuid::from_u128(0xA342),
+                request_id: Uuid::from_u128(0xA352),
+                principal_id: Uuid::from_u128(0xA362),
+            },
+        )?;
+        drop(seed);
+
+        let projection = runtime.workspace_profile_projection(workspace_id)?;
+        assert_eq!(
+            projection
+                .profiles
+                .iter()
+                .map(|item| item.profile.profile_id)
+                .collect::<Vec<_>>(),
+            vec![profile_low.profile_id, profile_high.profile_id]
+        );
+        assert_eq!(
+            projection.session_profiles,
+            vec![
+                WorkspaceSessionProfile {
+                    session_id: Uuid::from_u128(0xA341),
+                    profile_id: profile_high.profile_id,
+                },
+                WorkspaceSessionProfile {
+                    session_id: Uuid::from_u128(0xA342),
+                    profile_id: profile_low.profile_id,
+                },
+            ]
+        );
         drop(runtime);
         Ok(())
     }

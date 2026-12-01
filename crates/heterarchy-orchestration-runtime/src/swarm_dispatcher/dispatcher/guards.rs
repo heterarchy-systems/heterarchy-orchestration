@@ -1,7 +1,7 @@
 //! Synchronous RAII guards enforcing single-flight member dispatch and
 //! drop-safe `WORKING` turn recovery when caller futures panic or abort.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use forge_domain::WorkspaceId;
@@ -9,44 +9,125 @@ use heterarchy_orchestration_operations::{
     ExecutionAttemptKey, FailOrSuspendSwarmTurnCommand, LaunchLedgerState, OperationsCatalog,
     SwarmTurnFailureDisposition,
 };
+use tokio::sync::Notify;
 use uuid::Uuid;
+
+use crate::execution_supervisor::ExecutionCancellation;
 
 use super::super::SwarmDispatchError;
 
+#[derive(Debug, Clone)]
+pub(super) struct InflightTurnEntry {
+    pub(super) cancellation: ExecutionCancellation,
+    pub(super) completed: Arc<Notify>,
+    pub(super) prepared_snapshot_id: Arc<Mutex<Option<Uuid>>>,
+}
+
+impl InflightTurnEntry {
+    pub(super) fn prepared_snapshot_id(&self) -> Option<Uuid> {
+        self.prepared_snapshot_id
+            .lock()
+            .ok()
+            .and_then(|guard| *guard)
+    }
+}
+
+pub(super) type InflightMembersMap = Arc<Mutex<BTreeMap<(Uuid, Uuid), InflightTurnEntry>>>;
+
 pub(super) struct InflightMemberGuard {
-    inflight: Arc<Mutex<BTreeSet<(Uuid, Uuid)>>>,
+    inflight: InflightMembersMap,
     key: (Uuid, Uuid),
+    completed: Arc<Notify>,
+    prepared_snapshot_id: Arc<Mutex<Option<Uuid>>>,
 }
 
 impl InflightMemberGuard {
     pub(super) fn try_acquire(
-        inflight: &Arc<Mutex<BTreeSet<(Uuid, Uuid)>>>,
+        inflight: &InflightMembersMap,
         swarm_run_id: Uuid,
         member_id: Uuid,
-    ) -> Result<Self, SwarmDispatchError> {
+    ) -> Result<(Self, ExecutionCancellation), SwarmDispatchError> {
         let key = (swarm_run_id, member_id);
+        let cancellation = ExecutionCancellation::new();
+        let completed = Arc::new(Notify::new());
+        let prepared_snapshot_id = Arc::new(Mutex::new(None));
         let mut guard = inflight
             .lock()
             .map_err(|_| SwarmDispatchError::InflightGuardPoisoned)?;
-        if !guard.insert(key) {
+        if guard.contains_key(&key) {
             return Err(SwarmDispatchError::MemberAlreadyInFlight {
                 swarm_run_id,
                 member_id,
             });
         }
-        drop(guard);
-        Ok(Self {
-            inflight: Arc::clone(inflight),
+        guard.insert(
             key,
-        })
+            InflightTurnEntry {
+                cancellation: cancellation.clone(),
+                completed: Arc::clone(&completed),
+                prepared_snapshot_id: Arc::clone(&prepared_snapshot_id),
+            },
+        );
+        drop(guard);
+        Ok((
+            Self {
+                inflight: Arc::clone(inflight),
+                key,
+                completed,
+                prepared_snapshot_id,
+            },
+            cancellation,
+        ))
+    }
+
+    pub(super) fn record_prepared_snapshot_id(&self, snapshot_id: Uuid) {
+        if let Ok(mut guard) = self.prepared_snapshot_id.lock() {
+            *guard = Some(snapshot_id);
+        }
     }
 }
 
 impl Drop for InflightMemberGuard {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.inflight.lock() {
-            guard.remove(&self.key);
+        let removed = self.inflight.lock().ok().and_then(|mut guard| {
+            let matches_current = guard
+                .get(&self.key)
+                .is_some_and(|entry| Arc::ptr_eq(&entry.completed, &self.completed));
+            matches_current.then(|| guard.remove(&self.key)).flatten()
+        });
+        if let Some(entry) = removed {
+            entry.completed.notify_waiters();
+        } else {
+            self.completed.notify_waiters();
         }
+    }
+}
+
+pub(super) fn inflight_entry_still_present(
+    inflight: &InflightMembersMap,
+    key: (Uuid, Uuid),
+    completed: &Arc<Notify>,
+) -> bool {
+    inflight.lock().is_ok_and(|guard| {
+        guard
+            .get(&key)
+            .is_some_and(|entry| Arc::ptr_eq(&entry.completed, completed))
+    })
+}
+
+pub(super) async fn wait_for_inflight_entry_removal(
+    inflight: &InflightMembersMap,
+    key: (Uuid, Uuid),
+    completed: &Arc<Notify>,
+) {
+    loop {
+        let notified = completed.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if !inflight_entry_still_present(inflight, key, completed) {
+            return;
+        }
+        notified.await;
     }
 }
 

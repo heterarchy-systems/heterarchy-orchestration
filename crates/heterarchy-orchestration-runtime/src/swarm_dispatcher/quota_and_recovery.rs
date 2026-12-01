@@ -9,7 +9,7 @@ use heterarchy_orchestration_operations::{
 use heterarchy_orchestration_sessions::{
     AgentProfileCatalog, AgentProfileError, AgentProfileId, AgentProfileLifecycleState,
     AgentProfileRevision, ExecutionPreference, ProfileConfiguration, ProfileMutation,
-    ProfileMutationCommand,
+    ProfileMutationCommand, ProfileMutationKind,
 };
 use uuid::Uuid;
 
@@ -53,6 +53,8 @@ pub struct SwarmModelSwitchOutcome {
     pub profile_revision: AgentProfileRevision,
     pub resolved_preference: ExecutionPreference,
 }
+
+type ResolvedProfileSwitch = (AgentProfileId, AgentProfileRevision, ExecutionPreference);
 
 /// Summary of reconciling in-flight `Working` Swarm members alongside launch-ledger boot recovery.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,6 +158,121 @@ pub(super) fn resolve_or_update_switch_profile(
     }
 }
 
+pub(super) fn resolve_allowed_switch_profile(
+    profiles: &mut AgentProfileCatalog,
+    target: &SwarmModelSwitchTarget,
+    expected_profile_id: AgentProfileId,
+    excluded_models: &BTreeSet<String>,
+    updated_at_ms: i64,
+) -> Result<Result<ResolvedProfileSwitch, SwarmError>, ProfileSwitchError> {
+    if let SwarmModelSwitchTarget::UpdateProfilePreference {
+        profile_id,
+        new_preference,
+        ..
+    } = target
+    {
+        if *profile_id != expected_profile_id {
+            return Ok(Err(SwarmError::InvalidStateTransition(
+                "quota preference update must target the member's current profile",
+            )));
+        }
+        if heterarchy_orchestration_sessions::is_retired_model_id(new_preference.preferred_model())
+            || heterarchy_orchestration_policy::organization_governance::is_model_excluded_in_set(
+                new_preference.preferred_model(),
+                excluded_models,
+            )
+        {
+            return Ok(Err(SwarmError::ExcludedModelForbidden {
+                model: new_preference.preferred_model().to_owned(),
+            }));
+        }
+    }
+    let resolved = resolve_or_update_switch_profile(profiles, target, updated_at_ms)?;
+    if heterarchy_orchestration_sessions::is_retired_model_id(resolved.2.preferred_model())
+        || heterarchy_orchestration_policy::organization_governance::is_model_excluded_in_set(
+            resolved.2.preferred_model(),
+            excluded_models,
+        )
+    {
+        return Ok(Err(SwarmError::ExcludedModelForbidden {
+            model: resolved.2.preferred_model().to_owned(),
+        }));
+    }
+    Ok(Ok(resolved))
+}
+
+pub(super) fn recover_completed_member_profile_switch(
+    profiles: &AgentProfileCatalog,
+    target: &SwarmModelSwitchTarget,
+    member: &SwarmMemberRecord,
+) -> Result<Option<SwarmModelSwitchOutcome>, ProfileSwitchError> {
+    if !matches!(
+        member.member_state(),
+        SwarmMemberState::Waiting | SwarmMemberState::WakeQueued
+    ) {
+        return Ok(None);
+    }
+
+    let (profile_id, preference, minimum_revision) = match target {
+        SwarmModelSwitchTarget::UpdateProfilePreference {
+            request_id,
+            profile_id,
+            expected_profile_revision,
+            new_preference,
+        } => {
+            if member.identity().profile_id() != *profile_id {
+                return Ok(None);
+            }
+            let Some(receipt) = profiles.mutation_receipt(*request_id)? else {
+                return Ok(None);
+            };
+            if receipt.profile_id() != *profile_id
+                || receipt.expected_revision() != Some(*expected_profile_revision)
+                || receipt.kind() != ProfileMutationKind::Update
+                || receipt.profile().execution_preference() != Some(new_preference)
+            {
+                return Ok(None);
+            }
+            (
+                *profile_id,
+                new_preference.clone(),
+                receipt.profile().revision(),
+            )
+        }
+        SwarmModelSwitchTarget::RebindActiveProfile { new_profile_id } => {
+            if member.identity().profile_id() != *new_profile_id {
+                return Ok(None);
+            }
+            let Some(profile) = profiles.resolve(*new_profile_id)? else {
+                return Ok(None);
+            };
+            if profile.lifecycle_state() != AgentProfileLifecycleState::Active {
+                return Ok(None);
+            }
+            let Some(preference) = profile.execution_preference().cloned() else {
+                return Ok(None);
+            };
+            (*new_profile_id, preference, profile.revision())
+        }
+    };
+
+    let Some(current) = profiles.resolve(profile_id)? else {
+        return Ok(None);
+    };
+    if current.lifecycle_state() != AgentProfileLifecycleState::Active
+        || current.revision() < minimum_revision
+        || current.execution_preference() != Some(&preference)
+    {
+        return Ok(None);
+    }
+    Ok(Some(SwarmModelSwitchOutcome {
+        member: member.clone(),
+        profile_id,
+        profile_revision: current.revision(),
+        resolved_preference: preference,
+    }))
+}
+
 impl<R: ExecutionRunner + 'static> SwarmRuntimeDispatcher<R> {
     /// Explicitly transition an in-flight `Working` member to `SuspendedQuota` while preserving
     /// `committed_seen_seq` unchanged.
@@ -198,20 +315,70 @@ impl<R: ExecutionRunner + 'static> SwarmRuntimeDispatcher<R> {
         &self,
         command: &SwitchSwarmMemberModelCommand,
     ) -> Result<SwarmModelSwitchOutcome, SwarmDispatchError> {
+        let current_member = {
+            let catalog = self.lock_operations()?;
+            catalog.swarm_member_for_profile_switch(
+                command.workspace_id,
+                command.swarm_run_id,
+                command.member_id,
+            )?
+        };
+        let excluded_models = {
+            let catalog = self.lock_operations()?;
+            catalog
+                .effective_swarm_excluded_models(command.workspace_id, Some(command.swarm_run_id))?
+        };
+        if current_member.member_state() != SwarmMemberState::SuspendedQuota {
+            let completed = {
+                let profiles = self.lock_profiles()?;
+                recover_completed_member_profile_switch(
+                    &profiles,
+                    &command.target,
+                    &current_member,
+                )?
+            };
+            if let Some(outcome) = completed {
+                if heterarchy_orchestration_policy::organization_governance::is_model_excluded_in_set(
+                    outcome.resolved_preference.preferred_model(),
+                    &excluded_models,
+                ) {
+                    return Err(SwarmError::ExcludedModelForbidden {
+                        model: outcome.resolved_preference.preferred_model().to_owned(),
+                    }
+                    .into());
+                }
+                return Ok(outcome);
+            }
+            return Err(SwarmError::InvalidStateTransition(
+                "only SuspendedQuota members can switch profile and requeue",
+            )
+            .into());
+        }
+        let expected_profile_id = current_member.identity().profile_id();
         let (profile_id, profile_revision, resolved_preference) = {
             let mut guard = self.lock_profiles()?;
-            resolve_or_update_switch_profile(&mut guard, &command.target, command.updated_at_ms)?
+            resolve_allowed_switch_profile(
+                &mut guard,
+                &command.target,
+                expected_profile_id,
+                &excluded_models,
+                command.updated_at_ms,
+            )??
         };
 
         let member = {
             let mut catalog = self.lock_operations()?;
-            catalog.switch_swarm_member_profile_and_requeue(SwitchSwarmMemberProfileCommand {
-                workspace_id: command.workspace_id,
-                swarm_run_id: command.swarm_run_id,
-                member_id: command.member_id,
-                new_profile_id: profile_id,
-                updated_at_ms: command.updated_at_ms,
-            })?
+            catalog.switch_swarm_member_profile_with_model_and_requeue(
+                SwitchSwarmMemberProfileCommand {
+                    workspace_id: command.workspace_id,
+                    swarm_run_id: command.swarm_run_id,
+                    member_id: command.member_id,
+                    expected_profile_id,
+                    new_profile_id: profile_id,
+                    updated_at_ms: command.updated_at_ms,
+                },
+                resolved_preference.preferred_model(),
+            )?
         };
 
         Ok(SwarmModelSwitchOutcome {

@@ -16,9 +16,9 @@ use forge_domain::{TimestampMillis, WorkspaceId};
 use heterarchy_orchestration_operations::{
     AdmissionIssuerConfig, AgentRequestRecord, AgentRequestState, ApprovalPolicyView,
     BrokerClusterConfig, BrokerClusterProbe, BrokerOwnerAuthority, BrokerOwnerAuthorityError,
-    BrokerOwnerObservation, BrokerOwnerRecoveryApproval, BrokerOwnerRecoveryError,
-    ConfigureAdmissionIssuerCommand, OperationsCatalog, OperationsError, TeamRecord, TeamState,
-    TrustedLegacyBindingRejectionDeployment,
+    BrokerOwnerLease, BrokerOwnerObservation, BrokerOwnerRecoveryApproval,
+    BrokerOwnerRecoveryError, ConfigureAdmissionIssuerCommand, OperationsCatalog, OperationsError,
+    TeamRecord, TeamState, TrustedLegacyBindingRejectionDeployment,
 };
 use heterarchy_orchestration_sessions::{
     AgentProfile, AgentProfileCatalog, AgentProfileCreationOrigin, AgentProfileError,
@@ -60,6 +60,7 @@ pub mod temporary_dispatch_lifecycle;
 pub mod work_credit;
 
 pub use autonomy_loop::ExecutionPreferenceSummary;
+pub use heterarchy_orchestration_operations::ProviderModelReceipt;
 pub use swarm_dispatcher::{
     AutonomyOutboxApplyReport, AutonomyOutboxBridge, AutonomyOutboxFactKind,
     AutonomySettlementOutboxFact, DAG_SETTLED_KIND, DEFAULT_MAX_MEMBER_TURNS,
@@ -424,6 +425,21 @@ impl OrchestrationRuntime {
             .map(|_| ())
     }
 
+    /// Operator-initiated resynchronization of local Broker owner state with
+    /// the live linearizable Broker observation.
+    ///
+    /// # Errors
+    /// Fails closed when an in-flight command blocks reset or when the Broker
+    /// cannot serve a linearizable status read / CAS acquisition.
+    pub async fn force_resync_broker_owner(&self) -> Result<BrokerOwnerLease, RuntimeError> {
+        self.broker_owner
+            .lock()
+            .await
+            .force_resync_with_live_broker()
+            .await
+            .map_err(RuntimeError::BrokerOwner)
+    }
+
     /// Persist or verify the Forge admission issuer configured for this
     /// Orchestration host.
     ///
@@ -752,6 +768,8 @@ pub enum RuntimeError {
     CatalogOwnerPoisoned,
     #[error("Orchestration input violates a bounded contract")]
     InvalidInput,
+    #[error("Team admission is blocked by the Workspace model policy")]
+    TeamModelForbidden,
     #[error("Orchestration operation is forbidden for this principal")]
     Forbidden,
     /// The external provider execution path was retired; no effect was attempted.

@@ -15,11 +15,13 @@ use forge_domain::{
     ActivityId, AgentSessionId, AuthenticatedPrincipal, TimestampMillis, WorkspaceId,
 };
 use heterarchy_orchestration_operations::{
-    OperationalActor, OperationsError, TeamCreateCommand, TeamExpansionSlotRef, TeamJoinCommand,
-    TeamLeaveCommand, TeamMemberCapacity, TeamMutationRecord, TeamQuerySnapshot, TeamReadSet,
-    TeamRecord, TeamRetireCommand, TeamRosterMemberInput,
+    OperationalActor, OperationsCatalog, OperationsError, TeamCreateCommand, TeamExpansionSlotRef,
+    TeamJoinCommand, TeamLeaveCommand, TeamMemberCapacity, TeamMutationRecord, TeamQuerySnapshot,
+    TeamReadSet, TeamRecord, TeamRetireCommand, TeamRosterMemberInput,
     team_expansion::TeamMutationOwnerReadback,
 };
+use heterarchy_orchestration_policy::organization_governance::is_model_excluded_in_set;
+use heterarchy_orchestration_sessions::{AgentProfileId, ExecutionPreference};
 use uuid::Uuid;
 
 use super::{leadership::member_agent_id, participation::ParticipationTarget};
@@ -283,19 +285,23 @@ impl OrchestrationRuntime {
             initial_members,
             observed_at: timestamp(spec.observed_at_ms)?,
         };
-        let mut catalog = self.catalog()?;
-        match spec.max_members {
-            Some(capacity) => {
-                let capacity =
-                    TeamMemberCapacity::new(capacity).map_err(RuntimeError::persistence)?;
-                catalog
-                    .create_team_with_capacity(command, capacity)
-                    .map_err(RuntimeError::persistence)
+        let roster: Vec<_> = command
+            .initial_members
+            .iter()
+            .map(|member| OperationalActor::Participant {
+                activity_id: member.activity_id,
+                agent_id: member.agent_id,
+                session_id: member.session_id,
+            })
+            .collect();
+        self.with_team_model_policy(workspace, team_id, request_id, creator, roster, |catalog| {
+            match spec.max_members {
+                Some(capacity) => {
+                    catalog.create_team_with_capacity(command, TeamMemberCapacity::new(capacity)?)
+                }
+                None => catalog.create_team(command),
             }
-            None => catalog
-                .create_team(command)
-                .map_err(RuntimeError::persistence),
-        }
+        })
     }
 
     /// Join the caller's logical participant to one exact Team revision.
@@ -327,10 +333,62 @@ impl OrchestrationRuntime {
             expansion_slot: spec.expansion_slot,
             observed_at: timestamp(spec.observed_at_ms)?,
         };
+        self.with_team_model_policy(
+            workspace,
+            command.team_id,
+            command.request_id,
+            actor,
+            [actor],
+            |catalog| catalog.join_team(command),
+        )
+    }
+
+    fn with_team_model_policy(
+        &self,
+        workspace: WorkspaceId,
+        team_id: Uuid,
+        request_id: Uuid,
+        actor: OperationalActor,
+        members: impl IntoIterator<Item = OperationalActor>,
+        commit: impl FnOnce(&mut OperationsCatalog) -> Result<TeamMutationRecord, OperationsError>,
+    ) -> Result<TeamMutationRecord, RuntimeError> {
+        {
+            let mut catalog = self.catalog()?;
+            if catalog.get_workspace_excluded_models(workspace)?.is_empty() {
+                return commit(&mut catalog).map_err(RuntimeError::persistence);
+            }
+        }
+        // Profiles before Operations. Hold both owners through the decision so a
+        // model switch or policy update cannot race admission of a new roster.
+        let profiles = self.profile_catalog_guard()?;
         let mut catalog = self.catalog()?;
-        catalog
-            .join_team(command)
-            .map_err(RuntimeError::persistence)
+        let excluded = catalog.get_workspace_excluded_models(workspace)?;
+        if !excluded.is_empty()
+            && catalog
+                .team_mutation_owner_readback(workspace, team_id, request_id, actor)?
+                .is_none()
+        {
+            for member in members {
+                let profile_id = catalog
+                    .team_participant_profile_id(workspace, member)?
+                    .ok_or(RuntimeError::TeamModelForbidden)?;
+                let profile_id = AgentProfileId::from_uuid(profile_id)
+                    .map_err(crate::profile_error_to_runtime)?;
+                let profile = profiles
+                    .resolve(profile_id)
+                    .map_err(crate::profile_error_to_runtime)?
+                    .ok_or(RuntimeError::TeamModelForbidden)?;
+                let model = profile
+                    .execution_preference()
+                    .map(ExecutionPreference::preferred_model)
+                    .or_else(|| profile.preferred_model())
+                    .ok_or(RuntimeError::TeamModelForbidden)?;
+                if is_model_excluded_in_set(model, &excluded) {
+                    return Err(RuntimeError::TeamModelForbidden);
+                }
+            }
+        }
+        commit(&mut catalog).map_err(RuntimeError::persistence)
     }
 
     /// Leave one Team while retaining the membership audit trail.

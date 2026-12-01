@@ -25,11 +25,15 @@
 
 mod invocation;
 mod local_runner;
+mod runner_client;
+mod snapshot_output;
 
+use std::fs;
 use std::os::unix::process::ExitStatusExt as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ExitStatus};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -37,21 +41,162 @@ use forge_domain::WorkspaceId;
 use heterarchy_orchestration_operations::{
     AssignmentExecutionSnapshot, ExecutionAttemptKey, LaunchLedgerRecord, LaunchLedgerState,
     LaunchUnknownReason, OperationsCatalog, OperationsError, ProcessOwnershipIdentity,
-    SnapshotValidationError,
+    ProviderModelCapture, SnapshotValidationError, SwarmMemberState, SwarmRunState,
 };
 use thiserror::Error;
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
 
 use crate::{CatalogHandle, OrchestrationRuntime};
+use snapshot_output::SnapshotOutputCapture;
 
 pub use invocation::{
     ALLOWLISTED_HOST_ENV_KEYS, CliExecutableResolver, CliExecutionContext, CliInvocationPlan,
-    CommandOverride, FORBIDDEN_SSD_BUILD_PREFIX, MAX_CLI_PROMPT_BYTES, validate_worktree_dir,
+    CommandOverride, EXCLUDED_BUILD_ROOT_ENV, FORBIDDEN_SSD_BUILD_PREFIX, MAX_ATTACHED_IMAGES,
+    MAX_CLI_PROMPT_BYTES, MAX_IMAGE_FILE_BYTES, MAX_TOTAL_IMAGE_BYTES, SubagentExecutionPolicy,
+    is_path_under_excluded_root, is_supported_image_magic, parse_excluded_build_root_spec,
+    validate_attached_image_paths, validate_worktree_dir, validate_worktree_dir_with_excluded,
 };
 pub use local_runner::{LocalProcessRunner, LocalProcessRunnerConfig, current_system_boot_id};
+pub use runner_client::{
+    CliRunCancelResponse, CliRunEvent, CliRunExecutionStatus, CliRunRequest, CliRunResponse,
+    DEFAULT_RUNNER_ADDR, MAX_RUNNER_PROMPT_BYTES, RunnerActionKind, RunnerApprovalMode,
+    RunnerCliConfig, RunnerClientError, RunnerDaemonClient, RunnerEnvContext, RunnerHealthResponse,
+    RunnerHttpClient, RunnerLiveEvent, RunnerProvider, RunnerRunStarted, RunnerStreamEvent,
+    default_runner_addr, validate_runner_addr,
+};
+pub use snapshot_output::{
+    CliJsonStreamEvent, SnapshotCliEvents, SnapshotOutputChunk, SnapshotOutputError,
+    parse_agy_stream_json_line, parse_codex_jsonl_line,
+};
 
 const DEFAULT_MAX_CONCURRENT_SUPERVISIONS: usize = 8;
 const SUPERVISION_POLL_INTERVAL: Duration = Duration::from_millis(5);
+const SWARM_ABORT_CATALOG_POLL_INTERVAL: Duration = Duration::from_millis(200);
+const REAP_PRE_CLOSE_POLL_TIMEOUT: Duration = Duration::from_millis(20);
+const FORCE_REAP_GRACE_POLL_TIMEOUT: Duration = Duration::from_millis(50);
+const FORCE_REAP_KILL_POLL_TIMEOUT: Duration = Duration::from_millis(500);
+const FORCE_REAP_POLL_INTERVAL: Duration = Duration::from_millis(5);
+
+/// Cooperative cancellation handle for terminating an in-flight supervised
+/// execution attempt's isolated OS process group (`-pgid`) and reaping its leader.
+#[derive(Debug, Clone, Default)]
+pub struct ExecutionCancellation {
+    inner: Arc<ExecutionCancellationInner>,
+}
+
+#[derive(Debug, Default)]
+struct ExecutionCancellationInner {
+    cancelled: AtomicBool,
+    notify: Notify,
+    sync_lock: Mutex<bool>,
+    sync_condvar: Condvar,
+}
+
+impl ExecutionCancellation {
+    /// Construct an uncancelled handle.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Request deterministic cancellation of the bound supervision attempt.
+    pub fn cancel(&self) {
+        if !self.inner.cancelled.swap(true, Ordering::AcqRel) {
+            if let Ok(mut guard) = self.inner.sync_lock.lock() {
+                *guard = true;
+            }
+            self.inner.sync_condvar.notify_all();
+            self.inner.notify.notify_waiters();
+        }
+    }
+
+    /// Return `true` if cancellation has been requested.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.inner.cancelled.load(Ordering::Acquire)
+    }
+
+    /// Sleep up to `duration` on a blocking thread, waking immediately if
+    /// [`Self::cancel`] is invoked.
+    ///
+    /// Returns `true` when cancellation was observed, or `false` when `duration`
+    /// elapsed without cancellation.
+    #[must_use]
+    pub fn sleep_or_cancelled(&self, duration: Duration) -> bool {
+        if self.is_cancelled() {
+            return true;
+        }
+        if duration.is_zero() {
+            return false;
+        }
+        let deadline = Instant::now() + duration;
+        let Ok(mut guard) = self.inner.sync_lock.lock() else {
+            return self.is_cancelled();
+        };
+        while !*guard && !self.is_cancelled() {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let Ok((next_guard, wait_result)) =
+                self.inner.sync_condvar.wait_timeout(guard, remaining)
+            else {
+                return self.is_cancelled();
+            };
+            guard = next_guard;
+            if *guard || self.is_cancelled() {
+                return true;
+            }
+            if wait_result.timed_out() {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Asynchronously wait until [`Self::cancel`] is invoked.
+    pub async fn cancelled(&self) {
+        if self.is_cancelled() {
+            return;
+        }
+        loop {
+            let notified = self.inner.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_cancelled() {
+                return;
+            }
+            notified.await;
+            if self.is_cancelled() {
+                return;
+            }
+        }
+    }
+}
+
+/// RAII temporary runtime directory owned by one spawned child process
+/// (e.g. an isolated `agy --gemini_dir`) and removed after the child exits and is reaped.
+#[derive(Debug)]
+pub(super) struct EphemeralRuntimeDir {
+    path: PathBuf,
+}
+
+impl EphemeralRuntimeDir {
+    pub(super) const fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for EphemeralRuntimeDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
 
 /// Diagnostic payload when `supervise_attempt` refuses to launch an attempt
 /// whose durable ledger state is not [`LaunchLedgerState::Prepared`].
@@ -127,6 +272,10 @@ pub enum ExecutionSupervisorError {
     Operations(#[source] Box<OperationsError>),
     #[error("local process I/O error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("native CLI output capture failed: {0}")]
+    OutputCapture(String),
+    #[error("execution attempt was cancelled before process spawn")]
+    CancelledBeforeSpawn,
 }
 
 impl ExecutionSupervisorError {
@@ -189,6 +338,8 @@ pub struct SpawnedProcessHandle {
     child: Option<Child>,
     trusted_pin: bool,
     pre_reaped_status: Option<ExitStatus>,
+    output_capture: Option<SnapshotOutputCapture>,
+    ephemeral_runtime_dir: Option<EphemeralRuntimeDir>,
 }
 
 impl SpawnedProcessHandle {
@@ -221,6 +372,8 @@ impl SpawnedProcessHandle {
             child,
             trusted_pin: false,
             pre_reaped_status,
+            output_capture: None,
+            ephemeral_runtime_dir: None,
         }
     }
 
@@ -236,17 +389,71 @@ impl SpawnedProcessHandle {
             child: None,
             trusted_pin: false,
             pre_reaped_status,
+            output_capture: None,
+            ephemeral_runtime_dir: None,
         }
     }
 
-    fn from_verified_spawn(ownership: ProcessOwnershipIdentity, child: Child) -> Self {
+    fn from_verified_spawn(
+        ownership: ProcessOwnershipIdentity,
+        child: Child,
+        mut output_capture: SnapshotOutputCapture,
+        ephemeral_runtime_dir: Option<EphemeralRuntimeDir>,
+    ) -> Self {
         let matches_pid = child.id() == ownership.pid();
+        output_capture.retain();
         Self {
             ownership,
             child: Some(child),
             trusted_pin: matches_pid,
             pre_reaped_status: None,
+            output_capture: Some(output_capture),
+            ephemeral_runtime_dir,
         }
+    }
+    fn unpinned_with_output(
+        ownership: ProcessOwnershipIdentity,
+        pre_reaped_status: Option<ExitStatus>,
+        mut output_capture: SnapshotOutputCapture,
+        ephemeral_runtime_dir: Option<EphemeralRuntimeDir>,
+    ) -> Self {
+        output_capture.retain();
+        Self {
+            ownership,
+            child: None,
+            trusted_pin: false,
+            pre_reaped_status,
+            output_capture: Some(output_capture),
+            ephemeral_runtime_dir,
+        }
+    }
+    pub(super) fn drain_output(&mut self) -> Result<(), ExecutionSupervisorError> {
+        if let Some(capture) = self.output_capture.as_mut() {
+            capture
+                .drain_available()
+                .map_err(|error| ExecutionSupervisorError::OutputCapture(error.to_string()))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn provider_model_capture(
+        &self,
+        snapshot_id: uuid::Uuid,
+        attempt_key: ExecutionAttemptKey,
+    ) -> ProviderModelCapture {
+        self.output_capture.as_ref().map_or_else(
+            || ProviderModelCapture::new(snapshot_id, attempt_key, false, false, None),
+            |capture| capture.provider_model_capture(snapshot_id, attempt_key),
+        )
+    }
+
+    fn complete_output_capture(&mut self) -> Result<(), ExecutionSupervisorError> {
+        if let Some(capture) = self.output_capture.as_mut() {
+            capture
+                .mark_process_completed()
+                .map_err(|error| ExecutionSupervisorError::OutputCapture(error.to_string()))?;
+        }
+        Ok(())
     }
 
     #[must_use]
@@ -304,31 +511,122 @@ impl SpawnedProcessHandle {
 
     /// Reap the held leader `Child` after group termination has completed.
     ///
+    /// Never calls blocking `Child::wait()` while `stdout_reader`/`stderr_reader`
+    /// capture sockets remain open on a potentially live child.
+    ///
     /// # Errors
-    /// Returns [`ExecutionSupervisorError::Io`] if `Child::wait` fails.
+    /// Returns [`ExecutionSupervisorError::Io`] if `Child::try_wait` or `Child::wait` fails.
     pub fn reap(&mut self) -> Result<Option<ExitStatus>, ExecutionSupervisorError> {
         if let Some(status) = self.pre_reaped_status {
+            let capture_result = self.complete_output_capture();
+            self.ephemeral_runtime_dir = None;
+            capture_result?;
             return Ok(Some(status));
         }
         self.trusted_pin = false;
         let Some(mut child) = self.child.take() else {
+            let capture_result = self.complete_output_capture();
+            self.ephemeral_runtime_dir = None;
+            capture_result?;
             return Ok(None);
         };
-        let status = child.wait()?;
+        let status = if let Some(status) =
+            self.poll_child_with_drain(&mut child, REAP_PRE_CLOSE_POLL_TIMEOUT)?
+        {
+            status
+        } else {
+            // Child is still alive; close capture readers before blocking on
+            // `wait()` so a child blocked in `write(stdout/stderr)` cannot
+            // deadlock against `wait4()`.
+            let _ = self.drain_output();
+            let _ = self.complete_output_capture();
+            child.wait()?
+        };
         self.pre_reaped_status = Some(status);
+        let capture_result = self.complete_output_capture();
+        self.ephemeral_runtime_dir = None;
+        capture_result?;
         Ok(Some(status))
+    }
+
+    /// Bounded, deadlock-free error-path reap that drains available output,
+    /// immediately closes capture readers (unblocking any child stuck in
+    /// `write(stdout/stderr)` with `EPIPE`/`SIGPIPE`), briefly polls `try_wait()`,
+    /// kills any still-live retained un-reaped `Child` handle (100% PID-recycling
+    /// safe because `Child` is un-waited), reaps boundedly, and drops the
+    /// ephemeral runtime directory.
+    pub(super) fn force_reap_closing_capture(&mut self) -> Option<ExitStatus> {
+        self.force_reap_with_grace(FORCE_REAP_GRACE_POLL_TIMEOUT)
+    }
+
+    fn force_reap_with_grace(&mut self, grace_poll: Duration) -> Option<ExitStatus> {
+        let _ = self.drain_output();
+        let _ = self.complete_output_capture();
+        if let Some(status) = self.pre_reaped_status {
+            self.trusted_pin = false;
+            self.ephemeral_runtime_dir = None;
+            return Some(status);
+        }
+        self.trusted_pin = false;
+        let status = if let Some(mut child) = self.child.take() {
+            let mut reaped = poll_child_try_wait_bounded(&mut child, grace_poll);
+            if reaped.is_none() {
+                let _ = child.kill();
+                reaped = poll_child_try_wait_bounded(&mut child, FORCE_REAP_KILL_POLL_TIMEOUT);
+            }
+            if let Some(exit_status) = reaped {
+                self.pre_reaped_status = Some(exit_status);
+            }
+            reaped
+        } else {
+            None
+        };
+        self.ephemeral_runtime_dir = None;
+        status
+    }
+
+    fn poll_child_with_drain(
+        &mut self,
+        child: &mut Child,
+        timeout: Duration,
+    ) -> Result<Option<ExitStatus>, ExecutionSupervisorError> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(status) = child.try_wait()? {
+                return Ok(Some(status));
+            }
+            let _ = self.drain_output();
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(None);
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            thread::sleep(remaining.min(FORCE_REAP_POLL_INTERVAL));
+        }
+    }
+}
+
+fn poll_child_try_wait_bounded(child: &mut Child, timeout: Duration) -> Option<ExitStatus> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return None;
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                thread::sleep(remaining.min(FORCE_REAP_POLL_INTERVAL));
+            }
+            Err(_) => return None,
+        }
     }
 }
 
 impl Drop for SpawnedProcessHandle {
     fn drop(&mut self) {
-        self.trusted_pin = false;
-        if let Some(mut child) = self.child.take()
-            && let Ok(None) = child.try_wait()
-        {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        let _ = self.force_reap_with_grace(Duration::ZERO);
     }
 }
 
@@ -367,6 +665,28 @@ pub trait ExecutionRunner: Send + Sync {
         _context: &CliExecutionContext,
     ) -> Result<SpawnedProcessHandle, ExecutionSupervisorError> {
         self.spawn_prepared(snapshot)
+    }
+
+    /// Spawn a prepared [`AssignmentExecutionSnapshot`] with an explicit
+    /// non-secret [`CliExecutionContext`] and cooperative [`ExecutionCancellation`].
+    ///
+    /// Runners that perform pre-spawn waiting (such as startup staggering) can
+    /// observe `cancellation` and abort with
+    /// [`ExecutionSupervisorError::CancelledBeforeSpawn`] before launching a child.
+    ///
+    /// # Errors
+    /// Rejects pre-spawn cancellation, invalid contexts, worktrees/executables,
+    /// or OS process spawn/probe errors.
+    fn spawn_prepared_with_context_and_cancellation(
+        &self,
+        snapshot: &AssignmentExecutionSnapshot,
+        context: &CliExecutionContext,
+        cancellation: &ExecutionCancellation,
+    ) -> Result<SpawnedProcessHandle, ExecutionSupervisorError> {
+        if cancellation.is_cancelled() {
+            return Err(ExecutionSupervisorError::CancelledBeforeSpawn);
+        }
+        self.spawn_prepared_with_context(snapshot, context)
     }
 
     /// Poll whether the group leader has exited **without** reaping an
@@ -409,6 +729,52 @@ pub trait ExecutionRunner: Send + Sync {
         handle: &mut SpawnedProcessHandle,
         grace_period: Duration,
     ) -> Result<TerminationDisposition, ExecutionSupervisorError>;
+
+    /// Out-of-band fallback terminating an ownership-verified process group
+    /// (`-pgid`) while an in-flight supervision task in this daemon still holds
+    /// the pinned `Child` handle but exceeded its cancellation wait budget.
+    ///
+    /// Implementations MUST verify `(pid, pgid, start_time, boot_id)` via
+    /// [`Self::verify_ownership`] before signaling `-pgid`.
+    ///
+    /// # Errors
+    /// Returns [`ExecutionSupervisorError::OwnershipMismatch`] if leader
+    /// identity differs, or signaling/probe errors.
+    fn terminate_verified_group_out_of_band(
+        &self,
+        ownership: &ProcessOwnershipIdentity,
+        _grace_period: Duration,
+    ) -> Result<TerminationDisposition, ExecutionSupervisorError> {
+        match self.verify_ownership(ownership)? {
+            OwnershipVerification::ProcessAbsent | OwnershipVerification::OwnedAlive => {
+                Ok(TerminationDisposition::AlreadyExited)
+            }
+            OwnershipVerification::IdentityMismatch => {
+                Err(ExecutionSupervisorError::OwnershipMismatch {
+                    pid: ownership.pid(),
+                    expected_pgid: ownership.pgid(),
+                    observed_pgid: 0,
+                    expected_start_time: ownership.start_time().to_owned(),
+                    observed_start_time: "out-of-band ownership mismatch".to_owned(),
+                })
+            }
+        }
+    }
+
+    /// Read captured output for `snapshot_id` starting at `from_offset` when retained by the runner.
+    ///
+    /// Custom/mock runners that do not retain snapshot output return `Ok(None)`.
+    ///
+    /// # Errors
+    /// Propagates [`SnapshotOutputError`] when offset bounds fail or capture state is poisoned.
+    fn read_captured_snapshot_output(
+        &self,
+        _snapshot_id: uuid::Uuid,
+        _attempt_key: ExecutionAttemptKey,
+        _from_offset: u64,
+    ) -> Result<Option<SnapshotOutputChunk>, SnapshotOutputError> {
+        Ok(None)
+    }
 }
 
 /// Terminal supervision result recorded in `OperationsCatalog` for one attempt.
@@ -571,15 +937,56 @@ impl<R: ExecutionRunner + 'static> ExecutionSupervisor<R> {
         attempt_key: ExecutionAttemptKey,
         context: CliExecutionContext,
     ) -> Result<SupervisionOutcome, ExecutionSupervisorError> {
-        let permit = Arc::clone(&self.supervision_slots)
-            .acquire_owned()
-            .await
-            .map_err(|_| ExecutionSupervisorError::ConcurrencyBridgeClosed)?;
+        self.supervise_attempt_with_context_and_cancellation(
+            attempt_key,
+            context,
+            ExecutionCancellation::new(),
+        )
+        .await
+    }
+
+    /// Asynchronously supervise one prepared execution attempt with a bounded,
+    /// non-secret [`CliExecutionContext`] and cooperative [`ExecutionCancellation`].
+    ///
+    /// When `cancellation` is triggered before spawn, returns
+    /// [`ExecutionSupervisorError::CancelledBeforeSpawn`] without launching a child.
+    /// When triggered after spawn, deterministically signals (`SIGTERM` -> grace ->
+    /// `SIGKILL`) and reaps the owned process group before recording
+    /// [`LaunchUnknownReason::ForcedTermination`].
+    ///
+    /// # Errors
+    /// Rejects pre-spawn cancellation, invalid execution contexts, missing or
+    /// non-`Prepared` attempts, spawn/probe failures, or durable catalog errors.
+    pub async fn supervise_attempt_with_context_and_cancellation(
+        &self,
+        attempt_key: ExecutionAttemptKey,
+        context: CliExecutionContext,
+        cancellation: ExecutionCancellation,
+    ) -> Result<SupervisionOutcome, ExecutionSupervisorError> {
+        if cancellation.is_cancelled() {
+            return Err(ExecutionSupervisorError::CancelledBeforeSpawn);
+        }
+        let permit = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => {
+                return Err(ExecutionSupervisorError::CancelledBeforeSpawn);
+            }
+            acquired = Arc::clone(&self.supervision_slots).acquire_owned() => {
+                acquired.map_err(|_| ExecutionSupervisorError::ConcurrencyBridgeClosed)?
+            }
+        };
+        if cancellation.is_cancelled() {
+            return Err(ExecutionSupervisorError::CancelledBeforeSpawn);
+        }
         let supervisor = self.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let _owner = supervisor.owner_pin.as_ref();
-            supervisor.supervise_attempt_blocking_with_context(attempt_key, &context)
+            supervisor.supervise_attempt_blocking_with_context_and_cancellation(
+                attempt_key,
+                &context,
+                &cancellation,
+            )
         })
         .await
         .map_err(|_| ExecutionSupervisorError::BlockingTaskJoinFailed)?
@@ -611,11 +1018,47 @@ impl<R: ExecutionRunner + 'static> ExecutionSupervisor<R> {
         attempt_key: ExecutionAttemptKey,
         context: &CliExecutionContext,
     ) -> Result<SupervisionOutcome, ExecutionSupervisorError> {
+        self.supervise_attempt_blocking_with_context_and_cancellation(
+            attempt_key,
+            context,
+            &ExecutionCancellation::new(),
+        )
+    }
+
+    /// Synchronously supervise one prepared execution attempt with a bounded,
+    /// non-secret [`CliExecutionContext`] and cooperative [`ExecutionCancellation`].
+    ///
+    /// # Errors
+    /// Rejects pre-spawn cancellation, invalid execution contexts, missing or
+    /// non-`Prepared` attempts, spawn/probe failures, or durable catalog errors.
+    pub fn supervise_attempt_blocking_with_context_and_cancellation(
+        &self,
+        attempt_key: ExecutionAttemptKey,
+        context: &CliExecutionContext,
+        cancellation: &ExecutionCancellation,
+    ) -> Result<SupervisionOutcome, ExecutionSupervisorError> {
         let (snapshot, prepared_revision) = self.load_prepared_snapshot(attempt_key)?;
-        context.validate_against_snapshot(&snapshot)?;
-        let (mut handle, spawned_ledger) =
-            self.spawn_and_record(attempt_key, &snapshot, prepared_revision, context)?;
-        self.wait_until_exit_or_timeout(attempt_key, &snapshot, &mut handle, &spawned_ledger)
+        context.validate_against_snapshot(&snapshot, None)?;
+        if cancellation.is_cancelled()
+            || self.is_swarm_context_aborted_in_catalog(attempt_key.workspace_id(), context)
+        {
+            return Err(ExecutionSupervisorError::CancelledBeforeSpawn);
+        }
+        let (mut handle, spawned_ledger) = self.spawn_and_record(
+            attempt_key,
+            &snapshot,
+            prepared_revision,
+            context,
+            cancellation,
+        )?;
+        self.wait_until_exit_or_timeout(
+            attempt_key,
+            &snapshot,
+            &mut handle,
+            &spawned_ledger,
+            context,
+            cancellation,
+        )
     }
 
     /// Asynchronously reconcile durable launch-ledger state on host/daemon
@@ -675,6 +1118,54 @@ impl<R: ExecutionRunner + 'static> ExecutionSupervisor<R> {
         })
     }
 
+    /// Out-of-band abort/kill fallback inspecting durable `LaunchLedgerRecord`
+    /// for `snapshot_id` on a blocking thread and, if still [`LaunchLedgerState::Spawned`],
+    /// verifying `(pid, pgid, start_time, boot_id)` ownership before terminating
+    /// `-pgid` out-of-band.
+    ///
+    /// Intentionally does not acquire `supervision_slots` so emergency abort/kill
+    /// termination still runs even if all supervision slots are saturated.
+    ///
+    /// # Errors
+    /// Returns blocking join, catalog, ownership-mismatch, probe, or signaling errors.
+    pub async fn terminate_spawned_snapshot_out_of_band(
+        &self,
+        snapshot_id: uuid::Uuid,
+        grace_period: Duration,
+    ) -> Result<Option<TerminationDisposition>, ExecutionSupervisorError> {
+        let supervisor = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _owner = supervisor.owner_pin.as_ref();
+            supervisor.terminate_spawned_snapshot_out_of_band_blocking(snapshot_id, grace_period)
+        })
+        .await
+        .map_err(|_| ExecutionSupervisorError::BlockingTaskJoinFailed)?
+    }
+
+    /// Blocking implementation of [`Self::terminate_spawned_snapshot_out_of_band`].
+    ///
+    /// # Errors
+    /// Returns catalog, ownership-mismatch, process-probe, or signaling errors.
+    pub fn terminate_spawned_snapshot_out_of_band_blocking(
+        &self,
+        snapshot_id: uuid::Uuid,
+        grace_period: Duration,
+    ) -> Result<Option<TerminationDisposition>, ExecutionSupervisorError> {
+        let ownership = {
+            let catalog = self.lock_catalog()?;
+            match catalog.get_launch_ledger_by_snapshot_id(snapshot_id)? {
+                Some(ledger) => match ledger.state() {
+                    LaunchLedgerState::Spawned { ownership, .. } => ownership.clone(),
+                    _ => return Ok(None),
+                },
+                None => return Ok(None),
+            }
+        };
+        self.runner
+            .terminate_verified_group_out_of_band(&ownership, grace_period)
+            .map(Some)
+    }
+
     fn lock_catalog(
         &self,
     ) -> Result<std::sync::MutexGuard<'_, OperationsCatalog>, ExecutionSupervisorError> {
@@ -709,8 +1200,13 @@ impl<R: ExecutionRunner + 'static> ExecutionSupervisor<R> {
         snapshot: &AssignmentExecutionSnapshot,
         prepared_revision: u64,
         context: &CliExecutionContext,
+        cancellation: &ExecutionCancellation,
     ) -> Result<(SpawnedProcessHandle, LaunchLedgerRecord), ExecutionSupervisorError> {
-        let mut handle = self.runner.spawn_prepared_with_context(snapshot, context)?;
+        let mut handle = self.runner.spawn_prepared_with_context_and_cancellation(
+            snapshot,
+            context,
+            cancellation,
+        )?;
         let ownership = handle.ownership().clone();
         let spawned_at_ms = wall_clock_ms()?.max(snapshot.committed_at_ms());
 
@@ -730,10 +1226,48 @@ impl<R: ExecutionRunner + 'static> ExecutionSupervisor<R> {
                 let grace_period =
                     Duration::from_millis(snapshot.timeouts().termination_grace_ms());
                 let _ = self.runner.terminate_owned_group(&mut handle, grace_period);
-                let _ = handle.reap();
+                let _ = handle.force_reap_closing_capture();
                 Err(ExecutionSupervisorError::operations(catalog_err))
             }
         }
+    }
+
+    fn is_swarm_context_aborted_in_catalog(
+        &self,
+        workspace_id: WorkspaceId,
+        context: &CliExecutionContext,
+    ) -> bool {
+        let Some(swarm_run_id) = context.swarm_run_id() else {
+            return false;
+        };
+        let Ok(catalog) = self.lock_catalog() else {
+            return false;
+        };
+        swarm_context_aborted(
+            &catalog,
+            workspace_id,
+            swarm_run_id,
+            context.swarm_member_id(),
+        )
+    }
+
+    fn try_is_swarm_context_aborted_in_catalog(
+        &self,
+        workspace_id: WorkspaceId,
+        context: &CliExecutionContext,
+    ) -> bool {
+        let Some(swarm_run_id) = context.swarm_run_id() else {
+            return false;
+        };
+        let Ok(catalog) = self.operations.try_lock() else {
+            return false;
+        };
+        swarm_context_aborted(
+            &catalog,
+            workspace_id,
+            swarm_run_id,
+            context.swarm_member_id(),
+        )
     }
 
     fn wait_until_exit_or_timeout(
@@ -742,11 +1276,23 @@ impl<R: ExecutionRunner + 'static> ExecutionSupervisor<R> {
         snapshot: &AssignmentExecutionSnapshot,
         handle: &mut SpawnedProcessHandle,
         spawned_ledger: &LaunchLedgerRecord,
+        context: &CliExecutionContext,
+        cancellation: &ExecutionCancellation,
     ) -> Result<SupervisionOutcome, ExecutionSupervisorError> {
-        let timeout = Duration::from_millis(snapshot.timeouts().execution_timeout_ms());
-        let deadline = Instant::now() + timeout;
+        let deadline = (!snapshot.timeouts().is_execution_unbounded()).then(|| {
+            Instant::now() + Duration::from_millis(snapshot.timeouts().execution_timeout_ms())
+        });
+        let mut last_swarm_state_check = Instant::now();
 
         loop {
+            if cancellation.is_cancelled() {
+                return self.finalize_cancelled_attempt(
+                    attempt_key,
+                    snapshot,
+                    handle,
+                    spawned_ledger,
+                );
+            }
             match self.runner.poll_leader_exited(handle) {
                 Ok(true) => {
                     return self.finalize_exited_attempt(
@@ -760,44 +1306,136 @@ impl<R: ExecutionRunner + 'static> ExecutionSupervisor<R> {
                 Err(poll_err) => {
                     return self.record_poll_failure_and_reap(
                         attempt_key,
+                        snapshot,
                         handle,
                         spawned_ledger,
                         poll_err,
                     );
                 }
             }
-            let now = Instant::now();
-            if now >= deadline {
-                return self.finalize_timed_out_attempt(
+            if cancellation.is_cancelled() {
+                return self.finalize_cancelled_attempt(
                     attempt_key,
                     snapshot,
                     handle,
                     spawned_ledger,
                 );
             }
-            let remaining = deadline.saturating_duration_since(now);
-            thread::sleep(remaining.min(SUPERVISION_POLL_INTERVAL));
+            if context.swarm_run_id().is_some()
+                && last_swarm_state_check.elapsed() >= SWARM_ABORT_CATALOG_POLL_INTERVAL
+            {
+                last_swarm_state_check = Instant::now();
+                if self.try_is_swarm_context_aborted_in_catalog(attempt_key.workspace_id(), context)
+                {
+                    return self.finalize_cancelled_attempt(
+                        attempt_key,
+                        snapshot,
+                        handle,
+                        spawned_ledger,
+                    );
+                }
+            }
+            if let Some(deadline) = deadline {
+                let now = Instant::now();
+                if now >= deadline {
+                    return self.finalize_timed_out_attempt(
+                        attempt_key,
+                        snapshot,
+                        handle,
+                        spawned_ledger,
+                    );
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                let _ = cancellation.sleep_or_cancelled(remaining.min(SUPERVISION_POLL_INTERVAL));
+            } else {
+                let _ = cancellation.sleep_or_cancelled(SUPERVISION_POLL_INTERVAL);
+            }
+        }
+    }
+
+    fn finalize_cancelled_attempt(
+        &self,
+        attempt_key: ExecutionAttemptKey,
+        snapshot: &AssignmentExecutionSnapshot,
+        handle: &mut SpawnedProcessHandle,
+        spawned_ledger: &LaunchLedgerRecord,
+    ) -> Result<SupervisionOutcome, ExecutionSupervisorError> {
+        let grace_period = Duration::from_millis(snapshot.timeouts().termination_grace_ms());
+        // `handle` still holds `Child` un-waited here, pinning `(pid, pgid)`
+        // in the kernel process table until `terminate_owned_group` finishes.
+        let termination_result = self.runner.terminate_owned_group(handle, grace_period);
+        match &termination_result {
+            Ok(TerminationDisposition::BootMismatchSkipped) | Err(_) => {
+                let _ = handle.force_reap_closing_capture();
+            }
+            Ok(_) => {
+                let _ = handle.reap();
+            }
+        }
+        let provider_capture = handle.provider_model_capture(snapshot.snapshot_id(), attempt_key);
+
+        let recorded_at_ms = wall_clock_ms()?.max(spawned_ledger.updated_at_ms());
+        match termination_result {
+            Ok(_termination) => {
+                let ledger = {
+                    let mut catalog = self.lock_catalog()?;
+                    catalog.record_execution_unknown_with_provider_capture(
+                        spawned_ledger.revision(),
+                        LaunchUnknownReason::ForcedTermination,
+                        recorded_at_ms,
+                        provider_capture,
+                    )?
+                };
+                Ok(SupervisionOutcome::Unknown {
+                    ledger,
+                    reason: LaunchUnknownReason::ForcedTermination,
+                })
+            }
+            Err(term_err) => {
+                let reason = match &term_err {
+                    ExecutionSupervisorError::OwnershipMismatch { .. } => {
+                        LaunchUnknownReason::OwnershipMismatch
+                    }
+                    _ => LaunchUnknownReason::ForcedTermination,
+                };
+                let mut catalog = self.lock_catalog()?;
+                let _ = catalog.record_execution_unknown_with_provider_capture(
+                    spawned_ledger.revision(),
+                    reason,
+                    recorded_at_ms,
+                    provider_capture,
+                );
+                Err(term_err)
+            }
         }
     }
 
     fn record_poll_failure_and_reap(
         &self,
         attempt_key: ExecutionAttemptKey,
+        snapshot: &AssignmentExecutionSnapshot,
         handle: &mut SpawnedProcessHandle,
         spawned_ledger: &LaunchLedgerRecord,
         poll_err: ExecutionSupervisorError,
     ) -> Result<SupervisionOutcome, ExecutionSupervisorError> {
-        let _ = handle.reap();
-        if matches!(poll_err, ExecutionSupervisorError::OwnershipMismatch { .. }) {
-            let recorded_at_ms = wall_clock_ms()?.max(spawned_ledger.updated_at_ms());
-            let mut catalog = self.lock_catalog()?;
-            let _ = catalog.record_execution_unknown(
-                attempt_key,
-                spawned_ledger.revision(),
-                LaunchUnknownReason::OwnershipMismatch,
-                recorded_at_ms,
-            );
-        }
+        let reason = if matches!(poll_err, ExecutionSupervisorError::OwnershipMismatch { .. }) {
+            LaunchUnknownReason::OwnershipMismatch
+        } else {
+            let grace_period = Duration::from_millis(snapshot.timeouts().termination_grace_ms());
+            let _ = self.runner.terminate_owned_group(handle, grace_period);
+            LaunchUnknownReason::ForcedTermination
+        };
+        let _ = handle.force_reap_closing_capture();
+        let recorded_at_ms = wall_clock_ms()?.max(spawned_ledger.updated_at_ms());
+        let provider_capture =
+            handle.provider_model_capture(spawned_ledger.snapshot_id(), attempt_key);
+        let mut catalog = self.lock_catalog()?;
+        let _ = catalog.record_execution_unknown_with_provider_capture(
+            spawned_ledger.revision(),
+            reason,
+            recorded_at_ms,
+            provider_capture,
+        );
         Err(poll_err)
     }
 
@@ -812,39 +1450,50 @@ impl<R: ExecutionRunner + 'static> ExecutionSupervisor<R> {
         // `handle` still retains `Child` un-reaped in zombie state `'Z'`,
         // pinning `(pid, pgid)` in the kernel process table while surviving
         // non-zombie descendants in `handle.ownership().pgid()` are drained.
-        if let Err(cleanup_err) = self.runner.terminate_owned_group(handle, grace_period) {
-            let _ = handle.reap();
-            let reason = match &cleanup_err {
-                ExecutionSupervisorError::OwnershipMismatch { .. } => {
-                    LaunchUnknownReason::OwnershipMismatch
-                }
-                _ => LaunchUnknownReason::ForcedTermination,
-            };
-            let recorded_at_ms = wall_clock_ms()?.max(spawned_ledger.updated_at_ms());
-            let mut catalog = self.lock_catalog()?;
-            let _ = catalog.record_execution_unknown(
-                attempt_key,
-                spawned_ledger.revision(),
-                reason,
-                recorded_at_ms,
-            );
-            return Err(cleanup_err);
-        }
+        let termination = match self.runner.terminate_owned_group(handle, grace_period) {
+            Ok(disposition) => disposition,
+            Err(cleanup_err) => {
+                let _ = handle.force_reap_closing_capture();
+                let reason = match &cleanup_err {
+                    ExecutionSupervisorError::OwnershipMismatch { .. } => {
+                        LaunchUnknownReason::OwnershipMismatch
+                    }
+                    _ => LaunchUnknownReason::ForcedTermination,
+                };
+                let recorded_at_ms = wall_clock_ms()?.max(spawned_ledger.updated_at_ms());
+                let provider_capture =
+                    handle.provider_model_capture(snapshot.snapshot_id(), attempt_key);
+                let mut catalog = self.lock_catalog()?;
+                let _ = catalog.record_execution_unknown_with_provider_capture(
+                    spawned_ledger.revision(),
+                    reason,
+                    recorded_at_ms,
+                    provider_capture,
+                );
+                return Err(cleanup_err);
+            }
+        };
 
-        let exit_status = handle.reap()?.ok_or_else(|| {
+        let reaped = if matches!(termination, TerminationDisposition::BootMismatchSkipped) {
+            handle.force_reap_closing_capture()
+        } else {
+            handle.reap()?
+        };
+        let exit_status = reaped.ok_or_else(|| {
             ExecutionSupervisorError::ProcessProbeFailed(
                 "reaped process handle yielded no ExitStatus".to_owned(),
             )
         })?;
         let exit_code = exit_code_from_status(exit_status);
         let exited_at_ms = wall_clock_ms()?.max(spawned_ledger.updated_at_ms());
+        let provider_capture = handle.provider_model_capture(snapshot.snapshot_id(), attempt_key);
         let ledger = {
             let mut catalog = self.lock_catalog()?;
-            catalog.record_execution_exited(
-                attempt_key,
+            catalog.record_execution_exited_with_provider_capture(
                 spawned_ledger.revision(),
                 exit_code,
                 exited_at_ms,
+                provider_capture,
             )?
         };
         Ok(SupervisionOutcome::Exited { ledger, exit_code })
@@ -861,18 +1510,26 @@ impl<R: ExecutionRunner + 'static> ExecutionSupervisor<R> {
         // `handle` still holds `Child` un-waited here, pinning `(pid, pgid)`
         // in the kernel process table until `terminate_owned_group` finishes.
         let termination_result = self.runner.terminate_owned_group(handle, grace_period);
-        let _ = handle.reap();
+        match &termination_result {
+            Ok(TerminationDisposition::BootMismatchSkipped) | Err(_) => {
+                let _ = handle.force_reap_closing_capture();
+            }
+            Ok(_) => {
+                let _ = handle.reap();
+            }
+        }
+        let provider_capture = handle.provider_model_capture(snapshot.snapshot_id(), attempt_key);
 
         let recorded_at_ms = wall_clock_ms()?.max(spawned_ledger.updated_at_ms());
         match termination_result {
             Ok(termination) => {
                 let ledger = {
                     let mut catalog = self.lock_catalog()?;
-                    catalog.record_execution_unknown(
-                        attempt_key,
+                    catalog.record_execution_unknown_with_provider_capture(
                         spawned_ledger.revision(),
                         LaunchUnknownReason::ExecutionTimedOut,
                         recorded_at_ms,
+                        provider_capture,
                     )?
                 };
                 Ok(SupervisionOutcome::TimedOut {
@@ -888,11 +1545,11 @@ impl<R: ExecutionRunner + 'static> ExecutionSupervisor<R> {
                     _ => LaunchUnknownReason::ExecutionTimedOut,
                 };
                 let mut catalog = self.lock_catalog()?;
-                let _ = catalog.record_execution_unknown(
-                    attempt_key,
+                let _ = catalog.record_execution_unknown_with_provider_capture(
                     spawned_ledger.revision(),
                     reason,
                     recorded_at_ms,
+                    provider_capture,
                 );
                 Err(term_err)
             }
@@ -925,6 +1582,26 @@ impl<R: ExecutionRunner + 'static> ExecutionSupervisor<R> {
             OwnershipVerification::OwnedAlive => Ok(BootRecoveryCleanup::UnpinnedOrphanSkipped),
         }
     }
+}
+
+fn swarm_context_aborted(
+    catalog: &OperationsCatalog,
+    workspace_id: WorkspaceId,
+    swarm_run_id: uuid::Uuid,
+    swarm_member_id: Option<uuid::Uuid>,
+) -> bool {
+    let Ok(Some(snapshot)) = catalog.get_swarm_run_snapshot(workspace_id, swarm_run_id) else {
+        return false;
+    };
+    if snapshot.run().state() == SwarmRunState::Aborted {
+        return true;
+    }
+    swarm_member_id.is_some_and(|member_id| {
+        snapshot
+            .members()
+            .iter()
+            .any(|m| m.member_id() == member_id && m.member_state() == SwarmMemberState::Killed)
+    })
 }
 
 fn exit_code_from_status(status: ExitStatus) -> i32 {

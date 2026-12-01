@@ -3,6 +3,7 @@
 
 use std::ffi::OsStr;
 use std::fs;
+use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 
 use super::ExecutionSupervisorError;
@@ -10,6 +11,236 @@ use super::ExecutionSupervisorError;
 const FORBIDDEN_SSD_COMPONENTS: [&str; 3] = ["Volumes", "256.SSD", "RustBuild"];
 const MAX_SYMLINK_HOPS: usize = 40;
 pub(super) const MAX_BEARER_FILE_BYTES: u64 = 4_096;
+
+/// Maximum attached raster image files permitted per request or turn.
+pub const MAX_ATTACHED_IMAGES: usize = 4;
+/// Maximum raw byte size permitted for one attached image (`10 MiB`).
+pub const MAX_IMAGE_FILE_BYTES: u64 = 10 * 1024 * 1024;
+/// Maximum combined raw byte size permitted across all attached images per turn (`20 MiB`).
+pub const MAX_TOTAL_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
+
+/// Validate and normalize an operator-supplied `excluded_build_root` string.
+///
+/// Empty or whitespace-only values clear the runtime override (`Ok(None)`).
+/// Non-empty values must be clean absolute POSIX paths (`/` prefix, not `/`
+/// itself, free of NUL/control bytes and `.`/`..` segments) and are normalized
+/// without a trailing slash.
+///
+/// # Errors
+/// Returns a static diagnostic message when the path violates safety rules.
+pub fn parse_excluded_build_root_spec(raw: &str) -> Result<Option<PathBuf>, &'static str> {
+    if raw.as_bytes().contains(&0) {
+        return Err("excluded_build_root cannot contain NUL bytes");
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return Err("excluded_build_root cannot contain control characters");
+    }
+    if !trimmed.starts_with('/') {
+        return Err("excluded_build_root must be an absolute path starting with '/'");
+    }
+    if trimmed
+        .split('/')
+        .any(|segment| segment == "." || segment == "..")
+    {
+        return Err("excluded_build_root must not contain '.' or '..' segments");
+    }
+    let mut normalized = PathBuf::from("/");
+    let mut has_normal = false;
+    for component in Path::new(trimmed).components() {
+        match component {
+            Component::RootDir => {}
+            Component::Normal(part) => {
+                normalized.push(part);
+                has_normal = true;
+            }
+            Component::CurDir | Component::ParentDir | Component::Prefix(_) => {
+                return Err("excluded_build_root must be a clean absolute POSIX path");
+            }
+        }
+    }
+    if !has_normal {
+        return Err("excluded_build_root cannot be '/'");
+    }
+    Ok(Some(normalized))
+}
+
+fn expand_optional_excluded_root(excluded_root: Option<&Path>) -> Vec<Vec<String>> {
+    let Some(root) = excluded_root else {
+        return Vec::new();
+    };
+    let Some(raw) = root.to_str() else {
+        return Vec::new();
+    };
+    let Ok(Some(valid)) = parse_excluded_build_root_spec(raw) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let push_unique = |path: &Path, dest: &mut Vec<Vec<String>>| {
+        let mut components = path.components();
+        if !matches!(components.next(), Some(Component::RootDir)) {
+            return;
+        }
+        let mut segs = Vec::new();
+        for comp in components {
+            match comp {
+                Component::Normal(part) => segs.push(part.to_string_lossy().to_ascii_lowercase()),
+                Component::CurDir => {}
+                Component::RootDir | Component::ParentDir | Component::Prefix(_) => return,
+            }
+        }
+        if !segs.is_empty() && !dest.contains(&segs) {
+            dest.push(segs);
+        }
+    };
+    push_unique(&valid, &mut out);
+    for ancestor in valid.ancestors() {
+        if ancestor == Path::new("/") || ancestor.as_os_str().is_empty() {
+            break;
+        }
+        if let Ok(canon_anc) = fs::canonicalize(ancestor) {
+            let resolved = match valid.strip_prefix(ancestor) {
+                Ok(rel) if !rel.as_os_str().is_empty() => canon_anc.join(rel),
+                _ => canon_anc,
+            };
+            if resolved != Path::new("/") {
+                push_unique(&resolved, &mut out);
+            }
+            break;
+        }
+    }
+    out
+}
+
+/// Check whether `path` resides lexically or via symlink/canonical resolution
+/// under an optional runtime `excluded_root`.
+#[must_use]
+pub fn is_path_under_excluded_root(path: &Path, excluded_root: Option<&Path>) -> bool {
+    let prefixes = expand_optional_excluded_root(excluded_root);
+    if prefixes.is_empty() {
+        return false;
+    }
+    for segments in &prefixes {
+        let seg_refs: Vec<&str> = segments.iter().map(String::as_str).collect();
+        if path_or_ancestor_reaches_forbidden_root(path, &seg_refs) {
+            return true;
+        }
+        if let Ok(canonical) = fs::canonicalize(path)
+            && has_forbidden_root_components(&canonical, &seg_refs)
+        {
+            return true;
+        }
+        if let Some(canon_anc) = path
+            .ancestors()
+            .find_map(|ancestor| fs::canonicalize(ancestor).ok())
+            && has_forbidden_root_components(&canon_anc, &seg_refs)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Return `true` iff `header` starts with PNG, JPEG, WebP, or GIF magic bytes.
+#[must_use]
+pub fn is_supported_image_magic(header: &[u8]) -> bool {
+    let is_png = header.len() >= 8 && &header[..8] == b"\x89PNG\r\n\x1a\n";
+    let is_jpeg = header.len() >= 3 && header[0] == 0xFF && header[1] == 0xD8 && header[2] == 0xFF;
+    let is_webp = header.len() >= 12 && &header[..4] == b"RIFF" && &header[8..12] == b"WEBP";
+    let is_gif = header.len() >= 6 && (&header[..6] == b"GIF87a" || &header[..6] == b"GIF89a");
+    is_png || is_jpeg || is_webp || is_gif
+}
+
+/// Strictly validate local multimodal image attachment paths (at most 4 regular,
+/// non-symlink PNG/JPEG/WebP/GIF files outside `/Volumes/256.SSD/RustBuild`,
+/// `1..=10 MiB` each, `<= 20 MiB` combined) and return their canonicalized paths.
+///
+/// # Errors
+/// Returns a static diagnostic string when any count, path, symlink, SSD-boundary,
+/// byte-size, or magic-byte invariant is violated.
+pub fn validate_attached_image_paths(paths: &[String]) -> Result<Vec<String>, &'static str> {
+    validate_attached_image_paths_with_excluded(paths, None)
+}
+
+pub(in crate::execution_supervisor) fn validate_attached_image_paths_with_excluded(
+    paths: &[String],
+    excluded_root: Option<&Path>,
+) -> Result<Vec<String>, &'static str> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    if paths.len() > MAX_ATTACHED_IMAGES {
+        return Err("At most 4 attached images are allowed per request.");
+    }
+    let mut total_bytes: u64 = 0;
+    let mut canonical_paths = Vec::with_capacity(paths.len());
+    for raw in paths {
+        if raw.is_empty() || raw.trim() != raw || raw.bytes().any(|b| b < 0x20 || b == 0x7F) {
+            return Err("Attached image path must be a clean NUL-free path.");
+        }
+        let path = Path::new(raw);
+        if !path.is_absolute()
+            || path
+                .components()
+                .any(|component| matches!(component, Component::ParentDir))
+        {
+            return Err("Attached image path must be a clean absolute path without '..'.");
+        }
+        if path_or_ancestor_reaches_forbidden_root(path, &FORBIDDEN_SSD_COMPONENTS)
+            || is_path_under_excluded_root(path, excluded_root)
+        {
+            return Err("Attached image path cannot reside under an excluded build root.");
+        }
+        let metadata = fs::symlink_metadata(path)
+            .map_err(|_| "Attached image file does not exist or cannot be inspected.")?;
+        if metadata.file_type().is_symlink() {
+            return Err("Attached image path cannot be a symlink.");
+        }
+        if !metadata.is_file() {
+            return Err("Attached image path must be a regular file.");
+        }
+        let file_len = metadata.len();
+        if !(1..=MAX_IMAGE_FILE_BYTES).contains(&file_len) {
+            return Err("Each attached image must be between 1 byte and 10 MiB.");
+        }
+        total_bytes = total_bytes.saturating_add(file_len);
+        if total_bytes > MAX_TOTAL_IMAGE_BYTES {
+            return Err("Combined attached image size exceeds 20 MiB limit.");
+        }
+        let canonical = fs::canonicalize(path)
+            .map_err(|_| "Attached image path could not be canonicalized.")?;
+        if is_forbidden_ssd_path(&canonical)
+            || is_path_under_excluded_root(&canonical, excluded_root)
+        {
+            return Err("Attached image path cannot reside under an excluded build root.");
+        }
+        let mut file =
+            fs::File::open(&canonical).map_err(|_| "Attached image file could not be opened.")?;
+        let mut header = [0_u8; 12];
+        let mut read_len = 0_usize;
+        while read_len < header.len() {
+            let chunk = file
+                .read(&mut header[read_len..])
+                .map_err(|_| "Attached image header could not be read.")?;
+            if chunk == 0 {
+                break;
+            }
+            read_len += chunk;
+        }
+        if !is_supported_image_magic(&header[..read_len]) {
+            return Err("Attached image must be a valid PNG, JPEG, WebP, or GIF file.");
+        }
+        let canonical_str = canonical
+            .to_str()
+            .ok_or("Attached image path must be valid UTF-8.")?
+            .to_owned();
+        canonical_paths.push(canonical_str);
+    }
+    Ok(canonical_paths)
+}
 
 /// Defense-in-depth validation of an execution worktree directory on disk.
 ///
@@ -21,7 +252,27 @@ pub(super) const MAX_BEARER_FILE_BYTES: u64 = 4_096;
 /// and [`ExecutionSupervisorError::MissingWorktreeDirectory`] when the path is
 /// absent or not a directory.
 pub fn validate_worktree_dir(path: &Path) -> Result<(), ExecutionSupervisorError> {
-    validate_worktree_dir_with_forbidden(path, &FORBIDDEN_SSD_COMPONENTS)
+    validate_worktree_dir_with_excluded(path, None)
+}
+
+/// Defense-in-depth validation of an execution worktree directory against both
+/// canonical build-root exclusions and an optional runtime `excluded_root`.
+///
+/// # Errors
+/// Returns [`ExecutionSupervisorError::InvalidWorktreePath`],
+/// [`ExecutionSupervisorError::ForbiddenSsdBuildWorktree`], or
+/// [`ExecutionSupervisorError::MissingWorktreeDirectory`].
+pub fn validate_worktree_dir_with_excluded(
+    path: &Path,
+    excluded_root: Option<&Path>,
+) -> Result<(), ExecutionSupervisorError> {
+    validate_worktree_dir_with_forbidden(path, &FORBIDDEN_SSD_COMPONENTS)?;
+    if is_path_under_excluded_root(path, excluded_root) {
+        return Err(ExecutionSupervisorError::ForbiddenSsdBuildWorktree(
+            path.to_path_buf(),
+        ));
+    }
+    Ok(())
 }
 
 pub(in crate::execution_supervisor) fn validate_worktree_dir_with_forbidden(
@@ -63,6 +314,13 @@ pub(in crate::execution_supervisor) fn validate_worktree_dir_with_forbidden(
 /// missing, symlinked, non-regular, empty (`0`-byte), and oversized (`> 4096`-byte)
 /// files using `std::fs::symlink_metadata` and canonicalization only.
 pub(super) fn validate_bearer_file(path: &Path) -> Result<(), ExecutionSupervisorError> {
+    validate_bearer_file_with_excluded(path, None)
+}
+
+pub(super) fn validate_bearer_file_with_excluded(
+    path: &Path,
+    excluded_root: Option<&Path>,
+) -> Result<(), ExecutionSupervisorError> {
     if path.as_os_str().is_empty()
         || path.as_os_str().as_encoded_bytes().contains(&0)
         || !path.is_absolute()
@@ -74,6 +332,11 @@ pub(super) fn validate_bearer_file(path: &Path) -> Result<(), ExecutionSuperviso
     if path_or_ancestor_reaches_forbidden_root(path, &FORBIDDEN_SSD_COMPONENTS) {
         return Err(ExecutionSupervisorError::InvalidExecutionContext(
             "bearer_file cannot reside under /Volumes/256.SSD/RustBuild",
+        ));
+    }
+    if is_path_under_excluded_root(path, excluded_root) {
+        return Err(ExecutionSupervisorError::InvalidExecutionContext(
+            "bearer_file cannot reside under an excluded build root",
         ));
     }
     let metadata = fs::symlink_metadata(path).map_err(|_| {
@@ -104,6 +367,11 @@ pub(super) fn validate_bearer_file(path: &Path) -> Result<(), ExecutionSuperviso
             "bearer_file cannot reside under /Volumes/256.SSD/RustBuild",
         ));
     }
+    if is_path_under_excluded_root(&canonical, excluded_root) {
+        return Err(ExecutionSupervisorError::InvalidExecutionContext(
+            "bearer_file cannot reside under an excluded build root",
+        ));
+    }
     Ok(())
 }
 
@@ -111,6 +379,7 @@ pub(super) fn validate_search_path_entries(
     search_path: &OsStr,
     worktree: &Path,
     canonical_worktree: &Path,
+    excluded_root: Option<&Path>,
 ) -> Result<(), ExecutionSupervisorError> {
     if search_path.is_empty() {
         return Err(ExecutionSupervisorError::InvalidExecutablePath(
@@ -118,7 +387,7 @@ pub(super) fn validate_search_path_entries(
         ));
     }
     for dir in std::env::split_paths(search_path) {
-        if is_path_entry_forbidden(&dir) {
+        if is_path_entry_forbidden(&dir, excluded_root) {
             return Err(ExecutionSupervisorError::ForbiddenSsdBuildExecutable(dir));
         }
     }
@@ -133,22 +402,26 @@ pub(super) fn validate_search_path_entries(
     Ok(())
 }
 
-pub(super) fn is_path_entry_forbidden(dir: &Path) -> bool {
+pub(super) fn is_path_entry_forbidden(dir: &Path, excluded_root: Option<&Path>) -> bool {
     if dir.as_os_str().is_empty() {
         return false;
     }
-    if path_or_ancestor_reaches_forbidden_root(dir, &FORBIDDEN_SSD_COMPONENTS) {
+    if path_or_ancestor_reaches_forbidden_root(dir, &FORBIDDEN_SSD_COMPONENTS)
+        || is_path_under_excluded_root(dir, excluded_root)
+    {
         return true;
     }
     if let Ok(canonical_dir) = fs::canonicalize(dir)
-        && is_forbidden_ssd_path(&canonical_dir)
+        && (is_forbidden_ssd_path(&canonical_dir)
+            || is_path_under_excluded_root(&canonical_dir, excluded_root))
     {
         return true;
     }
     if let Some(canonical_ancestor) = dir
         .ancestors()
         .find_map(|ancestor| fs::canonicalize(ancestor).ok())
-        && is_forbidden_ssd_path(&canonical_ancestor)
+        && (is_forbidden_ssd_path(&canonical_ancestor)
+            || is_path_under_excluded_root(&canonical_ancestor, excluded_root))
     {
         return true;
     }
@@ -161,6 +434,7 @@ pub(super) fn resolve_executable_target(
     canonical_worktree: &Path,
     effective_path: &OsStr,
     require_existing: bool,
+    excluded_root: Option<&Path>,
 ) -> Result<PathBuf, ExecutionSupervisorError> {
     if program.as_os_str().is_empty()
         || program.as_os_str().as_encoded_bytes().ends_with(b"/")
@@ -171,7 +445,8 @@ pub(super) fn resolve_executable_target(
             program.to_path_buf(),
         ));
     }
-    if is_forbidden_or_lexically_ssd(program) {
+    if is_forbidden_or_lexically_ssd(program) || is_path_under_excluded_root(program, excluded_root)
+    {
         return Err(ExecutionSupervisorError::ForbiddenSsdBuildExecutable(
             program.to_path_buf(),
         ));
@@ -182,6 +457,7 @@ pub(super) fn resolve_executable_target(
             worktree,
             canonical_worktree,
             require_existing,
+            excluded_root,
         );
     }
     if is_bare_command_name(program) {
@@ -191,15 +467,13 @@ pub(super) fn resolve_executable_target(
             canonical_worktree,
             effective_path,
             require_existing,
+            excluded_root,
         );
     }
-    // Check `/Volumes/256.SSD/RustBuild` first so relative symlinks targeting
-    // the forbidden build root still surface `ForbiddenSsdBuildExecutable`,
-    // then reject all relative/worktree-local executable paths.
     let resolved = worktree.join(program);
-    validate_concrete_executable_target(&resolved)?;
+    validate_concrete_executable_target(&resolved, excluded_root)?;
     if canonical_worktree != worktree {
-        validate_concrete_executable_target(&canonical_worktree.join(program))?;
+        validate_concrete_executable_target(&canonical_worktree.join(program), excluded_root)?;
     }
     Err(ExecutionSupervisorError::InvalidExecutablePath(
         program.to_path_buf(),
@@ -211,15 +485,16 @@ fn resolve_absolute_executable(
     worktree: &Path,
     canonical_worktree: &Path,
     require_existing: bool,
+    excluded_root: Option<&Path>,
 ) -> Result<PathBuf, ExecutionSupervisorError> {
-    validate_concrete_executable_target(program)?;
+    validate_concrete_executable_target(program, excluded_root)?;
     if is_inside_worktree(program, worktree, canonical_worktree) {
         return Err(ExecutionSupervisorError::InvalidExecutablePath(
             program.to_path_buf(),
         ));
     }
     match fs::symlink_metadata(program) {
-        Ok(_) => finalize_existing_executable(program, worktree, canonical_worktree),
+        Ok(_) => finalize_existing_executable(program, worktree, canonical_worktree, excluded_root),
         Err(err) if require_existing => Err(ExecutionSupervisorError::Io(err)),
         Err(_) => Ok(program.to_path_buf()),
     }
@@ -231,16 +506,22 @@ fn resolve_bare_executable(
     canonical_worktree: &Path,
     effective_path: &OsStr,
     require_existing: bool,
+    excluded_root: Option<&Path>,
 ) -> Result<PathBuf, ExecutionSupervisorError> {
     let mut first_resolved: Option<PathBuf> = None;
     for dir in std::env::split_paths(effective_path) {
         let candidate = dir.join(program);
-        validate_concrete_executable_target(&candidate)?;
+        validate_concrete_executable_target(&candidate, excluded_root)?;
         if fs::symlink_metadata(&candidate).is_ok() {
             if is_inside_worktree(&candidate, worktree, canonical_worktree) {
                 return Err(ExecutionSupervisorError::InvalidExecutablePath(candidate));
             }
-            let canonical = finalize_existing_executable(&candidate, worktree, canonical_worktree)?;
+            let canonical = finalize_existing_executable(
+                &candidate,
+                worktree,
+                canonical_worktree,
+                excluded_root,
+            )?;
             if first_resolved.is_none() {
                 first_resolved = Some(canonical);
             }
@@ -262,12 +543,13 @@ fn finalize_existing_executable(
     target: &Path,
     worktree: &Path,
     canonical_worktree: &Path,
+    excluded_root: Option<&Path>,
 ) -> Result<PathBuf, ExecutionSupervisorError> {
     use std::os::unix::fs::PermissionsExt as _;
 
     let canonical = fs::canonicalize(target)
         .map_err(|_| ExecutionSupervisorError::ForbiddenSsdBuildExecutable(target.to_path_buf()))?;
-    if is_forbidden_ssd_path(&canonical) {
+    if is_forbidden_ssd_path(&canonical) || is_path_under_excluded_root(&canonical, excluded_root) {
         return Err(ExecutionSupervisorError::ForbiddenSsdBuildExecutable(
             canonical,
         ));
@@ -317,7 +599,11 @@ fn is_untrusted_mutable_executable_path(canonical: &Path) -> bool {
     false
 }
 
-pub(super) fn is_inside_worktree(path: &Path, worktree: &Path, canonical_worktree: &Path) -> bool {
+pub(in crate::execution_supervisor) fn is_inside_worktree(
+    path: &Path,
+    worktree: &Path,
+    canonical_worktree: &Path,
+) -> bool {
     if path.starts_with(worktree) || path.starts_with(canonical_worktree) {
         return true;
     }
@@ -353,8 +639,13 @@ fn is_bare_command_name(program: &Path) -> bool {
     )
 }
 
-fn validate_concrete_executable_target(target: &Path) -> Result<(), ExecutionSupervisorError> {
-    if path_or_ancestor_reaches_forbidden_root(target, &FORBIDDEN_SSD_COMPONENTS) {
+fn validate_concrete_executable_target(
+    target: &Path,
+    excluded_root: Option<&Path>,
+) -> Result<(), ExecutionSupervisorError> {
+    if path_or_ancestor_reaches_forbidden_root(target, &FORBIDDEN_SSD_COMPONENTS)
+        || is_path_under_excluded_root(target, excluded_root)
+    {
         return Err(ExecutionSupervisorError::ForbiddenSsdBuildExecutable(
             target.to_path_buf(),
         ));
@@ -363,7 +654,9 @@ fn validate_concrete_executable_target(target: &Path) -> Result<(), ExecutionSup
         let canonical = fs::canonicalize(target).map_err(|_| {
             ExecutionSupervisorError::ForbiddenSsdBuildExecutable(target.to_path_buf())
         })?;
-        if is_forbidden_ssd_path(&canonical) {
+        if is_forbidden_ssd_path(&canonical)
+            || is_path_under_excluded_root(&canonical, excluded_root)
+        {
             return Err(ExecutionSupervisorError::ForbiddenSsdBuildExecutable(
                 canonical,
             ));
@@ -371,7 +664,8 @@ fn validate_concrete_executable_target(target: &Path) -> Result<(), ExecutionSup
     } else if let Some(canonical_ancestor) = target
         .ancestors()
         .find_map(|ancestor| fs::canonicalize(ancestor).ok())
-        && is_forbidden_ssd_path(&canonical_ancestor)
+        && (is_forbidden_ssd_path(&canonical_ancestor)
+            || is_path_under_excluded_root(&canonical_ancestor, excluded_root))
     {
         return Err(ExecutionSupervisorError::ForbiddenSsdBuildExecutable(
             target.to_path_buf(),
@@ -380,9 +674,17 @@ fn validate_concrete_executable_target(target: &Path) -> Result<(), ExecutionSup
     Ok(())
 }
 
-pub(super) fn is_allowed_tmpdir(path: &Path) -> bool {
+pub(in crate::execution_supervisor) fn is_allowed_tmpdir(path: &Path) -> bool {
+    is_allowed_tmpdir_with_excluded(path, None)
+}
+
+pub(in crate::execution_supervisor) fn is_allowed_tmpdir_with_excluded(
+    path: &Path,
+    excluded_root: Option<&Path>,
+) -> bool {
     if !path.is_absolute()
         || is_forbidden_ssd_path(path)
+        || is_path_under_excluded_root(path, excluded_root)
         || path
             .components()
             .any(|component| matches!(component, Component::ParentDir))
@@ -392,7 +694,24 @@ pub(super) fn is_allowed_tmpdir(path: &Path) -> bool {
     if let Some(canonical) = path
         .ancestors()
         .find_map(|ancestor| fs::canonicalize(ancestor).ok())
-        && is_forbidden_ssd_path(&canonical)
+        && (is_forbidden_ssd_path(&canonical)
+            || is_path_under_excluded_root(&canonical, excluded_root))
+    {
+        return false;
+    }
+    true
+}
+
+pub(in crate::execution_supervisor) fn is_allowed_snapshot_persistence_dir(path: &Path) -> bool {
+    if path.as_os_str().is_empty()
+        || path.as_os_str().as_encoded_bytes().contains(&0)
+        || !is_allowed_tmpdir(path)
+        || path_or_ancestor_reaches_forbidden_root(path, &FORBIDDEN_SSD_COMPONENTS)
+    {
+        return false;
+    }
+    if let Ok(metadata) = fs::symlink_metadata(path)
+        && (metadata.file_type().is_symlink() || !metadata.is_dir())
     {
         return false;
     }
