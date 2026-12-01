@@ -23,14 +23,14 @@ use crate::{ExecutionAuthorIdentity, OperationsError};
 pub use board::{
     AddSwarmMemberCommand, BreakSwarmLivelockCommand, BreakSwarmLivelockOutcome,
     ClaimSwarmWakeupCommand, CompleteSwarmTurnCommand, CreateSwarmChannelCommand,
-    CreateSwarmRunCommand, FailOrSuspendSwarmTurnCommand, KillSwarmMemberCommand,
-    PostSwarmMessageCommand, ReadSwarmBoardQuery, RecordSwarmConvergenceCommand,
-    RecordSwarmStallNudgeCommand, SettleStandaloneSwarmCommand, SubscribeSwarmChannelCommand,
-    SwarmBoardMessage, SwarmBoardPage, SwarmChannelRecord, SwarmDoorbellReason,
-    SwarmDoorbellRecord, SwarmMemberRecord, SwarmMemberState, SwarmMessageAuthor,
-    SwarmPostMessageOutcome, SwarmRoleKind, SwarmRunMode, SwarmRunRecord, SwarmRunSnapshot,
-    SwarmRunState, SwarmStallNudgeOutcome, SwarmTurnFailureDisposition, SwarmTurnOutput,
-    SwarmWakeupBatch, SwarmWorkspaceMode, SwitchSwarmMemberProfileCommand,
+    CreateSwarmRunCommand, FailOrSuspendSwarmTurnCommand, ForgeSwarmRunCreatePreflight,
+    ForgeSwarmRunCreateSpec, KillSwarmMemberCommand, PostSwarmMessageCommand, ReadSwarmBoardQuery,
+    RecordSwarmConvergenceCommand, RecordSwarmStallNudgeCommand, SettleStandaloneSwarmCommand,
+    SubscribeSwarmChannelCommand, SwarmBoardMessage, SwarmBoardPage, SwarmChannelRecord,
+    SwarmDoorbellReason, SwarmDoorbellRecord, SwarmMemberRecord, SwarmMemberState,
+    SwarmMessageAuthor, SwarmPostMessageOutcome, SwarmRoleKind, SwarmRunMode, SwarmRunRecord,
+    SwarmRunSnapshot, SwarmRunState, SwarmStallNudgeOutcome, SwarmTurnFailureDisposition,
+    SwarmTurnOutput, SwarmWakeupBatch, SwarmWorkspaceMode, SwitchSwarmMemberProfileCommand,
 };
 pub use verifier_panel::{
     CreateSwarmVerificationPanelCommand, RecordSwarmVerdictCommand, SwarmConvergenceGateOutcome,
@@ -39,7 +39,12 @@ pub use verifier_panel::{
 
 /// Maximum spawn depth allowed for nested Swarm helpers (`0..=4`).
 pub const MAX_SWARM_SPAWN_DEPTH: u8 = 4;
-/// Maximum active members permitted in a single Swarm run.
+/// Default and standard logical agent cap for a workspace Swarm/DAG team configuration (`12`).
+pub const DEFAULT_SWARM_RUN_MAX_MEMBERS: u32 = 12;
+/// Hard cap on logical agents in a workspace Swarm/DAG team configuration (`12`).
+pub const MAX_SWARM_RUN_MEMBERS: usize =
+    heterarchy_orchestration_policy::organization_governance::MAX_SWARM_RUN_MEMBERS;
+/// Maximum active members permitted in a single Swarm run storage table (`256`).
 pub const MAX_SWARM_MEMBERS_PER_RUN: usize = 256;
 /// Maximum channels permitted in a single Swarm run.
 pub const MAX_SWARM_CHANNELS_PER_RUN: usize = 64;
@@ -66,6 +71,23 @@ pub const SWARM_MAIN_CHANNEL_NAME: &str = "main";
 /// Maximum rationale bytes for a Swarm verifier verdict.
 pub const MAX_SWARM_VERDICT_RATIONALE_BYTES: usize = 8_192;
 
+/// Compute the required independent Verifier quorum (`ceil(authors / 4).max(1)`)
+/// for `active_authors` Author (`Worker` / `Helper`) members (1 Verifier per 2–4 Authors).
+#[must_use]
+pub const fn required_verifier_quorum_for_authors(active_authors: usize) -> u32 {
+    let q =
+        heterarchy_orchestration_policy::organization_governance::required_swarm_verifier_quorum(
+            active_authors,
+        );
+    if q > MAX_SWARM_VERIFIER_QUORUM as usize {
+        MAX_SWARM_VERIFIER_QUORUM
+    } else {
+        #[allow(clippy::cast_possible_truncation)]
+        let bounded = q as u32;
+        if bounded == 0 { 1 } else { bounded }
+    }
+}
+
 /// Fail-closed domain and persistence errors returned by Swarm operations.
 #[derive(Debug, thiserror::Error)]
 pub enum SwarmError {
@@ -79,6 +101,10 @@ pub enum SwarmError {
     SpawnDepthExceeded { depth: u8, max_depth: u8 },
     #[error("Swarm active member count {current} has reached max_members {max_members}")]
     MaxMembersExceeded { current: usize, max_members: usize },
+    #[error("Swarm member model '{model}' is forbidden by excluded_models policy")]
+    ExcludedModelForbidden { model: String },
+    #[error("Swarm member model could not be resolved while excluded_models policy is active")]
+    ExcludedModelUnresolved,
     #[error("Swarm total turn budget exhausted ({used}/{max_turns})")]
     TurnBudgetExceeded { used: u64, max_turns: u64 },
     #[error(

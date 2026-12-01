@@ -2,7 +2,7 @@ use rusqlite::Transaction;
 
 use crate::OperationsError;
 
-const CAPACITY_EVENTS: &str = "CREATE TABLE ops_team_capacity_events(request_id BLOB PRIMARY KEY NOT NULL CHECK(length(request_id)=16 AND request_id!=zeroblob(16)),workspace_id BLOB NOT NULL CHECK(length(workspace_id)=16),team_id BLOB NOT NULL CHECK(length(team_id)=16 AND team_id!=zeroblob(16)),capacity_revision INTEGER NOT NULL CHECK(capacity_revision>=1),expected_capacity_revision INTEGER NOT NULL CHECK(expected_capacity_revision>=0),expected_team_revision INTEGER NOT NULL CHECK(expected_team_revision>=0),result_team_revision INTEGER NOT NULL CHECK(result_team_revision>=1),max_members INTEGER NOT NULL CHECK(max_members BETWEEN 0 AND 8),operation TEXT NOT NULL CHECK(operation IN('CREATE','SET')),actor_activity_id BLOB NOT NULL CHECK(length(actor_activity_id)=16 AND actor_activity_id!=zeroblob(16)),actor_agent_id BLOB NOT NULL CHECK(length(actor_agent_id)=16 AND actor_agent_id!=zeroblob(16)),actor_session_id BLOB NOT NULL CHECK(length(actor_session_id)=16 AND actor_session_id!=zeroblob(16)),actor_participation_id BLOB NOT NULL CHECK(length(actor_participation_id)=16 AND actor_participation_id!=zeroblob(16)),actor_profile_id BLOB NOT NULL CHECK(length(actor_profile_id)=16 AND actor_profile_id!=zeroblob(16)),actor_participant_id BLOB NOT NULL CHECK(length(actor_participant_id)=16 AND actor_participant_id!=zeroblob(16)),actor_display_name TEXT NOT NULL CHECK(length(CAST(actor_display_name AS BLOB)) BETWEEN 1 AND 128),recorded_at_ms INTEGER NOT NULL CHECK(recorded_at_ms>=0),leadership_revision INTEGER NOT NULL CHECK(leadership_revision>=1),UNIQUE(workspace_id,team_id,capacity_revision),FOREIGN KEY(workspace_id,team_id) REFERENCES ops_teams(workspace_id,team_id))";
+const CAPACITY_EVENTS: &str = "CREATE TABLE ops_team_capacity_events(request_id BLOB PRIMARY KEY NOT NULL CHECK(length(request_id)=16 AND request_id!=zeroblob(16)),workspace_id BLOB NOT NULL CHECK(length(workspace_id)=16),team_id BLOB NOT NULL CHECK(length(team_id)=16 AND team_id!=zeroblob(16)),capacity_revision INTEGER NOT NULL CHECK(capacity_revision>=1),expected_capacity_revision INTEGER NOT NULL CHECK(expected_capacity_revision>=0),expected_team_revision INTEGER NOT NULL CHECK(expected_team_revision>=0),result_team_revision INTEGER NOT NULL CHECK(result_team_revision>=1),max_members INTEGER NOT NULL CHECK(max_members BETWEEN 0 AND 12),operation TEXT NOT NULL CHECK(operation IN('CREATE','SET')),actor_activity_id BLOB NOT NULL CHECK(length(actor_activity_id)=16 AND actor_activity_id!=zeroblob(16)),actor_agent_id BLOB NOT NULL CHECK(length(actor_agent_id)=16 AND actor_agent_id!=zeroblob(16)),actor_session_id BLOB NOT NULL CHECK(length(actor_session_id)=16 AND actor_session_id!=zeroblob(16)),actor_participation_id BLOB NOT NULL CHECK(length(actor_participation_id)=16 AND actor_participation_id!=zeroblob(16)),actor_profile_id BLOB NOT NULL CHECK(length(actor_profile_id)=16 AND actor_profile_id!=zeroblob(16)),actor_participant_id BLOB NOT NULL CHECK(length(actor_participant_id)=16 AND actor_participant_id!=zeroblob(16)),actor_display_name TEXT NOT NULL CHECK(length(CAST(actor_display_name AS BLOB)) BETWEEN 1 AND 128),recorded_at_ms INTEGER NOT NULL CHECK(recorded_at_ms>=0),leadership_revision INTEGER NOT NULL CHECK(leadership_revision>=1),UNIQUE(workspace_id,team_id,capacity_revision),FOREIGN KEY(workspace_id,team_id) REFERENCES ops_teams(workspace_id,team_id))";
 const CAPACITY_EVENTS_INDEX: &str = "CREATE INDEX ops_team_capacity_events_current_idx ON ops_team_capacity_events(workspace_id,team_id,capacity_revision DESC)";
 const CAPACITY_NO_UPDATE: &str = "CREATE TRIGGER ops_team_capacity_events_no_update BEFORE UPDATE ON ops_team_capacity_events BEGIN SELECT RAISE(ABORT,'team capacity history is immutable'); END";
 const CAPACITY_NO_DELETE: &str = "CREATE TRIGGER ops_team_capacity_events_no_delete BEFORE DELETE ON ops_team_capacity_events BEGIN SELECT RAISE(ABORT,'team capacity history is immutable'); END";
@@ -139,4 +139,130 @@ pub(super) fn create_schema(transaction: &Transaction<'_>) -> Result<(), Operati
         transaction.execute_batch(statement)?;
     }
     Ok(())
+}
+
+/// Rebuild the immutable capacity history table with the version-3 Team cap.
+///
+/// Dependent request rows remain in place and foreign keys are checked by the
+/// enclosing catalog transaction after this table has been repopulated.
+///
+/// # Errors
+/// Returns a catalog error if legacy rows cannot be copied or the replacement
+/// schema cannot be created.
+pub(super) fn migrate_v2_team_capacity_hard_cap(
+    transaction: &Transaction<'_>,
+) -> Result<(), OperationsError> {
+    transaction.pragma_update(None, "defer_foreign_keys", true)?;
+    transaction.execute_batch(
+        "CREATE TEMP TABLE ops_team_capacity_events_v2_backup AS \
+         SELECT * FROM ops_team_capacity_events; \
+         DROP TABLE ops_team_capacity_events;",
+    )?;
+    for statement in [
+        CAPACITY_EVENTS,
+        CAPACITY_EVENTS_INDEX,
+        CAPACITY_NO_UPDATE,
+        CAPACITY_NO_DELETE,
+    ] {
+        transaction.execute_batch(statement)?;
+    }
+    transaction.execute_batch(
+        "INSERT INTO ops_team_capacity_events \
+         SELECT * FROM ops_team_capacity_events_v2_backup; \
+         DROP TABLE ops_team_capacity_events_v2_backup;",
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+    use std::error::Error;
+
+    #[test]
+    fn capacity_cap_migration_preserves_immutable_history_and_foreign_keys()
+    -> Result<(), Box<dyn Error>> {
+        let mut connection = Connection::open_in_memory()?;
+        connection.pragma_update(None, "foreign_keys", true)?;
+        connection.execute_batch(
+            "CREATE TABLE ops_teams(\
+                 workspace_id BLOB NOT NULL,\
+                 team_id BLOB NOT NULL,\
+                 PRIMARY KEY(workspace_id, team_id)\
+             );",
+        )?;
+        connection
+            .execute_batch(&CAPACITY_EVENTS.replace("BETWEEN 0 AND 12", "BETWEEN 0 AND 8"))?;
+        connection.execute_batch(CAPACITY_EVENTS_INDEX)?;
+        connection.execute_batch(CAPACITY_NO_UPDATE)?;
+        connection.execute_batch(CAPACITY_NO_DELETE)?;
+        connection.execute_batch(
+            "CREATE TABLE ops_team_expansion_requests(\
+                 workspace_id BLOB NOT NULL,\
+                 team_id BLOB NOT NULL,\
+                 capacity_revision INTEGER NOT NULL,\
+                 FOREIGN KEY(workspace_id, team_id, capacity_revision)\
+                     REFERENCES ops_team_capacity_events(workspace_id, team_id, capacity_revision)\
+             );\
+             INSERT INTO ops_teams VALUES(zeroblob(16), X'00000000000000000000000000000001');\
+             INSERT INTO ops_team_capacity_events VALUES(\
+                 X'00000000000000000000000000000001', zeroblob(16),\
+                 X'00000000000000000000000000000001', 1, 0, 0, 1, 8, 'CREATE',\
+                 X'00000000000000000000000000000001', X'00000000000000000000000000000001',\
+                 X'00000000000000000000000000000001', X'00000000000000000000000000000001',\
+                 X'00000000000000000000000000000001', X'00000000000000000000000000000001',\
+                 'Orchestrator', 1, 1\
+             );\
+             INSERT INTO ops_team_expansion_requests VALUES(\
+                 zeroblob(16), X'00000000000000000000000000000001', 1\
+             );",
+        )?;
+
+        let transaction = connection.transaction()?;
+        migrate_v2_team_capacity_hard_cap(&transaction)?;
+        transaction.commit()?;
+
+        let capacity_rows: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM ops_team_capacity_events WHERE max_members=8",
+            [],
+            |row| row.get(0),
+        )?;
+        let dependent_request_rows: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM ops_team_expansion_requests",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(capacity_rows, 1);
+        assert_eq!(dependent_request_rows, 1);
+
+        connection.execute(
+            r"INSERT INTO ops_team_capacity_events
+               SELECT X'00000000000000000000000000000002', workspace_id, team_id,
+                 2, 1, 1, 2, 12, 'SET', actor_activity_id, actor_agent_id, actor_session_id,
+                 actor_participation_id, actor_profile_id, actor_participant_id,
+                 actor_display_name, 2, leadership_revision
+               FROM ops_team_capacity_events WHERE capacity_revision=1",
+            [],
+        )?;
+        assert!(
+            connection
+                .execute(
+                    r"INSERT INTO ops_team_capacity_events
+                       SELECT X'00000000000000000000000000000003', workspace_id, team_id,
+                         3, 2, 2, 3, 13, 'SET', actor_activity_id, actor_agent_id, actor_session_id,
+                         actor_participation_id, actor_profile_id, actor_participant_id,
+                         actor_display_name, 3, leadership_revision
+                       FROM ops_team_capacity_events WHERE capacity_revision=1",
+                    [],
+                )
+                .is_err()
+        );
+        let violations = connection
+            .prepare("PRAGMA foreign_key_check")?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        assert!(violations.is_empty());
+        Ok(())
+    }
 }

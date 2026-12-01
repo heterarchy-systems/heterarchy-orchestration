@@ -825,33 +825,44 @@ fn load_members(
             "permanent transfer Workspace participants",
         ));
     }
+    let participant_ids_json =
+        crate::wire::encode_uuid_hex_json(participant_ids.iter().copied().map(Uuid::from_bytes));
+    let mut statement = connection.prepare(
+        "SELECT substr(participant_id,1,17),substr(session_id,1,17),principal_kind,substr(principal_id,1,17),membership_revision,created_at_ms \
+         FROM ops_logical_members \
+         WHERE workspace_id=?1 \
+           AND participant_id IN (SELECT DISTINCT unhex(value) FROM json_each(?2))",
+    )?;
+    let mut rows = statement.query(params![
+        intent.workspace_id().into_uuid().as_bytes(),
+        participant_ids_json,
+    ])?;
+    let mut raw_members = std::collections::BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        let participant_id = checked_uuid(row.get(0)?, "logical member participant")?;
+        let raw = RawMember {
+            session: row.get(1)?,
+            principal_kind: row.get(2)?,
+            principal_id: row.get(3)?,
+            membership_revision: row.get(4)?,
+            created_at_ms: row.get(5)?,
+        };
+        if raw_members.insert(participant_id, raw).is_some() {
+            return Err(OperationsError::Corrupt(
+                "duplicate permanent transfer logical member",
+            ));
+        }
+    }
+
     let mut members = Vec::with_capacity(participant_ids.len());
     for participant_id in participant_ids {
-        let raw: Option<RawMember> = connection
-            .query_row(
-            "SELECT substr(session_id,1,17),principal_kind,substr(principal_id,1,17),membership_revision,created_at_ms FROM ops_logical_members WHERE workspace_id=?1 AND participant_id=?2",
-            params![
-                intent.workspace_id().into_uuid().as_bytes(),
-                participant_id.as_slice(),
-            ],
-            |row| {
-                Ok(RawMember {
-                    session: row.get(0)?,
-                    principal_kind: row.get(1)?,
-                    principal_id: row.get(2)?,
-                    membership_revision: row.get(3)?,
-                    created_at_ms: row.get(4)?,
-                })
-            },
-            )
-            .optional()?;
         let Some(RawMember {
             session,
             principal_kind,
             principal_id,
             membership_revision,
             created_at_ms,
-        }) = raw
+        }) = raw_members.remove(participant_id)
         else {
             return Err(OperationsError::Conflict(
                 "permanent transfer Workspace logical member missing",

@@ -40,7 +40,7 @@ use sql::{
     INSERT_REVIEWER_ASSIGNMENT_SQL, INSERT_REVIEWER_VERDICT_RECEIPT_SQL,
     SELECT_ACTIVE_RULE_GENERATION_SQL, SELECT_ASSIGNMENT_BY_CORRELATION_SQL,
     SELECT_ASSIGNMENT_BY_RECORD_ID_SQL, SELECT_ASSIGNMENT_BY_REQUEST_ID_SQL,
-    SELECT_REVIEWER_PARTICIPATION_HEAD_SQL, SELECT_REVIEWER_SESSION_BINDING_SQL,
+    SELECT_REVIEWER_PARTICIPATION_HEADS_BY_PARTICIPATIONS_SQL, SELECT_REVIEWER_SESSION_BINDING_SQL,
     SELECT_VERDICT_RECEIPT_BY_REQUEST_ID_SQL, UPDATE_REVIEWER_ASSIGNMENT_VERDICT_SQL,
 };
 
@@ -244,6 +244,8 @@ pub enum ReviewerAssignmentError {
     SelfReview { reason: &'static str },
     #[error("no interested, qualified, independent reviewer candidate is available")]
     NoQualifiedReviewer,
+    #[error("reviewer candidate model '{model}' is forbidden by excluded_models policy")]
+    ExcludedModelForbidden { model: String },
     #[error("active reviewer qualification rule is missing for requested domain")]
     QualificationMissing,
     #[error("worktree diff digest does not match accepted review verdict digest")]
@@ -500,6 +502,26 @@ impl OperationsCatalog {
         &mut self,
         command: &ReviewerAssignmentCommand,
     ) -> Result<ReviewerAssignmentRecord, ReviewerAssignmentError> {
+        self.assign_independent_reviewer_with_exclusions(
+            command,
+            &BTreeMap::new(),
+            &std::collections::BTreeSet::new(),
+        )
+    }
+
+    /// Deterministically select and persist an independent, interested, qualified reviewer
+    /// while filtering out any candidate whose resolved model is in `excluded_models`.
+    ///
+    /// # Errors
+    /// Returns [`ReviewerAssignmentError::ExcludedModelForbidden`] when candidates are blocked
+    /// by `excluded_models` and no allowed candidate remains, or any error from
+    /// [`Self::assign_independent_reviewer`].
+    pub fn assign_independent_reviewer_with_exclusions(
+        &mut self,
+        command: &ReviewerAssignmentCommand,
+        candidate_models: &BTreeMap<AgentProfileId, String>,
+        excluded_models: &std::collections::BTreeSet<String>,
+    ) -> Result<ReviewerAssignmentRecord, ReviewerAssignmentError> {
         command.validate()?;
         let digest = assignment_digest(command);
         let tx = self
@@ -513,7 +535,12 @@ impl OperationsCatalog {
         if load_assignment_by_correlation(&tx, &command.correlation)?.is_some() {
             return Err(ReviewerAssignmentError::StaleRevision);
         }
-        let (selected, rule_generation) = select_independent_candidate(&tx, command)?;
+        let (selected, rule_generation) = select_independent_candidate_with_exclusions(
+            &tx,
+            command,
+            candidate_models,
+            excluded_models,
+        )?;
         let record_id = derive_deterministic_uuid(
             ASSIGNMENT_RECORD_ID_DOMAIN,
             self.destination,
@@ -717,13 +744,16 @@ impl OperationsCatalog {
     }
 }
 
-fn select_independent_candidate(
+fn select_independent_candidate_with_exclusions(
     tx: &Transaction<'_>,
     command: &ReviewerAssignmentCommand,
+    candidate_models: &BTreeMap<AgentProfileId, String>,
+    excluded_models: &std::collections::BTreeSet<String>,
 ) -> Result<(ReviewerCandidateIdentity, Option<u64>), ReviewerAssignmentError> {
     let deduped = deduplicate_candidates(&command.candidates)?;
     let mut independent = Vec::with_capacity(deduped.len());
     let mut first_self_reason: Option<&'static str> = None;
+    let mut first_excluded_model: Option<String> = None;
     for candidate in deduped {
         match check_independence(
             candidate.profile_id,
@@ -732,17 +762,33 @@ fn select_independent_candidate(
             &command.executor,
             &command.assigning_leader,
         ) {
-            Ok(()) => independent.push(candidate),
+            Ok(()) => {
+                if let Some(model) = candidate_models.get(&candidate.profile_id)
+                    && heterarchy_orchestration_policy::organization_governance::is_model_excluded_in_set(
+                        model,
+                        excluded_models,
+                    )
+                {
+                    first_excluded_model.get_or_insert_with(|| model.clone());
+                    continue;
+                }
+                independent.push(candidate);
+            }
             Err(ReviewerAssignmentError::SelfReview { reason }) => {
                 first_self_reason.get_or_insert(reason);
             }
             Err(other) => return Err(other),
         }
     }
-    if independent.is_empty()
-        && let Some(reason) = first_self_reason
-    {
-        return Err(ReviewerAssignmentError::SelfReview { reason });
+    if independent.is_empty() {
+        if let Some(excluded_model) = first_excluded_model {
+            return Err(ReviewerAssignmentError::ExcludedModelForbidden {
+                model: excluded_model,
+            });
+        }
+        if let Some(reason) = first_self_reason {
+            return Err(ReviewerAssignmentError::SelfReview { reason });
+        }
     }
     let rule_generation = match &command.qualification_domain {
         Some(domain) => Some(resolve_active_rule_generation(
@@ -888,23 +934,45 @@ fn filter_interested_candidates(
     workspace_id: WorkspaceId,
     candidates: &[ReviewerCandidateIdentity],
 ) -> Result<Vec<ReviewerCandidateIdentity>, OperationsError> {
-    let mut statement = tx.prepare(SELECT_REVIEWER_PARTICIPATION_HEAD_SQL)?;
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let participation_ids_json = crate::wire::encode_uuid_hex_json(
+        candidates
+            .iter()
+            .map(|candidate| candidate.participation_id.into_uuid()),
+    );
+    let mut statement = tx.prepare(SELECT_REVIEWER_PARTICIPATION_HEADS_BY_PARTICIPATIONS_SQL)?;
+    let mut rows = statement.query(params![
+        workspace_id.into_uuid().as_bytes(),
+        participation_ids_json,
+    ])?;
+    let mut heads = BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        let part_bytes: Vec<u8> = row.get(0)?;
+        let profile_bytes: Vec<u8> = row.get(1)?;
+        let status: String = row.get(2)?;
+        let participation_id = WorkspaceParticipationId::from_uuid(decode_non_nil_uuid(
+            &part_bytes,
+            "reviewer participation",
+        )?)?;
+        let stored_profile = decode_non_nil_uuid(&profile_bytes, "reviewer participation profile")?;
+        if heads
+            .insert(participation_id, (stored_profile, status))
+            .is_some()
+        {
+            return Err(OperationsError::Corrupt(
+                "duplicate reviewer participation head",
+            ));
+        }
+    }
+
     let mut eligible = Vec::with_capacity(candidates.len());
     for &candidate in candidates {
-        let head: Option<(Vec<u8>, String)> = statement
-            .query_row(
-                params![
-                    workspace_id.into_uuid().as_bytes(),
-                    candidate.participation_id.into_uuid().as_bytes(),
-                ],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        let Some((profile_bytes, status)) = head else {
+        let Some((stored_profile, status)) = heads.get(&candidate.participation_id) else {
             continue;
         };
-        let stored_profile = decode_non_nil_uuid(&profile_bytes, "reviewer participation profile")?;
-        if stored_profile != candidate.profile_id.into_uuid() {
+        if *stored_profile != candidate.profile_id.into_uuid() {
             return Err(OperationsError::Conflict(
                 "reviewer candidate profile does not match durable participation",
             ));
@@ -1946,6 +2014,60 @@ mod tests {
                 ))
             ));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn batched_filter_interested_candidates_preserves_order_skips_withdrawn_and_rejects_mismatch()
+    -> TestResult {
+        let (_guard, mut catalog) = TempCatalog::open()?;
+        let workspace = WorkspaceId::from_uuid(WORKSPACE_UUID);
+        let interested_a = ReviewerCandidateIdentity::new(
+            WorkspaceParticipationId::from_uuid(Uuid::from_u128(0x9801))?,
+            AgentProfileId::from_uuid(Uuid::from_u128(0x9901))?,
+            Uuid::from_u128(0x9A01),
+            AuthenticatedPrincipal::TrustedStdio,
+        )?;
+        let withdrawn = ReviewerCandidateIdentity::new(
+            WorkspaceParticipationId::from_uuid(Uuid::from_u128(0x9802))?,
+            AgentProfileId::from_uuid(Uuid::from_u128(0x9902))?,
+            Uuid::from_u128(0x9A02),
+            AuthenticatedPrincipal::TrustedStdio,
+        )?;
+        let absent = ReviewerCandidateIdentity::new(
+            WorkspaceParticipationId::from_uuid(Uuid::from_u128(0x9803))?,
+            AgentProfileId::from_uuid(Uuid::from_u128(0x9903))?,
+            Uuid::from_u128(0x9A03),
+            AuthenticatedPrincipal::TrustedStdio,
+        )?;
+        let interested_b = ReviewerCandidateIdentity::new(
+            WorkspaceParticipationId::from_uuid(Uuid::from_u128(0x9804))?,
+            AgentProfileId::from_uuid(Uuid::from_u128(0x9904))?,
+            Uuid::from_u128(0x9A04),
+            AuthenticatedPrincipal::TrustedStdio,
+        )?;
+        seed_participation_statement(&catalog, &interested_a, true, 61)?;
+        seed_participation_statement(&catalog, &withdrawn, false, 62)?;
+        seed_participation_statement(&catalog, &interested_b, true, 63)?;
+
+        let mismatched = ReviewerCandidateIdentity::new(
+            interested_a.participation_id(),
+            AgentProfileId::from_uuid(Uuid::from_u128(0x99FF))?,
+            interested_a.participant_id(),
+            AuthenticatedPrincipal::TrustedStdio,
+        )?;
+        let tx = catalog.connection.transaction()?;
+        assert!(super::filter_interested_candidates(&tx, workspace, &[])?.is_empty());
+        let eligible = super::filter_interested_candidates(
+            &tx,
+            workspace,
+            &[interested_b, withdrawn, absent, interested_a],
+        )?;
+        assert_eq!(eligible, vec![interested_b, interested_a]);
+        assert!(matches!(
+            super::filter_interested_candidates(&tx, workspace, &[mismatched]),
+            Err(OperationsError::Conflict(_))
+        ));
         Ok(())
     }
 }

@@ -3534,7 +3534,7 @@ fn replacement_identity_seed(root: &Path) -> Result<ReplacementIdentitySeed, Box
         Uuid::from_u128(0xCD02),
         "phase-d-replacement".to_owned(),
         "Phase D Replacement".to_owned(),
-        Some("gpt-5.6-luna".to_owned()),
+        Some("gpt-6-luna".to_owned()),
         Some("max".to_owned()),
         vec!["rust".to_owned()],
         AgentProfileCreationOrigin::UserManual,

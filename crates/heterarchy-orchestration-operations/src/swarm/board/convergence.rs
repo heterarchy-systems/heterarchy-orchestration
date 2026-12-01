@@ -5,18 +5,19 @@ use rusqlite::{Transaction, TransactionBehavior, params};
 use uuid::Uuid;
 
 use super::super::sql::{
-    UPDATE_SWARM_MEMBER_KILL_SQL, UPDATE_SWARM_RUN_ABORTED_SQL,
-    UPDATE_SWARM_RUN_CANDIDATE_READY_SQL, UPDATE_SWARM_RUN_CONVERGING_SQL,
-    UPDATE_SWARM_RUN_SETTLED_SQL,
+    QUIESCE_SWARM_WAKE_QUEUED_MEMBERS_SQL, UPDATE_SWARM_MEMBER_KILL_SQL,
+    UPDATE_SWARM_RUN_ABORTED_SQL, UPDATE_SWARM_RUN_CANDIDATE_READY_SQL,
+    UPDATE_SWARM_RUN_CONVERGING_SQL, UPDATE_SWARM_RUN_SETTLED_SQL,
 };
 use super::super::{
     SwarmError, check_timestamp_non_negative, validate_non_nil_uuid, validate_non_zero_digest,
     validate_workspace_id,
 };
 use super::codecs::{load_members_by_run, require_run_by_id};
+use super::members_and_turns::count_working_members;
 use super::{
-    RecordSwarmConvergenceCommand, SettleStandaloneSwarmCommand, SwarmMemberState, SwarmRunMode,
-    SwarmRunRecord, SwarmRunState,
+    RecordSwarmConvergenceCommand, SettleStandaloneSwarmCommand, SwarmMemberState, SwarmRoleKind,
+    SwarmRunMode, SwarmRunRecord, SwarmRunState,
 };
 use crate::{OperationsCatalog, OperationsError};
 
@@ -120,6 +121,16 @@ impl OperationsCatalog {
                 "swarm convergence candidate CAS mismatch",
             ));
         }
+        if matches!(run.mode, SwarmRunMode::Standalone)
+            && run.total_turns_used >= run.max_total_turns
+            && count_working_members(&tx, command.swarm_run_id)? == 0
+        {
+            tx.execute(
+                QUIESCE_SWARM_WAKE_QUEUED_MEMBERS_SQL,
+                params![command.swarm_run_id.as_bytes(), command.recorded_at_ms],
+            )
+            .map_err(OperationsError::from)?;
+        }
         let updated = require_run_by_id(&tx, command.workspace_id, command.swarm_run_id)?;
         tx.commit().map_err(OperationsError::from)?;
         Ok(updated)
@@ -208,7 +219,20 @@ impl OperationsCatalog {
                 OperationsError::Bounds("swarm settled_at_ms precedes run creation").into(),
             );
         }
-        let _gate = super::super::verifier_panel::verify_swarm_convergence_gate_in_tx(&tx, &run)?;
+        if count_working_members(&tx, command.swarm_run_id)? > 0 {
+            return Err(SwarmError::InvalidStateTransition(
+                "cannot settle Standalone Swarm run while members are still WORKING",
+            ));
+        }
+        if !is_readonly_coordinator_only_baseline_settlement(&tx, &run)? {
+            let _gate =
+                super::super::verifier_panel::verify_swarm_convergence_gate_in_tx(&tx, &run)?;
+        }
+        tx.execute(
+            QUIESCE_SWARM_WAKE_QUEUED_MEMBERS_SQL,
+            params![command.swarm_run_id.as_bytes(), command.settled_at_ms],
+        )
+        .map_err(OperationsError::from)?;
         let changed = tx
             .execute(
                 UPDATE_SWARM_RUN_SETTLED_SQL,
@@ -268,4 +292,24 @@ pub(super) fn abort_run_in_tx(
         }
     }
     require_run_by_id(tx, run.workspace_id, run.swarm_run_id)
+}
+
+fn is_readonly_coordinator_only_baseline_settlement(
+    tx: &Transaction<'_>,
+    run: &SwarmRunRecord,
+) -> Result<bool, SwarmError> {
+    if !matches!(run.mode, SwarmRunMode::Standalone)
+        || run.converged_commit_oid.as_ref() != Some(&run.baseline_commit_oid)
+        || run.converged_tree_blake3 != Some(run.baseline_tree_blake3)
+    {
+        return Ok(false);
+    }
+    let members = load_members_by_run(tx, run.swarm_run_id)?;
+    Ok(!members.is_empty()
+        && members.iter().all(|member| {
+            matches!(
+                member.role_kind(),
+                SwarmRoleKind::Coordinator | SwarmRoleKind::Monitor
+            )
+        }))
 }

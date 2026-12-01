@@ -173,6 +173,7 @@ pub(super) fn decode_run_row_with_digest(
             created_at_ms: raw.created_at_ms,
             updated_at_ms: raw.updated_at_ms,
             replayed: false,
+            excluded_models: std::collections::BTreeSet::new(),
         },
         payload_digest,
     ))
@@ -254,6 +255,23 @@ pub(super) fn load_run_replay(
     request_id: Uuid,
     expected_digest: [u8; 32],
 ) -> Result<Option<SwarmRunRecord>, SwarmError> {
+    let Some((mut record, stored_digest)) = load_run_request_with_digest(conn, request_id)? else {
+        return Ok(None);
+    };
+    if stored_digest != expected_digest {
+        return Err(OperationsError::Conflict(
+            "swarm run request_id reused with different payload",
+        )
+        .into());
+    }
+    record.replayed = true;
+    Ok(Some(record))
+}
+
+pub(super) fn load_run_request_with_digest(
+    conn: &Connection,
+    request_id: Uuid,
+) -> Result<Option<(SwarmRunRecord, [u8; 32])>, SwarmError> {
     let raw = conn
         .query_row(
             SELECT_SWARM_RUN_BY_REQUEST_ID_SQL,
@@ -265,15 +283,7 @@ pub(super) fn load_run_replay(
     let Some(raw) = raw else {
         return Ok(None);
     };
-    let (mut record, stored_digest) = decode_run_row_with_digest(raw)?;
-    if stored_digest != expected_digest {
-        return Err(OperationsError::Conflict(
-            "swarm run request_id reused with different payload",
-        )
-        .into());
-    }
-    record.replayed = true;
-    Ok(Some(record))
+    Ok(Some(decode_run_row_with_digest(raw)?))
 }
 
 pub(in crate::swarm) fn load_run_by_id(

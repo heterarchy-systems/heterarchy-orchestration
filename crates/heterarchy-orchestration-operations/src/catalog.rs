@@ -23,7 +23,7 @@ use uuid::Uuid;
 const APPLICATION_ID: i64 = 0x484F_4F50;
 
 /// Single canonical SQLite `PRAGMA user_version` for the Operations catalog.
-pub const OPERATIONS_SCHEMA_VERSION: i64 = 1;
+pub const OPERATIONS_SCHEMA_VERSION: i64 = 4;
 pub(crate) const VERSION: i64 = OPERATIONS_SCHEMA_VERSION;
 
 use sql::{
@@ -440,15 +440,17 @@ fn catalog_version(connection: &Connection, destination: Uuid) -> Result<i64, Op
     if fresh {
         return Ok(0);
     }
-    if app != APPLICATION_ID || version != VERSION {
+    if app != APPLICATION_ID || !(1..=VERSION).contains(&version) {
         return Err(OperationsError::Conflict("foreign catalog"));
     }
-    validate_schema(connection)?;
+    if version == VERSION {
+        validate_schema(connection)?;
+    }
     let stored: Vec<u8> = connection.query_row(SELECT_CATALOG_DESTINATION_SQL, [], |r| r.get(0))?;
     if wire::id(stored)? != destination.into_bytes() {
         return Err(OperationsError::Conflict("destination identity"));
     }
-    Ok(VERSION)
+    Ok(version)
 }
 
 fn initialize_catalog(
@@ -462,6 +464,22 @@ fn initialize_catalog(
             create_canonical_governance_schema(&tx)?;
             create_autonomy_schema(&tx)?;
             seal_catalog_identity(&tx, destination)?;
+        }
+        1 => {
+            crate::swarm::schema::migrate_v1_excluded_model_tables(&tx)?;
+            crate::workspace_model_policy::migrate_v1_schema(&tx)?;
+            crate::team_expansion::migrate_v2_team_capacity_hard_cap(&tx)?;
+            crate::assignment_execution_snapshot::schema::migrate_v3_provider_model_receipt(&tx)?;
+            tx.pragma_update(None, "user_version", VERSION)?;
+        }
+        2 => {
+            crate::team_expansion::migrate_v2_team_capacity_hard_cap(&tx)?;
+            crate::assignment_execution_snapshot::schema::migrate_v3_provider_model_receipt(&tx)?;
+            tx.pragma_update(None, "user_version", VERSION)?;
+        }
+        3 => {
+            crate::assignment_execution_snapshot::schema::migrate_v3_provider_model_receipt(&tx)?;
+            tx.pragma_update(None, "user_version", VERSION)?;
         }
         VERSION => {}
         _ => return Err(OperationsError::Conflict("foreign catalog")),
@@ -551,6 +569,7 @@ fn create_autonomy_schema(tx: &Transaction<'_>) -> Result<(), OperationsError> {
     crate::assignment_execution_snapshot::schema::create_schema(tx)?;
     effect_fact::create_dag_settlement_schema(tx)?;
     crate::swarm::schema::create_schema(tx)?;
+    crate::workspace_model_policy::create_schema(tx)?;
     Ok(())
 }
 
@@ -560,6 +579,7 @@ fn autonomy_schema_objects() -> Vec<(&'static str, &'static str, &'static str)> 
     objects.extend_from_slice(crate::assignment_execution_snapshot::schema::schema_objects());
     objects.extend_from_slice(effect_fact::dag_settlement_schema_objects());
     objects.extend_from_slice(crate::swarm::schema::schema_objects());
+    objects.extend_from_slice(crate::workspace_model_policy::schema_objects());
     objects
 }
 
@@ -883,10 +903,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fresh_open_initializes_canonical_schema_version_one_and_reopens_idempotently()
+    fn fresh_open_initializes_canonical_schema_version_four_and_reopens_idempotently()
     -> Result<(), Box<dyn std::error::Error>> {
-        assert_eq!(OPERATIONS_SCHEMA_VERSION, 1);
-        assert_eq!(VERSION, 1);
+        assert_eq!(OPERATIONS_SCHEMA_VERSION, 4);
+        assert_eq!(VERSION, 4);
         let root = std::env::temp_dir().join(format!("operations-canonical-v1-{}", Uuid::now_v7()));
         std::fs::create_dir(&root)?;
         let path = root.join("operations.sqlite3");
@@ -919,6 +939,37 @@ mod tests {
         validate_schema(&reopened.connection)?;
         drop(reopened);
 
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn open_adds_provider_model_receipt_columns_to_version_three_catalog()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!("operations-v3-migration-{}", Uuid::now_v7()));
+        std::fs::create_dir(&root)?;
+        let path = root.join("operations.sqlite3");
+        let destination = Uuid::now_v7();
+        drop(OperationsCatalog::open(&path, destination)?);
+
+        let raw = Connection::open(&path)?;
+        raw.execute_batch(
+            "ALTER TABLE ops_assignment_launch_ledger DROP COLUMN provider_reported_model;
+             ALTER TABLE ops_assignment_launch_ledger DROP COLUMN output_capture_truncated;
+             ALTER TABLE ops_assignment_launch_ledger DROP COLUMN output_capture_closed;",
+        )?;
+        raw.pragma_update(None, "user_version", 3_i64)?;
+        drop(raw);
+
+        let migrated = OperationsCatalog::open(&path, destination)?;
+        assert_eq!(
+            migrated
+                .connection
+                .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
+            OPERATIONS_SCHEMA_VERSION
+        );
+        validate_schema(&migrated.connection)?;
+        drop(migrated);
         std::fs::remove_dir_all(root)?;
         Ok(())
     }

@@ -13,6 +13,21 @@ pub(super) const SWARM_RUNS_WORKSPACE_IDX_SQL: &str = StaticSql::ddl(
 )
 .as_str();
 
+pub(super) const SWARM_RUN_EXCLUDED_MODELS_SQL: &str = StaticSql::ddl(
+    "CREATE TABLE ops_swarm_run_excluded_models (swarm_run_id BLOB NOT NULL REFERENCES ops_swarm_runs(swarm_run_id), model_id TEXT NOT NULL CHECK(length(trim(model_id)) BETWEEN 1 AND 256 AND instr(model_id,char(0))=0), PRIMARY KEY(swarm_run_id,model_id))",
+)
+.as_str();
+
+pub(super) const INSERT_SWARM_RUN_EXCLUDED_MODEL_SQL: &str = StaticSql::dml(
+    "INSERT INTO ops_swarm_run_excluded_models(swarm_run_id,model_id) VALUES(?1,?2)",
+)
+.as_str();
+
+pub(super) const SELECT_SWARM_RUN_EXCLUDED_MODELS_SQL: &str = StaticSql::dml(
+    "SELECT model_id FROM ops_swarm_run_excluded_models WHERE swarm_run_id=?1 ORDER BY model_id ASC",
+)
+.as_str();
+
 pub(super) const SWARM_MEMBERS_SQL: &str = StaticSql::ddl(
     "CREATE TABLE ops_swarm_members (member_id BLOB PRIMARY KEY NOT NULL CHECK(length(member_id)=16 AND member_id!=zeroblob(16)), swarm_run_id BLOB NOT NULL REFERENCES ops_swarm_runs(swarm_run_id) CHECK(length(swarm_run_id)=16 AND swarm_run_id!=zeroblob(16)), workspace_id BLOB NOT NULL CHECK(length(workspace_id)=16 AND workspace_id!=zeroblob(16)), roster_name TEXT NOT NULL CHECK(length(trim(roster_name))>=1 AND length(CAST(roster_name AS BLOB)) BETWEEN 1 AND 128), role_kind TEXT NOT NULL CHECK(role_kind IN('COORDINATOR','WORKER','HELPER','VERIFIER','MONITOR')), parent_member_id BLOB CHECK(parent_member_id IS NULL OR (length(parent_member_id)=16 AND parent_member_id!=zeroblob(16))), spawn_depth INTEGER NOT NULL CHECK(spawn_depth BETWEEN 0 AND 4), workspace_mode TEXT NOT NULL CHECK(workspace_mode IN('INHERIT','SHARE','BRANCH')), worktree_path TEXT CHECK(worktree_path IS NULL OR (length(worktree_path) BETWEEN 2 AND 4096 AND length(CAST(worktree_path AS BLOB)) BETWEEN 2 AND 4096 AND substr(worktree_path,1,1)='/' AND substr(worktree_path,1,27)!='/Volumes/256.SSD/RustBuild/' AND worktree_path!='/Volumes/256.SSD/RustBuild')), member_state TEXT NOT NULL CHECK(member_state IN('WAITING','WAKE_QUEUED','WORKING','SUSPENDED_QUOTA','STOPPED','KILLED')), profile_id BLOB NOT NULL CHECK(length(profile_id)=16 AND profile_id!=zeroblob(16)), participant_id BLOB NOT NULL CHECK(length(participant_id)=16 AND participant_id!=zeroblob(16)), principal_kind INTEGER NOT NULL CHECK(principal_kind IN(0,1,2)), principal_id BLOB CHECK((principal_kind=0 AND principal_id IS NULL) OR (principal_kind IN(1,2) AND principal_id IS NOT NULL AND length(principal_id)=16 AND principal_id!=zeroblob(16))), committed_seen_seq INTEGER NOT NULL DEFAULT 0 CHECK(committed_seen_seq>=0), inflight_target_seq INTEGER NOT NULL DEFAULT 0 CHECK(inflight_target_seq>=committed_seen_seq), active_snapshot_id BLOB CHECK(active_snapshot_id IS NULL OR (length(active_snapshot_id)=16 AND active_snapshot_id!=zeroblob(16))), attempt_epoch INTEGER NOT NULL DEFAULT 0 CHECK(attempt_epoch>=0), turns_used INTEGER NOT NULL DEFAULT 0 CHECK(turns_used>=0), ping_pong_peer_id BLOB CHECK(ping_pong_peer_id IS NULL OR (length(ping_pong_peer_id)=16 AND ping_pong_peer_id!=zeroblob(16))), ping_pong_streak INTEGER NOT NULL DEFAULT 0 CHECK(ping_pong_streak>=0), last_output_commit_oid TEXT CHECK(last_output_commit_oid IS NULL OR length(CAST(last_output_commit_oid AS BLOB)) BETWEEN 40 AND 64), last_output_tree_blake3 BLOB CHECK(last_output_tree_blake3 IS NULL OR (length(last_output_tree_blake3)=32 AND last_output_tree_blake3!=zeroblob(32))), created_at_ms INTEGER NOT NULL CHECK(created_at_ms>=0), updated_at_ms INTEGER NOT NULL CHECK(updated_at_ms>=created_at_ms), UNIQUE(swarm_run_id,roster_name), UNIQUE(swarm_run_id,member_id), FOREIGN KEY(swarm_run_id,parent_member_id) REFERENCES ops_swarm_members(swarm_run_id,member_id), CHECK((parent_member_id IS NULL AND spawn_depth=0) OR (parent_member_id IS NOT NULL AND spawn_depth BETWEEN 1 AND 4)), CHECK(role_kind!='COORDINATOR' OR (parent_member_id IS NULL AND spawn_depth=0)), CHECK(role_kind!='VERIFIER' OR workspace_mode='INHERIT'), CHECK((member_state='WORKING' AND active_snapshot_id IS NOT NULL AND inflight_target_seq>committed_seen_seq) OR (member_state!='WORKING' AND active_snapshot_id IS NULL AND inflight_target_seq=committed_seen_seq)), CHECK(workspace_mode!='INHERIT' OR (last_output_commit_oid IS NULL AND last_output_tree_blake3 IS NULL)), CHECK((last_output_commit_oid IS NULL AND last_output_tree_blake3 IS NULL) OR (last_output_commit_oid IS NOT NULL AND last_output_tree_blake3 IS NOT NULL)))",
 )
@@ -237,6 +252,11 @@ pub(super) const UPDATE_SWARM_MEMBER_WAKE_QUEUED_SQL: &str = StaticSql::dml(
 )
 .as_str();
 
+pub(super) const QUIESCE_SWARM_WAKE_QUEUED_MEMBERS_SQL: &str = StaticSql::dml(
+    "UPDATE ops_swarm_members SET member_state='WAITING',inflight_target_seq=committed_seen_seq,active_snapshot_id=NULL,updated_at_ms=MAX(updated_at_ms,?2) WHERE swarm_run_id=?1 AND member_state='WAKE_QUEUED' AND active_snapshot_id IS NULL",
+)
+.as_str();
+
 pub(super) const UPDATE_SWARM_MEMBER_CLAIM_WORKING_SQL: &str = StaticSql::dml(
     "UPDATE ops_swarm_members SET member_state='WORKING',active_snapshot_id=?3,inflight_target_seq=?4,attempt_epoch=attempt_epoch+1,updated_at_ms=?5 WHERE swarm_run_id=?1 AND member_id=?2 AND member_state='WAKE_QUEUED' AND active_snapshot_id IS NULL",
 )
@@ -253,7 +273,7 @@ pub(super) const UPDATE_SWARM_MEMBER_FAIL_OR_SUSPEND_SQL: &str = StaticSql::dml(
 .as_str();
 
 pub(super) const UPDATE_SWARM_MEMBER_PROFILE_REQUEUE_SQL: &str = StaticSql::dml(
-    "UPDATE ops_swarm_members SET profile_id=?3,member_state=?4,attempt_epoch=attempt_epoch+1,updated_at_ms=?5 WHERE swarm_run_id=?1 AND member_id=?2 AND member_state='SUSPENDED_QUOTA'",
+    "UPDATE ops_swarm_members SET profile_id=?3,member_state=?4,attempt_epoch=attempt_epoch+1,updated_at_ms=?5 WHERE swarm_run_id=?1 AND member_id=?2 AND member_state='SUSPENDED_QUOTA' AND profile_id=?6",
 )
 .as_str();
 

@@ -276,24 +276,54 @@ impl OperationsCatalog {
         let participant_id = unique_participant(&participation)?;
         let member = load_member(&tx, workspace_id, participant_id)?
             .ok_or(OperationsError::Corrupt("Workspace participant missing"))?;
-        let current_session_id =
-            AgentSessionId::from_uuid(Uuid::from_bytes(wire::id(member.session_id.clone())?));
-        let participant_membership_revision = u64::try_from(member.membership_revision)
-            .map_err(|_| OperationsError::Corrupt("logical member revision"))?;
-        if participant_membership_revision == 0 {
-            return Err(OperationsError::Corrupt("logical member revision"));
-        }
-        let result = WorkspaceParticipationSessionExpectation {
-            workspace_id,
-            participation_id: participation.participation_id(),
-            profile_id,
-            participant_id,
-            current_session_id,
-            participant_membership_revision,
-            participation_revision: participation.revision(),
-        };
+        let result =
+            build_session_expectation(workspace_id, &participation, participant_id, &member)?;
         crate::catalog::commit_read(tx, self.destination)?;
         Ok(Some(result))
+    }
+
+    /// Batch-read all bounded Workspace participations together with each
+    /// participation's current logical member session expectation in one
+    /// consistent read transaction (`<= 3` queries total).
+    ///
+    /// # Errors
+    /// Returns corrupt/ambiguous mapping, missing member, or storage failures.
+    pub fn workspace_participations_with_sessions(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> Result<
+        (
+            crate::WorkspaceParticipationReadSet,
+            Vec<WorkspaceParticipationSessionExpectation>,
+        ),
+        OperationsError,
+    > {
+        let tx = self.connection.unchecked_transaction()?;
+        let read_set =
+            crate::workspace_participation::load_workspace_participations_in_tx(&tx, workspace_id)?;
+        if read_set.participations().is_empty() {
+            crate::catalog::commit_read(tx, self.destination)?;
+            return Ok((read_set, Vec::new()));
+        }
+        let mut participant_ids = Vec::with_capacity(read_set.participations().len());
+        for entry in read_set.participations() {
+            participant_ids.push(unique_participant(entry)?);
+        }
+        let members = load_members_by_ids(&tx, workspace_id, &participant_ids)?;
+        let mut expectations = Vec::with_capacity(read_set.participations().len());
+        for (entry, participant_id) in read_set.participations().iter().zip(participant_ids) {
+            let member = members
+                .get(&participant_id)
+                .ok_or(OperationsError::Corrupt("Workspace participant missing"))?;
+            expectations.push(build_session_expectation(
+                workspace_id,
+                entry,
+                participant_id,
+                member,
+            )?);
+        }
+        crate::catalog::commit_read(tx, self.destination)?;
+        Ok((read_set, expectations))
     }
 
     /// Replace the logical Session attached to one existing Profile/Workspace
@@ -511,6 +541,65 @@ fn load_member(
         )
         .optional()
         .map_err(OperationsError::from)
+}
+
+fn load_members_by_ids(
+    connection: &Connection,
+    workspace_id: WorkspaceId,
+    participant_ids: &[Uuid],
+) -> Result<std::collections::BTreeMap<Uuid, RawMember>, OperationsError> {
+    if participant_ids.is_empty() {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    let participant_ids_json = wire::encode_uuid_hex_json(participant_ids.iter().copied());
+    let mut statement = connection.prepare(
+        "SELECT substr(participant_id,1,17),substr(session_id,1,17),principal_kind,substr(principal_id,1,17),membership_revision \
+         FROM ops_logical_members \
+         WHERE workspace_id=?1 \
+           AND participant_id IN (SELECT DISTINCT unhex(value) FROM json_each(?2))",
+    )?;
+    let mut rows = statement.query(params![
+        workspace_id.into_uuid().as_bytes(),
+        participant_ids_json,
+    ])?;
+    let mut members = std::collections::BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        let participant_id = Uuid::from_bytes(wire::id(row.get(0)?)?);
+        let raw = RawMember {
+            session_id: row.get(1)?,
+            principal_kind: row.get(2)?,
+            principal_id: row.get(3)?,
+            membership_revision: row.get(4)?,
+        };
+        if members.insert(participant_id, raw).is_some() {
+            return Err(OperationsError::Corrupt("duplicate logical member"));
+        }
+    }
+    Ok(members)
+}
+
+fn build_session_expectation(
+    workspace_id: WorkspaceId,
+    participation: &crate::WorkspaceParticipationSnapshot,
+    participant_id: Uuid,
+    member: &RawMember,
+) -> Result<WorkspaceParticipationSessionExpectation, OperationsError> {
+    let current_session_id =
+        AgentSessionId::from_uuid(Uuid::from_bytes(wire::id(member.session_id.clone())?));
+    let participant_membership_revision = u64::try_from(member.membership_revision)
+        .map_err(|_| OperationsError::Corrupt("logical member revision"))?;
+    if participant_membership_revision == 0 {
+        return Err(OperationsError::Corrupt("logical member revision"));
+    }
+    Ok(WorkspaceParticipationSessionExpectation {
+        workspace_id,
+        participation_id: participation.participation_id(),
+        profile_id: participation.profile_id(),
+        participant_id,
+        current_session_id,
+        participant_membership_revision,
+        participation_revision: participation.revision(),
+    })
 }
 
 fn validate_member(
@@ -907,7 +996,7 @@ mod tests {
             Uuid::from_u128(0xD002),
             "luna-phase-d".to_owned(),
             "Luna Phase D".to_owned(),
-            Some("gpt-5.6-luna".to_owned()),
+            Some("gpt-6-luna".to_owned()),
             Some("max".to_owned()),
             vec!["rust".to_owned()],
             AgentProfileCreationOrigin::UserManual,
@@ -1435,6 +1524,102 @@ mod tests {
                 .logical_identity_for_session(fixture.workspace_id, fixture.new_session.id())?
                 .is_none()
         );
+        let root = fixture.root.clone();
+        drop(fixture);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn batched_workspace_participations_with_sessions_covers_empty_multi_and_ambiguous()
+    -> Result<(), Box<dyn Error>> {
+        let fixture = fixture()?;
+        let missing_workspace = WorkspaceId::from_uuid(Uuid::from_u128(0xD090));
+        let (empty_read, empty_expectations) = fixture
+            .operations
+            .workspace_participations_with_sessions(missing_workspace)?;
+        assert!(empty_read.participations().is_empty());
+        assert!(!empty_read.truncated());
+        assert!(empty_expectations.is_empty());
+
+        let profile_two = AgentProfileId::from_uuid(Uuid::from_u128(0xD091))?;
+        let part_two = WorkspaceParticipationId::from_uuid(Uuid::from_u128(0xD092))?;
+        let participant_two = Uuid::from_u128(0xD093);
+        let session_two = AgentSessionId::from_uuid(Uuid::from_u128(0xD094));
+        fixture.operations.connection.execute(
+            "INSERT INTO ops_workspace_participations(workspace_id,agent_profile_id,participation_id,created_at_ms,revision) VALUES(?1,?2,?3,1,1)",
+            params![
+                fixture.workspace_id.into_uuid().as_bytes(),
+                profile_two.into_uuid().as_bytes(),
+                part_two.into_uuid().as_bytes(),
+            ],
+        )?;
+        fixture.operations.connection.execute(
+            "INSERT INTO ops_logical_members(workspace_id,participant_id,session_id,principal_kind,principal_id,display_name,declared_role,transport_kind,membership_revision,created_at_ms) VALUES(?1,?2,?3,0,NULL,'second-member','worker',1,1,2)",
+            params![
+                fixture.workspace_id.into_uuid().as_bytes(),
+                participant_two.as_bytes(),
+                session_two.into_uuid().as_bytes(),
+            ],
+        )?;
+        fixture.operations.connection.execute(
+            "INSERT INTO ops_workspace_participation_mappings(request_id,workspace_id,participation_id,agent_profile_id,profile_revision,profile_mapping_request_id,session_id,session_revision,participant_id,participant_membership_revision,mapped_at_ms) VALUES(?1,?2,?3,?4,1,?5,?6,1,?7,1,3)",
+            params![
+                Uuid::from_u128(0xD095).as_bytes(),
+                fixture.workspace_id.into_uuid().as_bytes(),
+                part_two.into_uuid().as_bytes(),
+                profile_two.into_uuid().as_bytes(),
+                Uuid::from_u128(0xD096).as_bytes(),
+                session_two.into_uuid().as_bytes(),
+                participant_two.as_bytes(),
+            ],
+        )?;
+
+        let read_only = fixture
+            .operations
+            .workspace_participations(fixture.workspace_id)?;
+        let (batch_read, batch_expectations) = fixture
+            .operations
+            .workspace_participations_with_sessions(fixture.workspace_id)?;
+        assert_eq!(batch_read, read_only);
+        assert_eq!(batch_expectations.len(), 2);
+        assert_eq!(batch_expectations[0].profile_id(), profile_two);
+        assert_eq!(batch_expectations[0].current_session_id(), session_two);
+        assert_eq!(batch_expectations[1].profile_id(), fixture.profile_id);
+        assert_eq!(
+            batch_expectations[1].current_session_id(),
+            fixture.old_session.id()
+        );
+
+        let extra_participant = Uuid::from_u128(0xD097);
+        let extra_session = AgentSessionId::from_uuid(Uuid::from_u128(0xD098));
+        fixture.operations.connection.execute(
+            "INSERT INTO ops_logical_members(workspace_id,participant_id,session_id,principal_kind,principal_id,display_name,declared_role,transport_kind,membership_revision,created_at_ms) VALUES(?1,?2,?3,0,NULL,'ambiguous-batch','worker',1,1,4)",
+            params![
+                fixture.workspace_id.into_uuid().as_bytes(),
+                extra_participant.as_bytes(),
+                extra_session.into_uuid().as_bytes(),
+            ],
+        )?;
+        fixture.operations.connection.execute(
+            "INSERT INTO ops_workspace_participation_mappings(request_id,workspace_id,participation_id,agent_profile_id,profile_revision,profile_mapping_request_id,session_id,session_revision,participant_id,participant_membership_revision,mapped_at_ms) VALUES(?1,?2,?3,?4,1,?5,?6,1,?7,1,5)",
+            params![
+                Uuid::from_u128(0xD099).as_bytes(),
+                fixture.workspace_id.into_uuid().as_bytes(),
+                part_two.into_uuid().as_bytes(),
+                profile_two.into_uuid().as_bytes(),
+                Uuid::from_u128(0xD09A).as_bytes(),
+                extra_session.into_uuid().as_bytes(),
+                extra_participant.as_bytes(),
+            ],
+        )?;
+        assert!(matches!(
+            fixture
+                .operations
+                .workspace_participations_with_sessions(fixture.workspace_id),
+            Err(OperationsError::Conflict(_))
+        ));
+
         let root = fixture.root.clone();
         drop(fixture);
         std::fs::remove_dir_all(root)?;

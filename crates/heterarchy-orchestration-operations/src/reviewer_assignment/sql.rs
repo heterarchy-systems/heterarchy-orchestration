@@ -37,8 +37,8 @@ pub(super) const SELECT_ACTIVE_RULE_GENERATION_SQL: &str = StaticSql::dml(
 )
 .as_str();
 
-pub(super) const SELECT_REVIEWER_PARTICIPATION_HEAD_SQL: &str = StaticSql::dml(
-    "SELECT substr(r.profile_id,1,17), r.statement FROM ops_reviewer_participation_heads AS h JOIN ops_reviewer_participation_receipts AS r ON r.workspace_id=h.workspace_id AND r.participation_id=h.participation_id AND r.revision=h.current_revision AND r.request_id=h.request_id WHERE h.workspace_id=?1 AND h.participation_id=?2",
+pub(super) const SELECT_REVIEWER_PARTICIPATION_HEADS_BY_PARTICIPATIONS_SQL: &str = StaticSql::dml(
+    "SELECT substr(h.participation_id,1,17), substr(r.profile_id,1,17), r.statement FROM ops_reviewer_participation_heads AS h JOIN ops_reviewer_participation_receipts AS r ON r.workspace_id=h.workspace_id AND r.participation_id=h.participation_id AND r.revision=h.current_revision AND r.request_id=h.request_id INNER JOIN (SELECT DISTINCT unhex(value) AS participation_id FROM json_each(?2)) AS target ON target.participation_id=h.participation_id WHERE h.workspace_id=?1",
 )
 .as_str();
 

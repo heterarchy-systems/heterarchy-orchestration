@@ -9,8 +9,8 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::board::{
-    SwarmMemberRecord, SwarmRoleKind, SwarmRunRecord, SwarmWorkspaceMode, load_members_by_run,
-    require_member_by_id, require_run_by_id,
+    SwarmMemberRecord, SwarmMemberState, SwarmRoleKind, SwarmRunRecord, SwarmWorkspaceMode,
+    load_members_by_run, require_member_by_id, require_run_by_id,
 };
 use super::sql::{
     INSERT_SWARM_PANEL_SEAT_SQL, INSERT_SWARM_VERDICT_SQL, INSERT_SWARM_VERIFICATION_PANEL_SQL,
@@ -367,6 +367,10 @@ impl OperationsCatalog {
         let mut authors = command.author_member_ids.clone();
         authors.sort_unstable();
         authors.dedup();
+        if authors.is_empty() {
+            return Err(OperationsError::Bounds("swarm panel author_member_ids").into());
+        }
+        let required_quorum = command.required_quorum;
         let mut verifiers = command.verifier_member_ids.clone();
         verifiers.sort_unstable();
         verifiers.dedup();
@@ -375,7 +379,7 @@ impl OperationsCatalog {
                 OperationsError::Conflict("duplicate verifier_member_id in Swarm panel").into(),
             );
         }
-        if verifiers.len() < usize::try_from(command.required_quorum).unwrap_or(1) {
+        if verifiers.len() < usize::try_from(required_quorum).unwrap_or(1) {
             return Err(OperationsError::Bounds("swarm panel verifier count below quorum").into());
         }
         let digest = panel_create_digest(
@@ -383,7 +387,7 @@ impl OperationsCatalog {
             command.swarm_run_id,
             &authors,
             &verifiers,
-            command.required_quorum,
+            required_quorum,
         );
         let tx = self
             .connection
@@ -405,7 +409,17 @@ impl OperationsCatalog {
             );
         }
         let all_members = load_members_by_run(&tx, command.swarm_run_id)?;
-        enforce_lineage_separated_verifiers(&all_members, &authors, &verifiers)?;
+        let roster_authors = run_author_ids(&all_members)?;
+        if authors
+            .iter()
+            .any(|id| roster_authors.binary_search(id).is_err())
+            || required_quorum != super::required_verifier_quorum_for_authors(roster_authors.len())
+        {
+            return Err(
+                OperationsError::Bounds("swarm panel author roster or required_quorum").into(),
+            );
+        }
+        enforce_lineage_separated_verifiers(&all_members, &roster_authors, &verifiers)?;
 
         let panel_id =
             derive_deterministic_uuid(SWARM_PANEL_ID_DOMAIN, self.destination, command.request_id);
@@ -417,10 +431,10 @@ impl OperationsCatalog {
                 digest,
                 swarm_run_id: command.swarm_run_id,
                 workspace_id: command.workspace_id,
-                required_quorum: command.required_quorum,
+                required_quorum,
                 auto_created: false,
                 created_at_ms: command.created_at_ms,
-                author_ids: &authors,
+                author_ids: &roster_authors,
                 verifier_ids: &verifiers,
             },
             "swarm verification panel insert",
@@ -528,6 +542,7 @@ impl OperationsCatalog {
         let all_members = load_members_by_run(&tx, command.swarm_run_id)?;
         let panel =
             resolve_or_seat_panel_for_verdict(&tx, self.destination, &run, &all_members, command)?;
+        require_current_author_roster(&all_members, &panel)?;
         let author_ids = panel.author_member_ids();
         let mut verifier_ids = panel.verifier_member_ids();
         if !verifier_ids.contains(&command.verifier_member_id) {
@@ -599,6 +614,7 @@ pub(super) fn verify_swarm_convergence_gate_in_tx(
         return Err(SwarmError::ReviewNotAccepted);
     };
     let all_members = load_members_by_run(tx, run.swarm_run_id())?;
+    require_current_author_roster(&all_members, &panel)?;
     let author_ids = panel.author_member_ids();
     let verifier_ids = panel.verifier_member_ids();
     if author_ids.is_empty() || verifier_ids.is_empty() {
@@ -638,7 +654,8 @@ pub(super) fn verify_swarm_convergence_gate_in_tx(
         return Err(SwarmError::ReviewNotAccepted);
     }
 
-    let required = usize::try_from(panel.required_quorum)
+    let required_quorum = panel.required_quorum.max(run.required_verifier_quorum());
+    let required = usize::try_from(required_quorum)
         .map_err(|_| OperationsError::Corrupt("swarm panel required_quorum"))?;
     if matching_accepted_by_verifier.len() >= required {
         return Ok(SwarmConvergenceGateOutcome {
@@ -704,13 +721,7 @@ fn resolve_or_seat_panel_for_verdict(
     create_auto_panel_for_verdict(tx, destination, run, all_members, command)
 }
 
-fn create_auto_panel_for_verdict(
-    tx: &Transaction<'_>,
-    destination: Uuid,
-    run: &SwarmRunRecord,
-    all_members: &[SwarmMemberRecord],
-    command: &RecordSwarmVerdictCommand,
-) -> Result<SwarmVerificationPanelRecord, SwarmError> {
+fn run_author_ids(all_members: &[SwarmMemberRecord]) -> Result<Vec<Uuid>, SwarmError> {
     let mut author_ids: Vec<Uuid> = all_members
         .iter()
         .filter(|member| {
@@ -731,8 +742,61 @@ fn create_auto_panel_for_verdict(
     if author_ids.is_empty() {
         return Err(SwarmError::NotFound("swarm author member for panel"));
     }
-    let verifiers = vec![command.verifier_member_id];
+    author_ids.sort_unstable();
+    Ok(author_ids)
+}
+
+fn require_current_author_roster(
+    all_members: &[SwarmMemberRecord],
+    panel: &SwarmVerificationPanelRecord,
+) -> Result<(), SwarmError> {
+    let expected = run_author_ids(all_members)?;
+    let mut seated = panel.author_member_ids();
+    seated.sort_unstable();
+    if seated != expected
+        || panel.required_quorum() < super::required_verifier_quorum_for_authors(expected.len())
+    {
+        return Err(SwarmError::ReviewNotAccepted);
+    }
+    Ok(())
+}
+
+fn create_auto_panel_for_verdict(
+    tx: &Transaction<'_>,
+    destination: Uuid,
+    run: &SwarmRunRecord,
+    all_members: &[SwarmMemberRecord],
+    command: &RecordSwarmVerdictCommand,
+) -> Result<SwarmVerificationPanelRecord, SwarmError> {
+    let author_ids = run_author_ids(all_members)?;
+    let required_quorum = super::required_verifier_quorum_for_authors(author_ids.len())
+        .max(run.required_verifier_quorum());
+    let mut verifiers = vec![command.verifier_member_id];
     enforce_lineage_separated_verifiers(all_members, &author_ids, &verifiers)?;
+    for candidate in all_members.iter().filter(|member| {
+        member.role_kind() == SwarmRoleKind::Verifier
+            && !matches!(
+                member.member_state(),
+                SwarmMemberState::Stopped
+                    | SwarmMemberState::Killed
+                    | SwarmMemberState::SuspendedQuota
+            )
+    }) {
+        if verifiers.len() >= usize::try_from(required_quorum).unwrap_or(1) {
+            break;
+        }
+        if verifiers.contains(&candidate.member_id()) {
+            continue;
+        }
+        let mut proposed = verifiers.clone();
+        proposed.push(candidate.member_id());
+        if enforce_lineage_separated_verifiers(all_members, &author_ids, &proposed).is_ok() {
+            verifiers = proposed;
+        }
+    }
+    if verifiers.len() < usize::try_from(required_quorum).unwrap_or(1) {
+        return Err(SwarmError::ReviewNotAccepted);
+    }
 
     let panel_id =
         derive_deterministic_uuid(SWARM_PANEL_ID_DOMAIN, destination, command.request_id);
@@ -741,7 +805,7 @@ fn create_auto_panel_for_verdict(
         run.swarm_run_id(),
         &author_ids,
         &verifiers,
-        run.required_verifier_quorum(),
+        required_quorum,
     );
     insert_panel_and_seats(
         tx,
@@ -751,7 +815,7 @@ fn create_auto_panel_for_verdict(
             digest,
             swarm_run_id: run.swarm_run_id(),
             workspace_id: command.workspace_id,
-            required_quorum: run.required_verifier_quorum(),
+            required_quorum,
             auto_created: true,
             created_at_ms: command.recorded_at_ms,
             author_ids: &author_ids,
@@ -958,7 +1022,17 @@ fn check_three_axis_distinct(
             reason: participant_reason,
         });
     }
-    if verifier.identity().principal() == other.identity().principal() {
+    if !matches!(
+        (
+            verifier.identity().principal(),
+            other.identity().principal()
+        ),
+        (
+            forge_domain::AuthenticatedPrincipal::TrustedStdio,
+            forge_domain::AuthenticatedPrincipal::TrustedStdio
+        )
+    ) && verifier.identity().principal() == other.identity().principal()
+    {
         return Err(SwarmError::SybilLineageViolation {
             reason: principal_reason,
         });

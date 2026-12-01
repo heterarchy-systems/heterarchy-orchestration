@@ -84,11 +84,12 @@ fn standalone_run_cmd(
         workspace_id,
         title: "Swarm integration test".to_owned(),
         mode: SwarmRunMode::Standalone,
-        max_members: 16,
+        max_members: 12,
         max_spawn_depth: 4,
         max_total_turns: 100,
         required_verifier_quorum: 1,
         allow_worker_all_mention: false,
+        excluded_models: std::collections::BTreeSet::new(),
         baseline_commit_oid: commit('a')?,
         baseline_tree_blake3: digest(0x11),
         created_at_ms: 1_000,
@@ -262,6 +263,70 @@ fn schema_v1_open_reopen_and_readonly_preserve_swarm_tables() -> TestResult {
 }
 
 #[test]
+fn forge_baseline_create_preflight_binds_replay_to_session_member_and_payload() -> TestResult {
+    let (_guard, mut catalog) = TempCatalog::open()?;
+    let workspace_id = ws(0x1101);
+    let spec = ForgeSwarmRunCreateSpec {
+        request_id: Uuid::from_u128(0x1102),
+        workspace_id,
+        session_id: Uuid::from_u128(0x1103),
+        baseline_member_id: Uuid::from_u128(0x1104),
+        title: "Forge baseline test".to_owned(),
+        mode: SwarmRunMode::Standalone,
+        max_members: 8,
+        max_spawn_depth: 2,
+        max_total_turns: 64,
+        required_verifier_quorum: 1,
+        allow_worker_all_mention: false,
+        excluded_models: std::collections::BTreeSet::new(),
+    };
+
+    let initial = catalog.preflight_forge_swarm_run_create(&spec)?;
+    assert!(initial.replay().is_none());
+    let run = catalog.create_forge_swarm_run(&spec, commit('b')?, digest(0x22), 1_000)?;
+    assert_eq!(run.swarm_run_id(), initial.swarm_run_id());
+    assert!(!run.replayed());
+
+    let replay = catalog.preflight_forge_swarm_run_create(&spec)?;
+    let replayed_run = replay.replay().ok_or("exact replay was not found")?;
+    assert!(replayed_run.replayed());
+    assert_eq!(replay.swarm_run_id(), run.swarm_run_id());
+    assert_eq!(
+        replayed_run.baseline_commit_oid(),
+        run.baseline_commit_oid()
+    );
+    assert_eq!(
+        replayed_run.baseline_tree_blake3(),
+        run.baseline_tree_blake3()
+    );
+
+    let mut different_member = spec.clone();
+    different_member.baseline_member_id = Uuid::from_u128(0x1105);
+    assert!(
+        catalog
+            .preflight_forge_swarm_run_create(&different_member)
+            .is_err()
+    );
+
+    let mut different_session = spec.clone();
+    different_session.session_id = Uuid::from_u128(0x1106);
+    assert!(
+        catalog
+            .preflight_forge_swarm_run_create(&different_session)
+            .is_err()
+    );
+
+    let mut different_caps = spec;
+    different_caps.max_members += 1;
+    assert!(
+        catalog
+            .preflight_forge_swarm_run_create(&different_caps)
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
 fn two_phase_watermark_crash_and_quota_preserve_committed_seen_seq() -> TestResult {
     let (_guard, mut catalog) = TempCatalog::open()?;
     let workspace_id = ws(0x2001);
@@ -340,6 +405,7 @@ fn two_phase_watermark_crash_and_quota_preserve_committed_seen_seq() -> TestResu
             workspace_id,
             swarm_run_id: run.swarm_run_id(),
             member_id: worker.member_id(),
+            expected_profile_id: worker.identity().profile_id(),
             new_profile_id: new_profile,
             updated_at_ms: 1_550,
         })?;
@@ -1088,6 +1154,185 @@ fn sybil_helper_lineage_self_review_rejected_and_verdicts_are_immutable() -> Tes
 }
 
 #[test]
+fn late_author_requires_new_panel_even_when_numeric_quorum_is_unchanged() -> TestResult {
+    let (_guard, mut catalog) = TempCatalog::open()?;
+    let workspace_id = ws(0x5401);
+    let run = catalog.create_swarm_run(&standalone_run_cmd(0x5402, workspace_id)?)?;
+    let (coordinator, worker, verifier) = setup_triad(&mut catalog, &run, 0x5420)?;
+    let mut command = CreateSwarmVerificationPanelCommand {
+        request_id: Uuid::from_u128(0x5430),
+        workspace_id,
+        swarm_run_id: run.swarm_run_id(),
+        author_member_ids: vec![worker.member_id()],
+        verifier_member_ids: vec![verifier.member_id()],
+        required_quorum: 1,
+        created_at_ms: 1_120,
+    };
+    let initial = catalog.create_swarm_verification_panel(&command)?;
+    let late_author = add_member(
+        &mut catalog,
+        &run,
+        &MemberSpec {
+            member_seed: 0x5423,
+            roster_name: "late-author",
+            role_kind: SwarmRoleKind::Worker,
+            parent_member_id: Some(coordinator.member_id()),
+            workspace_mode: SwarmWorkspaceMode::Share,
+            identity_seed: 13,
+            added_at_ms: 1_121,
+        },
+    )?;
+    let mut verdict = RecordSwarmVerdictCommand {
+        request_id: Uuid::from_u128(0x5431),
+        workspace_id,
+        swarm_run_id: run.swarm_run_id(),
+        panel_id: Some(initial.panel_id()),
+        verifier_member_id: verifier.member_id(),
+        outcome: ReviewVerdictOutcome::Accepted,
+        reviewed_diff_digest: digest(0x74),
+        rationale: "Verified both authors".to_owned(),
+        recorded_at_ms: 1_130,
+    };
+    assert!(matches!(
+        catalog.record_swarm_verdict(&verdict),
+        Err(SwarmError::ReviewNotAccepted)
+    ));
+    command.request_id = Uuid::from_u128(0x5432);
+    command.created_at_ms = 1_125;
+    let refreshed = catalog.create_swarm_verification_panel(&command)?;
+    assert!(
+        refreshed
+            .author_member_ids()
+            .contains(&late_author.member_id())
+    );
+    verdict.panel_id = Some(refreshed.panel_id());
+    catalog.record_swarm_verdict(&verdict)?;
+    Ok(())
+}
+
+type FiveAuthorVerifierRun = (SwarmRunRecord, Vec<Uuid>, Uuid, Uuid);
+
+fn seed_five_author_verifier_run(
+    catalog: &mut OperationsCatalog,
+    workspace_id: WorkspaceId,
+) -> Result<FiveAuthorVerifierRun, Box<dyn Error>> {
+    let run = catalog.create_swarm_run(&standalone_run_cmd(0x5302, workspace_id)?)?;
+    let coordinator = add_member(
+        catalog,
+        &run,
+        &MemberSpec {
+            member_seed: 0x5310,
+            roster_name: "coordinator",
+            role_kind: SwarmRoleKind::Coordinator,
+            parent_member_id: None,
+            workspace_mode: SwarmWorkspaceMode::Inherit,
+            identity_seed: 1,
+            added_at_ms: 1_100,
+        },
+    )?;
+    let mut author_member_ids = Vec::new();
+    for offset in 0_u8..5 {
+        let author = add_member(
+            catalog,
+            &run,
+            &MemberSpec {
+                member_seed: 0x5320 + u128::from(offset),
+                roster_name: &format!("author-{offset}"),
+                role_kind: SwarmRoleKind::Worker,
+                parent_member_id: None,
+                workspace_mode: SwarmWorkspaceMode::Share,
+                identity_seed: 10 + u128::from(offset),
+                added_at_ms: 1_110 + i64::from(offset),
+            },
+        )?;
+        author_member_ids.push(author.member_id());
+    }
+    let first_verifier = add_member(
+        catalog,
+        &run,
+        &MemberSpec {
+            member_seed: 0x5330,
+            roster_name: "verifier-one",
+            role_kind: SwarmRoleKind::Verifier,
+            parent_member_id: Some(coordinator.member_id()),
+            workspace_mode: SwarmWorkspaceMode::Inherit,
+            identity_seed: 30,
+            added_at_ms: 1_120,
+        },
+    )?;
+    let second_verifier = add_member(
+        catalog,
+        &run,
+        &MemberSpec {
+            member_seed: 0x5331,
+            roster_name: "verifier-two",
+            role_kind: SwarmRoleKind::Verifier,
+            parent_member_id: Some(coordinator.member_id()),
+            workspace_mode: SwarmWorkspaceMode::Inherit,
+            identity_seed: 31,
+            added_at_ms: 1_121,
+        },
+    )?;
+    Ok((
+        run,
+        author_member_ids,
+        first_verifier.member_id(),
+        second_verifier.member_id(),
+    ))
+}
+
+#[test]
+fn verifier_panel_quorum_uses_author_count_and_auto_selects_independent_verifiers() -> TestResult {
+    let (_guard, mut catalog) = TempCatalog::open()?;
+    let workspace_id = ws(0x5301);
+    let (run, author_member_ids, first_verifier, second_verifier) =
+        seed_five_author_verifier_run(&mut catalog, workspace_id)?;
+
+    catalog.record_swarm_verdict(&RecordSwarmVerdictCommand {
+        request_id: Uuid::from_u128(0x5340),
+        workspace_id,
+        swarm_run_id: run.swarm_run_id(),
+        panel_id: None,
+        verifier_member_id: first_verifier,
+        outcome: ReviewVerdictOutcome::Accepted,
+        reviewed_diff_digest: digest(0x73),
+        rationale: "First independent review".to_owned(),
+        recorded_at_ms: 1_130,
+    })?;
+    let panel = catalog
+        .get_swarm_verification_panel(workspace_id, run.swarm_run_id(), None)?
+        .ok_or("auto-created verifier panel missing")?;
+    assert_eq!(panel.required_quorum(), 2);
+    assert_eq!(
+        panel
+            .seats()
+            .iter()
+            .filter(|seat| seat.seat_kind() == SwarmPanelSeatKind::Verifier)
+            .count(),
+        2
+    );
+    assert!(
+        panel
+            .seats()
+            .iter()
+            .any(|seat| seat.member_id() == second_verifier)
+    );
+    assert!(matches!(
+        catalog.create_swarm_verification_panel(&CreateSwarmVerificationPanelCommand {
+            request_id: Uuid::from_u128(0x5341),
+            workspace_id,
+            swarm_run_id: run.swarm_run_id(),
+            author_member_ids: vec![author_member_ids[0]],
+            verifier_member_ids: vec![first_verifier],
+            required_quorum: 1,
+            created_at_ms: 1_140,
+        }),
+        Err(SwarmError::Operations(_))
+    ));
+    Ok(())
+}
+
+#[test]
 fn dag_node_hybrid_halts_at_candidate_ready_in_rust_and_sql() -> TestResult {
     let (_guard, mut catalog) = TempCatalog::open()?;
     let workspace_id = ws(0x6001);
@@ -1106,6 +1351,7 @@ fn dag_node_hybrid_halts_at_candidate_ready_in_rust_and_sql() -> TestResult {
         max_total_turns: 20,
         required_verifier_quorum: 1,
         allow_worker_all_mention: false,
+        excluded_models: std::collections::BTreeSet::new(),
         baseline_commit_oid: commit('a')?,
         baseline_tree_blake3: digest(0x11),
         created_at_ms: 1_000,
@@ -1312,5 +1558,638 @@ fn http_retries_with_newer_timestamps_replay_idempotently() -> TestResult {
     let verdict_replay = catalog.record_swarm_verdict(&verdict_cmd)?;
     assert!(verdict_replay.replayed());
     assert_eq!(verdict_replay.verdict_id(), verdict.verdict_id());
+    Ok(())
+}
+
+fn setup_workspace_and_run_exclusions(
+    catalog: &mut OperationsCatalog,
+    workspace_id: WorkspaceId,
+    request_seed: u128,
+) -> Result<(CreateSwarmRunCommand, SwarmRunRecord), Box<dyn Error>> {
+    let policy =
+        catalog.replace_workspace_model_policy(&crate::ReplaceWorkspaceModelPolicyCommand {
+            request_id: Uuid::from_u128(request_seed + 1),
+            workspace_id,
+            expected_revision: 0,
+            excluded_models: vec!["claude-sonnet-4-6".to_owned()],
+        })?;
+    assert_eq!(policy.snapshot().revision(), 1);
+
+    let mut command = standalone_run_cmd(request_seed, workspace_id)?;
+    command.max_members = DEFAULT_SWARM_RUN_MAX_MEMBERS;
+    command.excluded_models = ["gemini-4-carbon".to_owned()].into_iter().collect();
+    let run = catalog.create_swarm_run(&command)?;
+    Ok((command, run))
+}
+
+#[test]
+fn model_exclusions_persist_and_bind_to_swarm_create_replay() -> TestResult {
+    let (guard, mut catalog) = TempCatalog::open()?;
+    let workspace_id = ws(0x8801);
+    let (command, run) = setup_workspace_and_run_exclusions(&mut catalog, workspace_id, 0x8802)?;
+    assert!(run.excluded_models().contains("claude-sonnet-4-6"));
+    assert!(run.excluded_models().contains("gemini-4-carbon"));
+    drop(catalog);
+
+    let mut catalog = guard.reopen()?;
+    let policy = catalog.get_workspace_excluded_models(workspace_id)?;
+    assert!(policy.contains("claude-sonnet-4-6"));
+    let reloaded = catalog
+        .get_swarm_run(workspace_id, run.swarm_run_id())?
+        .ok_or("expected persisted Swarm run")?;
+    assert!(reloaded.excluded_models().contains("gemini-4-carbon"));
+
+    let mut changed_replay = command;
+    changed_replay
+        .excluded_models
+        .insert("gpt-6-astra".to_owned());
+    assert!(matches!(
+        catalog.create_swarm_run(&changed_replay),
+        Err(SwarmError::Operations(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn workspace_and_run_exclusions_block_initial_and_helper_member_admission() -> TestResult {
+    let (_guard, mut catalog) = TempCatalog::open()?;
+    let workspace_id = ws(0x8811);
+    let (_create, run) = setup_workspace_and_run_exclusions(&mut catalog, workspace_id, 0x8812)?;
+    assert_eq!(MAX_SWARM_RUN_MEMBERS, 12);
+    assert_eq!(required_verifier_quorum_for_authors(4), 1);
+    assert_eq!(required_verifier_quorum_for_authors(5), 2);
+    assert_eq!(required_verifier_quorum_for_authors(12), 3);
+
+    let coord_cmd = build_member_cmd(
+        workspace_id,
+        run.swarm_run_id(),
+        &MemberSpec {
+            member_seed: 0x8820,
+            roster_name: "coordinator",
+            role_kind: SwarmRoleKind::Coordinator,
+            parent_member_id: None,
+            workspace_mode: SwarmWorkspaceMode::Inherit,
+            identity_seed: 20,
+            added_at_ms: 1_100,
+        },
+    )?;
+    assert!(matches!(
+        catalog.add_swarm_member(&coord_cmd),
+        Err(SwarmError::ExcludedModelUnresolved)
+    ));
+    assert!(matches!(
+        catalog.add_swarm_member_with_model(&coord_cmd, "claude-sonnet-4-6-high"),
+        Err(SwarmError::ExcludedModelForbidden { .. })
+    ));
+    let coordinator = catalog.add_swarm_member_with_model(&coord_cmd, "gemini-4-argon")?;
+
+    let worker_cmd = build_member_cmd(
+        workspace_id,
+        run.swarm_run_id(),
+        &MemberSpec {
+            member_seed: 0x8821,
+            roster_name: "worker-main",
+            role_kind: SwarmRoleKind::Worker,
+            parent_member_id: Some(coordinator.member_id()),
+            workspace_mode: SwarmWorkspaceMode::Share,
+            identity_seed: 21,
+            added_at_ms: 1_101,
+        },
+    )?;
+    let worker = catalog.add_swarm_member_with_model(&worker_cmd, "gpt-6-astra")?;
+    let helper_cmd = build_member_cmd(
+        workspace_id,
+        run.swarm_run_id(),
+        &MemberSpec {
+            member_seed: 0x8822,
+            roster_name: "helper-sub",
+            role_kind: SwarmRoleKind::Helper,
+            parent_member_id: Some(worker.member_id()),
+            workspace_mode: SwarmWorkspaceMode::Share,
+            identity_seed: 22,
+            added_at_ms: 1_102,
+        },
+    )?;
+    assert!(matches!(
+        catalog.add_swarm_member_with_model(&helper_cmd, "gemini-4-carbon-high"),
+        Err(SwarmError::ExcludedModelForbidden { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn quota_profile_switch_checks_exclusions_and_suspended_state_before_requeue() -> TestResult {
+    let (_guard, mut catalog) = TempCatalog::open()?;
+    let workspace_id = ws(0x8831);
+    let (_create, run) = setup_workspace_and_run_exclusions(&mut catalog, workspace_id, 0x8832)?;
+    let coordinator = catalog.add_swarm_member_with_model(
+        &build_member_cmd(
+            workspace_id,
+            run.swarm_run_id(),
+            &MemberSpec {
+                member_seed: 0x8840,
+                roster_name: "coordinator",
+                role_kind: SwarmRoleKind::Coordinator,
+                parent_member_id: None,
+                workspace_mode: SwarmWorkspaceMode::Inherit,
+                identity_seed: 40,
+                added_at_ms: 1_100,
+            },
+        )?,
+        "gemini-4-argon",
+    )?;
+    let worker = catalog.add_swarm_member_with_model(
+        &build_member_cmd(
+            workspace_id,
+            run.swarm_run_id(),
+            &MemberSpec {
+                member_seed: 0x8841,
+                roster_name: "worker",
+                role_kind: SwarmRoleKind::Worker,
+                parent_member_id: Some(coordinator.member_id()),
+                workspace_mode: SwarmWorkspaceMode::Share,
+                identity_seed: 41,
+                added_at_ms: 1_101,
+            },
+        )?,
+        "gpt-6-astra",
+    )?;
+    let main_channel = catalog
+        .get_swarm_channel_by_name(workspace_id, run.swarm_run_id(), SWARM_MAIN_CHANNEL_NAME)?
+        .ok_or("main channel missing")?;
+    post_msg(
+        &mut catalog,
+        &run,
+        main_channel.channel_id(),
+        SwarmMessageAuthor::Member(coordinator.member_id()),
+        0x8850,
+        "@worker start",
+        1_200,
+    )?;
+    let batch = claim_batch(&mut catalog, &run, worker.member_id(), 0x8860, 1_210)?;
+    catalog.fail_or_suspend_swarm_member_turn(FailOrSuspendSwarmTurnCommand {
+        workspace_id,
+        swarm_run_id: run.swarm_run_id(),
+        member_id: worker.member_id(),
+        expected_snapshot_id: batch.snapshot_id(),
+        disposition: SwarmTurnFailureDisposition::QuotaExceeded,
+        consume_turn: false,
+        observed_at_ms: 1_220,
+    })?;
+    let fallback_profile = AgentProfileId::from_uuid(Uuid::from_u128(0x8899))?;
+    let switch_command = SwitchSwarmMemberProfileCommand {
+        workspace_id,
+        swarm_run_id: run.swarm_run_id(),
+        member_id: worker.member_id(),
+        expected_profile_id: worker.identity().profile_id(),
+        new_profile_id: fallback_profile,
+        updated_at_ms: 1_230,
+    };
+    assert!(matches!(
+        catalog
+            .switch_swarm_member_profile_with_model_and_requeue(switch_command, "claude-medium",),
+        Err(SwarmError::ExcludedModelForbidden { .. })
+    ));
+    let switched = catalog
+        .switch_swarm_member_profile_with_model_and_requeue(switch_command, "gemini-4-argon")?;
+    assert_eq!(switched.identity().profile_id(), fallback_profile);
+    Ok(())
+}
+
+#[test]
+fn twelve_member_cap_rejects_overflowing_runs_and_rosters() -> TestResult {
+    let (_guard, mut catalog) = TempCatalog::open()?;
+    let workspace_id = ws(0x88A1);
+    let mut create = standalone_run_cmd(0x88A2, workspace_id)?;
+    create.max_members = DEFAULT_SWARM_RUN_MAX_MEMBERS;
+    assert_eq!(create.max_members, 12);
+    let run = catalog.create_swarm_run(&create)?;
+    let mut too_many = create;
+    too_many.request_id = Uuid::from_u128(0x88A3);
+    too_many.max_members = 13;
+    assert!(matches!(
+        catalog.create_swarm_run(&too_many),
+        Err(SwarmError::Operations(_))
+    ));
+
+    for offset in 0_u8..12 {
+        let member = build_member_cmd(
+            workspace_id,
+            run.swarm_run_id(),
+            &MemberSpec {
+                member_seed: 0x88B0 + u128::from(offset),
+                roster_name: &format!("member-{offset}"),
+                role_kind: if offset == 0 {
+                    SwarmRoleKind::Coordinator
+                } else {
+                    SwarmRoleKind::Worker
+                },
+                parent_member_id: None,
+                workspace_mode: SwarmWorkspaceMode::Inherit,
+                identity_seed: 40 + u128::from(offset),
+                added_at_ms: 1_100 + i64::from(offset),
+            },
+        )?;
+        catalog.add_swarm_member(&member)?;
+    }
+    let overflow = build_member_cmd(
+        workspace_id,
+        run.swarm_run_id(),
+        &MemberSpec {
+            member_seed: 0x88C0,
+            roster_name: "member-overflow",
+            role_kind: SwarmRoleKind::Worker,
+            parent_member_id: None,
+            workspace_mode: SwarmWorkspaceMode::Inherit,
+            identity_seed: 80,
+            added_at_ms: 1_200,
+        },
+    )?;
+    assert!(matches!(
+        catalog.add_swarm_member(&overflow),
+        Err(SwarmError::MaxMembersExceeded {
+            max_members: 12,
+            ..
+        })
+    ));
+    Ok(())
+}
+
+#[test]
+fn v1_catalog_migration_preserves_swarm_runs_and_persists_workspace_policy() -> TestResult {
+    let (guard, mut catalog) = TempCatalog::open()?;
+    let workspace_id = ws(0x8A01);
+    let original_run = catalog.create_swarm_run(&standalone_run_cmd(0x8A02, workspace_id)?)?;
+    drop(catalog);
+
+    let connection = rusqlite::Connection::open(&guard.path)?;
+    connection.execute_batch(
+        "ALTER TABLE ops_assignment_launch_ledger DROP COLUMN provider_reported_model;
+         ALTER TABLE ops_assignment_launch_ledger DROP COLUMN output_capture_truncated;
+         ALTER TABLE ops_assignment_launch_ledger DROP COLUMN output_capture_closed;
+         DROP TABLE ops_swarm_run_excluded_models; \
+         DROP TABLE ops_workspace_model_policy_mutations; \
+         DROP TABLE ops_workspace_model_policies; \
+         PRAGMA user_version=1;",
+    )?;
+    drop(connection);
+
+    let mut catalog = guard.reopen()?;
+    let preserved_run = catalog
+        .get_swarm_run(workspace_id, original_run.swarm_run_id())?
+        .ok_or("v1 migration lost existing Swarm run")?;
+    assert_eq!(preserved_run.title(), original_run.title());
+
+    let policy =
+        catalog.replace_workspace_model_policy(&crate::ReplaceWorkspaceModelPolicyCommand {
+            request_id: Uuid::from_u128(0x8A03),
+            workspace_id,
+            expected_revision: 0,
+            excluded_models: vec!["gpt-6-luna".to_owned()],
+        })?;
+    assert_eq!(policy.snapshot().revision(), 1);
+    drop(catalog);
+
+    let catalog = guard.reopen()?;
+    assert_eq!(
+        catalog.get_workspace_excluded_models(workspace_id)?,
+        std::collections::BTreeSet::from(["gpt-6-luna".to_owned()])
+    );
+    let preserved_run = catalog
+        .get_swarm_run(workspace_id, original_run.swarm_run_id())?
+        .ok_or("reopened v1 Swarm run missing")?;
+    assert!(preserved_run.excluded_models().contains("gpt-6-luna"));
+    Ok(())
+}
+
+fn seed_trusted_stdio_member(
+    catalog: &mut OperationsCatalog,
+    workspace_id: WorkspaceId,
+    swarm_run_id: Uuid,
+    member_seed: u128,
+    roster_name: &str,
+    role_kind: SwarmRoleKind,
+) -> Result<SwarmMemberRecord, Box<dyn Error>> {
+    let is_worker = role_kind == SwarmRoleKind::Worker;
+    let identity = SwarmMemberIdentity::new(
+        AgentProfileId::from_uuid(Uuid::from_u128(0x9C00 + member_seed))?,
+        Uuid::from_u128(0x9D00 + member_seed),
+        AuthenticatedPrincipal::TrustedStdio,
+    )?;
+    Ok(catalog.add_swarm_member(&AddSwarmMemberCommand {
+        member_id: Uuid::from_u128(0x9B10 + member_seed),
+        workspace_id,
+        swarm_run_id,
+        roster_name: roster_name.to_owned(),
+        role_kind,
+        parent_member_id: None,
+        workspace_mode: if is_worker {
+            SwarmWorkspaceMode::Share
+        } else {
+            SwarmWorkspaceMode::Inherit
+        },
+        worktree_path: if is_worker {
+            Some(ForgeWorktreeRef::new(PathBuf::from("/tmp/swarm-wt-9b11"))?)
+        } else {
+            None
+        },
+        identity,
+        initial_channels: Vec::new(),
+        added_at_ms: 1_100 + i64::try_from(member_seed)?,
+    })?)
+}
+
+#[test]
+fn trusted_stdio_two_verifier_quorum_auto_seats_both_and_enforces_quorum() -> TestResult {
+    let (_guard, mut catalog) = TempCatalog::open()?;
+    let workspace_id = ws(0x9B01);
+    let mut run_cmd = standalone_run_cmd(0x9B02, workspace_id)?;
+    run_cmd.required_verifier_quorum = 2;
+    let run = catalog.create_swarm_run(&run_cmd)?;
+    let run_id = run.swarm_run_id();
+
+    let _ = seed_trusted_stdio_member(
+        &mut catalog,
+        workspace_id,
+        run_id,
+        1,
+        "coordinator",
+        SwarmRoleKind::Coordinator,
+    )?;
+    let _ = seed_trusted_stdio_member(
+        &mut catalog,
+        workspace_id,
+        run_id,
+        2,
+        "worker-1",
+        SwarmRoleKind::Worker,
+    )?;
+    let verifier_1 = seed_trusted_stdio_member(
+        &mut catalog,
+        workspace_id,
+        run_id,
+        3,
+        "verifier-1",
+        SwarmRoleKind::Verifier,
+    )?;
+    let verifier_2 = seed_trusted_stdio_member(
+        &mut catalog,
+        workspace_id,
+        run_id,
+        4,
+        "verifier-2",
+        SwarmRoleKind::Verifier,
+    )?;
+
+    let diff_digest = digest(0x5A);
+    catalog.record_swarm_convergence_candidate(&RecordSwarmConvergenceCommand {
+        workspace_id,
+        swarm_run_id: run_id,
+        converged_commit_oid: commit('c')?,
+        converged_tree_blake3: digest(0x44),
+        converged_diff_digest: diff_digest,
+        recorded_at_ms: 1_150,
+    })?;
+
+    catalog.record_swarm_verdict(&RecordSwarmVerdictCommand {
+        request_id: Uuid::from_u128(0x9B20),
+        workspace_id,
+        swarm_run_id: run_id,
+        panel_id: None,
+        verifier_member_id: verifier_1.member_id(),
+        outcome: ReviewVerdictOutcome::Accepted,
+        reviewed_diff_digest: diff_digest,
+        rationale: "Verifier 1 passed".to_owned(),
+        recorded_at_ms: 1_200,
+    })?;
+
+    assert!(matches!(
+        catalog.verify_swarm_convergence_gate(workspace_id, run_id),
+        Err(SwarmError::ReviewNotAccepted)
+    ));
+
+    catalog.record_swarm_verdict(&RecordSwarmVerdictCommand {
+        request_id: Uuid::from_u128(0x9B21),
+        workspace_id,
+        swarm_run_id: run_id,
+        panel_id: None,
+        verifier_member_id: verifier_2.member_id(),
+        outcome: ReviewVerdictOutcome::Accepted,
+        reviewed_diff_digest: diff_digest,
+        rationale: "Verifier 2 passed".to_owned(),
+        recorded_at_ms: 1_210,
+    })?;
+
+    let gate = catalog.verify_swarm_convergence_gate(workspace_id, run_id)?;
+    assert_eq!(gate.required_quorum(), 2);
+    assert_eq!(gate.accepted_verdicts().len(), 2);
+    Ok(())
+}
+
+fn record_candidate_and_settle(
+    catalog: &mut OperationsCatalog,
+    workspace_id: WorkspaceId,
+    swarm_run_id: Uuid,
+    commit_oid: SwarmCommitOid,
+    tree_blake3: [u8; 32],
+    request_seed: u128,
+) -> Result<SwarmRunRecord, SwarmError> {
+    catalog.record_swarm_convergence_candidate(&RecordSwarmConvergenceCommand {
+        workspace_id,
+        swarm_run_id,
+        converged_commit_oid: commit_oid,
+        converged_tree_blake3: tree_blake3,
+        converged_diff_digest: digest(0x6B),
+        recorded_at_ms: 1_200,
+    })?;
+    catalog.settle_standalone_swarm_run(SettleStandaloneSwarmCommand {
+        request_id: Uuid::from_u128(request_seed),
+        workspace_id,
+        swarm_run_id,
+        settled_at_ms: 1_250,
+    })
+}
+
+#[test]
+fn standalone_readonly_coordinator_only_settles_on_baseline_while_worker_and_modified_runs_require_verdict()
+-> TestResult {
+    let (_guard, mut catalog) = TempCatalog::open()?;
+    let workspace_id = ws(0x9C01);
+
+    // 1. Coordinator-only Standalone run with unchanged baseline commit+tree settles and replays.
+    let readonly_run = catalog.create_swarm_run(&standalone_run_cmd(0x9C02, workspace_id)?)?;
+    let readonly_id = readonly_run.swarm_run_id();
+    let _ = seed_trusted_stdio_member(
+        &mut catalog,
+        workspace_id,
+        readonly_id,
+        1,
+        "coordinator",
+        SwarmRoleKind::Coordinator,
+    )?;
+    let settled = record_candidate_and_settle(
+        &mut catalog,
+        workspace_id,
+        readonly_id,
+        readonly_run.baseline_commit_oid().clone(),
+        readonly_run.baseline_tree_blake3(),
+        0x9C10,
+    )?;
+    assert_eq!(settled.state(), SwarmRunState::Settled);
+    assert!(!settled.replayed());
+    let replayed = catalog.settle_standalone_swarm_run(SettleStandaloneSwarmCommand {
+        request_id: Uuid::from_u128(0x9C10),
+        workspace_id,
+        swarm_run_id: readonly_id,
+        settled_at_ms: 1_260,
+    })?;
+    assert!(replayed.replayed());
+
+    // 2. Coordinator-only run with modified commit/tree still fails closed without verifier quorum.
+    let modified_run = catalog.create_swarm_run(&standalone_run_cmd(0x9C03, workspace_id)?)?;
+    let modified_id = modified_run.swarm_run_id();
+    let _ = seed_trusted_stdio_member(
+        &mut catalog,
+        workspace_id,
+        modified_id,
+        2,
+        "coordinator",
+        SwarmRoleKind::Coordinator,
+    )?;
+    assert!(matches!(
+        record_candidate_and_settle(
+            &mut catalog,
+            workspace_id,
+            modified_id,
+            commit('f')?,
+            digest(0x7C),
+            0x9C11,
+        ),
+        Err(SwarmError::ReviewNotAccepted)
+    ));
+
+    // 3. Standalone run with any Worker still fails closed even on unchanged baseline commit+tree.
+    let worker_run = catalog.create_swarm_run(&standalone_run_cmd(0x9C04, workspace_id)?)?;
+    let worker_id = worker_run.swarm_run_id();
+    let _ = seed_trusted_stdio_member(
+        &mut catalog,
+        workspace_id,
+        worker_id,
+        3,
+        "coordinator",
+        SwarmRoleKind::Coordinator,
+    )?;
+    let _ = seed_trusted_stdio_member(
+        &mut catalog,
+        workspace_id,
+        worker_id,
+        4,
+        "worker-1",
+        SwarmRoleKind::Worker,
+    )?;
+    assert!(matches!(
+        record_candidate_and_settle(
+            &mut catalog,
+            workspace_id,
+            worker_id,
+            worker_run.baseline_commit_oid().clone(),
+            worker_run.baseline_tree_blake3(),
+            0x9C12,
+        ),
+        Err(SwarmError::ReviewNotAccepted)
+    ));
+    Ok(())
+}
+
+#[test]
+fn settle_standalone_rejects_working_members_and_quiesces_wake_queued_doorbells() -> TestResult {
+    let (_guard, mut catalog) = TempCatalog::open()?;
+    let workspace_id = ws(0x9D01);
+    let run = catalog.create_swarm_run(&standalone_run_cmd(0x9D02, workspace_id)?)?;
+    let main_ch = catalog
+        .get_swarm_channel_by_name(workspace_id, run.swarm_run_id(), SWARM_MAIN_CHANNEL_NAME)?
+        .ok_or("main channel missing")?;
+    let (coord, worker, verifier) = setup_triad(&mut catalog, &run, 0x9D10)?;
+
+    // Wake coordinator and worker via @mentions so both enter WAKE_QUEUED.
+    let _ = post_msg(
+        &mut catalog,
+        &run,
+        main_ch.channel_id(),
+        SwarmMessageAuthor::Member(verifier.member_id()),
+        0x9D15,
+        "@coordinator @worker-1 verification complete",
+        1_110,
+    )?;
+    // Claim worker into WORKING.
+    let _claimed = claim_batch(&mut catalog, &run, worker.member_id(), 0x9D20, 1_120)?;
+
+    catalog.record_swarm_convergence_candidate(&RecordSwarmConvergenceCommand {
+        workspace_id,
+        swarm_run_id: run.swarm_run_id(),
+        converged_commit_oid: commit('a')?,
+        converged_tree_blake3: digest(0x41),
+        converged_diff_digest: digest(0x42),
+        recorded_at_ms: 1_150,
+    })?;
+    catalog.record_swarm_verdict(&RecordSwarmVerdictCommand {
+        request_id: Uuid::from_u128(0x9D30),
+        workspace_id,
+        swarm_run_id: run.swarm_run_id(),
+        panel_id: None,
+        verifier_member_id: verifier.member_id(),
+        outcome: ReviewVerdictOutcome::Accepted,
+        reviewed_diff_digest: digest(0x42),
+        rationale: "Approved".to_owned(),
+        recorded_at_ms: 1_160,
+    })?;
+
+    // Rejects settlement while worker is still WORKING.
+    assert!(matches!(
+        catalog.settle_standalone_swarm_run(SettleStandaloneSwarmCommand {
+            request_id: Uuid::from_u128(0x9D40),
+            workspace_id,
+            swarm_run_id: run.swarm_run_id(),
+            settled_at_ms: 1_170,
+        }),
+        Err(SwarmError::InvalidStateTransition(_))
+    ));
+
+    // Complete worker turn (coordinator remains WAKE_QUEUED with unconsumed doorbell).
+    catalog.complete_swarm_member_turn(&CompleteSwarmTurnCommand {
+        workspace_id,
+        swarm_run_id: run.swarm_run_id(),
+        member_id: worker.member_id(),
+        expected_snapshot_id: Uuid::from_u128(0x9D20),
+        output: None,
+        completed_at_ms: 1_180,
+    })?;
+    let before = catalog
+        .get_swarm_run_snapshot(workspace_id, run.swarm_run_id())?
+        .ok_or("snapshot missing")?;
+    let coord_before = before
+        .members()
+        .iter()
+        .find(|m| m.member_id() == coord.member_id())
+        .ok_or("coordinator missing")?;
+    assert_eq!(coord_before.member_state(), SwarmMemberState::WakeQueued);
+
+    // Settlement succeeds and quiesces coordinator WAKE_QUEUED -> WAITING.
+    let settled = catalog.settle_standalone_swarm_run(SettleStandaloneSwarmCommand {
+        request_id: Uuid::from_u128(0x9D41),
+        workspace_id,
+        swarm_run_id: run.swarm_run_id(),
+        settled_at_ms: 1_200,
+    })?;
+    assert_eq!(settled.state(), SwarmRunState::Settled);
+    let after = catalog
+        .get_swarm_run_snapshot(workspace_id, run.swarm_run_id())?
+        .ok_or("snapshot missing")?;
+    assert!(
+        after
+            .members()
+            .iter()
+            .all(|m| m.member_state() == SwarmMemberState::Waiting)
+    );
     Ok(())
 }

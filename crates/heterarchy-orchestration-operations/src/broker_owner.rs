@@ -15,7 +15,6 @@ use agent_broker_client::{
     ClientSessionStoreError, DurableSessionOwner, PendingOwnerAcquisition,
     StaticClusterRoutingError,
 };
-use agent_broker_domain::{AuthorityFenceKey, AuthorityId, AuthorityOwnerId, AuthorityRevision};
 use agent_broker_protocol::RequestId;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -372,6 +371,61 @@ impl BrokerOwnerAuthority {
         Ok(owner_lease(&owner))
     }
 
+    /// Operator-initiated resynchronization of local Broker owner state against
+    /// the live linearizable Broker observation (including freshly initialized
+    /// standalone Brokers with `owner_epoch == None` or displaced epochs).
+    ///
+    /// # Errors
+    /// Fails closed when an in-flight local command is unresolved or when the
+    /// Broker cannot serve a linearizable `owner_status` read or CAS acquisition.
+    pub async fn force_resync_with_live_broker(
+        &mut self,
+    ) -> Result<BrokerOwnerLease, BrokerOwnerAuthorityError> {
+        {
+            let existing_store = self.store().await?;
+            if existing_store
+                .in_flight()
+                .await
+                .map_err(BrokerOwnerAuthorityError::LocalState)?
+                .is_some()
+            {
+                return Err(BrokerOwnerAuthorityError::Rejected);
+            }
+        }
+        let status = self.owner_status().await?;
+        if let Ok(lease) = self.ensure_current_owner().await {
+            return Ok(lease);
+        }
+
+        self.store = None;
+        if self.state_path.exists() {
+            let backup_path = self.state_path.with_extension("json.bak");
+            let _ = std::fs::rename(&self.state_path, &backup_path);
+        }
+
+        let fresh_store = self.store().await?;
+        match status.owner_epoch {
+            None => self.acquire_for_current_process(&fresh_store).await,
+            Some(broker_epoch) => {
+                let observed = SessionOwnerEpoch::new(broker_epoch)
+                    .map_err(|_| BrokerOwnerAuthorityError::InvalidConfiguration)?;
+                let pending = fresh_store
+                    .begin_owner_acquisition_at_observed_epoch(
+                        self.process_instance_id.clone(),
+                        observed,
+                    )
+                    .await
+                    .map_err(BrokerOwnerAuthorityError::LocalState)?;
+                let epoch = self.submit_pending(&pending).await?;
+                let owner = fresh_store
+                    .confirm_owner_acquisition(epoch)
+                    .await
+                    .map_err(BrokerOwnerAuthorityError::LocalState)?;
+                Ok(owner_lease(&owner))
+            }
+        }
+    }
+
     async fn store(&mut self) -> Result<AsyncDurableClientSessionStore, BrokerOwnerAuthorityError> {
         if let Some(store) = &self.store {
             return Ok(store.clone());
@@ -462,70 +516,17 @@ impl BrokerOwnerAuthority {
                 )
                 .await
                 .map_err(classify_routing_error),
-            BrokerOwnerTransport::SingleNode(client) => {
-                match client
-                    .acquire_command_session_owner_with_request_id(
-                        request_id.clone(),
-                        session_id.clone(),
-                        expected_owner_epoch,
-                        owner_instance_id.clone(),
-                    )
-                    .await
-                {
-                    Ok(epoch) => Ok(epoch),
-                    Err(ClientError::Broker(ref error))
-                        if error.code() == BrokerErrorCode::InvalidRequest =>
-                    {
-                        let key = AuthorityFenceKey::new(session_id.as_str().to_owned())
-                            .map_err(|_| BrokerOwnerAuthorityError::InvalidConfiguration)?;
-                        let revision = AuthorityRevision::new(expected_owner_epoch.get())
-                            .map_err(|_| BrokerOwnerAuthorityError::InvalidConfiguration)?;
-                        let authority_id = standalone_owner_authority_id(
-                            &session_id,
-                            expected_owner_epoch,
-                            &owner_instance_id,
-                        )?;
-                        let owner_id = AuthorityOwnerId::new(owner_instance_id.as_str().to_owned())
-                            .map_err(|_| BrokerOwnerAuthorityError::InvalidConfiguration)?;
-                        let recorded = client
-                            .authority_record_with_request_id(
-                                request_id,
-                                key,
-                                revision,
-                                authority_id,
-                                owner_id,
-                            )
-                            .await
-                            .map_err(classify_client_error)?;
-                        SessionOwnerEpoch::new(recorded.get())
-                            .map_err(|_| BrokerOwnerAuthorityError::Rejected)
-                    }
-                    Err(error) => Err(classify_client_error(error)),
-                }
-            }
+            BrokerOwnerTransport::SingleNode(client) => client
+                .acquire_command_session_owner_with_request_id(
+                    request_id,
+                    session_id,
+                    expected_owner_epoch,
+                    owner_instance_id,
+                )
+                .await
+                .map_err(classify_client_error),
         }
     }
-}
-
-fn standalone_owner_authority_id(
-    session_id: &CommandSessionId,
-    owner_epoch: SessionOwnerEpoch,
-    owner_instance_id: &SessionOwnerInstanceId,
-) -> Result<AuthorityId, BrokerOwnerAuthorityError> {
-    let mut hash = Sha256::new();
-    hash.update(REQUEST_DOMAIN);
-    hash.update(b":standalone-authority");
-    hash.update([0]);
-    hash.update(session_id.as_str().as_bytes());
-    hash.update([0]);
-    hash.update(owner_epoch.get().to_be_bytes());
-    hash.update([0]);
-    hash.update(owner_instance_id.as_str().as_bytes());
-    let digest = hash.finalize();
-    let digest_id = Uuid::from_slice(&digest[..16])
-        .map_err(|_| BrokerOwnerAuthorityError::InvalidConfiguration)?;
-    AuthorityId::new(format!("orch-owner-auth-{digest_id}"))
-        .map_err(|_| BrokerOwnerAuthorityError::InvalidConfiguration)
 }
 
 fn classify_client_error(error: ClientError) -> BrokerOwnerAuthorityError {
@@ -608,7 +609,15 @@ mod tests {
     use std::net::{Ipv4Addr, SocketAddr, TcpListener};
     use std::time::Duration;
 
+    use agent_broker_application::{BrokerError, BrokerErrorCode};
     use agent_broker_client::StaticClusterNode;
+    use agent_broker_protocol::{
+        ACQUIRE_COMMAND_SESSION_OWNER_OPERATION, BrokerResponse, RequestId,
+        encode_response_v3_with_limit,
+    };
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener as AsyncTcpListener;
+    use tokio::sync::oneshot;
 
     use super::{BrokerOwnerAuthority, BrokerOwnerAuthorityError};
     use crate::broker_cluster::BrokerClusterConfig;
@@ -713,6 +722,104 @@ mod tests {
         ));
         assert!(state_path.is_file());
         drop(authority);
+        std::fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unsupported_standalone_owner_protocol_never_falls_back_to_authority_record()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = std::env::temp_dir().join(format!(
+            "heterarchy-orchestration-broker-owner-legacy-{}",
+            uuid::Uuid::now_v7()
+        ));
+        std::fs::create_dir(&directory)?;
+        let state_path = directory.join("broker-owner.json");
+        let broker_listener = AsyncTcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let broker_address = broker_listener.local_addr()?;
+        let operations_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let cluster = BrokerClusterConfig::from_single_node(
+            broker_address,
+            operations_listener.local_addr()?,
+        )?;
+        let mut authority = BrokerOwnerAuthority::new_with_cluster(
+            &state_path,
+            uuid::Uuid::from_u128(0xB003),
+            uuid::Uuid::from_u128(0xB004),
+            cluster,
+        )?;
+        let (stop_server, mut stop_receiver) = oneshot::channel();
+
+        let server = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            loop {
+                tokio::select! {
+                    _ = &mut stop_receiver => break,
+                    accepted = broker_listener.accept() => {
+                        let (stream, _) = accepted?;
+                        let (read_half, mut write_half) = stream.into_split();
+                        let mut reader = BufReader::new(read_half);
+                        let mut frame = Vec::new();
+                        reader.read_until(b'\n', &mut frame).await?;
+                        let request: serde_json::Value =
+                            serde_json::from_slice(&frame).map_err(std::io::Error::other)?;
+                        requests.push(request.clone());
+
+                        if requests.len() == 1 {
+                            drop(reader);
+                            drop(write_half);
+                            continue;
+                        }
+
+                        let request_id = request
+                            .get("request_id")
+                            .and_then(serde_json::Value::as_str)
+                            .ok_or_else(|| std::io::Error::other("request omitted request_id"))?;
+                        let response = BrokerResponse::error(
+                            RequestId::new(request_id.to_owned()).map_err(std::io::Error::other)?,
+                            BrokerError::new(
+                                BrokerErrorCode::InvalidRequest,
+                                "legacy adapter does not support native owner acquisition",
+                            ),
+                        );
+                        let response_frame =
+                            encode_response_v3_with_limit(&response, 128 * 1024)
+                                .map_err(std::io::Error::other)?;
+                        write_half.write_all(&response_frame).await?;
+                        write_half.flush().await?;
+                    }
+                }
+            }
+            Ok::<_, std::io::Error>(requests)
+        });
+
+        assert!(matches!(
+            authority.ensure_current_owner().await,
+            Err(BrokerOwnerAuthorityError::Unconfirmed)
+        ));
+        assert!(matches!(
+            authority.ensure_current_owner().await,
+            Err(BrokerOwnerAuthorityError::Unconfirmed)
+        ));
+
+        let _ = stop_server.send(());
+        let requests = server.await??;
+        assert_eq!(requests.len(), 2, "no generic authority command is sent");
+        assert_eq!(
+            requests[0]["operation"],
+            ACQUIRE_COMMAND_SESSION_OWNER_OPERATION
+        );
+        assert_eq!(
+            requests[1]["operation"],
+            ACQUIRE_COMMAND_SESSION_OWNER_OPERATION
+        );
+        assert_eq!(
+            requests[0], requests[1],
+            "pending acquisition is replayed exactly"
+        );
+
+        drop(authority);
+        drop(operations_listener);
         std::fs::remove_dir_all(directory)?;
         Ok(())
     }

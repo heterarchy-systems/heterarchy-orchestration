@@ -1,32 +1,37 @@
 //! Swarm run lifecycle and channel creation/subscription persistence.
 
 use forge_domain::WorkspaceId;
-use rusqlite::{Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::super::sql::{
-    INSERT_SWARM_CHANNEL_SQL, INSERT_SWARM_CHANNEL_SUBSCRIPTION_SQL, INSERT_SWARM_RUN_SQL,
-    SELECT_SWARM_RUNS_BY_WORKSPACE_SQL,
+    INSERT_SWARM_CHANNEL_SQL, INSERT_SWARM_CHANNEL_SUBSCRIPTION_SQL,
+    INSERT_SWARM_RUN_EXCLUDED_MODEL_SQL, INSERT_SWARM_RUN_SQL,
+    SELECT_SWARM_RUN_EXCLUDED_MODELS_SQL, SELECT_SWARM_RUNS_BY_WORKSPACE_SQL,
 };
 use super::super::{
-    MAX_SWARM_BOARD_PAGE_SIZE, MAX_SWARM_CHANNELS_PER_RUN, SWARM_MAIN_CHANNEL_NAME, SwarmError,
-    check_timestamp_non_negative, map_sqlite_conflict, validate_channel_name,
+    MAX_SWARM_BOARD_PAGE_SIZE, MAX_SWARM_CHANNELS_PER_RUN, SWARM_MAIN_CHANNEL_NAME, SwarmCommitOid,
+    SwarmError, check_timestamp_non_negative, map_sqlite_conflict, validate_channel_name,
     validate_non_nil_uuid, validate_workspace_id,
 };
 use super::codecs::{
     decode_run_row, load_channel_by_id, load_channel_by_name, load_channels_by_run,
     load_doorbells_by_run, load_members_by_run, load_run_by_id, load_run_replay,
-    load_subscriptions_by_run, read_raw_run_row, require_channel_by_id, require_member_by_id,
-    require_run_by_id,
+    load_run_request_with_digest, load_subscriptions_by_run, read_raw_run_row,
+    require_channel_by_id, require_member_by_id, require_run_by_id,
 };
 use super::{
-    CreateSwarmChannelCommand, CreateSwarmRunCommand, SWARM_MAIN_CHANNEL_ID_DOMAIN,
-    SWARM_RUN_DIGEST_DOMAIN, SWARM_RUN_ID_DOMAIN, SubscribeSwarmChannelCommand, SwarmChannelRecord,
-    SwarmMemberState, SwarmRunMode, SwarmRunRecord, SwarmRunSnapshot,
+    CreateSwarmChannelCommand, CreateSwarmRunCommand, ForgeSwarmRunCreatePreflight,
+    ForgeSwarmRunCreateSpec, SWARM_MAIN_CHANNEL_ID_DOMAIN, SWARM_RUN_DIGEST_DOMAIN,
+    SWARM_RUN_ID_DOMAIN, SubscribeSwarmChannelCommand, SwarmChannelRecord, SwarmMemberState,
+    SwarmRunMode, SwarmRunRecord, SwarmRunSnapshot,
 };
 use crate::sqlite_codecs::{derive_deterministic_uuid, hash_str};
 use crate::{OperationsCatalog, OperationsError};
+
+const SWARM_FORGE_RUN_CREATE_DIGEST_DOMAIN: &[u8] =
+    b"heterarchy.orchestration.swarm.forge_run_create.v1\0";
 
 impl OperationsCatalog {
     /// Create a Swarm run and auto-create its `main` board channel, or idempotently replay.
@@ -38,17 +43,100 @@ impl OperationsCatalog {
         command: &CreateSwarmRunCommand,
     ) -> Result<SwarmRunRecord, SwarmError> {
         command.validate()?;
-        let digest = run_create_digest(command);
+        self.persist_swarm_run(command, run_create_digest(command))
+    }
+
+    /// Derive and inspect the durable request identity before Forge baseline provision.
+    ///
+    /// An exact replay returns the committed run without requiring another Forge effect.
+    /// A conflicting request with the same ID fails before the caller can provision.
+    ///
+    /// # Errors
+    /// Rejects invalid input, conflicting replay data, or unreadable persisted state.
+    pub fn preflight_forge_swarm_run_create(
+        &self,
+        spec: &ForgeSwarmRunCreateSpec,
+    ) -> Result<ForgeSwarmRunCreatePreflight, SwarmError> {
+        spec.validate()?;
+        let swarm_run_id = Self::deterministic_swarm_run_id(self.destination, spec.request_id)?;
+        let tx = self
+            .connection
+            .unchecked_transaction()
+            .map_err(OperationsError::from)?;
+        let replay = match load_run_request_with_digest(&tx, spec.request_id)? {
+            Some((mut run, stored_digest)) => {
+                let expected_digest = forge_run_create_digest(
+                    spec,
+                    run.baseline_commit_oid(),
+                    run.baseline_tree_blake3(),
+                );
+                if stored_digest != expected_digest {
+                    return Err(OperationsError::Conflict(
+                        "swarm run request_id reused with different Forge create payload",
+                    )
+                    .into());
+                }
+                run.excluded_models = load_effective_excluded_models(
+                    &tx,
+                    self.destination,
+                    spec.workspace_id,
+                    Some(run.swarm_run_id()),
+                )?;
+                run.replayed = true;
+                Some(run)
+            }
+            None => None,
+        };
+        crate::catalog::commit_read(tx, self.destination)?;
+        Ok(ForgeSwarmRunCreatePreflight {
+            swarm_run_id,
+            replay,
+        })
+    }
+
+    /// Create or replay a Forge-baselined Swarm run after accepting its source receipt.
+    ///
+    /// # Errors
+    /// Rejects invalid run or baseline data, conflicting request reuse, or persistence failures.
+    pub fn create_forge_swarm_run(
+        &mut self,
+        spec: &ForgeSwarmRunCreateSpec,
+        baseline_commit_oid: SwarmCommitOid,
+        baseline_tree_blake3: [u8; 32],
+        created_at_ms: i64,
+    ) -> Result<SwarmRunRecord, SwarmError> {
+        spec.validate()?;
+        let command = spec.create_command(baseline_commit_oid, baseline_tree_blake3, created_at_ms);
+        command.validate()?;
+        let digest = forge_run_create_digest(
+            spec,
+            &command.baseline_commit_oid,
+            command.baseline_tree_blake3,
+        );
+        self.persist_swarm_run(&command, digest)
+    }
+
+    fn persist_swarm_run(
+        &mut self,
+        command: &CreateSwarmRunCommand,
+        digest: [u8; 32],
+    ) -> Result<SwarmRunRecord, SwarmError> {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(OperationsError::from)?;
         if let Some(replayed) = load_run_replay(&tx, command.request_id, digest)? {
+            let mut replayed = replayed;
+            replayed.excluded_models = load_effective_excluded_models(
+                &tx,
+                self.destination,
+                command.workspace_id,
+                Some(replayed.swarm_run_id()),
+            )?;
             tx.commit().map_err(OperationsError::from)?;
             return Ok(replayed);
         }
-        let swarm_run_id =
-            derive_deterministic_uuid(SWARM_RUN_ID_DOMAIN, self.destination, command.request_id);
+        let swarm_run_id = Self::deterministic_swarm_run_id(self.destination, command.request_id)?;
         let main_channel_id = derive_deterministic_uuid(
             SWARM_MAIN_CHANNEL_ID_DOMAIN,
             swarm_run_id,
@@ -68,10 +156,68 @@ impl OperationsCatalog {
             ],
         )
         .map_err(|err| map_sqlite_conflict(err, "swarm main channel create"))?;
-        let created = load_run_by_id(&tx, command.workspace_id, swarm_run_id)?
+        insert_run_excluded_models(&tx, swarm_run_id, &command.excluded_models)?;
+        let mut created = load_run_by_id(&tx, command.workspace_id, swarm_run_id)?
             .ok_or(OperationsError::Corrupt("created swarm run missing"))?;
+        created.excluded_models = load_effective_excluded_models(
+            &tx,
+            self.destination,
+            command.workspace_id,
+            Some(swarm_run_id),
+        )?;
         tx.commit().map_err(OperationsError::from)?;
         Ok(created)
+    }
+
+    /// Return the effective union of workspace-wide and run-scoped excluded models.
+    ///
+    /// # Errors
+    /// Rejects an invalid workspace or an unreadable exclusion policy.
+    pub fn effective_swarm_excluded_models(
+        &self,
+        workspace_id: WorkspaceId,
+        swarm_run_id: Option<Uuid>,
+    ) -> Result<std::collections::BTreeSet<String>, SwarmError> {
+        validate_workspace_id(workspace_id)?;
+        let tx = self
+            .connection
+            .unchecked_transaction()
+            .map_err(OperationsError::from)?;
+        let models =
+            load_effective_excluded_models(&tx, self.destination, workspace_id, swarm_run_id)?;
+        crate::catalog::commit_read(tx, self.destination)?;
+        Ok(models)
+    }
+
+    /// Mechanically enforce that `model_id` is not blocked by workspace or Swarm run
+    /// `excluded_models`.
+    ///
+    /// # Errors
+    /// Fails closed with [`SwarmError::ExcludedModelForbidden`] when `model_id` is excluded.
+    pub fn ensure_swarm_model_allowed(
+        &self,
+        workspace_id: WorkspaceId,
+        swarm_run_id: Option<Uuid>,
+        model_id: &str,
+    ) -> Result<(), SwarmError> {
+        let excluded = self.effective_swarm_excluded_models(workspace_id, swarm_run_id)?;
+        if heterarchy_orchestration_policy::organization_governance::is_model_excluded_in_set(
+            model_id, &excluded,
+        ) {
+            return Err(SwarmError::ExcludedModelForbidden {
+                model: model_id.trim().to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    fn deterministic_swarm_run_id(destination: Uuid, request_id: Uuid) -> Result<Uuid, SwarmError> {
+        validate_non_nil_uuid(request_id, "swarm request_id")?;
+        Ok(derive_deterministic_uuid(
+            SWARM_RUN_ID_DOMAIN,
+            destination,
+            request_id,
+        ))
     }
 
     /// Read a durable [`SwarmRunRecord`] by `(workspace_id, swarm_run_id)`.
@@ -89,7 +235,15 @@ impl OperationsCatalog {
             .connection
             .unchecked_transaction()
             .map_err(OperationsError::from)?;
-        let run = load_run_by_id(&tx, workspace_id, swarm_run_id)?;
+        let mut run = load_run_by_id(&tx, workspace_id, swarm_run_id)?;
+        if let Some(record) = &mut run {
+            record.excluded_models = load_effective_excluded_models(
+                &tx,
+                self.destination,
+                workspace_id,
+                Some(swarm_run_id),
+            )?;
+        }
         crate::catalog::commit_read(tx, self.destination)?;
         Ok(run)
     }
@@ -125,10 +279,18 @@ impl OperationsCatalog {
             .collect::<Result<Vec<_>, _>>()
             .map_err(OperationsError::from)?;
         drop(stmt);
-        let decoded = runs
+        let mut decoded = runs
             .into_iter()
             .map(decode_run_row)
             .collect::<Result<Vec<_>, _>>()?;
+        for run in &mut decoded {
+            run.excluded_models = load_effective_excluded_models(
+                &tx,
+                self.destination,
+                workspace_id,
+                Some(run.swarm_run_id()),
+            )?;
+        }
         crate::catalog::commit_read(tx, self.destination)?;
         Ok(decoded)
     }
@@ -148,10 +310,16 @@ impl OperationsCatalog {
             .connection
             .unchecked_transaction()
             .map_err(OperationsError::from)?;
-        let Some(run) = load_run_by_id(&tx, workspace_id, swarm_run_id)? else {
+        let Some(mut run) = load_run_by_id(&tx, workspace_id, swarm_run_id)? else {
             crate::catalog::commit_read(tx, self.destination)?;
             return Ok(None);
         };
+        run.excluded_models = load_effective_excluded_models(
+            &tx,
+            self.destination,
+            workspace_id,
+            Some(swarm_run_id),
+        )?;
         let channels = load_channels_by_run(&tx, swarm_run_id)?;
         let members = load_members_by_run(&tx, swarm_run_id)?;
         let subscriptions = load_subscriptions_by_run(&tx, swarm_run_id)?;
@@ -322,6 +490,68 @@ impl OperationsCatalog {
     }
 }
 
+pub(super) fn load_effective_excluded_models(
+    connection: &Connection,
+    destination: Uuid,
+    workspace_id: WorkspaceId,
+    swarm_run_id: Option<Uuid>,
+) -> Result<std::collections::BTreeSet<String>, OperationsError> {
+    let workspace_policy = crate::workspace_model_policy::load_workspace_model_policy(
+        connection,
+        destination,
+        workspace_id,
+    )?;
+    let mut models = workspace_policy.excluded_models().clone();
+    if let Some(swarm_run_id) = swarm_run_id {
+        validate_non_nil_uuid(swarm_run_id, "swarm_run_id")?;
+        models.extend(read_excluded_model_ids(
+            connection,
+            SELECT_SWARM_RUN_EXCLUDED_MODELS_SQL,
+            params![swarm_run_id.as_bytes()],
+        )?);
+    }
+    Ok(models)
+}
+
+fn read_excluded_model_ids<P: rusqlite::Params>(
+    connection: &Connection,
+    query: &str,
+    params: P,
+) -> Result<std::collections::BTreeSet<String>, OperationsError> {
+    let mut statement = connection.prepare(query)?;
+    let model_ids = statement
+        .query_map(params, |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut models = std::collections::BTreeSet::new();
+    for model_id in model_ids {
+        if model_id.trim() != model_id
+            || model_id.is_empty()
+            || model_id.len() > 256
+            || model_id.to_ascii_lowercase() != model_id
+        {
+            return Err(OperationsError::Corrupt("swarm excluded model id"));
+        }
+        models.insert(model_id);
+    }
+    Ok(models)
+}
+
+fn insert_run_excluded_models(
+    connection: &Connection,
+    swarm_run_id: Uuid,
+    excluded_models: &std::collections::BTreeSet<String>,
+) -> Result<(), OperationsError> {
+    let policy =
+        heterarchy_orchestration_policy::organization_governance::OrganizationGovernancePolicy::new(
+            excluded_models,
+        );
+    let mut statement = connection.prepare(INSERT_SWARM_RUN_EXCLUDED_MODEL_SQL)?;
+    for model_id in policy.excluded_models {
+        statement.execute(params![swarm_run_id.as_bytes(), model_id])?;
+    }
+    Ok(())
+}
+
 fn run_create_digest(command: &CreateSwarmRunCommand) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(SWARM_RUN_DIGEST_DOMAIN);
@@ -345,8 +575,36 @@ fn run_create_digest(command: &CreateSwarmRunCommand) -> [u8; 32] {
     hasher.update(command.max_total_turns.to_le_bytes());
     hasher.update(command.required_verifier_quorum.to_le_bytes());
     hasher.update([u8::from(command.allow_worker_all_mention)]);
+    let policy =
+        heterarchy_orchestration_policy::organization_governance::OrganizationGovernancePolicy::new(
+            &command.excluded_models,
+        );
+    for model_id in policy.excluded_models {
+        hash_str(&mut hasher, &model_id);
+    }
     hash_str(&mut hasher, command.baseline_commit_oid.as_str());
     hasher.update(command.baseline_tree_blake3);
+    hasher.finalize().into()
+}
+
+fn forge_run_create_digest(
+    spec: &ForgeSwarmRunCreateSpec,
+    baseline_commit_oid: &SwarmCommitOid,
+    baseline_tree_blake3: [u8; 32],
+) -> [u8; 32] {
+    let command = spec.create_command(baseline_commit_oid.clone(), baseline_tree_blake3, 0);
+    let mut hasher = Sha256::new();
+    hasher.update(SWARM_FORGE_RUN_CREATE_DIGEST_DOMAIN);
+    hasher.update(run_create_digest(&command));
+    hasher.update(spec.session_id.as_bytes());
+    hasher.update(spec.baseline_member_id.as_bytes());
+    let policy =
+        heterarchy_orchestration_policy::organization_governance::OrganizationGovernancePolicy::new(
+            &spec.excluded_models,
+        );
+    for model_id in policy.excluded_models {
+        hash_str(&mut hasher, &model_id);
+    }
     hasher.finalize().into()
 }
 

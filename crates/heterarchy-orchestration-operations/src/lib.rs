@@ -15,6 +15,7 @@ mod broker_owner;
 mod catalog;
 mod coordination;
 mod cursor;
+pub mod dag_harness;
 mod dag_settlement {
     pub(crate) mod sql;
 }
@@ -74,6 +75,7 @@ mod wire;
 mod work_credit;
 mod work_credit_subject;
 mod workspace_chat_target;
+pub mod workspace_model_policy;
 mod workspace_participation;
 mod workspace_project;
 pub mod workspace_scope_registry;
@@ -114,6 +116,9 @@ pub use mission_evaluation::{
 };
 
 pub use workspace_chat_target::{WorkspaceChatTarget, WorkspaceChatTargetPage};
+pub use workspace_model_policy::{
+    ReplaceWorkspaceModelPolicyCommand, WorkspaceModelPolicyMutation, WorkspaceModelPolicySnapshot,
+};
 pub use workspace_project::{MAX_WORKSPACE_AUTHORITY_SCOPES, WorkspaceProjectScope};
 
 mod binding_observation;
@@ -153,10 +158,10 @@ pub use approval::{
 };
 pub use assignment_execution_snapshot::{
     AssignmentExecutionSnapshot, AssignmentExecutionSnapshotParts, ExecutionAttemptKey,
-    ExecutionPermissions, ExecutionTimeouts, ForgeWorktreeRef, LaunchLedgerRecord,
-    LaunchLedgerState, LaunchUnknownReason, LeaseRef, MAX_EXECUTION_TIMEOUT_MS,
+    ExecutionPermissions, ExecutionTimeouts, ForgeWorktreeRef, LatestExecutionSnapshot,
+    LaunchLedgerRecord, LaunchLedgerState, LaunchUnknownReason, LeaseRef, MAX_EXECUTION_TIMEOUT_MS,
     MAX_PROCESS_OWNERSHIP_FIELD_BYTES, MAX_WORKTREE_PATH_BYTES, McpGrant, ProcessOwnershipIdentity,
-    SnapshotValidationError,
+    ProviderModelCapture, ProviderModelReceipt, SnapshotValidationError, provider_models_match,
 };
 pub use binding_observation::{
     BindingActivationObservation, BindingRejectionObservation, BindingReservationObservation,
@@ -182,6 +187,15 @@ pub use catalog::{ImportPhase, ImportProgress, OPERATIONS_SCHEMA_VERSION, Operat
 pub use coordination::{
     LogicalActivityJoinedEvent, LogicalActivityParticipant, LogicalActivitySnapshot,
 };
+pub use dag_harness::{
+    BoundedNodeHandoff, DagFileHazard, DagGateProof, DagHarnessError, DagHarnessNode,
+    DagHazardKind, DagNodeExecutionReceipt, DagNodeLifecycleState, DagWaveSchedule,
+    FilePreimageState, HandoffSystemFacts, MAX_AGENT_REPORT_BYTES, MAX_AGENT_REPORT_ITEMS,
+    MAX_DAG_HARNESS_NODES, MAX_NODE_HANDOFF_RECORD_BYTES, MAX_PARENT_HANDOFF_REFS,
+    ObservedFilePreimage, PreimageFileExpectation, UntrustedAgentReport, VerifiedNodeEvidence,
+    VerifiedWritePreimages, compile_dag_wave_schedule, evaluate_dag_node_verification,
+    is_safe_relative_repo_path, verify_scoped_write_preimages,
+};
 pub use departure::{
     LogicalDepartureKind, LogicalDepartureReceipt, LogicalDetachCommand, LogicalHandoffCommand,
 };
@@ -206,6 +220,10 @@ pub use forge_persistence::{
     AgentOperationsExportCursor, AgentOperationsExportPage, AgentOperationsFreeze,
     AssignmentReviewedOutcome, AssignmentSubmittedSourceRef, DagNodeAssignmentSnapshot,
     DagNodeEvidenceScope,
+};
+pub use heterarchy_orchestration_policy::organization_governance::{
+    MAX_EXCLUDED_MODEL_ID_BYTES, MAX_EXCLUDED_MODELS, MAX_TEAM_LOGICAL_AGENTS,
+    MAX_WORKSPACE_LOGICAL_AGENTS,
 };
 pub use import_handoff::{CurrentImportHandoff, ImportHandoffSeal, ImportHandoffSealCommand};
 pub use importer::ImportVerificationTarget;
@@ -267,11 +285,12 @@ pub use reviewer_assignment::{
 pub use swarm::{
     AddSwarmMemberCommand, BreakSwarmLivelockCommand, BreakSwarmLivelockOutcome,
     ClaimSwarmWakeupCommand, CompleteSwarmTurnCommand, CreateSwarmChannelCommand,
-    CreateSwarmRunCommand, CreateSwarmVerificationPanelCommand, FailOrSuspendSwarmTurnCommand,
+    CreateSwarmRunCommand, CreateSwarmVerificationPanelCommand, DEFAULT_SWARM_RUN_MAX_MEMBERS,
+    FailOrSuspendSwarmTurnCommand, ForgeSwarmRunCreatePreflight, ForgeSwarmRunCreateSpec,
     KillSwarmMemberCommand, MAX_SNAPSHOT_COALESCED_BYTES, MAX_SNAPSHOT_COALESCED_MESSAGES,
     MAX_SWARM_BOARD_PAGE_SIZE, MAX_SWARM_CHANNEL_NAME_BYTES, MAX_SWARM_CHANNEL_PURPOSE_BYTES,
     MAX_SWARM_CHANNELS_PER_RUN, MAX_SWARM_MEMBERS_PER_RUN, MAX_SWARM_ROSTER_NAME_BYTES,
-    MAX_SWARM_SPAWN_DEPTH, MAX_SWARM_TITLE_BYTES, MAX_SWARM_TOTAL_TURNS,
+    MAX_SWARM_RUN_MEMBERS, MAX_SWARM_SPAWN_DEPTH, MAX_SWARM_TITLE_BYTES, MAX_SWARM_TOTAL_TURNS,
     MAX_SWARM_VERDICT_RATIONALE_BYTES, MAX_SWARM_VERIFIER_QUORUM, PostSwarmMessageCommand,
     ReadSwarmBoardQuery, RecordSwarmConvergenceCommand, RecordSwarmStallNudgeCommand,
     RecordSwarmVerdictCommand, SWARM_MAIN_CHANNEL_NAME, SettleStandaloneSwarmCommand,
@@ -282,6 +301,7 @@ pub use swarm::{
     SwarmRunRecord, SwarmRunSnapshot, SwarmRunState, SwarmStallNudgeOutcome,
     SwarmTurnFailureDisposition, SwarmTurnOutput, SwarmVerdictRecord, SwarmVerificationPanelRecord,
     SwarmWakeupBatch, SwarmWorkspaceMode, SwitchSwarmMemberProfileCommand,
+    required_verifier_quorum_for_authors,
 };
 pub use workspace_scope_registry::{
     RegisteredWorkspaceScopeRecord, ScopeRegistrationCommand, ScopeResolutionError,

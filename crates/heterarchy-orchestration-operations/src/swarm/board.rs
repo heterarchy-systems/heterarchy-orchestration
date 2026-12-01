@@ -13,10 +13,11 @@ pub(super) use codecs::{
 
 use forge_domain::{DagNodeId, DagRevisionNumber, GoalId, WorkspaceId};
 use heterarchy_orchestration_sessions::AgentProfileId;
+use std::collections::BTreeSet;
 use uuid::Uuid;
 
 use super::{
-    MAX_SWARM_CHANNEL_PURPOSE_BYTES, MAX_SWARM_MEMBERS_PER_RUN, MAX_SWARM_SPAWN_DEPTH,
+    MAX_SWARM_CHANNEL_PURPOSE_BYTES, MAX_SWARM_RUN_MEMBERS, MAX_SWARM_SPAWN_DEPTH,
     MAX_SWARM_TOTAL_TURNS, MAX_SWARM_VERIFIER_QUORUM, SwarmCommitOid, SwarmMemberIdentity,
     check_timestamp_non_negative, validate_channel_name, validate_non_nil_uuid,
     validate_non_zero_digest, validate_roster_name, validate_title, validate_workspace_id,
@@ -42,6 +43,28 @@ pub enum SwarmRunMode {
 }
 
 impl SwarmRunMode {
+    /// Derive the canonical `(goal_id, dag_revision, node_id)` execution-snapshot
+    /// scope for member attempts belonging to `swarm_run_id`.
+    #[must_use]
+    pub const fn execution_snapshot_scope(
+        self,
+        swarm_run_id: Uuid,
+    ) -> (GoalId, DagRevisionNumber, DagNodeId) {
+        match self {
+            Self::DagNodeHybrid {
+                goal_id,
+                dag_revision,
+                node_id,
+                ..
+            } => (goal_id, dag_revision, node_id),
+            Self::Standalone => (
+                GoalId::from_uuid(swarm_run_id),
+                DagRevisionNumber::INITIAL,
+                DagNodeId::from_uuid(swarm_run_id),
+            ),
+        }
+    }
+
     const fn mode_kind(self) -> i64 {
         match self {
             Self::Standalone => 0,
@@ -302,6 +325,7 @@ pub struct SwarmRunRecord {
     created_at_ms: i64,
     updated_at_ms: i64,
     replayed: bool,
+    pub(in crate::swarm) excluded_models: std::collections::BTreeSet<String>,
 }
 
 impl SwarmRunRecord {
@@ -323,6 +347,13 @@ impl SwarmRunRecord {
     #[must_use]
     pub const fn mode(&self) -> SwarmRunMode {
         self.mode
+    }
+
+    /// Derive the canonical `(goal_id, dag_revision, node_id)` execution-snapshot
+    /// scope for all member attempts belonging to this Swarm run.
+    #[must_use]
+    pub const fn execution_snapshot_scope(&self) -> (GoalId, DagRevisionNumber, DagNodeId) {
+        self.mode.execution_snapshot_scope(self.swarm_run_id)
     }
 
     #[must_use]
@@ -413,6 +444,11 @@ impl SwarmRunRecord {
     #[must_use]
     pub const fn replayed(&self) -> bool {
         self.replayed
+    }
+
+    #[must_use]
+    pub const fn excluded_models(&self) -> &std::collections::BTreeSet<String> {
+        &self.excluded_models
     }
 }
 
@@ -890,6 +926,7 @@ pub struct CreateSwarmRunCommand {
     pub max_total_turns: u64,
     pub required_verifier_quorum: u32,
     pub allow_worker_all_mention: bool,
+    pub excluded_models: BTreeSet<String>,
     pub baseline_commit_oid: SwarmCommitOid,
     pub baseline_tree_blake3: [u8; 32],
     pub created_at_ms: i64,
@@ -897,30 +934,149 @@ pub struct CreateSwarmRunCommand {
 
 impl CreateSwarmRunCommand {
     fn validate(&self) -> Result<(), OperationsError> {
-        validate_non_nil_uuid(self.request_id, "swarm request_id")?;
-        validate_workspace_id(self.workspace_id)?;
-        validate_title(&self.title)?;
-        self.mode.validate()?;
-        if !(1..=u32::try_from(MAX_SWARM_MEMBERS_PER_RUN).unwrap_or(256))
-            .contains(&self.max_members)
-        {
-            return Err(OperationsError::Bounds("swarm max_members"));
-        }
-        if self.max_spawn_depth > MAX_SWARM_SPAWN_DEPTH {
-            return Err(OperationsError::Bounds("swarm max_spawn_depth"));
-        }
-        if !(1..=MAX_SWARM_TOTAL_TURNS).contains(&self.max_total_turns) {
-            return Err(OperationsError::Bounds("swarm max_total_turns"));
-        }
-        if !(1..=MAX_SWARM_VERIFIER_QUORUM).contains(&self.required_verifier_quorum)
-            || self.required_verifier_quorum > self.max_members
-        {
-            return Err(OperationsError::Bounds("swarm required_verifier_quorum"));
-        }
+        validate_swarm_run_identity(self.request_id, self.workspace_id, &self.title, self.mode)?;
+        validate_swarm_run_limits(
+            self.max_members,
+            self.max_spawn_depth,
+            self.max_total_turns,
+            self.required_verifier_quorum,
+        )?;
+        validate_excluded_model_set(&self.excluded_models)?;
         validate_non_zero_digest(self.baseline_tree_blake3, "swarm baseline_tree_blake3")?;
         check_timestamp_non_negative(self.created_at_ms, "swarm created_at_ms")?;
         Ok(())
     }
+}
+
+/// Validated Swarm create intent before Forge supplies the source baseline.
+///
+/// `session_id` and `baseline_member_id` are included in the durable request
+/// fingerprint so a replay cannot change the authenticated session or the
+/// initial member selected to receive the read-only baseline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForgeSwarmRunCreateSpec {
+    pub request_id: Uuid,
+    pub workspace_id: WorkspaceId,
+    pub session_id: Uuid,
+    pub baseline_member_id: Uuid,
+    pub title: String,
+    pub mode: SwarmRunMode,
+    pub max_members: u32,
+    pub max_spawn_depth: u8,
+    pub max_total_turns: u64,
+    pub required_verifier_quorum: u32,
+    pub allow_worker_all_mention: bool,
+    pub excluded_models: BTreeSet<String>,
+}
+
+impl ForgeSwarmRunCreateSpec {
+    fn validate(&self) -> Result<(), OperationsError> {
+        validate_swarm_run_identity(self.request_id, self.workspace_id, &self.title, self.mode)?;
+        validate_swarm_run_limits(
+            self.max_members,
+            self.max_spawn_depth,
+            self.max_total_turns,
+            self.required_verifier_quorum,
+        )?;
+        validate_excluded_model_set(&self.excluded_models)?;
+        validate_non_nil_uuid(self.session_id, "swarm Forge session_id")?;
+        validate_non_nil_uuid(self.baseline_member_id, "swarm baseline member_id")
+    }
+
+    fn create_command(
+        &self,
+        baseline_commit_oid: SwarmCommitOid,
+        baseline_tree_blake3: [u8; 32],
+        created_at_ms: i64,
+    ) -> CreateSwarmRunCommand {
+        CreateSwarmRunCommand {
+            request_id: self.request_id,
+            workspace_id: self.workspace_id,
+            title: self.title.clone(),
+            mode: self.mode,
+            max_members: self.max_members,
+            max_spawn_depth: self.max_spawn_depth,
+            max_total_turns: self.max_total_turns,
+            required_verifier_quorum: self.required_verifier_quorum,
+            allow_worker_all_mention: self.allow_worker_all_mention,
+            excluded_models: self.excluded_models.clone(),
+            baseline_commit_oid,
+            baseline_tree_blake3,
+            created_at_ms,
+        }
+    }
+}
+
+fn validate_excluded_model_set(excluded_models: &BTreeSet<String>) -> Result<(), OperationsError> {
+    if excluded_models.len()
+        > heterarchy_orchestration_policy::organization_governance::MAX_EXCLUDED_MODELS
+        || excluded_models.iter().any(|model_id| {
+            model_id.is_empty()
+                || model_id.trim() != model_id
+                || model_id.len()
+                    > heterarchy_orchestration_policy::organization_governance::MAX_EXCLUDED_MODEL_ID_BYTES
+                || model_id.chars().any(char::is_control)
+        })
+    {
+        return Err(OperationsError::Bounds("swarm excluded_models"));
+    }
+    Ok(())
+}
+
+/// Same-ID replay found during Forge-backed Swarm create preflight.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForgeSwarmRunCreatePreflight {
+    swarm_run_id: Uuid,
+    replay: Option<SwarmRunRecord>,
+}
+
+impl ForgeSwarmRunCreatePreflight {
+    #[must_use]
+    pub const fn swarm_run_id(&self) -> Uuid {
+        self.swarm_run_id
+    }
+
+    #[must_use]
+    pub fn replay(&self) -> Option<&SwarmRunRecord> {
+        self.replay.as_ref()
+    }
+}
+
+fn validate_swarm_run_identity(
+    request_id: Uuid,
+    workspace_id: WorkspaceId,
+    title: &str,
+    mode: SwarmRunMode,
+) -> Result<(), OperationsError> {
+    validate_non_nil_uuid(request_id, "swarm request_id")?;
+    validate_workspace_id(workspace_id)?;
+    validate_title(title)?;
+    mode.validate()
+}
+
+fn validate_swarm_run_limits(
+    max_members: u32,
+    max_spawn_depth: u8,
+    max_total_turns: u64,
+    required_verifier_quorum: u32,
+) -> Result<(), OperationsError> {
+    if max_members == 0
+        || usize::try_from(max_members).map_or(true, |count| count > MAX_SWARM_RUN_MEMBERS)
+    {
+        return Err(OperationsError::Bounds("swarm max_members"));
+    }
+    if max_spawn_depth > MAX_SWARM_SPAWN_DEPTH {
+        return Err(OperationsError::Bounds("swarm max_spawn_depth"));
+    }
+    if !(1..=MAX_SWARM_TOTAL_TURNS).contains(&max_total_turns) {
+        return Err(OperationsError::Bounds("swarm max_total_turns"));
+    }
+    if !(1..=MAX_SWARM_VERIFIER_QUORUM).contains(&required_verifier_quorum)
+        || required_verifier_quorum > max_members
+    {
+        return Err(OperationsError::Bounds("swarm required_verifier_quorum"));
+    }
+    Ok(())
 }
 
 /// Command to add a member to an active Swarm roster.
@@ -1089,6 +1245,7 @@ pub struct SwitchSwarmMemberProfileCommand {
     pub workspace_id: WorkspaceId,
     pub swarm_run_id: Uuid,
     pub member_id: Uuid,
+    pub expected_profile_id: AgentProfileId,
     pub new_profile_id: AgentProfileId,
     pub updated_at_ms: i64,
 }

@@ -384,38 +384,112 @@ impl OperationsCatalog {
         workspace_id: WorkspaceId,
     ) -> Result<WorkspaceParticipationReadSet, OperationsError> {
         let tx = self.connection.unchecked_transaction()?;
-        let query_limit = i64::try_from(MAX_WORKSPACE_PARTICIPATIONS_PER_READ + 1)
-            .map_err(|_| OperationsError::Bounds("Workspace participation read limit"))?;
-        let mut statement = tx.prepare(
-            "SELECT substr(agent_profile_id,1,17) FROM ops_workspace_participations \
-             WHERE workspace_id=?1 ORDER BY created_at_ms ASC, agent_profile_id ASC LIMIT ?2",
-        )?;
-        let rows = statement.query_map(
-            params![workspace_id.into_uuid().as_bytes(), query_limit],
-            |row| row.get::<_, Vec<u8>>(0),
-        )?;
-        let mut profile_ids = rows.collect::<Result<Vec<_>, _>>()?;
-        let truncated = profile_ids.len() > MAX_WORKSPACE_PARTICIPATIONS_PER_READ;
-        profile_ids.truncate(MAX_WORKSPACE_PARTICIPATIONS_PER_READ);
-        drop(statement);
-
-        let mut participations = Vec::with_capacity(profile_ids.len());
-        for raw_profile_id in profile_ids {
-            let profile_id = AgentProfileId::from_uuid(Uuid::from_bytes(wire::id(raw_profile_id)?))
-                .map_err(|_| {
-                    OperationsError::Corrupt("workspace participation Profile identity")
-                })?;
-            let participation = load_participation(&tx, workspace_id, profile_id)?.ok_or(
-                OperationsError::Corrupt("workspace participation list readback"),
-            )?;
-            participations.push(participation);
-        }
+        let read_set = load_workspace_participations_in_tx(&tx, workspace_id)?;
         crate::catalog::commit_read(tx, self.destination)?;
-        Ok(WorkspaceParticipationReadSet {
-            participations,
-            truncated,
-        })
+        Ok(read_set)
     }
+}
+
+pub(crate) fn load_workspace_participations_in_tx(
+    tx: &Transaction<'_>,
+    workspace_id: WorkspaceId,
+) -> Result<WorkspaceParticipationReadSet, OperationsError> {
+    let query_limit = i64::try_from(MAX_WORKSPACE_PARTICIPATIONS_PER_READ + 1)
+        .map_err(|_| OperationsError::Bounds("Workspace participation read limit"))?;
+    let mut statement = tx.prepare(
+        "SELECT substr(agent_profile_id,1,17),substr(participation_id,1,17),created_at_ms,revision \
+         FROM ops_workspace_participations \
+         WHERE workspace_id=?1 ORDER BY created_at_ms ASC, agent_profile_id ASC LIMIT ?2",
+    )?;
+    let rows = statement.query_map(
+        params![workspace_id.into_uuid().as_bytes(), query_limit],
+        |row| {
+            Ok((
+                row.get::<_, Vec<u8>>(0)?,
+                row.get::<_, Vec<u8>>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        },
+    )?;
+    let mut raw_headers = rows.collect::<Result<Vec<_>, _>>()?;
+    let truncated = raw_headers.len() > MAX_WORKSPACE_PARTICIPATIONS_PER_READ;
+    raw_headers.truncate(MAX_WORKSPACE_PARTICIPATIONS_PER_READ);
+    drop(statement);
+    if raw_headers.is_empty() {
+        return Ok(WorkspaceParticipationReadSet {
+            participations: Vec::new(),
+            truncated,
+        });
+    }
+
+    let mut headers = Vec::with_capacity(raw_headers.len());
+    for (raw_profile_id, raw_participation_id, created_at_ms, revision) in raw_headers {
+        let profile_id = AgentProfileId::from_uuid(Uuid::from_bytes(wire::id(raw_profile_id)?))
+            .map_err(|_| OperationsError::Corrupt("workspace participation Profile identity"))?;
+        let participation_id =
+            WorkspaceParticipationId::from_uuid(Uuid::from_bytes(wire::id(raw_participation_id)?))?;
+        let created_at = TimestampMillis::new(created_at_ms)
+            .map_err(|_| OperationsError::Corrupt("workspace participation timestamp"))?;
+        let revision = u64::try_from(revision)
+            .map_err(|_| OperationsError::Corrupt("workspace participation revision"))?;
+        headers.push((profile_id, participation_id, created_at, revision));
+    }
+
+    let selected_limit = i64::try_from(headers.len())
+        .map_err(|_| OperationsError::Bounds("Workspace participation read limit"))?;
+    let mut map_statement = tx.prepare(
+        "WITH selected(participation_id) AS (\
+             SELECT participation_id FROM ops_workspace_participations \
+             WHERE workspace_id=?1 ORDER BY created_at_ms ASC, agent_profile_id ASC LIMIT ?2\
+         ) \
+         SELECT substr(m.request_id,1,17),substr(m.participation_id,1,17),substr(m.agent_profile_id,1,17),\
+                m.profile_revision,substr(m.profile_mapping_request_id,1,17),substr(m.session_id,1,17),\
+                m.session_revision,substr(m.participant_id,1,17),m.participant_membership_revision,\
+                m.mapped_at_ms \
+         FROM ops_workspace_participation_mappings AS m \
+         INNER JOIN selected AS s ON s.participation_id=m.participation_id \
+         WHERE m.workspace_id=?1 \
+         ORDER BY m.participation_id ASC, m.mapped_at_ms ASC, m.session_id ASC",
+    )?;
+    let mut mapping_rows = map_statement.query_map(
+        params![workspace_id.into_uuid().as_bytes(), selected_limit],
+        decode_mapping_row,
+    )?;
+    let mut mappings_by_participation: std::collections::BTreeMap<
+        WorkspaceParticipationId,
+        Vec<WorkspaceParticipationSessionMapping>,
+    > = std::collections::BTreeMap::new();
+    while let Some(mapping) = mapping_rows.next().transpose()? {
+        let entry = mappings_by_participation
+            .entry(mapping.participation_id())
+            .or_default();
+        if entry.len() >= 64 {
+            return Err(OperationsError::Bounds(
+                "workspace participation Session mappings",
+            ));
+        }
+        entry.push(mapping);
+    }
+
+    let mut participations = Vec::with_capacity(headers.len());
+    for (profile_id, participation_id, created_at, revision) in headers {
+        let session_mappings = mappings_by_participation
+            .remove(&participation_id)
+            .unwrap_or_default();
+        participations.push(WorkspaceParticipationSnapshot {
+            workspace_id,
+            profile_id,
+            participation_id,
+            created_at,
+            revision,
+            session_mappings,
+        });
+    }
+    Ok(WorkspaceParticipationReadSet {
+        participations,
+        truncated,
+    })
 }
 
 fn resolve_or_create_participation(
@@ -749,7 +823,7 @@ mod tests {
             Uuid::from_u128(0xF102),
             "luna-rust-global".to_owned(),
             "Luna Rust Global".to_owned(),
-            Some("gpt-5.6-luna".to_owned()),
+            Some("gpt-6-luna".to_owned()),
             Some("max".to_owned()),
             vec!["rust".to_owned()],
             AgentProfileCreationOrigin::UserManual,

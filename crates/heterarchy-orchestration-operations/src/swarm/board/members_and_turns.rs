@@ -18,8 +18,8 @@ use super::super::sql::{
 };
 use super::super::{
     MAX_SNAPSHOT_COALESCED_BYTES, MAX_SNAPSHOT_COALESCED_MESSAGES, MAX_SWARM_MEMBERS_PER_RUN,
-    MAX_SWARM_SPAWN_DEPTH, SWARM_MAIN_CHANNEL_NAME, SwarmCommitOid, SwarmError,
-    check_timestamp_non_negative, map_sqlite_conflict, validate_non_nil_uuid,
+    MAX_SWARM_RUN_MEMBERS, MAX_SWARM_SPAWN_DEPTH, SWARM_MAIN_CHANNEL_NAME, SwarmCommitOid,
+    SwarmError, check_timestamp_non_negative, map_sqlite_conflict, validate_non_nil_uuid,
     validate_non_zero_digest, validate_workspace_id,
 };
 use super::codecs::{
@@ -48,6 +48,27 @@ impl OperationsCatalog {
         &mut self,
         command: &AddSwarmMemberCommand,
     ) -> Result<SwarmMemberRecord, SwarmError> {
+        self.add_swarm_member_with_resolved_model(command, None)
+    }
+
+    /// Add a member after resolving its actual profile model at the Runtime boundary.
+    ///
+    /// # Errors
+    /// Fails closed when the resolved model is excluded or cannot be resolved while a
+    /// workspace or run exclusion policy is active.
+    pub fn add_swarm_member_with_model(
+        &mut self,
+        command: &AddSwarmMemberCommand,
+        resolved_model: &str,
+    ) -> Result<SwarmMemberRecord, SwarmError> {
+        self.add_swarm_member_with_resolved_model(command, Some(resolved_model))
+    }
+
+    fn add_swarm_member_with_resolved_model(
+        &mut self,
+        command: &AddSwarmMemberCommand,
+        resolved_model: Option<&str>,
+    ) -> Result<SwarmMemberRecord, SwarmError> {
         command.validate()?;
         let tx = self
             .connection
@@ -68,6 +89,25 @@ impl OperationsCatalog {
             ensure_member_replay_matches(&existing, command)?;
             tx.commit().map_err(OperationsError::from)?;
             return Ok(existing);
+        }
+        let excluded_models = super::runs_and_channels::load_effective_excluded_models(
+            &tx,
+            self.destination,
+            command.workspace_id,
+            Some(command.swarm_run_id),
+        )?;
+        if !excluded_models.is_empty() {
+            let Some(resolved_model) = resolved_model else {
+                return Err(SwarmError::ExcludedModelUnresolved);
+            };
+            if heterarchy_orchestration_policy::organization_governance::is_model_excluded_in_set(
+                resolved_model,
+                &excluded_models,
+            ) {
+                return Err(SwarmError::ExcludedModelForbidden {
+                    model: resolved_model.trim().to_owned(),
+                });
+            }
         }
         if command.role_kind == SwarmRoleKind::Verifier
             && command.workspace_mode != SwarmWorkspaceMode::Inherit
@@ -452,9 +492,21 @@ impl OperationsCatalog {
         &mut self,
         command: SwitchSwarmMemberProfileCommand,
     ) -> Result<SwarmMemberRecord, SwarmError> {
+        self.switch_swarm_member_profile_inner(command, None)
+    }
+
+    fn switch_swarm_member_profile_inner(
+        &mut self,
+        command: SwitchSwarmMemberProfileCommand,
+        resolved_model: Option<&str>,
+    ) -> Result<SwarmMemberRecord, SwarmError> {
         validate_workspace_id(command.workspace_id)?;
         validate_non_nil_uuid(command.swarm_run_id, "swarm_run_id")?;
         validate_non_nil_uuid(command.member_id, "swarm member_id")?;
+        validate_non_nil_uuid(
+            command.expected_profile_id.into_uuid(),
+            "swarm expected profile_id",
+        )?;
         validate_non_nil_uuid(command.new_profile_id.into_uuid(), "swarm new_profile_id")?;
         check_timestamp_non_negative(command.updated_at_ms, "swarm updated_at_ms")?;
 
@@ -477,6 +529,30 @@ impl OperationsCatalog {
                 "only SuspendedQuota members can switch profile and requeue",
             ));
         }
+        if member.identity.profile_id() != command.expected_profile_id {
+            return Err(SwarmError::InvalidStateTransition(
+                "quota profile switch source profile changed",
+            ));
+        }
+        let excluded_models = super::runs_and_channels::load_effective_excluded_models(
+            &tx,
+            self.destination,
+            command.workspace_id,
+            Some(command.swarm_run_id),
+        )?;
+        if !excluded_models.is_empty() {
+            let Some(resolved_model) = resolved_model else {
+                return Err(SwarmError::ExcludedModelUnresolved);
+            };
+            if heterarchy_orchestration_policy::organization_governance::is_model_excluded_in_set(
+                resolved_model,
+                &excluded_models,
+            ) {
+                return Err(SwarmError::ExcludedModelForbidden {
+                    model: resolved_model.trim().to_owned(),
+                });
+            }
+        }
         let next_state = if has_pending_doorbell_after(
             &tx,
             command.swarm_run_id,
@@ -496,6 +572,7 @@ impl OperationsCatalog {
                     command.new_profile_id.into_uuid().as_bytes(),
                     next_state.as_str(),
                     command.updated_at_ms,
+                    command.expected_profile_id.into_uuid().as_bytes(),
                 ],
             )
             .map_err(OperationsError::from)?;
@@ -507,6 +584,52 @@ impl OperationsCatalog {
         let updated = require_member_by_id(&tx, command.swarm_run_id, command.member_id)?;
         tx.commit().map_err(OperationsError::from)?;
         Ok(updated)
+    }
+
+    /// Read the exact member and run state before touching its profile catalog.
+    ///
+    /// # Errors
+    /// Rejects missing or terminal runs and a member outside the Workspace.
+    pub fn swarm_member_for_profile_switch(
+        &self,
+        workspace_id: WorkspaceId,
+        swarm_run_id: Uuid,
+        member_id: Uuid,
+    ) -> Result<SwarmMemberRecord, SwarmError> {
+        validate_workspace_id(workspace_id)?;
+        validate_non_nil_uuid(swarm_run_id, "swarm_run_id")?;
+        validate_non_nil_uuid(member_id, "swarm member_id")?;
+        let tx = self
+            .connection
+            .unchecked_transaction()
+            .map_err(OperationsError::from)?;
+        let run = require_run_by_id(&tx, workspace_id, swarm_run_id)?;
+        if run.state.is_terminal() {
+            return Err(SwarmError::InvalidStateTransition(
+                "cannot switch profile on terminal Swarm run",
+            ));
+        }
+        let member = require_member_by_id(&tx, swarm_run_id, member_id)?;
+        if member.workspace_id != workspace_id {
+            return Err(SwarmError::NotFound("swarm member in workspace"));
+        }
+        crate::catalog::commit_read(tx, self.destination)?;
+        Ok(member)
+    }
+
+    /// Switch a `SuspendedQuota` member's `AgentProfileId` while mechanically enforcing
+    /// that `resolved_model` is not blocked by `excluded_models` or catalog-registered
+    /// excluded models.
+    ///
+    /// # Errors
+    /// Fails closed with [`SwarmError::ExcludedModelForbidden`] when `resolved_model`
+    /// is excluded, or any error from [`Self::switch_swarm_member_profile_and_requeue`].
+    pub fn switch_swarm_member_profile_with_model_and_requeue(
+        &mut self,
+        command: SwitchSwarmMemberProfileCommand,
+        resolved_model: &str,
+    ) -> Result<SwarmMemberRecord, SwarmError> {
+        self.switch_swarm_member_profile_inner(command, Some(resolved_model))
     }
 }
 
@@ -685,8 +808,11 @@ fn enforce_member_capacity(tx: &Transaction<'_>, run: &SwarmRunRecord) -> Result
         .map_err(OperationsError::from)?;
     let total = usize::try_from(total_raw)
         .map_err(|_| OperationsError::Corrupt("swarm total member count"))?;
-    if total >= MAX_SWARM_MEMBERS_PER_RUN * 2 {
-        return Err(OperationsError::Bounds("swarm historical member ceiling").into());
+    if total >= MAX_SWARM_RUN_MEMBERS {
+        return Err(SwarmError::MaxMembersExceeded {
+            current: total,
+            max_members: MAX_SWARM_RUN_MEMBERS,
+        });
     }
     Ok(())
 }
@@ -818,7 +944,10 @@ fn load_coalesced_wakeup_messages(
     Ok((batch, total_body_bytes))
 }
 
-fn count_working_members(tx: &Transaction<'_>, swarm_run_id: Uuid) -> Result<u64, SwarmError> {
+pub(super) fn count_working_members(
+    tx: &Transaction<'_>,
+    swarm_run_id: Uuid,
+) -> Result<u64, SwarmError> {
     let raw: i64 = tx
         .query_row(
             COUNT_WORKING_SWARM_MEMBERS_SQL,

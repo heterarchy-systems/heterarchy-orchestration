@@ -1,5 +1,7 @@
 use super::*;
+use crate::OperationsCatalog;
 use rusqlite::params;
+use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Barrier};
 use std::time::Duration;
 
@@ -11,6 +13,24 @@ struct ParticipantIdentity {
     activity: Uuid,
     agent: Uuid,
     session: Uuid,
+}
+
+struct CapacityConnection {
+    catalog: OperationsCatalog,
+}
+
+impl Deref for CapacityConnection {
+    type Target = Connection;
+
+    fn deref(&self) -> &Self::Target {
+        &self.catalog.connection
+    }
+}
+
+impl DerefMut for CapacityConnection {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.catalog.connection
+    }
 }
 
 impl ParticipantIdentity {
@@ -151,7 +171,11 @@ fn create_eight_member_team(
     request_seed: u128,
 ) -> Result<(TeamCreateCommand, Vec<TeamJoinCommand>, u64), Box<dyn Error>> {
     let create = create_command_for(Uuid::from_u128(request_seed), team_id)?;
-    create_team(connection, create.clone())?;
+    create_team_with_capacity(
+        connection,
+        create.clone(),
+        crate::team_expansion::TeamMemberCapacity::new(8)?,
+    )?;
 
     let mut actors = Vec::with_capacity(6);
     actors.push(participant());
@@ -191,6 +215,11 @@ fn create_eight_member_team(
         joins.push(command);
     }
     Ok((create, joins, revision))
+}
+
+fn create_capacity_connection() -> Result<CapacityConnection, Box<dyn Error>> {
+    let catalog = crate::team_expansion::tests::workspace_capacity_fixture()?;
+    Ok(CapacityConnection { catalog })
 }
 
 fn list_members(
@@ -402,18 +431,26 @@ fn team_capacity_workspace_limit_counts_retired_rows_replays_and_preserves_legac
 #[test]
 fn team_capacity_initial_roster_accepts_eight_and_rejects_nine_without_partial_effects()
 -> Result<(), Box<dyn Error>> {
-    let mut connection = create_connection(None)?;
+    let mut connection = create_capacity_connection()?;
     let mut valid = create_command_for(Uuid::from_u128(0xB4000), Uuid::from_u128(0xB4100))?;
     append_roster_members(&connection, &mut valid, 4..10)?;
     assert_eq!(valid.initial_members.len(), 8);
-    let created = create_team(&mut connection, valid)?;
+    let created = create_team_with_capacity(
+        &mut connection,
+        valid,
+        crate::team_expansion::TeamMemberCapacity::new(8)?,
+    )?;
     assert_eq!(created.initial_members().len(), 8);
 
     let mut oversized = create_command_for(Uuid::from_u128(0xB4010), Uuid::from_u128(0xB4110))?;
     append_roster_members(&connection, &mut oversized, 4..11)?;
     assert_eq!(oversized.initial_members.len(), 9);
     assert!(matches!(
-        create_team(&mut connection, oversized),
+        create_team_with_capacity(
+            &mut connection,
+            oversized,
+            crate::team_expansion::TeamMemberCapacity::new(8)?,
+        ),
         Err(OperationsError::Bounds(_))
     ));
 
@@ -434,9 +471,38 @@ fn team_capacity_initial_roster_accepts_eight_and_rejects_nine_without_partial_e
 }
 
 #[test]
+fn team_capacity_initial_roster_accepts_twelve_and_rejects_thirteen_without_partial_effects()
+-> Result<(), Box<dyn Error>> {
+    let mut connection = create_capacity_connection()?;
+    let cap = crate::team_expansion::TeamMemberCapacity::new(12)?;
+    let mut valid = create_command_for(Uuid::from_u128(0xB4200), Uuid::from_u128(0xB4300))?;
+    append_roster_members(&connection, &mut valid, 4..14)?;
+    assert_eq!(valid.initial_members.len(), 12);
+    let created = create_team_with_capacity(&mut connection, valid, cap)?;
+    assert_eq!(created.initial_members().len(), 12);
+
+    let mut oversized = create_command_for(Uuid::from_u128(0xB4210), Uuid::from_u128(0xB4310))?;
+    append_roster_members(&connection, &mut oversized, 4..15)?;
+    assert_eq!(oversized.initial_members.len(), 13);
+    assert!(matches!(
+        create_team_with_capacity(&mut connection, oversized, cap),
+        Err(OperationsError::Bounds(_))
+    ));
+
+    assert_eq!(count_workspace_teams(&connection)?, 1);
+    assert_eq!(count_workspace_team_requests(&connection)?, 1);
+    assert_eq!(
+        count_team_members(&connection, created.team().team_id())?,
+        12
+    );
+    assert_eq!(count_team_member_events(&connection)?, 12);
+    Ok(())
+}
+
+#[test]
 fn team_capacity_join_limit_rejects_ninth_replays_and_leave_frees_a_slot()
 -> Result<(), Box<dyn Error>> {
-    let mut connection = create_connection(None)?;
+    let mut connection = create_capacity_connection()?;
     let team_id = Uuid::from_u128(0xB5000);
     let (_, joins, revision) = create_eight_member_team(&mut connection, team_id, 0xB5100)?;
     assert_eq!(revision, 7);
@@ -534,7 +600,7 @@ fn team_capacity_join_limit_rejects_ninth_replays_and_leave_frees_a_slot()
 #[test]
 fn team_capacity_legacy_overcap_team_is_readable_replayable_and_can_leave_without_truncation()
 -> Result<(), Box<dyn Error>> {
-    let mut connection = create_connection(None)?;
+    let mut connection = create_capacity_connection()?;
     let team_id = Uuid::from_u128(0xB6000);
     let (create, joins, current_revision) =
         create_eight_member_team(&mut connection, team_id, 0xB6100)?;

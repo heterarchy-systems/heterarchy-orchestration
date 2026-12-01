@@ -539,7 +539,7 @@ fn create_synthetic_profile_session_pair(
         Uuid::from_u128(seed + 1),
         format!("team-expansion-profile-{seed:x}"),
         "Synthetic Team expansion Profile".to_owned(),
-        Some("gpt-5.6-luna".to_owned()),
+        Some("gpt-6-luna".to_owned()),
         Some("max".to_owned()),
         vec!["rust".to_owned()],
         AgentProfileCreationOrigin::UserManual,
@@ -904,7 +904,7 @@ fn prepare_session_rebind_test_columns(connection: &Connection) -> Result<(), Bo
     Ok(())
 }
 
-fn workspace_capacity_fixture() -> Result<OperationsCatalog, Box<dyn Error>> {
+pub(crate) fn workspace_capacity_fixture() -> Result<OperationsCatalog, Box<dyn Error>> {
     workspace_capacity_fixture_from(None)
 }
 
@@ -1514,8 +1514,9 @@ fn replace_team_leader(
 fn explicit_capacity_preserves_configured_values_without_inventing_a_legacy_cap() {
     assert!(matches!(TeamMemberCapacity::new(0), Ok(capacity) if capacity.get() == 0));
     assert!(matches!(TeamMemberCapacity::new(8), Ok(capacity) if capacity.get() == 8));
+    assert!(matches!(TeamMemberCapacity::new(12), Ok(capacity) if capacity.get() == 12));
     assert!(matches!(
-        TeamMemberCapacity::new(9),
+        TeamMemberCapacity::new(13),
         Err(OperationsError::Bounds("Team member capacity"))
     ));
 }
@@ -2018,12 +2019,12 @@ fn capacity_change_cas_keeps_the_original_receipt_after_a_later_generation() -> 
                 first.snapshot().revision(),
                 1,
             ),
-            TeamMemberCapacity::new(4)?,
+            TeamMemberCapacity::new(12)?,
             orchestrator(),
         ),
         || timestamp(30),
     )?;
-    assert_eq!(second.snapshot().max_members().get(), 4);
+    assert_eq!(second.snapshot().max_members().get(), 12);
     assert_eq!(
         catalog
             .team_capacity(WORKSPACE, TEAM_ID)?

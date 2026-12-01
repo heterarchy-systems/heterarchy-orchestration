@@ -145,6 +145,12 @@ pub(super) fn sources_from_v3(
         .collect()
 }
 
+struct MatchedHomeMember {
+    team: Vec<u8>,
+    participation: Vec<u8>,
+    revision: i64,
+}
+
 pub(super) fn validate_current_sources(
     connection: &Connection,
     workspace_id: WorkspaceId,
@@ -167,42 +173,52 @@ pub(super) fn validate_current_sources(
                 "Team expansion existing Home transfer source",
             ));
         }
-        let mut statement = connection.prepare(
-            "SELECT member.team_id,member.participation_id,member.revision
-             FROM ops_team_members AS member
-             JOIN ops_teams AS home
-               ON home.workspace_id=member.workspace_id AND home.team_id=member.team_id
-             JOIN ops_workspace_participations AS participation
-               ON participation.workspace_id=member.workspace_id
-              AND participation.participation_id=member.participation_id
-             WHERE member.workspace_id=?1 AND participation.agent_profile_id=?2
-               AND member.state='JOINED' AND home.state='ACTIVE'
-             ORDER BY member.team_id,member.participation_id LIMIT 2",
-        )?;
-        let rows = statement
-            .query_map(
-                params![
-                    workspace_id.into_uuid().as_bytes(),
-                    source.profile_id.as_bytes(),
-                ],
-                |row| {
-                    Ok((
-                        row.get::<_, Vec<u8>>(0)?,
-                        row.get::<_, Vec<u8>>(1)?,
-                        row.get::<_, i64>(2)?,
-                    ))
-                },
-            )?
-            .collect::<Result<Vec<_>, _>>()?;
-        let [(team, participation, revision)] = rows.as_slice() else {
+    }
+    let profile_ids_json =
+        crate::wire::encode_uuid_hex_json(sources.iter().map(|source| source.profile_id));
+    let mut statement = connection.prepare(
+        "SELECT participation.agent_profile_id,member.team_id,member.participation_id,member.revision
+         FROM ops_team_members AS member
+         JOIN ops_teams AS home
+           ON home.workspace_id=member.workspace_id AND home.team_id=member.team_id
+         JOIN ops_workspace_participations AS participation
+           ON participation.workspace_id=member.workspace_id
+          AND participation.participation_id=member.participation_id
+         INNER JOIN (SELECT DISTINCT unhex(value) AS profile_id FROM json_each(?2)) AS target
+           ON target.profile_id=participation.agent_profile_id
+         WHERE member.workspace_id=?1 AND member.state='JOINED' AND home.state='ACTIVE'
+         ORDER BY participation.agent_profile_id,member.team_id,member.participation_id",
+    )?;
+    let mut rows = statement.query(params![
+        workspace_id.into_uuid().as_bytes(),
+        profile_ids_json,
+    ])?;
+    let mut by_profile: std::collections::BTreeMap<Uuid, Vec<MatchedHomeMember>> =
+        std::collections::BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        let profile_id = Uuid::from_bytes(wire::id(row.get(0)?)?);
+        let entry = by_profile.entry(profile_id).or_default();
+        if entry.len() < 2 {
+            entry.push(MatchedHomeMember {
+                team: row.get(1)?,
+                participation: row.get(2)?,
+                revision: row.get(3)?,
+            });
+        }
+    }
+    for source in sources {
+        let profile_homes = by_profile
+            .get(&source.profile_id)
+            .map_or(&[][..], Vec::as_slice);
+        let [home_member] = profile_homes else {
             return Err(OperationsError::Conflict(
                 "Team expansion transfer target must have one Home Team",
             ));
         };
-        if Uuid::from_bytes(wire::id(team.clone())?) != source.source_team_id
-            || Uuid::from_bytes(wire::id(participation.clone())?)
+        if Uuid::from_bytes(wire::id(home_member.team.clone())?) != source.source_team_id
+            || Uuid::from_bytes(wire::id(home_member.participation.clone())?)
                 != source.participation_id.into_uuid()
-            || u64::try_from(*revision).ok() != Some(source.source_membership_revision)
+            || u64::try_from(home_member.revision).ok() != Some(source.source_membership_revision)
         {
             return Err(OperationsError::Conflict(
                 "Team expansion transfer source membership changed",
@@ -218,21 +234,43 @@ pub(super) fn ensure_source_time_not_regressed(
     sources: &[ExistingHomeTransferSource],
     recorded_at: TimestampMillis,
 ) -> Result<(), OperationsError> {
+    if sources.is_empty() {
+        return Ok(());
+    }
+    let participation_ids_json = crate::wire::encode_uuid_hex_json(
+        sources
+            .iter()
+            .map(|source| source.participation_id.into_uuid()),
+    );
+    let mut statement = connection.prepare(
+        "SELECT member.team_id,member.participation_id,home.updated_at_ms,member.joined_at_ms
+         FROM ops_team_members AS member
+         JOIN ops_teams AS home
+           ON home.workspace_id=member.workspace_id AND home.team_id=member.team_id
+         INNER JOIN (SELECT DISTINCT unhex(value) AS participation_id FROM json_each(?2)) AS target
+           ON target.participation_id=member.participation_id
+         WHERE member.workspace_id=?1 AND member.state='JOINED'",
+    )?;
+    let mut rows = statement.query(params![
+        workspace_id.into_uuid().as_bytes(),
+        participation_ids_json,
+    ])?;
+    let mut times = std::collections::BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        let team_id = Uuid::from_bytes(wire::id(row.get(0)?)?);
+        let participation_id = Uuid::from_bytes(wire::id(row.get(1)?)?);
+        let team_updated_at: i64 = row.get(2)?;
+        let joined_at: i64 = row.get(3)?;
+        times.insert((team_id, participation_id), (team_updated_at, joined_at));
+    }
     for source in sources {
-        let (team_updated_at, joined_at): (i64, i64) = connection.query_row(
-            "SELECT home.updated_at_ms,member.joined_at_ms
-             FROM ops_team_members AS member
-             JOIN ops_teams AS home
-               ON home.workspace_id=member.workspace_id AND home.team_id=member.team_id
-             WHERE member.workspace_id=?1 AND member.team_id=?2
-               AND member.participation_id=?3 AND member.state='JOINED'",
-            params![
-                workspace_id.into_uuid().as_bytes(),
-                source.source_team_id.as_bytes(),
-                source.participation_id.into_uuid().as_bytes(),
-            ],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
+        let Some(&(team_updated_at, joined_at)) =
+            times.get(&(source.source_team_id, source.participation_id.into_uuid()))
+        else {
+            return Err(OperationsError::Sqlite(
+                rusqlite::Error::QueryReturnedNoRows,
+            ));
+        };
         if recorded_at.get() < team_updated_at || recorded_at.get() < joined_at {
             return Err(OperationsError::Conflict(
                 "Team expansion trusted clock regressed",

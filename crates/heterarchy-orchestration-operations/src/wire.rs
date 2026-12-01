@@ -170,6 +170,25 @@ pub(crate) fn id(bytes: Vec<u8>) -> Result<[u8; 16], OperationsError> {
         .map_err(|_| OperationsError::Corrupt("identity length"))
 }
 
+pub(crate) fn encode_uuid_hex_json<I>(ids: I) -> String
+where
+    I: IntoIterator<Item = Uuid>,
+{
+    use std::fmt::Write as _;
+    let iter = ids.into_iter();
+    let (lower, _) = iter.size_hint();
+    let mut json = String::with_capacity(2 + lower * 35);
+    json.push('[');
+    for (index, uuid) in iter.enumerate() {
+        if index > 0 {
+            json.push(',');
+        }
+        let _ = write!(json, "\"{:x}\"", uuid.as_simple());
+    }
+    json.push(']');
+    json
+}
+
 #[cfg(test)]
 mod retired_transport_tests {
     use super::{FocusWire, MemberWire};

@@ -116,6 +116,20 @@ impl ResolvedOperationalActor {
     }
 }
 
+impl crate::OperationsCatalog {
+    /// Read the registered model profile for the exact server-resolved Team participant.
+    ///
+    /// # Errors
+    /// Rejects a missing or stale Workspace membership binding.
+    pub fn team_participant_profile_id(
+        &self,
+        workspace: WorkspaceId,
+        actor: OperationalActor,
+    ) -> Result<Option<Uuid>, OperationsError> {
+        Ok(resolve_actor(&self.connection, workspace, actor)?.profile_id())
+    }
+}
+
 pub(crate) fn resolve_actor(
     connection: &Connection,
     workspace_id: WorkspaceId,

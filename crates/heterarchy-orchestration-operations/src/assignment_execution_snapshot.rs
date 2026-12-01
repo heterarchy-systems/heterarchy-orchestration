@@ -8,6 +8,7 @@
 pub(crate) mod schema;
 mod sql;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
 use forge_domain::{
@@ -24,16 +25,22 @@ use crate::sqlite_codecs::{
     decode_bool_flag, decode_non_nil_uuid, decode_non_zero_digest, decode_positive_u64,
     finalize_operation_commit, hash_str,
 };
-use crate::{OperationsCatalog, OperationsError};
+use crate::{OperationsCatalog, OperationsError, SwarmRunRecord};
 
 /// Maximum timeout duration accepted for startup, execution, or termination grace (`24h`).
 pub const MAX_EXECUTION_TIMEOUT_MS: u64 = 86_400_000;
+/// Sentinel value (`86_400_000`) indicating that per-turn wall-clock execution timeout is disabled.
+pub const UNBOUNDED_EXECUTION_TIMEOUT_MS: u64 = MAX_EXECUTION_TIMEOUT_MS;
 /// Maximum UTF-8 byte length of a validated [`ForgeWorktreeRef`] path.
 pub const MAX_WORKTREE_PATH_BYTES: usize = 4_096;
 /// Maximum UTF-8 byte length of `ProcessOwnershipIdentity` `start_time` or `boot_id`.
 pub const MAX_PROCESS_OWNERSHIP_FIELD_BYTES: usize = 256;
 /// Maximum rows reconciled in one bounded boot-recovery query.
 const MAX_BOOT_RECONCILE_ROWS: i64 = 16_384;
+/// Maximum distinct assignments resolved in one bounded latest-snapshot scope query.
+const MAX_LATEST_SNAPSHOT_SCOPE_ROWS: i64 = 4_096;
+/// Maximum snapshot identifiers resolved for one bounded run-purge query.
+const MAX_PURGE_RUN_SNAPSHOT_ROWS: i64 = 16_384;
 
 const FORBIDDEN_SSD_RUSTBUILD_PREFIX: &str = "/Volumes/256.SSD/RustBuild";
 const SNAPSHOT_DIGEST_DOMAIN: &[u8] =
@@ -42,10 +49,20 @@ const SNAPSHOT_DIGEST_DOMAIN: &[u8] =
 use sql::{
     EXISTS_SNAPSHOT_OR_ATTEMPT_SQL, INSERT_EXECUTION_SNAPSHOT_SQL,
     INSERT_INITIAL_LAUNCH_LEDGER_SQL, SELECT_IN_FLIGHT_LEDGERS_ALL_SQL,
-    SELECT_IN_FLIGHT_LEDGERS_BY_WORKSPACE_SQL, SELECT_LEDGER_BY_ATTEMPT_SQL,
-    SELECT_LEDGER_BY_SNAPSHOT_ID_SQL, SELECT_SNAPSHOT_BY_ATTEMPT_SQL,
-    SELECT_SNAPSHOT_BY_REQUEST_ID_SQL, UPDATE_LAUNCH_LEDGER_STATE_SQL,
+    SELECT_IN_FLIGHT_LEDGERS_BY_WORKSPACE_SQL, SELECT_LATEST_SNAPSHOTS_BY_SCOPE_SQL,
+    SELECT_LEDGER_BY_ATTEMPT_SQL, SELECT_LEDGER_BY_SNAPSHOT_ID_SQL, SELECT_SNAPSHOT_BY_ATTEMPT_SQL,
+    SELECT_SNAPSHOT_BY_REQUEST_ID_SQL, SELECT_SNAPSHOT_BY_SNAPSHOT_ID_SQL,
+    SELECT_SNAPSHOT_IDS_BY_WORKSPACE_AND_RUN_SQL, SELECT_SNAPSHOT_IDS_BY_WORKSPACE_AND_SCOPE_SQL,
+    UPDATE_LAUNCH_LEDGER_STATE_SQL,
 };
+
+/// Latest committed execution snapshot reference `(snapshot_id, attempt)` for one
+/// `assignment_id` within an execution scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LatestExecutionSnapshot {
+    pub snapshot_id: Uuid,
+    pub attempt: u32,
+}
 
 /// Fail-closed validation error returned while constructing or resolving an [`AssignmentExecutionSnapshot`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -64,6 +81,8 @@ pub enum SnapshotValidationError {
     RolePromptMismatch,
     #[error("resolved_engine and resolved_model are provider-incompatible")]
     IncompatibleEngineModel,
+    #[error("resolved_model '{model}' is forbidden by excluded_models policy")]
+    ExcludedModelForbidden { model: String },
     #[error("invalid Forge worktree path: {0}")]
     InvalidWorktreePath(&'static str),
     #[error("worktree path under /Volumes/256.SSD/RustBuild is forbidden")]
@@ -386,6 +405,11 @@ impl ExecutionTimeouts {
     }
 
     #[must_use]
+    pub const fn is_execution_unbounded(self) -> bool {
+        self.execution_timeout == UNBOUNDED_EXECUTION_TIMEOUT_MS
+    }
+
+    #[must_use]
     pub const fn termination_grace_ms(self) -> u64 {
         self.termination_grace
     }
@@ -571,6 +595,30 @@ impl AssignmentExecutionSnapshot {
         Ok(Self::from_validated_parts(parts))
     }
 
+    /// Validate and freeze an [`AssignmentExecutionSnapshot`] while mechanically enforcing
+    /// that `parts.resolved_model` is not in `excluded_models`.
+    ///
+    /// # Errors
+    /// Returns [`SnapshotValidationError::ExcludedModelForbidden`] when `parts.resolved_model`
+    /// matches `excluded_models` by exact ID, alias, or base model family prefix, or any
+    /// validation failure from [`Self::resolve_from_profile`].
+    pub fn resolve_from_profile_with_exclusions(
+        parts: AssignmentExecutionSnapshotParts,
+        preference: Option<&ExecutionPreference>,
+        current_profile_revision: AgentProfileRevision,
+        excluded_models: &std::collections::BTreeSet<String>,
+    ) -> Result<Self, SnapshotValidationError> {
+        if heterarchy_orchestration_policy::organization_governance::is_model_excluded_in_set(
+            &parts.resolved_model,
+            excluded_models,
+        ) {
+            return Err(SnapshotValidationError::ExcludedModelForbidden {
+                model: parts.resolved_model,
+            });
+        }
+        Self::resolve_from_profile(parts, preference, current_profile_revision)
+    }
+
     fn from_validated_parts(parts: AssignmentExecutionSnapshotParts) -> Self {
         Self {
             snapshot_id: parts.snapshot_id,
@@ -591,11 +639,13 @@ impl AssignmentExecutionSnapshot {
         }
     }
 
+    /// Snapshot whose provider output was captured.
     #[must_use]
     pub const fn snapshot_id(&self) -> Uuid {
         self.snapshot_id
     }
 
+    /// Exact Orchestration attempt associated with the provider output.
     #[must_use]
     pub const fn attempt_key(&self) -> ExecutionAttemptKey {
         self.attempt_key
@@ -698,19 +748,20 @@ fn validate_snapshot_identities(
     Ok(())
 }
 
-fn is_engine_model_compatible(engine: CliEngine, model: &str) -> bool {
+fn is_engine_model_structurally_compatible(engine: CliEngine, model: &str) -> bool {
     let trimmed = model.trim();
     if trimmed.is_empty() {
         return false;
     }
     match engine {
-        CliEngine::Codex => {
-            !trimmed.starts_with("claude-")
-                && !trimmed.starts_with("gemini-")
-                && !trimmed.starts_with("gpt-5")
-        }
+        CliEngine::Codex => !trimmed.starts_with("claude-") && !trimmed.starts_with("gemini-"),
         CliEngine::Agy => trimmed.starts_with("claude-") || trimmed.starts_with("gemini-"),
     }
+}
+
+fn is_engine_model_compatible(engine: CliEngine, model: &str) -> bool {
+    is_engine_model_structurally_compatible(engine, model)
+        && !heterarchy_orchestration_sessions::is_retired_model_id(model)
 }
 
 /// Verified OS process-group ownership witness (`pid`, `pgid`, `start_time`, `boot_id`).
@@ -845,14 +896,217 @@ pub enum LaunchLedgerState {
     },
 }
 
+/// Bounded provider-session observation captured from native CLI output.
+///
+/// A model is retained only when process exit and both output streams were
+/// confirmed and the capture was complete. Requested or resolved models are
+/// never substituted for an absent provider observation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderModelCapture {
+    snapshot_id: Uuid,
+    attempt_key: ExecutionAttemptKey,
+    output_closed: bool,
+    output_truncated: bool,
+    observed_model: Option<String>,
+}
+
+impl ProviderModelCapture {
+    /// Construct a fail-closed provider output capture.
+    #[must_use]
+    pub fn new(
+        snapshot_id: Uuid,
+        attempt_key: ExecutionAttemptKey,
+        output_closed: bool,
+        output_truncated: bool,
+        observed_model: Option<String>,
+    ) -> Self {
+        let observed_model = observed_model.filter(|model| {
+            output_closed && !output_truncated && Self::is_valid_provider_model(model)
+        });
+        Self {
+            snapshot_id,
+            attempt_key,
+            output_closed,
+            output_truncated,
+            observed_model,
+        }
+    }
+
+    #[must_use]
+    pub const fn snapshot_id(&self) -> Uuid {
+        self.snapshot_id
+    }
+
+    #[must_use]
+    pub const fn attempt_key(&self) -> ExecutionAttemptKey {
+        self.attempt_key
+    }
+
+    /// Whether process exit was confirmed and both output streams reached EOF.
+    #[must_use]
+    pub const fn output_closed(&self) -> bool {
+        self.output_closed
+    }
+
+    /// Whether either captured stream or the bounded event capture was truncated.
+    #[must_use]
+    pub const fn output_truncated(&self) -> bool {
+        self.output_truncated
+    }
+
+    /// Exact provider-reported session model when the closed capture is unambiguous.
+    #[must_use]
+    pub fn observed_model(&self) -> Option<&str> {
+        self.observed_model.as_deref()
+    }
+
+    /// Check whether a provider-reported model fits the bounded model identifier contract.
+    #[must_use]
+    pub fn is_valid_provider_model(model: &str) -> bool {
+        !model.is_empty()
+            && model.len() <= 128
+            && model.trim() == model
+            && !model.starts_with('-')
+            && model.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'/' | b':')
+            })
+    }
+
+    fn unavailable(snapshot_id: Uuid, attempt_key: ExecutionAttemptKey) -> Self {
+        Self::new(snapshot_id, attempt_key, false, false, None)
+    }
+}
+
 /// Durable readback or mutation receipt for one attempt's Launch Ledger entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchLedgerRecord {
     snapshot_id: Uuid,
     attempt_key: ExecutionAttemptKey,
     state: LaunchLedgerState,
+    provider_model_capture: ProviderModelCapture,
     revision: u64,
     updated_at_ms: i64,
+}
+
+/// Durable provider model receipt tied to one exact execution snapshot and attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderModelReceipt {
+    snapshot_id: Uuid,
+    attempt_key: ExecutionAttemptKey,
+    requested_model: String,
+    launch_state: LaunchLedgerState,
+    capture_closed: bool,
+    capture_truncated: bool,
+    observed_model: Option<String>,
+}
+
+impl ProviderModelReceipt {
+    /// Exact snapshot identifier used to read this receipt.
+    #[must_use]
+    pub const fn snapshot_id(&self) -> Uuid {
+        self.snapshot_id
+    }
+
+    /// Persisted attempt identity sealed into the same snapshot row.
+    #[must_use]
+    pub const fn attempt_key(&self) -> ExecutionAttemptKey {
+        self.attempt_key
+    }
+
+    /// Selected model frozen into the immutable Orchestration snapshot.
+    ///
+    /// This is comparison context only; it is not a provider observation.
+    #[must_use]
+    pub fn requested_model(&self) -> &str {
+        &self.requested_model
+    }
+
+    /// Persisted process lifecycle state from the Launch Ledger.
+    #[must_use]
+    pub const fn launch_state(&self) -> &LaunchLedgerState {
+        &self.launch_state
+    }
+
+    /// Whether process exit was confirmed and both provider output streams reached EOF.
+    #[must_use]
+    pub const fn capture_closed(&self) -> bool {
+        self.capture_closed
+    }
+
+    /// Whether bounded provider output or diagnostics were truncated.
+    #[must_use]
+    pub const fn capture_truncated(&self) -> bool {
+        self.capture_truncated
+    }
+
+    /// Provider-reported session model, absent when capture is incomplete or ambiguous.
+    #[must_use]
+    pub fn observed_model(&self) -> Option<&str> {
+        self.observed_model.as_deref()
+    }
+
+    /// Evaluate whether the provider-reported session model matches `requested_model`.
+    ///
+    /// Returns `None` when `observed_model` is unavailable; otherwise delegates to
+    /// [`provider_models_match`].
+    #[must_use]
+    pub fn matches_requested_model(&self) -> Option<bool> {
+        let observed = self.observed_model.as_deref()?;
+        Some(provider_models_match(&self.requested_model, observed))
+    }
+}
+
+const AGY_CANONICAL_MODEL_FAMILIES: [&str; 6] = [
+    "claude-opus-5-5",
+    "claude-sonnet-5-5",
+    "gemini-4-neon",
+    "gemini-4-hydrogen",
+    "gemini-4-carbon",
+    "gemini-4-argon",
+];
+
+const AGY_MODEL_EFFORT_SUFFIXES: [&str; 4] = ["low", "medium", "high", "xhigh"];
+
+fn canonical_agy_model_family(raw: &str) -> Option<&'static str> {
+    let canonical = raw.trim().to_ascii_lowercase();
+    for family in AGY_CANONICAL_MODEL_FAMILIES {
+        if canonical == family {
+            return Some(family);
+        }
+        if let Some(suffix) = canonical
+            .strip_prefix(family)
+            .and_then(|rest| rest.strip_prefix('-'))
+            && AGY_MODEL_EFFORT_SUFFIXES.contains(&suffix)
+        {
+            return Some(family);
+        }
+    }
+    None
+}
+
+/// Compare a requested snapshot model against a provider-reported session model.
+///
+/// Accepts exact ASCII case-insensitive equality as well as canonical AGY model-family
+/// equivalence (e.g. legacy `claude-opus-5-5-high` or `claude-opus-5-5` against
+/// `claude-opus-5-5` / `claude-opus-5-5-medium`, and `gemini-4-argon` against
+/// `gemini-4-argon-high`) while rejecting cross-family mismatches.
+#[must_use]
+pub fn provider_models_match(requested: &str, observed: &str) -> bool {
+    let requested = requested.trim();
+    let observed = observed.trim();
+    if requested.is_empty() || observed.is_empty() {
+        return false;
+    }
+    if requested.eq_ignore_ascii_case(observed) {
+        return true;
+    }
+    matches!(
+        (
+            canonical_agy_model_family(requested),
+            canonical_agy_model_family(observed)
+        ),
+        (Some(req_family), Some(obs_family)) if req_family == obs_family
+    )
 }
 
 impl LaunchLedgerRecord {
@@ -879,6 +1133,23 @@ impl LaunchLedgerRecord {
     #[must_use]
     pub const fn updated_at_ms(&self) -> i64 {
         self.updated_at_ms
+    }
+}
+
+impl ProviderModelReceipt {
+    fn from_snapshot_and_ledger(
+        snapshot: &AssignmentExecutionSnapshot,
+        ledger: &LaunchLedgerRecord,
+    ) -> Self {
+        Self {
+            snapshot_id: snapshot.snapshot_id,
+            attempt_key: snapshot.attempt_key,
+            requested_model: snapshot.resolved_model.clone(),
+            launch_state: ledger.state.clone(),
+            capture_closed: ledger.provider_model_capture.output_closed,
+            capture_truncated: ledger.provider_model_capture.output_truncated,
+            observed_model: ledger.provider_model_capture.observed_model.clone(),
+        }
     }
 }
 
@@ -915,6 +1186,10 @@ impl OperationsCatalog {
             snapshot_id: snapshot.snapshot_id,
             attempt_key: snapshot.attempt_key,
             state: LaunchLedgerState::Prepared,
+            provider_model_capture: ProviderModelCapture::unavailable(
+                snapshot.snapshot_id,
+                snapshot.attempt_key,
+            ),
             revision: 1,
             updated_at_ms: snapshot.committed_at_ms,
         };
@@ -942,6 +1217,241 @@ impl OperationsCatalog {
         Ok(pair)
     }
 
+    /// Read the durable [`LaunchLedgerRecord`] by its exact `snapshot_id`.
+    ///
+    /// # Errors
+    /// Rejects nil `snapshot_id` or returns [`OperationsError`] on SQLite read / corruption failures.
+    pub fn get_launch_ledger_by_snapshot_id(
+        &self,
+        snapshot_id: Uuid,
+    ) -> Result<Option<LaunchLedgerRecord>, OperationsError> {
+        if snapshot_id.is_nil() {
+            return Err(OperationsError::Bounds("launch ledger snapshot_id"));
+        }
+        let tx = self.connection.unchecked_transaction()?;
+        let ledger = load_ledger_by_snapshot_id(&tx, snapshot_id)?;
+        crate::catalog::commit_read(tx, self.destination)?;
+        Ok(ledger)
+    }
+
+    /// Resolve the latest committed `(snapshot_id, attempt)` per `assignment_id`
+    /// within one `(workspace_id, goal_id, dag_revision, node_id)` scope.
+    ///
+    /// # Errors
+    /// Rejects nil identifiers, oversized scopes, or SQLite read / corruption failures.
+    pub fn list_latest_execution_snapshots_for_scope(
+        &self,
+        workspace_id: WorkspaceId,
+        goal_id: GoalId,
+        dag_revision: DagRevisionNumber,
+        node_id: DagNodeId,
+    ) -> Result<BTreeMap<Uuid, LatestExecutionSnapshot>, OperationsError> {
+        if workspace_id.into_uuid().is_nil()
+            || goal_id.into_uuid().is_nil()
+            || node_id.into_uuid().is_nil()
+        {
+            return Err(OperationsError::Bounds("latest snapshot scope identity"));
+        }
+        let tx = self.connection.unchecked_transaction()?;
+        let rows: Vec<(Vec<u8>, Vec<u8>, i64)> = {
+            let mut stmt = tx.prepare(SELECT_LATEST_SNAPSHOTS_BY_SCOPE_SQL)?;
+            stmt.query_map(
+                params![
+                    workspace_id.into_uuid().as_bytes(),
+                    goal_id.into_uuid().as_bytes(),
+                    dag_revision.get(),
+                    node_id.into_uuid().as_bytes(),
+                    MAX_LATEST_SNAPSHOT_SCOPE_ROWS + 1,
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?
+            .collect::<Result<Vec<_>, _>>()?
+        };
+        crate::catalog::commit_read(tx, self.destination)?;
+        if i64::try_from(rows.len()).is_ok_and(|len| len > MAX_LATEST_SNAPSHOT_SCOPE_ROWS) {
+            return Err(OperationsError::Bounds("latest snapshot scope rows"));
+        }
+        let mut latest = BTreeMap::new();
+        for (assignment_bytes, snapshot_bytes, attempt_raw) in rows {
+            let assignment_id = decode_non_nil_uuid(&assignment_bytes, "latest assignment_id")?;
+            let snapshot_id = decode_non_nil_uuid(&snapshot_bytes, "latest snapshot_id")?;
+            let attempt = u32::try_from(attempt_raw)
+                .ok()
+                .filter(|&a| a >= 1)
+                .ok_or(OperationsError::Corrupt("latest snapshot attempt"))?;
+            latest.insert(
+                assignment_id,
+                LatestExecutionSnapshot {
+                    snapshot_id,
+                    attempt,
+                },
+            );
+        }
+        Ok(latest)
+    }
+
+    /// Resolve the latest committed `(snapshot_id, attempt)` per member (`assignment_id`)
+    /// for a [`SwarmRunRecord`] using its canonical execution-snapshot scope.
+    ///
+    /// # Errors
+    /// Returns [`OperationsError`] on invalid IDs or SQLite read / corruption failures.
+    pub fn list_latest_swarm_member_snapshots(
+        &self,
+        run: &SwarmRunRecord,
+    ) -> Result<BTreeMap<Uuid, LatestExecutionSnapshot>, OperationsError> {
+        let (goal_id, dag_revision, node_id) = run.execution_snapshot_scope();
+        self.list_latest_execution_snapshots_for_scope(
+            run.workspace_id(),
+            goal_id,
+            dag_revision,
+            node_id,
+        )
+    }
+
+    /// List all committed `snapshot_id`s associated with a Swarm or DAG run inside `workspace_id`.
+    ///
+    /// Matches `goal_id = swarm_run_id OR node_id = swarm_run_id`, and additionally includes
+    /// snapshots bound to a hybrid `DagNodeHybrid` run's canonical scope when such a Swarm run
+    /// exists in `workspace_id`.
+    ///
+    /// # Errors
+    /// Rejects nil identifiers, oversized result sets, or SQLite read / corruption failures.
+    pub fn list_execution_snapshot_ids_for_run(
+        &self,
+        workspace_id: WorkspaceId,
+        swarm_run_id: Uuid,
+    ) -> Result<Vec<Uuid>, OperationsError> {
+        if workspace_id.into_uuid().is_nil() || swarm_run_id.is_nil() {
+            return Err(OperationsError::Bounds("purge run snapshot scope identity"));
+        }
+        let hybrid_scope = match self.get_swarm_run_snapshot(workspace_id, swarm_run_id) {
+            Ok(Some(snapshot)) => Some(snapshot.run().execution_snapshot_scope()),
+            Err(crate::swarm::SwarmError::Operations(err)) => return Err(err),
+            Ok(None) | Err(_) => None,
+        };
+        let tx = self.connection.unchecked_transaction()?;
+        let mut resolved = BTreeSet::new();
+        {
+            let mut stmt = tx.prepare(SELECT_SNAPSHOT_IDS_BY_WORKSPACE_AND_RUN_SQL)?;
+            let rows: Vec<Vec<u8>> = stmt
+                .query_map(
+                    params![
+                        workspace_id.into_uuid().as_bytes(),
+                        swarm_run_id.as_bytes(),
+                        MAX_PURGE_RUN_SNAPSHOT_ROWS + 1,
+                    ],
+                    |row| row.get(0),
+                )?
+                .collect::<Result<Vec<_>, _>>()?;
+            if i64::try_from(rows.len()).is_ok_and(|len| len > MAX_PURGE_RUN_SNAPSHOT_ROWS) {
+                return Err(OperationsError::Bounds("purge run snapshot rows"));
+            }
+            for bytes in rows {
+                resolved.insert(decode_non_nil_uuid(&bytes, "purge run snapshot_id")?);
+            }
+        }
+        if let Some((goal_id, dag_revision, node_id)) = hybrid_scope
+            && goal_id.into_uuid() != swarm_run_id
+            && node_id.into_uuid() != swarm_run_id
+        {
+            let mut stmt = tx.prepare(SELECT_SNAPSHOT_IDS_BY_WORKSPACE_AND_SCOPE_SQL)?;
+            let rows: Vec<Vec<u8>> = stmt
+                .query_map(
+                    params![
+                        workspace_id.into_uuid().as_bytes(),
+                        goal_id.into_uuid().as_bytes(),
+                        dag_revision.get(),
+                        node_id.into_uuid().as_bytes(),
+                        MAX_PURGE_RUN_SNAPSHOT_ROWS + 1,
+                    ],
+                    |row| row.get(0),
+                )?
+                .collect::<Result<Vec<_>, _>>()?;
+            if i64::try_from(rows.len()).is_ok_and(|len| len > MAX_PURGE_RUN_SNAPSHOT_ROWS) {
+                return Err(OperationsError::Bounds("purge hybrid scope snapshot rows"));
+            }
+            for bytes in rows {
+                resolved.insert(decode_non_nil_uuid(&bytes, "purge scope snapshot_id")?);
+            }
+        }
+        crate::catalog::commit_read(tx, self.destination)?;
+        Ok(resolved.into_iter().collect())
+    }
+
+    /// Resolve the deduplicated, workspace-fenced list of `snapshot_id`s eligible for output purge.
+    ///
+    /// Explicit `snapshot_ids` that exist in the launch ledger under a different `workspace_id`
+    /// are excluded; explicit valid non-nil UUIDs absent from the catalog remain eligible so
+    /// orphaned disk output files can still be reclaimed.
+    ///
+    /// # Errors
+    /// Rejects nil identifiers or SQLite read / corruption failures.
+    pub fn resolve_purgeable_execution_snapshot_ids(
+        &self,
+        workspace_id: WorkspaceId,
+        explicit_ids: &[Uuid],
+        swarm_run_id: Option<Uuid>,
+    ) -> Result<Vec<Uuid>, OperationsError> {
+        if workspace_id.into_uuid().is_nil()
+            || explicit_ids.iter().any(Uuid::is_nil)
+            || swarm_run_id.is_some_and(|id| id.is_nil())
+        {
+            return Err(OperationsError::Bounds("purge snapshot identity"));
+        }
+        let mut resolved = BTreeSet::new();
+        if let Some(run_id) = swarm_run_id {
+            for id in self.list_execution_snapshot_ids_for_run(workspace_id, run_id)? {
+                resolved.insert(id);
+            }
+        }
+        if !explicit_ids.is_empty() {
+            let tx = self.connection.unchecked_transaction()?;
+            for &snapshot_id in explicit_ids {
+                match load_ledger_by_snapshot_id(&tx, snapshot_id)? {
+                    Some(ledger) if ledger.attempt_key().workspace_id() != workspace_id => {}
+                    Some(_) | None => {
+                        resolved.insert(snapshot_id);
+                    }
+                }
+            }
+            crate::catalog::commit_read(tx, self.destination)?;
+        }
+        Ok(resolved.into_iter().collect())
+    }
+
+    /// Read the durable provider model receipt by its exact `snapshot_id`.
+    ///
+    /// The returned receipt carries the persisted `ExecutionAttemptKey` and
+    /// Launch Ledger state so consumers can bind it to the exact DAG node.
+    ///
+    /// # Errors
+    /// Returns [`OperationsError`] on SQLite read failures or corrupt persisted state.
+    pub fn get_provider_model_receipt(
+        &self,
+        snapshot_id: Uuid,
+    ) -> Result<Option<ProviderModelReceipt>, OperationsError> {
+        let tx = self.connection.unchecked_transaction()?;
+        let receipt = match load_ledger_by_snapshot_id(&tx, snapshot_id)? {
+            Some(ledger) => {
+                let snapshot = load_snapshot_by_snapshot_id(&tx, snapshot_id)?
+                    .ok_or(OperationsError::Corrupt("launch ledger snapshot missing"))?;
+                if ledger.snapshot_id != snapshot.snapshot_id
+                    || ledger.attempt_key != snapshot.attempt_key
+                {
+                    return Err(OperationsError::Corrupt(
+                        "provider model receipt snapshot identity",
+                    ));
+                }
+                Some(ProviderModelReceipt::from_snapshot_and_ledger(
+                    &snapshot, &ledger,
+                ))
+            }
+            None => None,
+        };
+        crate::catalog::commit_read(tx, self.destination)?;
+        Ok(receipt)
+    }
+
     /// Transition an attempt's Launch Ledger from `Prepared` to `Spawned` once and only once.
     ///
     /// # Errors
@@ -954,8 +1464,12 @@ impl OperationsCatalog {
         ownership: ProcessOwnershipIdentity,
         spawned_at_ms: i64,
     ) -> Result<LaunchLedgerRecord, OperationsError> {
-        self.transition_ledger_row(attempt_key, expected_revision, spawned_at_ms, |state| {
-            match state {
+        self.transition_ledger_row(
+            attempt_key,
+            expected_revision,
+            spawned_at_ms,
+            None,
+            |state| match state {
                 LaunchLedgerState::Prepared => Ok(LaunchLedgerState::Spawned {
                     ownership,
                     spawned_at_ms,
@@ -963,8 +1477,8 @@ impl OperationsCatalog {
                 _ => Err(OperationsError::Conflict(
                     "execution attempt cannot be re-spawned",
                 )),
-            }
-        })
+            },
+        )
     }
 
     /// Transition an attempt's Launch Ledger from `Spawned` to `Exited`.
@@ -982,6 +1496,37 @@ impl OperationsCatalog {
             attempt_key,
             expected_revision,
             exited_at_ms,
+            None,
+            |state| match state {
+                LaunchLedgerState::Spawned { ownership, .. } => Ok(LaunchLedgerState::Exited {
+                    ownership,
+                    exit_code,
+                    exited_at_ms,
+                }),
+                _ => Err(OperationsError::Conflict(
+                    "execution attempt is not in Spawned state",
+                )),
+            },
+        )
+    }
+
+    /// Transition an attempt to `Exited` and atomically persist its process-owned output receipt.
+    ///
+    /// # Errors
+    /// Rejects a snapshot mismatch, non-`Spawned` row, stale revision, invalid timestamp, or DB error.
+    pub fn record_execution_exited_with_provider_capture(
+        &mut self,
+        expected_revision: u64,
+        exit_code: i32,
+        exited_at_ms: i64,
+        capture: ProviderModelCapture,
+    ) -> Result<LaunchLedgerRecord, OperationsError> {
+        let attempt_key = capture.attempt_key;
+        self.transition_ledger_row(
+            attempt_key,
+            expected_revision,
+            exited_at_ms,
+            Some(capture),
             |state| match state {
                 LaunchLedgerState::Spawned { ownership, .. } => Ok(LaunchLedgerState::Exited {
                     ownership,
@@ -1006,8 +1551,12 @@ impl OperationsCatalog {
         reason: LaunchUnknownReason,
         recorded_at_ms: i64,
     ) -> Result<LaunchLedgerRecord, OperationsError> {
-        self.transition_ledger_row(attempt_key, expected_revision, recorded_at_ms, |state| {
-            match state {
+        self.transition_ledger_row(
+            attempt_key,
+            expected_revision,
+            recorded_at_ms,
+            None,
+            |state| match state {
                 LaunchLedgerState::Spawned { ownership, .. } => Ok(LaunchLedgerState::Unknown {
                     ownership: Some(ownership),
                     reason,
@@ -1016,8 +1565,38 @@ impl OperationsCatalog {
                 _ => Err(OperationsError::Conflict(
                     "execution attempt is not in Spawned state",
                 )),
-            }
-        })
+            },
+        )
+    }
+
+    /// Transition an attempt to `Unknown` and atomically persist its drained output receipt.
+    ///
+    /// # Errors
+    /// Rejects a snapshot mismatch, non-`Spawned` row, stale revision, invalid timestamp, or DB error.
+    pub fn record_execution_unknown_with_provider_capture(
+        &mut self,
+        expected_revision: u64,
+        reason: LaunchUnknownReason,
+        recorded_at_ms: i64,
+        capture: ProviderModelCapture,
+    ) -> Result<LaunchLedgerRecord, OperationsError> {
+        let attempt_key = capture.attempt_key;
+        self.transition_ledger_row(
+            attempt_key,
+            expected_revision,
+            recorded_at_ms,
+            Some(capture),
+            |state| match state {
+                LaunchLedgerState::Spawned { ownership, .. } => Ok(LaunchLedgerState::Unknown {
+                    ownership: Some(ownership),
+                    reason,
+                    recorded_at_ms,
+                }),
+                _ => Err(OperationsError::Conflict(
+                    "execution attempt is not in Spawned state",
+                )),
+            },
+        )
     }
 
     fn transition_ledger_row(
@@ -1025,6 +1604,7 @@ impl OperationsCatalog {
         attempt_key: ExecutionAttemptKey,
         expected_revision: u64,
         observed_at_ms: i64,
+        provider_capture: Option<ProviderModelCapture>,
         build_next_state: impl FnOnce(LaunchLedgerState) -> Result<LaunchLedgerState, OperationsError>,
     ) -> Result<LaunchLedgerRecord, OperationsError> {
         validate_ledger_transition_inputs(expected_revision, observed_at_ms)?;
@@ -1033,6 +1613,20 @@ impl OperationsCatalog {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current = load_ledger_by_attempt(&tx, attempt_key)?
             .ok_or(OperationsError::Conflict("execution launch ledger missing"))?;
+        let provider_model_capture = match provider_capture {
+            Some(capture)
+                if capture.snapshot_id == current.snapshot_id
+                    && capture.attempt_key == current.attempt_key =>
+            {
+                capture
+            }
+            Some(_) => {
+                return Err(OperationsError::Conflict(
+                    "provider model capture snapshot or attempt mismatch",
+                ));
+            }
+            None => ProviderModelCapture::unavailable(current.snapshot_id, current.attempt_key),
+        };
         let next_state = build_next_state(current.state)?;
         if current.revision != expected_revision {
             return Err(OperationsError::Conflict(
@@ -1046,6 +1640,7 @@ impl OperationsCatalog {
             expected_revision,
             next_revision,
             &next_state,
+            &provider_model_capture,
             observed_at_ms,
         )?;
         tx.commit()
@@ -1057,6 +1652,7 @@ impl OperationsCatalog {
             snapshot_id: current.snapshot_id,
             attempt_key,
             state: next_state,
+            provider_model_capture,
             revision: next_revision,
             updated_at_ms: observed_at_ms,
         })
@@ -1104,12 +1700,17 @@ impl OperationsCatalog {
                 row.revision,
                 next_revision,
                 &next_state,
+                &ProviderModelCapture::unavailable(row.snapshot_id, row.attempt_key),
                 reconciled_at_ms,
             )?;
             updated_records.push(LaunchLedgerRecord {
                 snapshot_id: row.snapshot_id,
                 attempt_key: row.attempt_key,
                 state: next_state,
+                provider_model_capture: ProviderModelCapture::unavailable(
+                    row.snapshot_id,
+                    row.attempt_key,
+                ),
                 revision: next_revision,
                 updated_at_ms: reconciled_at_ms,
             });
@@ -1348,6 +1949,7 @@ fn update_ledger_state(
     expected_revision: u64,
     next_revision: u64,
     next_state: &LaunchLedgerState,
+    provider_model_capture: &ProviderModelCapture,
     updated_at_ms: i64,
 ) -> Result<(), OperationsError> {
     let encoded = encode_ledger_state(next_state);
@@ -1365,6 +1967,9 @@ fn update_ledger_state(
             encoded.recorded_at_ms,
             crate::catalog::signed(next_revision)?,
             updated_at_ms,
+            i64::from(provider_model_capture.output_closed),
+            i64::from(provider_model_capture.output_truncated),
+            provider_model_capture.observed_model.as_deref(),
             crate::catalog::signed(expected_revision)?,
         ],
     )?;
@@ -1394,6 +1999,9 @@ struct RawLedgerRow {
     state_recorded_at_ms: Option<i64>,
     revision: i64,
     updated_at_ms: i64,
+    output_capture_closed: i64,
+    output_capture_truncated: i64,
+    provider_reported_model: Option<String>,
 }
 
 fn read_raw_ledger_row(row: &Row<'_>) -> rusqlite::Result<RawLedgerRow> {
@@ -1415,6 +2023,9 @@ fn read_raw_ledger_row(row: &Row<'_>) -> rusqlite::Result<RawLedgerRow> {
         state_recorded_at_ms: row.get(14)?,
         revision: row.get(15)?,
         updated_at_ms: row.get(16)?,
+        output_capture_closed: row.get(17)?,
+        output_capture_truncated: row.get(18)?,
+        provider_reported_model: row.get(19)?,
     })
 }
 
@@ -1436,6 +2047,34 @@ fn decode_ledger_row(raw: RawLedgerRow) -> Result<LaunchLedgerRecord, Operations
         raw.unknown_reason.as_deref(),
         raw.state_recorded_at_ms,
     )?;
+    let output_closed =
+        decode_bool_flag(raw.output_capture_closed, "ledger output_capture_closed")?;
+    let output_truncated = decode_bool_flag(
+        raw.output_capture_truncated,
+        "ledger output_capture_truncated",
+    )?;
+    if output_closed
+        && !matches!(
+            &state,
+            LaunchLedgerState::Exited { .. } | LaunchLedgerState::Unknown { .. }
+        )
+    {
+        return Err(OperationsError::Corrupt(
+            "ledger output capture process state",
+        ));
+    }
+    if raw.provider_reported_model.as_deref().is_some_and(|model| {
+        !output_closed || output_truncated || !ProviderModelCapture::is_valid_provider_model(model)
+    }) {
+        return Err(OperationsError::Corrupt("ledger provider model capture"));
+    }
+    let provider_model_capture = ProviderModelCapture {
+        snapshot_id,
+        attempt_key,
+        output_closed,
+        output_truncated,
+        observed_model: raw.provider_reported_model,
+    };
     if raw.updated_at_ms < 0 {
         return Err(OperationsError::Corrupt("ledger updated_at_ms"));
     }
@@ -1443,6 +2082,7 @@ fn decode_ledger_row(raw: RawLedgerRow) -> Result<LaunchLedgerRecord, Operations
         snapshot_id,
         attempt_key,
         state,
+        provider_model_capture,
         revision: decode_positive_u64(raw.revision, "ledger revision")?,
         updated_at_ms: raw.updated_at_ms,
     })
@@ -1626,7 +2266,7 @@ fn decode_snapshot_row(
         .map_err(|_| OperationsError::Corrupt("snapshot profile_revision"))?;
     let resolved_engine = CliEngine::parse(&raw.resolved_engine)
         .map_err(|_| OperationsError::Corrupt("snapshot resolved_engine"))?;
-    if !is_engine_model_compatible(resolved_engine, &raw.resolved_model)
+    if !is_engine_model_structurally_compatible(resolved_engine, &raw.resolved_model)
         || raw.resolved_model.len() > 128
     {
         return Err(OperationsError::Corrupt("snapshot resolved_model"));
@@ -1809,6 +2449,21 @@ fn load_ledger_by_snapshot_id(
         )
         .optional()?;
     raw.map(decode_ledger_row).transpose()
+}
+
+fn load_snapshot_by_snapshot_id(
+    connection: &Connection,
+    snapshot_id: Uuid,
+) -> Result<Option<AssignmentExecutionSnapshot>, OperationsError> {
+    let raw = connection
+        .query_row(
+            SELECT_SNAPSHOT_BY_SNAPSHOT_ID_SQL,
+            params![snapshot_id.as_bytes()],
+            read_raw_snapshot_row,
+        )
+        .optional()?;
+    raw.map(|row| decode_snapshot_row(row).map(|(snapshot, _)| snapshot))
+        .transpose()
 }
 
 fn load_snapshot_and_ledger_by_attempt(
@@ -2163,7 +2818,6 @@ mod tests {
         let incompatible_cases = [
             (CliEngine::Codex, "claude-sonnet-4"),
             (CliEngine::Codex, "gemini-2.5-pro"),
-            (CliEngine::Codex, "gpt-5-retired"),
             (CliEngine::Agy, "codex-spark-1"),
         ];
         for (index, (engine, model)) in incompatible_cases.into_iter().enumerate() {
@@ -2179,6 +2833,37 @@ mod tests {
                 outcome,
                 Err(SnapshotValidationError::IncompatibleEngineModel)
             );
+        }
+
+        // Retired models are rejected at both preference creation and snapshot compatibility checks,
+        // while active successors (gpt-6.1-sol, gpt-6.2-sol, gemini-4-argon) remain accepted.
+        for (engine, model) in [
+            (CliEngine::Codex, "gpt-5-retired"),
+            (CliEngine::Codex, "gpt-5.6-sol"),
+            (CliEngine::Codex, "gpt-5.6-terra"),
+            (CliEngine::Codex, "gpt-6-sol"),
+            (CliEngine::Codex, "gpt-6-sol-xhigh"),
+            (CliEngine::Agy, "gemini-3.8-flash"),
+            (CliEngine::Agy, "gemini-3-8-flash-high"),
+        ] {
+            assert!(!is_engine_model_compatible(engine, model), "model={model}");
+            assert!(
+                ExecutionPreference::new(engine, model.to_owned(), None, vec![], None).is_err(),
+                "ExecutionPreference must reject retired model {model}"
+            );
+        }
+        for (index, (engine, model)) in [
+            (CliEngine::Codex, "gpt-6.1-sol"),
+            (CliEngine::Codex, "gpt-6.2-sol"),
+            (CliEngine::Agy, "gemini-4-argon"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let resolved = SnapshotBuilder::new(u128::try_from(index + 20)?)
+                .engine_model(engine, model)
+                .build_resolved()?;
+            assert_eq!(resolved.resolved_model(), model);
         }
 
         let valid_agy = SnapshotBuilder::new(30).engine_model(CliEngine::Agy, "claude-sonnet-4-6");
@@ -2265,6 +2950,20 @@ mod tests {
                 recorded_at_ms: 5_000,
             }
         );
+        let recovered_receipt = catalog
+            .get_provider_model_receipt(snap_spawned.snapshot_id())?
+            .ok_or("expected recovered provider model receipt")?;
+        assert_eq!(recovered_receipt.snapshot_id(), snap_spawned.snapshot_id());
+        assert_eq!(recovered_receipt.attempt_key(), snap_spawned.attempt_key());
+        assert!(matches!(
+            recovered_receipt.launch_state(),
+            LaunchLedgerState::Unknown {
+                reason: LaunchUnknownReason::BootRecoveryAfterSpawn,
+                ..
+            }
+        ));
+        assert!(!recovered_receipt.capture_closed());
+        assert!(recovered_receipt.observed_model().is_none());
         Ok(())
     }
 
@@ -2299,6 +2998,148 @@ mod tests {
                 recorded_at_ms: 4_000,
             }
         );
+        Ok(())
+    }
+
+    #[test]
+    fn provider_model_receipt_uses_exact_capture_and_survives_reopen() -> TestResult {
+        let (guard, mut catalog) = TempCatalog::open()?;
+        let snapshot = SnapshotBuilder::new(41)
+            .engine_model(CliEngine::Agy, "claude-sonnet-5-5-medium")
+            .build_resolved()?;
+        catalog.commit_assignment_execution_snapshot(Uuid::from_u128(0x6960), &snapshot)?;
+        let owner = ProcessOwnershipIdentity::new(
+            7800,
+            7800,
+            "2026-11-15T12:06:00Z".to_owned(),
+            "boot-delta".to_owned(),
+        )?;
+        catalog.record_execution_spawned(snapshot.attempt_key(), 1, owner, 3_100)?;
+
+        let mismatched_capture = ProviderModelCapture::new(
+            Uuid::from_u128(0x6961),
+            snapshot.attempt_key(),
+            true,
+            false,
+            Some("gemini-4-hydrogen".to_owned()),
+        );
+        assert!(matches!(
+            catalog.record_execution_exited_with_provider_capture(2, 0, 3_200, mismatched_capture,),
+            Err(OperationsError::Conflict(
+                "provider model capture snapshot or attempt mismatch"
+            ))
+        ));
+
+        let capture = ProviderModelCapture::new(
+            snapshot.snapshot_id(),
+            snapshot.attempt_key(),
+            true,
+            false,
+            Some("gemini-4-hydrogen".to_owned()),
+        );
+        catalog.record_execution_exited_with_provider_capture(2, 0, 3_200, capture)?;
+        let receipt = catalog
+            .get_provider_model_receipt(snapshot.snapshot_id())?
+            .ok_or("expected provider model receipt")?;
+        assert_eq!(receipt.snapshot_id(), snapshot.snapshot_id());
+        assert_eq!(receipt.attempt_key(), snapshot.attempt_key());
+        assert_eq!(receipt.requested_model(), "claude-sonnet-5-5-medium");
+        assert_eq!(receipt.observed_model(), Some("gemini-4-hydrogen"));
+        assert!(receipt.capture_closed());
+        assert!(!receipt.capture_truncated());
+        assert!(matches!(
+            receipt.launch_state(),
+            LaunchLedgerState::Exited { exit_code: 0, .. }
+        ));
+        assert!(
+            catalog
+                .get_provider_model_receipt(Uuid::from_u128(0x6962))?
+                .is_none()
+        );
+
+        let incomplete = ProviderModelCapture::new(
+            snapshot.snapshot_id(),
+            snapshot.attempt_key(),
+            false,
+            false,
+            Some("gemini-4-hydrogen".to_owned()),
+        );
+        assert!(incomplete.observed_model().is_none());
+        let truncated = ProviderModelCapture::new(
+            snapshot.snapshot_id(),
+            snapshot.attempt_key(),
+            true,
+            true,
+            Some("gemini-4-hydrogen".to_owned()),
+        );
+        assert!(truncated.observed_model().is_none());
+
+        drop(catalog);
+        let reopened =
+            OperationsCatalog::open(&guard.dir.join("operations.sqlite3"), DESTINATION_ID)?;
+        let reopened_receipt = reopened
+            .get_provider_model_receipt(snapshot.snapshot_id())?
+            .ok_or("provider model receipt disappeared after reopen")?;
+        assert_eq!(reopened_receipt, receipt);
+        assert_eq!(reopened_receipt.matches_requested_model(), Some(false));
+        Ok(())
+    }
+
+    #[test]
+    fn provider_model_receipt_canonicalizes_agy_families_and_rejects_cross_family_mismatch()
+    -> TestResult {
+        let (_guard, mut catalog) = TempCatalog::open()?;
+        let owner = ProcessOwnershipIdentity::new(
+            7_001,
+            7_001,
+            "2026-11-27T01:00:00Z".to_owned(),
+            "boot-agy".to_owned(),
+        )?;
+        for (attempt, requested, observed, expected_match) in [
+            (1_u32, "claude-opus-5-5-high", "claude-opus-5-5", true),
+            (2, "claude-opus-5-5", "claude-opus-5-5-medium", true),
+            (3, "claude-sonnet-5-5-high", "claude-sonnet-5-5-low", true),
+            (4, "gemini-4-argon", "gemini-4-argon-high", true),
+            (5, "gemini-4-hydrogen-xhigh", "gemini-4-hydrogen", true),
+            (6, "claude-opus-5-5", "claude-sonnet-5-5", false),
+            (7, "gemini-4-argon", "gemini-4-carbon", false),
+        ] {
+            let snapshot = SnapshotBuilder::new(50 + u128::from(attempt))
+                .attempt(attempt)
+                .engine_model(CliEngine::Agy, requested)
+                .build_resolved()?;
+            catalog.commit_assignment_execution_snapshot(
+                Uuid::from_u128(0x7900 + u128::from(attempt)),
+                &snapshot,
+            )?;
+            catalog.record_execution_spawned(
+                snapshot.attempt_key(),
+                1,
+                owner.clone(),
+                3_100 + i64::from(attempt),
+            )?;
+            let capture = ProviderModelCapture::new(
+                snapshot.snapshot_id(),
+                snapshot.attempt_key(),
+                true,
+                false,
+                Some(observed.to_owned()),
+            );
+            catalog.record_execution_exited_with_provider_capture(
+                2,
+                0,
+                3_200 + i64::from(attempt),
+                capture,
+            )?;
+            let receipt = catalog
+                .get_provider_model_receipt(snapshot.snapshot_id())?
+                .ok_or("expected provider model receipt")?;
+            assert_eq!(
+                receipt.matches_requested_model(),
+                Some(expected_match),
+                "requested={requested} observed={observed}"
+            );
+        }
         Ok(())
     }
 }

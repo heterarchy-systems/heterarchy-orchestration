@@ -9,7 +9,7 @@ mod decision;
 mod existing_home_transfer;
 mod schema;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 pub(crate) mod workspace_hold;
 
 use forge_domain::{ActivityId, AgentInstanceId, AgentSessionId, TimestampMillis, WorkspaceId};
@@ -27,11 +27,11 @@ use crate::{
     teams, wire,
 };
 
-const GLOBAL_TEAM_MEMBER_CAP: u8 = 8;
+const GLOBAL_TEAM_MEMBER_CAP: u8 = 12;
 const TEAM_EXPANSION_COOLDOWN_MS: i64 = 60 * 60 * 1_000;
 const MAX_EXPANSION_REASON_BYTES: usize = 2_048;
 
-/// A Team-specific registered-member cap, bounded by the user-confirmed hard
+/// A Team-specific registered-member cap, bounded by the 12-member logical
 /// system cap. Zero is representable so the configured value is not silently
 /// rewritten; a new Team's existing minimum initial roster makes zero
 /// impossible at creation.
@@ -39,7 +39,7 @@ const MAX_EXPANSION_REASON_BYTES: usize = 2_048;
 pub struct TeamMemberCapacity(u8);
 
 impl TeamMemberCapacity {
-    /// Construct an explicit Team limit in the user-confirmed range `0..=8`.
+    /// Construct an explicit Team limit in the logical member range `0..=12`.
     ///
     /// # Errors
     /// Rejects any value above the global Team hard cap.
@@ -1498,6 +1498,17 @@ impl OperationsCatalog {
 /// Return exact schema objects for Main's schema-58 additive migration.
 pub(crate) const fn schema_objects() -> &'static [(&'static str, &'static str, &'static str)] {
     schema::schema_objects()
+}
+
+/// Migrate the Operations Team capacity hard cap while preserving capacity
+/// history and its dependent expansion requests.
+///
+/// # Errors
+/// Returns a catalog error when the legacy capacity table cannot be rebuilt.
+pub(crate) fn migrate_v2_team_capacity_hard_cap(
+    transaction: &Transaction<'_>,
+) -> Result<(), OperationsError> {
+    schema::migrate_v2_team_capacity_hard_cap(transaction)
 }
 
 pub(crate) fn create_schema(transaction: &Transaction<'_>) -> Result<(), OperationsError> {
