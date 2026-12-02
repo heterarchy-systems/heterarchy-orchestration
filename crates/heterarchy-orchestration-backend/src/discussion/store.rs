@@ -32,8 +32,8 @@ use super::wire::{
     DiscussionTerminationReason, DiscussionTurnAttributionWire, DiscussionTurnWire,
     ForkDiscussionRequest, ModeratorSystemPromptDeleteResponse, ModeratorSystemPromptItemWire,
     ParticipantModelSwapWire, RecordDiscussionPlanLaunchWire, UpsertModeratorSystemPromptRequest,
-    compute_spec_sha256, legacy_models_from_participants, merge_session_image_paths,
-    participants_from_legacy_models, sha256_hex, validate_participants,
+    compute_spec_sha256, is_valid_skill_participant_scope, legacy_models_from_participants,
+    merge_session_image_paths, participants_from_legacy_models, sha256_hex, validate_participants,
     validate_skill_instructions, validate_skill_participants,
 };
 
@@ -1154,6 +1154,24 @@ impl DiscussionStore {
         Ok(AttemptMutationOutcome::Applied(Box::new(record)))
     }
 
+    /// List the exact identities of attempts whose Runner outcome is still `unknown`.
+    pub(crate) fn list_unknown_attempts(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<AttemptIdentity>, DiscussionStoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT step_id, run_id, runner_instance_id FROM discussion_step_attempts WHERE session_id = ?1 AND state = 'unknown' ORDER BY created_at_ms, run_id",
+        )?;
+        let rows = stmt.query_map(params![session_id], |row| {
+            Ok(AttemptIdentity {
+                step_id: StepIdentity(row.get(0)?),
+                run_id: row.get(1)?,
+                runner_instance_id: row.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
     /// Attach a trusted Runner receipt to an attempt retained by startup recovery.
     /// This recovery write is only accepted while the session remains terminal.
     pub(crate) fn record_recovered_attempt_receipt(
@@ -1406,9 +1424,15 @@ impl DiscussionStore {
         let round_counter = u32_from_i64(round_raw)?;
         let max_rounds = u32_from_i64(max_raw)?;
         let interventions = load_unconsumed_interventions_in_tx(&tx, &fence.session_id)?;
-        let resume_index = steps
-            .iter()
-            .position(|step| step.status != DiscussionStepStatus::Completed);
+        // `Failed` is terminal here: a multi-party Phase 4 seat that failed is recorded as
+        // NoResponse (AC04) and must not keep the finished pipeline `running`. Legacy failures
+        // never reach this point (they end the run through `finish_fenced_run`).
+        let resume_index = steps.iter().position(|step| {
+            !matches!(
+                step.status,
+                DiscussionStepStatus::Completed | DiscussionStepStatus::Failed
+            )
+        });
 
         if let Some(insert_at) = resume_index {
             if !interventions.is_empty() {
@@ -1818,6 +1842,17 @@ impl DiscussionStore {
             return Ok(ResumeSessionOutcome::UnresolvedAttempt);
         }
 
+        // Multi-party sessions are phase-driven: the engine loop decides from persisted phase
+        // attribution what runs next, so a pause after every step completed stays resumable.
+        let (multi_party_spec, step_attrs_json): (Option<String>, String) = tx.query_row(
+            "SELECT spec_json, step_attributions_json FROM discussion_sessions WHERE session_id = ?1",
+            params![session_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let is_multi_party = multi_party_spec.is_some()
+            && !serde_json::from_str::<Vec<DiscussionStepAttributionWire>>(&step_attrs_json)?
+                .is_empty();
+
         let mut combined_steps: Vec<DiscussionStepWire> = serde_json::from_str(&steps_json)?;
         let resume_index = combined_steps
             .iter()
@@ -1843,16 +1878,17 @@ impl DiscussionStore {
                 "추가 조건 검토",
                 now_ms,
             )?;
-            if combined_steps
-                .iter()
-                .all(|s| s.status == DiscussionStepStatus::Completed)
+            if !is_multi_party
+                && combined_steps
+                    .iter()
+                    .all(|s| s.status == DiscussionStepStatus::Completed)
             {
                 let start_idx = combined_steps.len();
                 combined_steps.extend(build_review_steps(next_round, max_rounds, start_idx, &goal));
                 cursor = start_idx;
             }
         }
-        if cursor >= combined_steps.len() {
+        if cursor >= combined_steps.len() && !is_multi_party {
             return Ok(ResumeSessionOutcome::InvalidState);
         }
         let next_generation = generation_raw
@@ -4849,8 +4885,12 @@ fn finalize_epoch_in_tx(
     let classification = classify_synthesis_outcome(synth_text, concluded_tag, continue_tag);
     let epoch_number = load_latest_epoch_number_in_tx(&tx, session_id)?.saturating_add(1);
     let hit_cap = round_counter >= max_rounds;
-    let needs_more =
-        classification.has_concrete_disagreement || classification.requests_continue_round;
+    // The Moderator's explicit `CONCLUDED` gate decision is authoritative: concluding while
+    // handing remaining disagreement to implementation or a user decision is a valid ending and
+    // must not be overridden by text heuristics. The extension prompt is only for a Moderator
+    // that asked for more rounds, or that gave no decision while concrete disagreement remains.
+    let needs_more = classification.requests_continue_round
+        || (!classification.explicitly_concluded && classification.has_concrete_disagreement);
     let already_decided_this_cap = last_cap_decision_rounds == Some(i64::from(max_rounds));
 
     if hit_cap && needs_more && !already_decided_this_cap {
@@ -4869,9 +4909,7 @@ fn finalize_epoch_in_tx(
         return Ok(StepCommitOutcome::PausedForExtension(Box::new(record)));
     }
 
-    let termination_reason = if hit_cap
-        && (needs_more || !classification.explicitly_concluded || already_decided_this_cap)
-    {
+    let termination_reason = if hit_cap && (needs_more || !classification.explicitly_concluded) {
         DiscussionTerminationReason::MaxRoundsReached
     } else {
         DiscussionTerminationReason::Converged
@@ -5834,7 +5872,7 @@ fn prepare_fork_context_in_tx(
                 skill
                     .participant_id
                     .as_deref()
-                    .is_none_or(|id| spec.participant(id).is_some())
+                    .is_none_or(|id| is_valid_skill_participant_scope(id, &spec.participants))
             });
         }
         validate_skill_participants(&skills, &spec.participants)
@@ -6317,6 +6355,11 @@ impl DiscussionStore {
     }
 
     /// Record ALL concurrent seat failures without overwriting each other and pause session (`AC17`).
+    ///
+    /// `state_patch` (budget, turn attributions, ...) is written in the same transaction as the
+    /// pause so in-flight accounting is never lost when the run stops. Attempts still `registered`
+    /// become `unknown` exactly like [`Self::finish_fenced_run`].
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_participant_failures_and_pause(
         &mut self,
         fence: &RunFence,
@@ -6324,6 +6367,7 @@ impl DiscussionStore {
         pause_reason: &str,
         unavailable_message: &str,
         quota_exhausted_role: Option<DiscussionParticipantRole>,
+        state_patch: Option<&MultiPartyStatePatch>,
         now_ms: i64,
     ) -> Result<Option<StoredDiscussionRecord>, DiscussionStoreError> {
         let tx = self
@@ -6331,6 +6375,9 @@ impl DiscussionStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         if check_run_fence_in_tx(&tx, fence)? != RunFenceState::Running {
             return Ok(None);
+        }
+        if let Some(patch) = state_patch {
+            apply_multi_party_patch_in_tx(&tx, &fence.session_id, patch, now_ms, Some(fence))?;
         }
         let existing_json: String = tx.query_row(
             "SELECT participant_failures_json FROM discussion_sessions WHERE session_id = ?1",
@@ -6362,6 +6409,10 @@ impl DiscussionStore {
                 step.status = DiscussionStepStatus::Stopped;
             }
         }
+        tx.execute(
+            "UPDATE discussion_step_attempts SET state = 'unknown', updated_at_ms = ?1 WHERE session_id = ?2 AND run_generation = ?3 AND state = 'registered'",
+            params![now_ms, fence.session_id, run_gen],
+        )?;
         let changed = tx.execute(
             r"
             UPDATE discussion_sessions
@@ -7056,13 +7107,21 @@ fn apply_multi_party_patch_in_tx(
 
 fn str_to_phase_kind(raw: &str) -> Option<DiscussionPhaseKind> {
     match raw {
-        "phase_0_setup" => Some(DiscussionPhaseKind::Phase0Setup),
-        "phase_1_opening" => Some(DiscussionPhaseKind::Phase1Opening),
-        "phase_2_issue_structuring" => Some(DiscussionPhaseKind::Phase2IssueStructuring),
-        "phase_3_cross_review" => Some(DiscussionPhaseKind::Phase3CrossReview),
-        "phase_3_5_resolution_draft" => Some(DiscussionPhaseKind::Phase35ResolutionDraft),
-        "phase_4_final_stance" => Some(DiscussionPhaseKind::Phase4FinalStance),
-        "phase_5_synthesis" => Some(DiscussionPhaseKind::Phase5Synthesis),
+        "phase_0_setup" | "phase0_setup" => Some(DiscussionPhaseKind::Phase0Setup),
+        "phase_1_opening" | "phase1_opening" => Some(DiscussionPhaseKind::Phase1Opening),
+        "phase_2_issue_structuring" | "phase2_issue_structuring" => {
+            Some(DiscussionPhaseKind::Phase2IssueStructuring)
+        }
+        "phase_3_cross_review" | "phase3_cross_review" => {
+            Some(DiscussionPhaseKind::Phase3CrossReview)
+        }
+        "phase_3_5_resolution_draft" | "phase35_resolution_draft" => {
+            Some(DiscussionPhaseKind::Phase35ResolutionDraft)
+        }
+        "phase_4_final_stance" | "phase4_final_stance" => {
+            Some(DiscussionPhaseKind::Phase4FinalStance)
+        }
+        "phase_5_synthesis" | "phase5_synthesis" => Some(DiscussionPhaseKind::Phase5Synthesis),
         _ => None,
     }
 }

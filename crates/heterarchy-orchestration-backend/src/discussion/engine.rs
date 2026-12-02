@@ -28,16 +28,17 @@ use super::handoff::{
 };
 use super::personas::{self, PersonaRegistryError};
 use super::prompt::{
-    AssistantScoutBrief, AssistantScoutPromptInput, MultiPartyAssistantScoutPromptInput,
-    MultiPartyPromptAssembly, MultiPartyPromptInput, PromptBuildInput,
-    assemble_multi_party_prompt_with_bundle, assemble_step_prompt_with_bundle,
+    AssistantScoutBrief, AssistantScoutPromptInput, GateDecision,
+    MultiPartyAssistantScoutPromptInput, MultiPartyPromptAssembly, MultiPartyPromptInput,
+    PromptBuildInput, assemble_multi_party_prompt_with_bundle, assemble_step_prompt_with_bundle,
     assistant_focus_slice, build_adaptive_round_steps, build_assistant_scout_prompt_with_bundle,
     build_format_repair_prompt, build_human_followup_steps, build_initial_steps,
     build_injected_steering_step, build_multiparty_assistant_scout_prompt_with_bundle,
     derive_session_title, evaluate_assigned_question_obligations,
     evaluate_four_axis_outcome_with_evidence, find_evaded_required_assignments,
-    parse_participant_turn_envelope, parse_phase_plan_envelope, parse_resolution_draft_envelope,
-    parse_synthesis_envelope, participant_role_label, should_continue_round,
+    parse_gate_decision, parse_participant_turn_envelope, parse_phase_plan_envelope,
+    parse_resolution_draft_envelope, parse_synthesis_envelope, participant_role_label,
+    resolve_skills_for_assistant_scout, resolve_skills_for_speaking_seat, should_continue_round,
     validate_participant_turn_in_context, validate_resolution_draft_in_context,
     validate_synthesis_in_context, verify_evidence_receipts_from_turns,
 };
@@ -64,20 +65,21 @@ use super::wire::{
     DiscussionPlanHandoffResponse, DiscussionPlanHandoffStartedWire,
     DiscussionPlanHandoffStreamSignal, DiscussionResolutionDraftWire, DiscussionRole,
     DiscussionSeatAssistantSpecWire, DiscussionSeatRole, DiscussionSeatSpecWire,
-    DiscussionSessionResponse, DiscussionSessionSummaryWire, DiscussionSpecWire, DiscussionStatus,
-    DiscussionStepAttributionWire, DiscussionStepStatus, DiscussionStepWire,
-    DiscussionStreamDoneWire, DiscussionStreamLiveEventWire, DiscussionStreamSignal,
-    DiscussionTurnAttributionWire, DiscussionTurnWire, DiscussionValidationError,
-    ForkDiscussionRequest, MAX_ACTIVE_DISCUSSION_ISSUES, MAX_DISCUSSION_ASSISTANTS_PER_SEAT,
-    MAX_LIVE_EVENTS_PER_STEP, ModeratorSystemPromptDeleteResponse, ModeratorSystemPromptItemWire,
-    ParticipantTurnEnvelope, PlanDiscussionHandoffRequest, ResumeDiscussionRequest,
-    StoredPromptBundleState, UpdateDiscussionRequest, UpsertDiscussionPersonaRequest,
-    UpsertModeratorSystemPromptRequest, compute_spec_sha256, legacy_models_from_participants,
-    models_contain_retired, normalize_create_request, participants_contain_retired, sha256_hex,
-    validate_adr_draft_request, validate_create_compaction_request, validate_fork_request,
-    validate_intervention_request, validate_moderator_prompt_upsert,
-    validate_phase_plan_before_dispatch, validate_plan_handoff_request, validate_resume_request,
-    validate_session_id, validate_update_request,
+    DiscussionSessionResponse, DiscussionSessionSummaryWire, DiscussionSkillInstructionWire,
+    DiscussionSpecWire, DiscussionStatus, DiscussionStepAttributionWire, DiscussionStepStatus,
+    DiscussionStepWire, DiscussionStreamDoneWire, DiscussionStreamLiveEventWire,
+    DiscussionStreamSignal, DiscussionTurnAttributionWire, DiscussionTurnWire,
+    DiscussionValidationError, ForkDiscussionRequest, MAX_ACTIVE_DISCUSSION_ISSUES,
+    MAX_DISCUSSION_ASSISTANTS_PER_SEAT, MAX_LIVE_EVENTS_PER_STEP, ModeratorResolutionDraftEnvelope,
+    ModeratorSystemPromptDeleteResponse, ModeratorSystemPromptItemWire, ParticipantTurnEnvelope,
+    PlanDiscussionHandoffRequest, ResumeDiscussionRequest, StoredPromptBundleState,
+    UpdateDiscussionRequest, UpsertDiscussionPersonaRequest, UpsertModeratorSystemPromptRequest,
+    compute_spec_sha256, legacy_models_from_participants, models_contain_retired,
+    normalize_create_request, participants_contain_retired, sha256_hex, validate_adr_draft_request,
+    validate_create_compaction_request, validate_fork_request, validate_intervention_request,
+    validate_moderator_prompt_upsert, validate_phase_plan_before_dispatch,
+    validate_plan_handoff_request, validate_resume_request, validate_session_id,
+    validate_update_request,
 };
 
 const MAX_ACTIVE_DISCUSSIONS: usize = 8;
@@ -85,6 +87,15 @@ const MAX_ACTIVE_PLAN_HANDOFF_STREAMS: usize = 16;
 const PLAN_HANDOFF_STREAM_CAPACITY: usize = 64;
 const STREAM_BROADCAST_CAPACITY: usize = 256;
 const RUNNER_CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
+/// Upper bound for the whole unknown-attempt recovery pass run before resume/follow-up.
+const UNKNOWN_ATTEMPT_RECOVERY_TIMEOUT: Duration = Duration::from_secs(15);
+/// Runner health probe bound shared by run start and unknown-attempt recovery.
+const RUNNER_HEALTH_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+/// Cancel/re-probe attempts for an attempt the current runner still reports active.
+const UNKNOWN_ATTEMPT_CANCEL_PROBES: u32 = 3;
+const UNKNOWN_ATTEMPT_REPROBE_DELAY: Duration = Duration::from_secs(1);
+/// Upper bound (chars) for model-derived parse/validation errors surfaced in pause reasons.
+const MAX_SURFACED_ERROR_CHARS: usize = 500;
 
 #[derive(Debug)]
 pub(crate) enum DiscussionError {
@@ -95,6 +106,9 @@ pub(crate) enum DiscussionError {
     PersonaNotFound,
     ModeratorPromptNotFound,
     InvalidState,
+    /// A previous Runner attempt is still `unknown` after the bounded recovery probe
+    /// (runner unreachable or the run is still active), so resuming could duplicate work.
+    UnresolvedAttempt,
     ResumeIncompatible {
         code: &'static str,
         message: &'static str,
@@ -133,8 +147,8 @@ impl From<DiscussionStoreError> for DiscussionError {
             }
             DiscussionStoreError::InvalidState
             | DiscussionStoreError::StaleRunFence
-            | DiscussionStoreError::UnattributedLegacyTurns
-            | DiscussionStoreError::UnresolvedAttempt => Self::InvalidState,
+            | DiscussionStoreError::UnattributedLegacyTurns => Self::InvalidState,
+            DiscussionStoreError::UnresolvedAttempt => Self::UnresolvedAttempt,
             other => {
                 warn!(error = %other, "discussion store operation failed");
                 Self::Unavailable
@@ -724,6 +738,10 @@ impl DiscussionManager {
             return Ok(self.overlay_runtime_fields(existing.response));
         }
 
+        // Resolve `unknown` attempts from durable Runner evidence before any mutation, so the
+        // store precondition below only refuses when the outcome is genuinely unconfirmed.
+        Box::pin(self.recover_unknown_attempts(session_id, process_runner.runner_addr())).await?;
+
         let harness = self
             .resolve_resumable_harness(&existing, harness_path.clone())
             .await?;
@@ -759,11 +777,17 @@ impl DiscussionManager {
             ));
         }
 
-        if !existing
-            .response
-            .steps
-            .iter()
-            .any(|step| step.status != DiscussionStepStatus::Completed)
+        // Multi-party sessions are phase-driven: a pause after every step completed (moderator
+        // parse/validation failure, needs-response, budget wait) must stay resumable because the
+        // multi-party loop decides from persisted phase attribution what runs next.
+        let is_multi_party =
+            !existing.response.step_attributions.is_empty() && existing.response.spec.is_some();
+        if !is_multi_party
+            && !existing
+                .response
+                .steps
+                .iter()
+                .any(|step| step.status != DiscussionStepStatus::Completed)
         {
             return Err(DiscussionError::InvalidState);
         }
@@ -802,9 +826,12 @@ impl DiscussionManager {
                 ..
             } => (*record, resume_index),
             ResumeSessionOutcome::NotFound => return Err(DiscussionError::NotFound),
-            ResumeSessionOutcome::InvalidState
-            | ResumeSessionOutcome::UnattributedLegacyTurns
-            | ResumeSessionOutcome::UnresolvedAttempt => return Err(DiscussionError::InvalidState),
+            ResumeSessionOutcome::UnresolvedAttempt => {
+                return Err(DiscussionError::UnresolvedAttempt);
+            }
+            ResumeSessionOutcome::InvalidState | ResumeSessionOutcome::UnattributedLegacyTurns => {
+                return Err(DiscussionError::InvalidState);
+            }
         };
 
         self.spawn_worker(
@@ -895,6 +922,7 @@ impl DiscussionManager {
             (loaded, None)
         };
 
+        let copied_turn_attributions = fork_slice.copied_turn_attributions;
         let copied_turns = fork_slice.copied_turns;
         let copied_steps = fork_slice.copied_steps;
         let base_round = fork_slice.base_round;
@@ -940,6 +968,7 @@ impl DiscussionManager {
         let initial_status = if is_fork_moderator_conclusion(
             &copied_turns,
             &copied_steps,
+            &copied_turn_attributions,
             &harness,
             base_round,
             max_rounds,
@@ -1109,6 +1138,93 @@ impl DiscussionManager {
             Ok(created)
         })
         .await
+    }
+
+    /// Resolve this session's `unknown` Runner attempts before a resume/follow-up precondition.
+    ///
+    /// Rules (Runner `POST /v1/runs/{id}/cancel` always answers `{run_id, cancelled}`):
+    /// a boot-qualified attempt from another Runner boot is `Reaped`; for the live instance a
+    /// `cancelled=false` answer is `Reaped`; `cancelled=true` is re-probed (bounded) and stays
+    /// `unknown` while active. Any health/client failure leaves the attempt `unknown`. The whole
+    /// pass is time-bounded, holds no lock across `.await`, and the final verdict is re-read from
+    /// SQLite. Returns how many receipts this call recorded (each bumps `revision` by one).
+    async fn recover_unknown_attempts(
+        &self,
+        session_id: &str,
+        runner_addr: Option<std::net::SocketAddr>,
+    ) -> Result<u64, DiscussionError> {
+        let sid = session_id.to_owned();
+        let unknown = self
+            .with_store(move |store| Ok(store.list_unknown_attempts(&sid)?))
+            .await?;
+        if unknown.is_empty() {
+            return Ok(0);
+        }
+        let runner_addr = runner_addr.ok_or(DiscussionError::RunnerUnconfigured)?;
+        let mut recorded = 0_u64;
+        if let Ok(client) = RunnerHttpClient::new(runner_addr) {
+            let pass = async {
+                let Some(current_instance) = probe_runner_instance_id(&client, runner_addr).await
+                else {
+                    warn!(
+                        session_id,
+                        unknown_attempts = unknown.len(),
+                        "runner health probe failed; unknown discussion attempts stay unresolved"
+                    );
+                    return;
+                };
+                let fallback_instance = fallback_runner_instance_id(runner_addr);
+                for attempt in &unknown {
+                    if !probe_unknown_attempt(
+                        &client,
+                        attempt,
+                        &current_instance,
+                        &fallback_instance,
+                    )
+                    .await
+                    {
+                        continue;
+                    }
+                    let sid_rec = session_id.to_owned();
+                    let attempt_rec = attempt.clone();
+                    let now_ms = current_millis();
+                    if let Ok(AttemptMutationOutcome::Applied(_)) = self
+                        .with_store(move |store| {
+                            Ok(store.record_recovered_attempt_receipt(
+                                &sid_rec,
+                                &attempt_rec,
+                                AttemptReceipt::Reaped,
+                                now_ms,
+                            )?)
+                        })
+                        .await
+                    {
+                        recorded += 1;
+                    }
+                }
+            };
+            if tokio::time::timeout(UNKNOWN_ATTEMPT_RECOVERY_TIMEOUT, pass)
+                .await
+                .is_err()
+            {
+                warn!(session_id, "unknown discussion attempt recovery timed out");
+            }
+        }
+        let sid = session_id.to_owned();
+        let remaining = self
+            .with_store(move |store| Ok(store.list_unknown_attempts(&sid)?))
+            .await?;
+        if remaining.is_empty() {
+            return Ok(recorded);
+        }
+        warn!(
+            session_id,
+            remaining = remaining.len(),
+            recovered = recorded,
+            run_ids = ?remaining.iter().map(|a| a.run_id.as_str()).collect::<Vec<_>>(),
+            "discussion attempts remain unknown after bounded runner recovery"
+        );
+        Err(DiscussionError::UnresolvedAttempt)
     }
 
     async fn resolve_resumable_harness(
@@ -1450,14 +1566,14 @@ impl DiscussionManager {
                     self.broadcast_snapshot(&snapshot);
                     return Ok(snapshot);
                 }
-                self.activate_and_spawn_intervention_followup(
+                Box::pin(self.activate_and_spawn_intervention_followup(
                     session_id,
                     record.response.revision,
                     &record.response.preset_id,
                     prepared_followup,
                     harness_path,
                     process_runner,
-                )
+                ))
                 .await
             }
         }
@@ -1527,6 +1643,11 @@ impl DiscussionManager {
             let permit = self.acquire_run_permit()?;
             (runner_addr, harness, permit)
         };
+        // Each recovered receipt advances the session revision by exactly one, so the CAS
+        // expectation moves with our own writes only; any foreign change still reads as stale.
+        let recovered =
+            Box::pin(self.recover_unknown_attempts(session_id, Some(runner_addr))).await?;
+        let expected_revision = expected_revision.saturating_add(recovered);
         let sid = session_id.to_owned();
         let harness_for_steps = harness.clone();
         let activation = self
@@ -1564,10 +1685,10 @@ impl DiscussionManager {
                 .await
             }
             RunActivationOutcome::NotFound => Err(DiscussionError::NotFound),
+            RunActivationOutcome::UnresolvedAttempt => Err(DiscussionError::UnresolvedAttempt),
             RunActivationOutcome::InvalidState
             | RunActivationOutcome::StaleRevision
-            | RunActivationOutcome::UnattributedLegacyTurns
-            | RunActivationOutcome::UnresolvedAttempt => Err(DiscussionError::InvalidState),
+            | RunActivationOutcome::UnattributedLegacyTurns => Err(DiscussionError::InvalidState),
         }
     }
 
@@ -2183,6 +2304,10 @@ impl DiscussionManager {
                 return false;
             }
         };
+        let speaker_participant_id =
+            participant_id_for_legacy_role(record.response.spec.as_ref(), step.role);
+        let speaking_skills =
+            scoped_skills_for_speaking_seat(record, speaker_participant_id, Some(step.role));
         let prompt = assemble_step_prompt_with_bundle(
             &PromptBuildInput {
                 harness,
@@ -2190,11 +2315,8 @@ impl DiscussionManager {
                 goal: &record.response.goal,
                 workspace_name: record.response.workspace_name.as_deref(),
                 workspace_path: record.response.workspace_path.as_deref(),
-                participant_id: participant_id_for_legacy_role(
-                    record.response.spec.as_ref(),
-                    step.role,
-                ),
-                skill_instructions: &record.skill_instructions,
+                participant_id: speaker_participant_id,
+                skill_instructions: &speaking_skills,
                 personas: &record.response.personas,
                 previous_turns,
                 assistant_briefs: &assistant_briefs,
@@ -2923,6 +3045,10 @@ impl DiscussionManager {
             Ok(briefs) => briefs,
             Err(BackstageScoutAbort::Cancelled) => return StepRunOutcome::Cancelled,
         };
+        let speaker_participant_id =
+            participant_id_for_legacy_role(record.response.spec.as_ref(), step.role);
+        let speaking_skills =
+            scoped_skills_for_speaking_seat(record, speaker_participant_id, Some(step.role));
         let prompt = assemble_step_prompt_with_bundle(
             &PromptBuildInput {
                 harness,
@@ -2930,11 +3056,8 @@ impl DiscussionManager {
                 goal: &record.response.goal,
                 workspace_name: record.response.workspace_name.as_deref(),
                 workspace_path: record.response.workspace_path.as_deref(),
-                participant_id: participant_id_for_legacy_role(
-                    record.response.spec.as_ref(),
-                    step.role,
-                ),
-                skill_instructions: &record.skill_instructions,
+                participant_id: speaker_participant_id,
+                skill_instructions: &speaking_skills,
                 personas: &record.response.personas,
                 previous_turns: &[],
                 assistant_briefs: &assistant_briefs,
@@ -3087,6 +3210,11 @@ impl DiscussionManager {
         let revision = record.response.revision;
         let focus_slice = assistant_focus_slice(assistant_index, assistant_total);
         let prefix = format!("[조수 #{assistant_index} · {}] ", assistant.model_id);
+        let owner_pid = active_step
+            .participant_id
+            .as_deref()
+            .or_else(|| participant_id_for_legacy_role(record.response.spec.as_ref(), step.role));
+        let scout_skills = scoped_skills_for_assistant_scout(record, owner_pid, assistant);
         let prompt = build_assistant_scout_prompt_with_bundle(
             &AssistantScoutPromptInput {
                 harness,
@@ -3098,6 +3226,7 @@ impl DiscussionManager {
                 goal: &record.response.goal,
                 workspace_name: record.response.workspace_name.as_deref(),
                 workspace_path: verified_cap.prompt_workspace_path.as_deref(),
+                skill_instructions: &scout_skills,
                 previous_turns,
                 round_counter: record.response.round_counter,
                 max_rounds: record.response.max_rounds,
@@ -3876,6 +4005,7 @@ fn is_blind_parallel_pair(steps: &[DiscussionStepWire], cursor: usize) -> bool {
 fn is_fork_moderator_conclusion(
     copied_turns: &[DiscussionTurnWire],
     copied_steps: &[DiscussionStepWire],
+    copied_turn_attributions: &[DiscussionTurnAttributionWire],
     harness: &DiscussionHarnessResponse,
     round_counter: u32,
     max_rounds: u32,
@@ -3886,24 +4016,27 @@ fn is_fork_moderator_conclusion(
     if last_turn.role != DiscussionRole::Moderator {
         return false;
     }
-    let upper = last_turn.text.to_ascii_uppercase();
-    let concluded_marker = format!(
-        "[DEBATE_STATUS: {}]",
-        harness.convergence_gate.concluded_tag.to_ascii_uppercase()
-    );
-    if upper.contains(&concluded_marker) {
-        return true;
+    // A moderator turn whose structured envelope the engine rejected never concludes a branch.
+    if copied_turn_attributions
+        .iter()
+        .any(|attr| attr.turn_seq == last_turn.turn_seq && !attr.envelope_valid)
+    {
+        return false;
     }
-    copied_steps
-        .last()
-        .is_some_and(|step| step.convergence_gate)
-        && !should_continue_round(
-            &last_turn.text,
-            &harness.convergence_gate.concluded_tag,
-            &harness.convergence_gate.continue_tag,
-            round_counter,
-            max_rounds,
-        )
+    match parse_gate_decision(
+        &last_turn.text,
+        &harness.convergence_gate.concluded_tag,
+        &harness.convergence_gate.continue_tag,
+    ) {
+        GateDecision::Concluded => true,
+        GateDecision::Continue => false,
+        GateDecision::Missing => {
+            copied_steps
+                .last()
+                .is_some_and(|step| step.convergence_gate)
+                && round_counter >= max_rounds
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4055,22 +4188,80 @@ async fn resolve_runner_instance_id(
     runner_client: &RunnerHttpClient,
     runner_addr: std::net::SocketAddr,
 ) -> String {
-    let fallback = format!("runner-{runner_addr}");
+    probe_runner_instance_id(runner_client, runner_addr)
+        .await
+        .unwrap_or_else(|| fallback_runner_instance_id(runner_addr))
+}
+
+fn fallback_runner_instance_id(runner_addr: std::net::SocketAddr) -> String {
+    format!("runner-{runner_addr}")
+}
+
+/// Boot-qualified Runner instance id, or `None` when `/healthz` is unreachable or carries no
+/// usable boot id (the caller then cannot prove which Runner process owns a run).
+async fn probe_runner_instance_id(
+    runner_client: &RunnerHttpClient,
+    runner_addr: std::net::SocketAddr,
+) -> Option<String> {
     let Ok(Ok(health)) =
-        tokio::time::timeout(Duration::from_millis(500), runner_client.healthz()).await
+        tokio::time::timeout(RUNNER_HEALTH_PROBE_TIMEOUT, runner_client.healthz()).await
     else {
-        return fallback;
+        return None;
     };
     let clean_boot = health.boot_id.trim();
     if clean_boot.is_empty() || clean_boot.chars().any(char::is_control) {
-        return fallback;
+        return None;
     }
     let candidate = format!("runner-{clean_boot}-{runner_addr}");
-    if candidate.len() <= 128 {
-        candidate
-    } else {
-        fallback
+    (candidate.len() <= 128).then_some(candidate)
+}
+
+/// Durable Runner verdict for one `unknown` attempt during resume recovery.
+async fn probe_unknown_attempt(
+    runner_client: &RunnerHttpClient,
+    attempt: &AttemptIdentity,
+    current_instance: &str,
+    fallback_instance: &str,
+) -> bool {
+    // A boot-qualified id that differs from the live Runner proves the owning process restarted,
+    // so its run cannot still be executing. Fallback ids carry no boot identity: probe instead.
+    if attempt.runner_instance_id != current_instance
+        && attempt.runner_instance_id != fallback_instance
+    {
+        return true;
     }
+    for probe in 0..UNKNOWN_ATTEMPT_CANCEL_PROBES {
+        match tokio::time::timeout(
+            RUNNER_CANCEL_TIMEOUT,
+            runner_client.cancel_run(&attempt.run_id),
+        )
+        .await
+        {
+            // `cancelled=false`: the Runner has no active run with this id.
+            Ok(Ok(resp)) if !resp.cancelled => return true,
+            Ok(Ok(_)) => {
+                if probe + 1 < UNKNOWN_ATTEMPT_CANCEL_PROBES {
+                    tokio::time::sleep(UNKNOWN_ATTEMPT_REPROBE_DELAY).await;
+                }
+            }
+            Ok(Err(_)) | Err(_) => return false,
+        }
+    }
+    false
+}
+
+/// Bounded, char-safe, single-line rendering of a model-derived parse/validation error.
+fn bounded_error_text(raw: &str) -> String {
+    let flattened: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = flattened.trim();
+    let mut out: String = trimmed.chars().take(MAX_SURFACED_ERROR_CHARS).collect();
+    if trimmed.chars().count() > MAX_SURFACED_ERROR_CHARS {
+        out.push('…');
+    }
+    out
 }
 
 struct StepCompletedDetail {
@@ -4452,6 +4643,7 @@ fn resolve_binary_override(
     let path = match provider {
         RunnerProvider::Codex => resolver.codex_binary(),
         RunnerProvider::Agy => resolver.agy_binary(),
+        RunnerProvider::Claude => resolver.claude_binary(),
     };
     if path.is_absolute() {
         path.to_str().map(str::to_owned)
@@ -4902,7 +5094,7 @@ pub(crate) fn verify_assistant_runner_capability(
 
     let (confined_cwd, _) = resolve_execution_cwd(data_root, effective_ws);
     let (enable_web_search, policy_note) = match assistant.provider {
-        RunnerProvider::Codex => (requested_web_search, None),
+        RunnerProvider::Codex | RunnerProvider::Claude => (requested_web_search, None),
         RunnerProvider::Agy => {
             if requested_web_search {
                 (false, Some("agy_arbitrary_url_disabled"))
@@ -4979,6 +5171,75 @@ fn participant_id_for_legacy_role(
     Some(&seat.participant_id)
 }
 
+fn collect_all_assistant_attached_skills(record: &StoredDiscussionRecord) -> Vec<&str> {
+    let mut ids = Vec::new();
+    if let Some(spec) = record.response.spec.as_ref() {
+        for seat in &spec.participants {
+            if let Some(assistant) = seat.assistant.as_ref() {
+                for skill in &assistant.attached_skills {
+                    ids.push(skill.as_str());
+                }
+            }
+        }
+    } else {
+        for seat in [&record.response.models.a, &record.response.models.b] {
+            if let Some(assistant) = seat.assistant.as_ref() {
+                for skill in &assistant.attached_skills {
+                    ids.push(skill.as_str());
+                }
+            }
+        }
+    }
+    ids
+}
+
+fn scoped_skills_for_speaking_seat(
+    record: &StoredDiscussionRecord,
+    participant_id: Option<&str>,
+    legacy_role: Option<DiscussionParticipantRole>,
+) -> Vec<DiscussionSkillInstructionWire> {
+    let spec_seat = participant_id.and_then(|pid| record.response.spec.as_ref()?.participant(pid));
+    let seat_attached: &[String] = spec_seat.map_or(&[], |seat| seat.attached_skills.as_slice());
+    let seat_assistant_attached: &[String] = spec_seat
+        .and_then(|seat| seat.assistant.as_ref())
+        .or(match legacy_role {
+            Some(DiscussionParticipantRole::A) => record.response.models.a.assistant.as_ref(),
+            Some(DiscussionParticipantRole::B) => record.response.models.b.assistant.as_ref(),
+            _ => None,
+        })
+        .map_or(&[], |assistant| assistant.attached_skills.as_slice());
+    let all_assistant_skills = collect_all_assistant_attached_skills(record);
+    resolve_skills_for_speaking_seat(
+        &record.skill_instructions,
+        participant_id,
+        &record.response.attached_skills,
+        seat_attached,
+        seat_assistant_attached,
+        &all_assistant_skills,
+    )
+    .into_iter()
+    .cloned()
+    .collect()
+}
+
+fn scoped_skills_for_assistant_scout(
+    record: &StoredDiscussionRecord,
+    owner_participant_id: Option<&str>,
+    assistant: &DiscussionSeatAssistantSpecWire,
+) -> Vec<DiscussionSkillInstructionWire> {
+    let all_assistant_skills = collect_all_assistant_attached_skills(record);
+    resolve_skills_for_assistant_scout(
+        &record.skill_instructions,
+        owner_participant_id,
+        &record.response.attached_skills,
+        &assistant.attached_skills,
+        &all_assistant_skills,
+    )
+    .into_iter()
+    .cloned()
+    .collect()
+}
+
 /// Map a participant's seat role & position onto a backward-compatible `DiscussionParticipantRole`
 /// for legacy step/turn wire projections while preserving exact `participantId` in attributions.
 fn legacy_role_for_participant(
@@ -4995,6 +5256,284 @@ fn legacy_role_for_participant(
             }
         }
     }
+}
+
+const MP_PHASE2_ID: &str = "epoch-1:phase_2_issue_structuring";
+const MP_PHASE3_ID: &str = "epoch-1:phase_3_cross_review";
+const MP_EXTRA_REVIEW_ID: &str = "epoch-1:phase_3_extra_cross_review";
+const MP_PHASE35_ID: &str = "epoch-1:phase_3_5_resolution_draft";
+const MP_PHASE35_R2_ID: &str = "epoch-1:phase_3_5_resolution_draft_r2";
+const MP_PHASE4_ID: &str = "epoch-1:phase_4_final_stance";
+const MP_PHASE5_ID: &str = "epoch-1:phase_5_synthesis";
+
+/// Static wording/shape of one debater phase step.
+struct DebaterStepTemplate {
+    round: u32,
+    blind_parallel: bool,
+    label_prefix: &'static str,
+    title_prefix: &'static str,
+    instruction: &'static str,
+}
+
+const PHASE3_STEP_TEMPLATE: DebaterStepTemplate = DebaterStepTemplate {
+    round: 3,
+    blind_parallel: false,
+    label_prefix: "3단계 교차 검토",
+    title_prefix: "3단계: 쟁점 교차 검토",
+    instruction: "배정된 쟁점 질문에 유지/수정/철회/추가 확인 필요로 응답하라.",
+};
+
+const REASK_STEP_TEMPLATE: DebaterStepTemplate = DebaterStepTemplate {
+    round: 3,
+    blind_parallel: false,
+    label_prefix: "3단계 재질문",
+    title_prefix: "3단계 재질문(1/1): 미해답 쟁점 보완",
+    instruction: "직전 교차 검토에서 미응답 또는 추가 확인 필요였던 질문에 직접 답변하거나 확인 불가 경계를 명시하라.",
+};
+
+const PHASE4_STEP_TEMPLATE: DebaterStepTemplate = DebaterStepTemplate {
+    round: 4,
+    blind_parallel: true,
+    label_prefix: "4단계 최종 입장",
+    title_prefix: "4단계: 잠정 결론안별 최종 입장",
+    instruction: "확정된 3.5단계 ResolutionDraft(issueId, revision) 각각에 대해 명시적 최종 입장을 제출하라.",
+};
+
+/// Execution parameters shared by every debater batch phase.
+struct DebaterPhaseRun<'a> {
+    phase: DiscussionPhaseKind,
+    phase_id: &'a str,
+    template: &'a DebaterStepTemplate,
+    use_closing_reserve: bool,
+    mandatory_future_core_calls: u32,
+    max_concurrency: usize,
+}
+
+/// What a debater phase still has to run, derived from persisted step attribution.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct DebaterPhaseResume {
+    /// Existing interrupted steps (`Pending`/`Running`/`Stopped`/`Failed`) re-run in place.
+    rerun: Vec<usize>,
+    /// Seats (participant, assigned issue ids) that need a newly appended step.
+    fresh: Vec<(String, Vec<String>)>,
+}
+
+impl DebaterPhaseResume {
+    fn fresh(seats: Vec<(String, Vec<String>)>) -> Self {
+        Self {
+            rerun: Vec::new(),
+            fresh: seats,
+        }
+    }
+}
+
+fn step_completed(record: &StoredDiscussionRecord, step_index: usize) -> bool {
+    record
+        .response
+        .steps
+        .get(step_index)
+        .is_some_and(|s| s.status == DiscussionStepStatus::Completed)
+}
+
+/// Step indices attributed to `phase_id`, in step order.
+fn phase_step_indices(record: &StoredDiscussionRecord, phase_id: &str) -> Vec<usize> {
+    let mut indices: Vec<usize> = record
+        .response
+        .step_attributions
+        .iter()
+        .filter(|a| a.phase_id == phase_id)
+        .map(|a| a.step_index)
+        .collect();
+    indices.sort_unstable();
+    indices
+}
+
+/// Latest step of a single-seat (moderator) phase when it was interrupted before completing.
+fn incomplete_tail_step(record: &StoredDiscussionRecord, phase_id: &str) -> Option<usize> {
+    phase_step_indices(record, phase_id)
+        .last()
+        .copied()
+        .filter(|&idx| !step_completed(record, idx))
+}
+
+fn step_valid_turn_seq(
+    record: &StoredDiscussionRecord,
+    turn_attributions: &[DiscussionTurnAttributionWire],
+    step_index: usize,
+) -> Option<u32> {
+    let step_id = record.step_ids.get(step_index)?;
+    turn_attributions
+        .iter()
+        .rev()
+        .find(|a| a.envelope_valid && a.step_id.as_deref() == Some(step_id.0.as_str()))
+        .map(|a| a.turn_seq)
+}
+
+/// A committed turn for `step_index` carries a valid structured envelope.
+fn step_has_valid_turn(
+    record: &StoredDiscussionRecord,
+    turn_attributions: &[DiscussionTurnAttributionWire],
+    step_index: usize,
+) -> bool {
+    step_valid_turn_seq(record, turn_attributions, step_index).is_some()
+}
+
+/// Persisted text of the latest phase step whose turn carries a valid envelope.
+fn latest_valid_phase_turn_text<'r>(
+    record: &'r StoredDiscussionRecord,
+    turn_attributions: &[DiscussionTurnAttributionWire],
+    phase_id: &str,
+) -> Option<&'r str> {
+    phase_step_indices(record, phase_id)
+        .into_iter()
+        .rev()
+        .find_map(|idx| step_valid_turn_seq(record, turn_attributions, idx))
+        .and_then(|seq| record.response.turns.iter().find(|t| t.turn_seq == seq))
+        .map(|t| t.text.as_str())
+}
+
+/// Resume plan for a debater phase that already has steps: per seat, the latest step decides.
+/// Interrupted steps re-run in place; with `retry_invalid`, a completed step whose envelope was
+/// rejected gets one new step (the rejected turn stays in the transcript).
+fn plan_debater_phase_resume(
+    record: &StoredDiscussionRecord,
+    turn_attributions: &[DiscussionTurnAttributionWire],
+    phase_id: &str,
+    retry_invalid: bool,
+) -> DebaterPhaseResume {
+    let mut latest: BTreeMap<&str, &DiscussionStepAttributionWire> = BTreeMap::new();
+    for attr in record
+        .response
+        .step_attributions
+        .iter()
+        .filter(|a| a.phase_id == phase_id)
+    {
+        let entry = latest.entry(attr.participant_id.as_str()).or_insert(attr);
+        if attr.step_index > entry.step_index {
+            *entry = attr;
+        }
+    }
+    let mut resume = DebaterPhaseResume::default();
+    for (participant_id, attr) in latest {
+        if !step_completed(record, attr.step_index) {
+            resume.rerun.push(attr.step_index);
+        } else if retry_invalid && !step_has_valid_turn(record, turn_attributions, attr.step_index)
+        {
+            resume
+                .fresh
+                .push((participant_id.to_owned(), attr.assigned_issue_ids.clone()));
+        }
+    }
+    resume.rerun.sort_unstable();
+    resume
+}
+
+/// Bundled question lines per participant, and ordered `(participant, assigned issue ids)` seats.
+type GroupedPlanAssignments = (HashMap<String, Vec<String>>, Vec<(String, Vec<String>)>);
+
+/// Group plan assignments per participant: bundled question lines and ordered (seat, issues).
+fn group_plan_assignments(
+    assignments: &[DiscussionPhasePlanAssignmentWire],
+    question_tag: Option<&str>,
+) -> GroupedPlanAssignments {
+    let mut questions: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut issues: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for assign in assignments {
+        let line = match question_tag {
+            Some(tag) => format!("[{tag} · {}] {}", assign.issue_id, assign.question),
+            None => format!("[{}] {}", assign.issue_id, assign.question),
+        };
+        questions
+            .entry(assign.participant_id.clone())
+            .or_default()
+            .push(line);
+        issues
+            .entry(assign.participant_id.clone())
+            .or_default()
+            .push(assign.issue_id.clone());
+    }
+    (
+        questions.into_iter().collect(),
+        issues.into_iter().collect(),
+    )
+}
+
+fn build_debater_phase_steps(
+    debaters: &[DiscussionParticipantSpecWire],
+    seats: &[(String, Vec<String>)],
+    start_idx: usize,
+    run: &DebaterPhaseRun<'_>,
+    baseline_id: &str,
+) -> (Vec<DiscussionStepWire>, Vec<DiscussionStepAttributionWire>) {
+    let template = run.template;
+    let mut steps = Vec::new();
+    let mut attrs = Vec::new();
+    for (pid, issue_ids) in seats {
+        let Some((d_idx, debater)) = debaters
+            .iter()
+            .enumerate()
+            .find(|(_, d)| d.participant_id == *pid)
+        else {
+            continue;
+        };
+        let idx = start_idx + steps.len();
+        steps.push(DiscussionStepWire {
+            step_index: idx,
+            round: template.round,
+            role: legacy_role_for_participant(debater, d_idx),
+            opening: false,
+            blind_parallel: template.blind_parallel,
+            convergence_gate: false,
+            is_steering: false,
+            short_label: format!("{} · {}", template.label_prefix, debater.display_name),
+            title: format!("{} ({})", template.title_prefix, debater.participant_id),
+            instruction: template.instruction.to_owned(),
+            status: DiscussionStepStatus::Pending,
+        });
+        attrs.push(DiscussionStepAttributionWire {
+            step_index: idx,
+            step_id: String::new(),
+            participant_id: debater.participant_id.clone(),
+            phase_id: run.phase_id.to_owned(),
+            phase_kind: run.phase,
+            required: true,
+            parallel_group: Some(run.phase_id.to_owned()),
+            baseline_id: Some(baseline_id.to_owned()),
+            assigned_issue_ids: issue_ids.clone(),
+        });
+    }
+    (steps, attrs)
+}
+
+fn max_turn_seq(record: &StoredDiscussionRecord) -> u32 {
+    record
+        .response
+        .turns
+        .iter()
+        .map(|t| t.turn_seq)
+        .max()
+        .unwrap_or(0)
+}
+
+/// Single parse-and-validate authority for a (refreshed) Phase 3.5 `ResolutionDraft` reply.
+fn parse_and_validate_resolution_drafts(
+    reply: &str,
+    active_issues: &[DiscussionIssueWire],
+    existing_drafts: &[DiscussionResolutionDraftWire],
+    max_committed_turn_seq: u32,
+) -> Result<(String, ModeratorResolutionDraftEnvelope), String> {
+    let (prose, env) = parse_resolution_draft_envelope(reply).map_err(|e| e.to_string())?;
+    validate_resolution_draft_in_context(
+        &env,
+        active_issues,
+        existing_drafts,
+        max_committed_turn_seq,
+    )
+    .map_err(|e| e.to_string())?;
+    if env.drafts.is_empty() {
+        return Err("ResolutionDraft envelope must publish at least one draft".to_owned());
+    }
+    Ok((prose, env))
 }
 
 fn build_phase1_multi_party_steps(
@@ -5137,6 +5676,11 @@ impl DiscussionManager {
 
         // ------------------------------------------------------------------
         // Phase 2: Moderator Issue Structuring & PhasePlan (AC03, AC22)
+        //
+        // Resume contract for every later phase: persisted step attribution (phase_id + step
+        // status + valid turn attribution) decides what still has to run. Interrupted steps are
+        // re-run in place, completed steps with a rejected envelope get one new step, and a phase
+        // whose results are persisted (or that a later phase already superseded) is skipped.
         // ------------------------------------------------------------------
         if control.cancel.is_cancelled() {
             self.finalize_aborted(
@@ -5153,48 +5697,52 @@ impl DiscussionManager {
         let mut active_issues: Vec<DiscussionIssueWire> = record.response.issues.clone();
         let mut phase_plans: Vec<DiscussionPhasePlanWire> = record.response.phase_plans.clone();
         if active_issues.is_empty() && budget.can_dispatch_optional_general(1) {
-            let phase2_id = "epoch-1:phase_2_issue_structuring".to_owned();
-            let phase2_step = DiscussionStepWire {
-                step_index: record.response.steps.len(),
-                round: 2,
-                role: DiscussionParticipantRole::Moderator,
-                opening: false,
-                blind_parallel: false,
-                convergence_gate: false,
-                is_steering: false,
-                short_label: "2단계 쟁점 정리 · 검토 계획".to_owned(),
-                title: "2단계: 쟁점 정리 및 교차 검토 계획 제안".to_owned(),
-                instruction: "1단계 독립 발제를 대조해 활성 쟁점(기본 최대 5개)과 대기 쟁점, 관련 참가자 질문 계획을 제안하라.".to_owned(),
-                status: DiscussionStepStatus::Pending,
+            let p2_idx = if let Some(idx) = incomplete_tail_step(record, MP_PHASE2_ID) {
+                idx
+            } else {
+                let phase2_step = DiscussionStepWire {
+                    step_index: record.response.steps.len(),
+                    round: 2,
+                    role: DiscussionParticipantRole::Moderator,
+                    opening: false,
+                    blind_parallel: false,
+                    convergence_gate: false,
+                    is_steering: false,
+                    short_label: "2단계 쟁점 정리 · 검토 계획".to_owned(),
+                    title: "2단계: 쟁점 정리 및 교차 검토 계획 제안".to_owned(),
+                    instruction: "1단계 독립 발제를 대조해 활성 쟁점(기본 최대 5개)과 대기 쟁점, 관련 참가자 질문 계획을 제안하라.".to_owned(),
+                    status: DiscussionStepStatus::Pending,
+                };
+                let phase2_attr = DiscussionStepAttributionWire {
+                    step_index: phase2_step.step_index,
+                    step_id: String::new(),
+                    participant_id: moderator.participant_id.clone(),
+                    phase_id: MP_PHASE2_ID.to_owned(),
+                    phase_kind: DiscussionPhaseKind::Phase2IssueStructuring,
+                    required: true,
+                    parallel_group: None,
+                    baseline_id: Some(baseline.baseline_id.clone()),
+                    assigned_issue_ids: Vec::new(),
+                };
+                if !self
+                    .append_multi_party_steps_fenced(
+                        session_id,
+                        record,
+                        &[phase2_step],
+                        &[phase2_attr],
+                        DiscussionPhaseKind::Phase2IssueStructuring,
+                        &budget,
+                        control,
+                        channel,
+                    )
+                    .await
+                {
+                    return;
+                }
+                record.response.steps.len() - 1
             };
-            let phase2_attr = DiscussionStepAttributionWire {
-                step_index: phase2_step.step_index,
-                step_id: String::new(),
-                participant_id: moderator.participant_id.clone(),
-                phase_id: phase2_id.clone(),
-                phase_kind: DiscussionPhaseKind::Phase2IssueStructuring,
-                required: true,
-                parallel_group: None,
-                baseline_id: Some(baseline.baseline_id.clone()),
-                assigned_issue_ids: Vec::new(),
-            };
-            if !self
-                .append_multi_party_steps_fenced(
-                    session_id,
-                    record,
-                    &[phase2_step],
-                    &[phase2_attr],
-                    DiscussionPhaseKind::Phase2IssueStructuring,
-                    &budget,
-                    control,
-                    channel,
-                )
-                .await
-            {
-                return;
-            }
-            let p2_idx = record.response.steps.len() - 1;
-            let Some(p2_reply) = self
+            let max_seq_before_p2 = max_turn_seq(record);
+            let Some(parsed_plan) = self
                 .execute_moderator_structured_phase(
                     session_id,
                     record,
@@ -5203,7 +5751,7 @@ impl DiscussionManager {
                     &mut budget,
                     &baseline,
                     DiscussionPhaseKind::Phase2IssueStructuring,
-                    &phase2_id,
+                    MP_PHASE2_ID,
                     p2_idx,
                     false,
                     harness,
@@ -5211,6 +5759,20 @@ impl DiscussionManager {
                     runner_client,
                     runner_instance_id,
                     &mut turn_attributions,
+                    |reply, budget_now| {
+                        let (prose, plan) =
+                            parse_phase_plan_envelope(reply).map_err(|e| e.to_string())?;
+                        validate_phase_plan_before_dispatch(
+                            &spec,
+                            &plan,
+                            max_seq_before_p2,
+                            budget_now,
+                        )
+                        .map_err(|err| match err {
+                            DiscussionValidationError::InvalidInput(reason) => reason.to_owned(),
+                        })?;
+                        Ok((prose, plan))
+                    },
                     control,
                     channel,
                 )
@@ -5218,41 +5780,6 @@ impl DiscussionManager {
             else {
                 return;
             };
-
-            let Ok((_, parsed_plan)) = parse_phase_plan_envelope(&p2_reply) else {
-                self.pause_multi_party_review_required(
-                    session_id,
-                    record,
-                    "review_required",
-                    "2단계 중재자 정형 PhasePlan 블록 파싱에 실패해 일시정지했습니다.",
-                    control,
-                    channel,
-                )
-                .await;
-                return;
-            };
-
-            let max_turn_seq = record
-                .response
-                .turns
-                .iter()
-                .map(|t| t.turn_seq)
-                .max()
-                .unwrap_or(0);
-            if let Err(DiscussionValidationError::InvalidInput(reason)) =
-                validate_phase_plan_before_dispatch(&spec, &parsed_plan, max_turn_seq, &budget)
-            {
-                self.pause_multi_party_review_required(
-                    session_id,
-                    record,
-                    "review_required",
-                    reason,
-                    control,
-                    channel,
-                )
-                .await;
-                return;
-            }
 
             // Cap foreground active issues at 5 while preserving overflow in Backlog (`AC03`).
             let mut normalized_issues = Vec::new();
@@ -5271,7 +5798,7 @@ impl DiscussionManager {
 
             let plan_wire = DiscussionPhasePlanWire {
                 plan_id: format!("plan-{}", Uuid::now_v7()),
-                phase_id: "epoch-1:phase_3_cross_review".to_owned(),
+                phase_id: MP_PHASE3_ID.to_owned(),
                 cycle_index: 1,
                 baseline_id: baseline.baseline_id.clone(),
                 issues: normalized_issues,
@@ -5298,113 +5825,65 @@ impl DiscussionManager {
         // ------------------------------------------------------------------
         // Phase 3: Directed Bundled Cross-Review (ONLY within optional general pool, AC23)
         // ------------------------------------------------------------------
-        if let Some(latest_plan) = phase_plans.last().cloned()
-            && !latest_plan.assignments.is_empty()
+        let phase3_superseded = !phase_step_indices(record, MP_PHASE35_ID).is_empty()
+            || !record.response.resolution_drafts.is_empty();
+        if !phase3_superseded
+            && let Some(cycle1_plan) = phase_plans
+                .iter()
+                .find(|p| p.phase_id == MP_PHASE3_ID)
+                .cloned()
+            && !cycle1_plan.assignments.is_empty()
         {
-            let mut grouped_questions: BTreeMap<String, Vec<String>> = BTreeMap::new();
-            let mut grouped_issues: BTreeMap<String, Vec<String>> = BTreeMap::new();
-            for assign in &latest_plan.assignments {
-                grouped_questions
-                    .entry(assign.participant_id.clone())
-                    .or_default()
-                    .push(format!("[{}] {}", assign.issue_id, assign.question));
-                grouped_issues
-                    .entry(assign.participant_id.clone())
-                    .or_default()
-                    .push(assign.issue_id.clone());
-            }
-            let needed = u32::try_from(grouped_questions.len()).unwrap_or(u32::MAX);
+            let (q_map, seats) = group_plan_assignments(&cycle1_plan.assignments, None);
+            let started = !phase_step_indices(record, MP_PHASE3_ID).is_empty();
+            let needed = u32::try_from(seats.len()).unwrap_or(u32::MAX);
             // AC23: Never touch Closing Reserve (N+1) or protected Phase 3.5 Draft slot (1).
-            if needed > 0 && budget.can_dispatch_optional_general(needed) {
-                let phase3_id = "epoch-1:phase_3_cross_review".to_owned();
-                let mut p3_steps = Vec::new();
-                let mut p3_attrs = Vec::new();
-                let start_idx = record.response.steps.len();
-                for (pid, issue_ids) in &grouped_issues {
-                    if let Some((d_idx, debater)) = debaters
-                        .iter()
-                        .enumerate()
-                        .find(|(_, d)| d.participant_id == *pid)
-                    {
-                        let idx = start_idx + p3_steps.len();
-                        p3_steps.push(DiscussionStepWire {
-                            step_index: idx,
-                            round: 3,
-                            role: legacy_role_for_participant(debater, d_idx),
-                            opening: false,
-                            blind_parallel: false,
-                            convergence_gate: false,
-                            is_steering: false,
-                            short_label: format!("3단계 교차 검토 · {}", debater.display_name),
-                            title: format!("3단계: 쟁점 교차 검토 ({})", debater.participant_id),
-                            instruction:
-                                "배정된 쟁점 질문에 유지/수정/철회/추가 확인 필요로 응답하라."
-                                    .to_owned(),
-                            status: DiscussionStepStatus::Pending,
-                        });
-                        p3_attrs.push(DiscussionStepAttributionWire {
-                            step_index: idx,
-                            step_id: String::new(),
-                            participant_id: debater.participant_id.clone(),
-                            phase_id: phase3_id.clone(),
-                            phase_kind: DiscussionPhaseKind::Phase3CrossReview,
-                            required: true,
-                            parallel_group: Some(phase3_id.clone()),
-                            baseline_id: Some(baseline.baseline_id.clone()),
-                            assigned_issue_ids: issue_ids.clone(),
-                        });
-                    }
+            let resume = if started {
+                Some(plan_debater_phase_resume(
+                    record,
+                    &turn_attributions,
+                    MP_PHASE3_ID,
+                    true,
+                ))
+            } else if needed > 0 && budget.can_dispatch_optional_general(needed) {
+                Some(DebaterPhaseResume::fresh(seats))
+            } else {
+                if needed > 0 {
+                    reask_skip_reason = Some("budget_insufficient");
                 }
-                if !p3_steps.is_empty() {
-                    if !self
-                        .append_multi_party_steps_fenced(
-                            session_id,
-                            record,
-                            &p3_steps,
-                            &p3_attrs,
-                            DiscussionPhaseKind::Phase3CrossReview,
-                            &budget,
-                            control,
-                            channel,
-                        )
-                        .await
-                    {
-                        return;
-                    }
-                    let p3_indices: Vec<usize> = (start_idx..start_idx + p3_steps.len()).collect();
-                    let q_map: HashMap<String, Vec<String>> =
-                        grouped_questions.into_iter().collect();
-                    let p3_ok = self
-                        .execute_multi_party_parallel_batch(
-                            session_id,
-                            record,
-                            &spec,
-                            &mut budget,
-                            &baseline,
-                            DiscussionPhaseKind::Phase3CrossReview,
-                            &phase3_id,
-                            &p3_indices,
-                            &q_map,
-                            &record.response.turns.clone(),
-                            false,
-                            0,
+                None
+            };
+            if let Some(resume) = resume
+                && !self
+                    .run_debater_phase(
+                        session_id,
+                        record,
+                        &spec,
+                        &debaters,
+                        &mut budget,
+                        &baseline,
+                        DebaterPhaseRun {
+                            phase: DiscussionPhaseKind::Phase3CrossReview,
+                            phase_id: MP_PHASE3_ID,
+                            template: &PHASE3_STEP_TEMPLATE,
+                            use_closing_reserve: false,
+                            mandatory_future_core_calls: 0,
                             max_concurrency,
-                            harness,
-                            process_runner,
-                            runner_client,
-                            runner_instance_id,
-                            &mut turn_attributions,
-                            &mut repaired_envelopes,
-                            control,
-                            channel,
-                        )
-                        .await;
-                    if !p3_ok {
-                        return;
-                    }
-                }
-            } else if needed > 0 {
-                reask_skip_reason = Some("budget_insufficient");
+                        },
+                        resume,
+                        &q_map,
+                        harness,
+                        process_runner,
+                        runner_client,
+                        runner_instance_id,
+                        &mut turn_attributions,
+                        &mut repaired_envelopes,
+                        control,
+                        channel,
+                    )
+                    .await
+            {
+                return;
             }
         }
 
@@ -5413,51 +5892,59 @@ impl DiscussionManager {
         // + Bounded 1-Cycle Evaded-Question Re-Ask (`AC13`)
         // ------------------------------------------------------------------
         let mut resolution_drafts = record.response.resolution_drafts.clone();
-        if resolution_drafts.is_empty() && budget.can_dispatch_draft() {
-            let phase35_id = "epoch-1:phase_3_5_resolution_draft".to_owned();
-            let p35_step = DiscussionStepWire {
-                step_index: record.response.steps.len(),
-                round: 3,
-                role: DiscussionParticipantRole::Moderator,
-                opening: false,
-                blind_parallel: false,
-                convergence_gate: false,
-                is_steering: false,
-                short_label: "3.5단계 잠정 결론안 발행".to_owned(),
-                title: "3.5단계: 쟁점별 잠정 결론안(ResolutionDraft) 발행".to_owned(),
-                instruction:
-                    "각 활성 쟁점별 고유 issueId + revision 잠정 결론안과 적용 조건을 발행하라."
-                        .to_owned(),
-                status: DiscussionStepStatus::Pending,
+        // Re-ask decision source: the fresh publication, or the persisted valid Phase 3.5 turn on
+        // resume, so the decision is recomputed from the same durable inputs.
+        let mut reask_source: Option<ModeratorResolutionDraftEnvelope> = None;
+        let p35_slot = incomplete_tail_step(record, MP_PHASE35_ID);
+        if resolution_drafts.is_empty() && (p35_slot.is_some() || budget.can_dispatch_draft()) {
+            let p35_idx = if let Some(idx) = p35_slot {
+                idx
+            } else {
+                let p35_step = DiscussionStepWire {
+                    step_index: record.response.steps.len(),
+                    round: 3,
+                    role: DiscussionParticipantRole::Moderator,
+                    opening: false,
+                    blind_parallel: false,
+                    convergence_gate: false,
+                    is_steering: false,
+                    short_label: "3.5단계 잠정 결론안 발행".to_owned(),
+                    title: "3.5단계: 쟁점별 잠정 결론안(ResolutionDraft) 발행".to_owned(),
+                    instruction:
+                        "각 활성 쟁점별 고유 issueId + revision 잠정 결론안과 적용 조건을 발행하라."
+                            .to_owned(),
+                    status: DiscussionStepStatus::Pending,
+                };
+                let p35_attr = DiscussionStepAttributionWire {
+                    step_index: p35_step.step_index,
+                    step_id: String::new(),
+                    participant_id: moderator.participant_id.clone(),
+                    phase_id: MP_PHASE35_ID.to_owned(),
+                    phase_kind: DiscussionPhaseKind::Phase35ResolutionDraft,
+                    required: true,
+                    parallel_group: None,
+                    baseline_id: Some(baseline.baseline_id.clone()),
+                    assigned_issue_ids: Vec::new(),
+                };
+                if !self
+                    .append_multi_party_steps_fenced(
+                        session_id,
+                        record,
+                        &[p35_step],
+                        &[p35_attr],
+                        DiscussionPhaseKind::Phase35ResolutionDraft,
+                        &budget,
+                        control,
+                        channel,
+                    )
+                    .await
+                {
+                    return;
+                }
+                record.response.steps.len() - 1
             };
-            let p35_attr = DiscussionStepAttributionWire {
-                step_index: p35_step.step_index,
-                step_id: String::new(),
-                participant_id: moderator.participant_id.clone(),
-                phase_id: phase35_id.clone(),
-                phase_kind: DiscussionPhaseKind::Phase35ResolutionDraft,
-                required: true,
-                parallel_group: None,
-                baseline_id: Some(baseline.baseline_id.clone()),
-                assigned_issue_ids: Vec::new(),
-            };
-            if !self
-                .append_multi_party_steps_fenced(
-                    session_id,
-                    record,
-                    &[p35_step],
-                    &[p35_attr],
-                    DiscussionPhaseKind::Phase35ResolutionDraft,
-                    &budget,
-                    control,
-                    channel,
-                )
-                .await
-            {
-                return;
-            }
-            let p35_idx = record.response.steps.len() - 1;
-            let Some(p35_reply) = self
+            let max_seq_before_p35 = max_turn_seq(record);
+            let Some(parsed_drafts) = self
                 .execute_moderator_structured_phase(
                     session_id,
                     record,
@@ -5466,7 +5953,7 @@ impl DiscussionManager {
                     &mut budget,
                     &baseline,
                     DiscussionPhaseKind::Phase35ResolutionDraft,
-                    &phase35_id,
+                    MP_PHASE35_ID,
                     p35_idx,
                     false,
                     harness,
@@ -5474,6 +5961,14 @@ impl DiscussionManager {
                     runner_client,
                     runner_instance_id,
                     &mut turn_attributions,
+                    |reply, _| {
+                        parse_and_validate_resolution_drafts(
+                            reply,
+                            &active_issues,
+                            &resolution_drafts,
+                            max_seq_before_p35,
+                        )
+                    },
                     control,
                     channel,
                 )
@@ -5481,42 +5976,12 @@ impl DiscussionManager {
             else {
                 return;
             };
-            let max_seq_before_p35 = record
-                .response
-                .turns
-                .iter()
-                .map(|t| t.turn_seq)
-                .max()
-                .unwrap_or(0);
-            let parsed_drafts =
-                match parse_resolution_draft_envelope(&p35_reply).and_then(|(prose, env)| {
-                    validate_resolution_draft_in_context(
-                        &env,
-                        &active_issues,
-                        &resolution_drafts,
-                        max_seq_before_p35,
-                    )?;
-                    Ok((prose, env))
-                }) {
-                    Ok((_, env)) if !env.drafts.is_empty() => env,
-                    _ => {
-                        self.pause_multi_party_review_required(
-                            session_id,
-                            record,
-                            "review_required",
-                            "3.5단계 잠정 결론안(ResolutionDraft) 정형 블록 검증에 실패했습니다.",
-                            control,
-                            channel,
-                        )
-                        .await;
-                        return;
-                    }
-                };
             let published_seq = record.response.turns.last().map_or(0, |t| t.turn_seq);
             let now_ms = current_millis();
             resolution_drafts = parsed_drafts
                 .drafts
-                .into_iter()
+                .iter()
+                .cloned()
                 .map(|d| DiscussionResolutionDraftWire {
                     issue_id: d.issue_id,
                     revision: d.revision,
@@ -5551,14 +6016,28 @@ impl DiscussionManager {
                     channel,
                 )
                 .await;
+            reask_source = Some(parsed_drafts);
+        } else if !resolution_drafts.is_empty() {
+            reask_source = latest_valid_phase_turn_text(record, &turn_attributions, MP_PHASE35_ID)
+                .and_then(|text| parse_resolution_draft_envelope(text).ok())
+                .map(|(_, env)| env);
+        }
 
-            // AC13: Bounded single extra cross-review re-ask cycle for evaded or needs_verification
-            // required questions (either explicitly requested by Moderator or server-detected).
+        // AC13: Bounded single extra cross-review re-ask cycle for evaded or needs_verification
+        // required questions (either explicitly requested by Moderator or server-detected).
+        let phase4_started = !phase_step_indices(record, MP_PHASE4_ID).is_empty();
+        let mut run_reask_cycle = false;
+        if resolution_drafts.is_empty() {
+            // Nothing published: Phase 4/5 below record unreviewed issues honestly.
+        } else if phase_plans.iter().any(|p| p.phase_id == MP_EXTRA_REVIEW_ID) {
+            // Cycle already started in a previous run: resume it unless Phase 4 superseded it.
+            run_reask_cycle = !phase4_started;
+        } else if let Some(source) = reask_source {
             let mut reask_assignments: Vec<DiscussionPhasePlanAssignmentWire> = Vec::new();
             let mut reask_keys: std::collections::HashSet<(String, String)> =
                 std::collections::HashSet::new();
-            if parsed_drafts.request_extra_cross_review {
-                for assign in parsed_drafts.extra_review_assignments {
+            if source.request_extra_cross_review {
+                for assign in source.extra_review_assignments {
                     let valid_debater = debaters
                         .iter()
                         .any(|d| d.participant_id == assign.participant_id);
@@ -5587,281 +6066,37 @@ impl DiscussionManager {
 
             if !reask_assignments.is_empty() {
                 if budget.extra_review_cycles_used < budget.max_extra_review_cycles {
-                    let mut extra_questions: BTreeMap<String, Vec<String>> = BTreeMap::new();
-                    let mut extra_issues: BTreeMap<String, Vec<String>> = BTreeMap::new();
-                    for assign in &reask_assignments {
-                        extra_questions
-                            .entry(assign.participant_id.clone())
-                            .or_default()
-                            .push(format!(
-                                "[재질문 1/1 · {}] {}",
-                                assign.issue_id, assign.question
-                            ));
-                        extra_issues
-                            .entry(assign.participant_id.clone())
-                            .or_default()
-                            .push(assign.issue_id.clone());
-                    }
-                    let extra_needed = u32::try_from(extra_questions.len()).unwrap_or(u32::MAX);
+                    let extra_needed =
+                        u32::try_from(group_plan_assignments(&reask_assignments, None).1.len())
+                            .unwrap_or(u32::MAX);
                     // Preserve +1 call for the refreshed Phase 3.5 ResolutionDraft without touching
                     // Closing Reserve (N+1).
                     if extra_needed > 0
                         && budget.can_dispatch_optional_general(extra_needed.saturating_add(1))
                     {
-                        budget.extra_review_cycles_used += 1;
-                        let extra_phase_id = "epoch-1:phase_3_extra_cross_review".to_owned();
-                        phase_plans.push(DiscussionPhasePlanWire {
-                            plan_id: format!("plan-reask-{}", Uuid::now_v7()),
-                            phase_id: extra_phase_id.clone(),
-                            cycle_index: 2,
-                            baseline_id: baseline.baseline_id.clone(),
-                            issues: active_issues.clone(),
-                            assignments: reask_assignments,
-                            deferred_issues: Vec::new(),
-                        });
-                        let _ = self
-                            .persist_patch_fenced(
-                                record,
-                                MultiPartyStatePatch {
-                                    budget: Some(budget.clone()),
-                                    phase_plans: Some(phase_plans.clone()),
-                                    ..MultiPartyStatePatch::default()
-                                },
-                                channel,
-                            )
-                            .await;
-
-                        let extra_start = record.response.steps.len();
-                        let mut extra_steps = Vec::new();
-                        let mut extra_attrs = Vec::new();
-                        for (pid, issue_ids) in &extra_issues {
-                            if let Some((d_idx, debater)) = debaters
-                                .iter()
-                                .enumerate()
-                                .find(|(_, d)| d.participant_id == *pid)
-                            {
-                                let idx = extra_start + extra_steps.len();
-                                extra_steps.push(DiscussionStepWire {
-                                    step_index: idx,
-                                    round: 3,
-                                    role: legacy_role_for_participant(debater, d_idx),
-                                    opening: false,
-                                    blind_parallel: false,
-                                    convergence_gate: false,
-                                    is_steering: false,
-                                    short_label: format!("3단계 재질문 · {}", debater.display_name),
-                                    title: format!(
-                                        "3단계 재질문(1/1): 미해답 쟁점 보완 ({})",
-                                        debater.participant_id
-                                    ),
-                                    instruction: "직전 교차 검토에서 미응답 또는 추가 확인 필요였던 질문에 직접 답변하거나 확인 불가 경계를 명시하라.".to_owned(),
-                                    status: DiscussionStepStatus::Pending,
-                                });
-                                extra_attrs.push(DiscussionStepAttributionWire {
-                                    step_index: idx,
-                                    step_id: String::new(),
-                                    participant_id: debater.participant_id.clone(),
-                                    phase_id: extra_phase_id.clone(),
-                                    phase_kind: DiscussionPhaseKind::Phase3CrossReview,
-                                    required: true,
-                                    parallel_group: Some(extra_phase_id.clone()),
-                                    baseline_id: Some(baseline.baseline_id.clone()),
-                                    assigned_issue_ids: issue_ids.clone(),
-                                });
-                            }
-                        }
-
-                        if !extra_steps.is_empty() {
-                            if !self
-                                .append_multi_party_steps_fenced(
-                                    session_id,
-                                    record,
-                                    &extra_steps,
-                                    &extra_attrs,
-                                    DiscussionPhaseKind::Phase3CrossReview,
-                                    &budget,
-                                    control,
-                                    channel,
-                                )
-                                .await
-                            {
-                                return;
-                            }
-                            let extra_indices: Vec<usize> =
-                                (extra_start..extra_start + extra_steps.len()).collect();
-                            let extra_q_map: HashMap<String, Vec<String>> =
-                                extra_questions.into_iter().collect();
-                            let extra_ok = self
-                                .execute_multi_party_parallel_batch(
-                                    session_id,
-                                    record,
-                                    &spec,
-                                    &mut budget,
-                                    &baseline,
-                                    DiscussionPhaseKind::Phase3CrossReview,
-                                    &extra_phase_id,
-                                    &extra_indices,
-                                    &extra_q_map,
-                                    &record.response.turns.clone(),
-                                    false,
-                                    1, // Protect 1 call for the refreshed Phase 3.5 ResolutionDraft!
-                                    max_concurrency,
-                                    harness,
-                                    process_runner,
-                                    runner_client,
-                                    runner_instance_id,
-                                    &mut turn_attributions,
-                                    &mut repaired_envelopes,
-                                    control,
-                                    channel,
-                                )
-                                .await;
-                            if !extra_ok {
-                                return;
-                            }
-
-                            // Refreshed Phase 3.5 ResolutionDraft after bounded extra cross-review.
-                            let p35_r2_id = "epoch-1:phase_3_5_resolution_draft_r2".to_owned();
-                            let p35_r2_step = DiscussionStepWire {
-                                step_index: record.response.steps.len(),
-                                round: 3,
-                                role: DiscussionParticipantRole::Moderator,
-                                opening: false,
-                                blind_parallel: false,
-                                convergence_gate: false,
-                                is_steering: false,
-                                short_label: "3.5단계 갱신 결론안 발행".to_owned(),
-                                title: "3.5단계: 재질문 반영 갱신 결론안(ResolutionDraft) 발행"
-                                    .to_owned(),
-                                instruction: "재질문 응답을 반영해 갱신된 잠정 결론안(revision 증가)을 발행하라."
-                                    .to_owned(),
-                                status: DiscussionStepStatus::Pending,
-                            };
-                            let p35_r2_attr = DiscussionStepAttributionWire {
-                                step_index: p35_r2_step.step_index,
-                                step_id: String::new(),
-                                participant_id: moderator.participant_id.clone(),
-                                phase_id: p35_r2_id.clone(),
-                                phase_kind: DiscussionPhaseKind::Phase35ResolutionDraft,
-                                required: true,
-                                parallel_group: None,
-                                baseline_id: Some(baseline.baseline_id.clone()),
-                                assigned_issue_ids: Vec::new(),
-                            };
-                            if !self
-                                .append_multi_party_steps_fenced(
-                                    session_id,
-                                    record,
-                                    &[p35_r2_step],
-                                    &[p35_r2_attr],
-                                    DiscussionPhaseKind::Phase35ResolutionDraft,
-                                    &budget,
-                                    control,
-                                    channel,
-                                )
-                                .await
-                            {
-                                return;
-                            }
-                            let p35_r2_idx = record.response.steps.len() - 1;
-                            let Some(p35_r2_reply) = self
-                                .execute_moderator_structured_phase(
-                                    session_id,
-                                    record,
-                                    &spec,
-                                    &moderator,
-                                    &mut budget,
-                                    &baseline,
-                                    DiscussionPhaseKind::Phase35ResolutionDraft,
-                                    &p35_r2_id,
-                                    p35_r2_idx,
-                                    false,
-                                    harness,
-                                    process_runner,
-                                    runner_client,
-                                    runner_instance_id,
-                                    &mut turn_attributions,
-                                    control,
-                                    channel,
-                                )
-                                .await
-                            else {
-                                return;
-                            };
-                            let max_seq_before_r2 = record
-                                .response
-                                .turns
-                                .iter()
-                                .map(|t| t.turn_seq)
-                                .max()
-                                .unwrap_or(0);
-                            let refreshed = match parse_resolution_draft_envelope(&p35_r2_reply)
-                                .and_then(|(prose, env)| {
-                                    validate_resolution_draft_in_context(
-                                        &env,
-                                        &active_issues,
-                                        &resolution_drafts,
-                                        max_seq_before_r2,
-                                    )?;
-                                    Ok((prose, env))
-                                }) {
-                                Ok((_, env)) if !env.drafts.is_empty() => env,
-                                _ => {
-                                    self.pause_multi_party_review_required(
-                                        session_id,
-                                        record,
-                                        "review_required",
-                                        "재질문 후 3.5단계 갱신 잠정 결론안(ResolutionDraft) 검증에 실패했습니다.",
-                                        control,
-                                        channel,
-                                    )
-                                    .await;
-                                    return;
-                                }
-                            };
-                            let r2_seq = record.response.turns.last().map_or(0, |t| t.turn_seq);
-                            let r2_now = current_millis();
-                            for d in refreshed.drafts {
-                                let updated_draft = DiscussionResolutionDraftWire {
-                                    issue_id: d.issue_id.clone(),
-                                    revision: d.revision,
-                                    statement: d.statement,
-                                    conditions: d.conditions,
-                                    cited_turns: d.cited_turns,
-                                    unresolved_points: d.unresolved_points,
-                                    published_turn_seq: r2_seq,
-                                    published_at_ms: r2_now,
-                                };
-                                if let Some(slot) = resolution_drafts
-                                    .iter_mut()
-                                    .find(|existing| existing.issue_id == d.issue_id)
-                                {
-                                    *slot = updated_draft;
-                                } else {
-                                    resolution_drafts.push(updated_draft);
-                                }
-                                if let Some(iss) =
-                                    active_issues.iter_mut().find(|i| i.issue_id == d.issue_id)
-                                {
-                                    iss.current_draft_revision = Some(d.revision);
-                                }
-                            }
+                        if !phase4_started {
+                            budget.extra_review_cycles_used += 1;
+                            phase_plans.push(DiscussionPhasePlanWire {
+                                plan_id: format!("plan-reask-{}", Uuid::now_v7()),
+                                phase_id: MP_EXTRA_REVIEW_ID.to_owned(),
+                                cycle_index: 2,
+                                baseline_id: baseline.baseline_id.clone(),
+                                issues: active_issues.clone(),
+                                assignments: reask_assignments,
+                                deferred_issues: Vec::new(),
+                            });
                             let _ = self
                                 .persist_patch_fenced(
                                     record,
                                     MultiPartyStatePatch {
-                                        current_phase: Some(
-                                            DiscussionPhaseKind::Phase35ResolutionDraft,
-                                        ),
                                         budget: Some(budget.clone()),
-                                        issues: Some(active_issues.clone()),
-                                        resolution_drafts: Some(resolution_drafts.clone()),
-                                        turn_attributions: Some(turn_attributions.clone()),
+                                        phase_plans: Some(phase_plans.clone()),
                                         ..MultiPartyStatePatch::default()
                                     },
                                     channel,
                                 )
                                 .await;
+                            run_reask_cycle = true;
                         }
                     } else {
                         reask_skip_reason = Some("budget_insufficient");
@@ -5872,246 +6107,401 @@ impl DiscussionManager {
             }
         }
 
+        if run_reask_cycle
+            && let Some(extra_plan) = phase_plans
+                .iter()
+                .find(|p| p.phase_id == MP_EXTRA_REVIEW_ID)
+                .cloned()
+        {
+            let (extra_q_map, extra_seats) =
+                group_plan_assignments(&extra_plan.assignments, Some("재질문 1/1"));
+            let resume = if phase_step_indices(record, MP_EXTRA_REVIEW_ID).is_empty() {
+                DebaterPhaseResume::fresh(extra_seats)
+            } else {
+                plan_debater_phase_resume(record, &turn_attributions, MP_EXTRA_REVIEW_ID, true)
+            };
+            if !self
+                .run_debater_phase(
+                    session_id,
+                    record,
+                    &spec,
+                    &debaters,
+                    &mut budget,
+                    &baseline,
+                    DebaterPhaseRun {
+                        phase: DiscussionPhaseKind::Phase3CrossReview,
+                        phase_id: MP_EXTRA_REVIEW_ID,
+                        template: &REASK_STEP_TEMPLATE,
+                        use_closing_reserve: false,
+                        // Protect 1 call for the refreshed Phase 3.5 ResolutionDraft!
+                        mandatory_future_core_calls: 1,
+                        max_concurrency,
+                    },
+                    resume,
+                    &extra_q_map,
+                    harness,
+                    process_runner,
+                    runner_client,
+                    runner_instance_id,
+                    &mut turn_attributions,
+                    &mut repaired_envelopes,
+                    control,
+                    channel,
+                )
+                .await
+            {
+                return;
+            }
+
+            // Refreshed Phase 3.5 ResolutionDraft after bounded extra cross-review.
+            let r2_done = phase_step_indices(record, MP_PHASE35_R2_ID)
+                .last()
+                .is_some_and(|&idx| {
+                    step_completed(record, idx)
+                        && step_has_valid_turn(record, &turn_attributions, idx)
+                });
+            if !r2_done {
+                let p35_r2_idx = if let Some(idx) = incomplete_tail_step(record, MP_PHASE35_R2_ID) {
+                    idx
+                } else {
+                    let p35_r2_step = DiscussionStepWire {
+                        step_index: record.response.steps.len(),
+                        round: 3,
+                        role: DiscussionParticipantRole::Moderator,
+                        opening: false,
+                        blind_parallel: false,
+                        convergence_gate: false,
+                        is_steering: false,
+                        short_label: "3.5단계 갱신 결론안 발행".to_owned(),
+                        title: "3.5단계: 재질문 반영 갱신 결론안(ResolutionDraft) 발행".to_owned(),
+                        instruction:
+                            "재질문 응답을 반영해 갱신된 잠정 결론안(revision 증가)을 발행하라."
+                                .to_owned(),
+                        status: DiscussionStepStatus::Pending,
+                    };
+                    let p35_r2_attr = DiscussionStepAttributionWire {
+                        step_index: p35_r2_step.step_index,
+                        step_id: String::new(),
+                        participant_id: moderator.participant_id.clone(),
+                        phase_id: MP_PHASE35_R2_ID.to_owned(),
+                        phase_kind: DiscussionPhaseKind::Phase35ResolutionDraft,
+                        required: true,
+                        parallel_group: None,
+                        baseline_id: Some(baseline.baseline_id.clone()),
+                        assigned_issue_ids: Vec::new(),
+                    };
+                    if !self
+                        .append_multi_party_steps_fenced(
+                            session_id,
+                            record,
+                            &[p35_r2_step],
+                            &[p35_r2_attr],
+                            DiscussionPhaseKind::Phase35ResolutionDraft,
+                            &budget,
+                            control,
+                            channel,
+                        )
+                        .await
+                    {
+                        return;
+                    }
+                    record.response.steps.len() - 1
+                };
+                let max_seq_before_r2 = max_turn_seq(record);
+                let Some(refreshed) = self
+                    .execute_moderator_structured_phase(
+                        session_id,
+                        record,
+                        &spec,
+                        &moderator,
+                        &mut budget,
+                        &baseline,
+                        DiscussionPhaseKind::Phase35ResolutionDraft,
+                        MP_PHASE35_R2_ID,
+                        p35_r2_idx,
+                        false,
+                        harness,
+                        process_runner,
+                        runner_client,
+                        runner_instance_id,
+                        &mut turn_attributions,
+                        |reply, _| {
+                            parse_and_validate_resolution_drafts(
+                                reply,
+                                &active_issues,
+                                &resolution_drafts,
+                                max_seq_before_r2,
+                            )
+                        },
+                        control,
+                        channel,
+                    )
+                    .await
+                else {
+                    return;
+                };
+                let r2_seq = record.response.turns.last().map_or(0, |t| t.turn_seq);
+                let r2_now = current_millis();
+                for d in refreshed.drafts {
+                    let updated_draft = DiscussionResolutionDraftWire {
+                        issue_id: d.issue_id.clone(),
+                        revision: d.revision,
+                        statement: d.statement,
+                        conditions: d.conditions,
+                        cited_turns: d.cited_turns,
+                        unresolved_points: d.unresolved_points,
+                        published_turn_seq: r2_seq,
+                        published_at_ms: r2_now,
+                    };
+                    if let Some(slot) = resolution_drafts
+                        .iter_mut()
+                        .find(|existing| existing.issue_id == d.issue_id)
+                    {
+                        *slot = updated_draft;
+                    } else {
+                        resolution_drafts.push(updated_draft);
+                    }
+                    if let Some(iss) = active_issues.iter_mut().find(|i| i.issue_id == d.issue_id) {
+                        iss.current_draft_revision = Some(d.revision);
+                    }
+                }
+                let _ = self
+                    .persist_patch_fenced(
+                        record,
+                        MultiPartyStatePatch {
+                            current_phase: Some(DiscussionPhaseKind::Phase35ResolutionDraft),
+                            budget: Some(budget.clone()),
+                            issues: Some(active_issues.clone()),
+                            resolution_drafts: Some(resolution_drafts.clone()),
+                            turn_attributions: Some(turn_attributions.clone()),
+                            ..MultiPartyStatePatch::default()
+                        },
+                        channel,
+                    )
+                    .await;
+            }
+        }
+
         // ------------------------------------------------------------------
         // Phase 4: Final Stance Submission (Closing Reserve N calls — AC02, AC04, AC23)
         // ------------------------------------------------------------------
-        let phase4_id = "epoch-1:phase_4_final_stance".to_owned();
-        let phase4_baseline = capture_input_baseline(
-            &self.data_root,
-            &record.response.goal,
-            1,
-            &phase4_id,
-            &[],
-            record.response.workspace_path.as_deref(),
-            current_millis(),
-        );
-        let p4_start = record.response.steps.len();
-        let mut p4_steps = Vec::new();
-        let mut p4_attrs = Vec::new();
-        for (d_idx, debater) in debaters.iter().enumerate() {
-            let idx = p4_start + p4_steps.len();
-            p4_steps.push(DiscussionStepWire {
-                step_index: idx,
-                round: 4,
-                role: legacy_role_for_participant(debater, d_idx),
-                opening: false,
-                blind_parallel: true,
-                convergence_gate: false,
-                is_steering: false,
-                short_label: format!("4단계 최종 입장 · {}", debater.display_name),
-                title: format!("4단계: 잠정 결론안별 최종 입장 ({})", debater.participant_id),
-                instruction: "확정된 3.5단계 ResolutionDraft(issueId, revision) 각각에 대해 명시적 최종 입장을 제출하라.".to_owned(),
-                status: DiscussionStepStatus::Pending,
-            });
-            p4_attrs.push(DiscussionStepAttributionWire {
-                step_index: idx,
-                step_id: String::new(),
-                participant_id: debater.participant_id.clone(),
-                phase_id: phase4_id.clone(),
-                phase_kind: DiscussionPhaseKind::Phase4FinalStance,
-                required: true,
-                parallel_group: Some(phase4_id.clone()),
-                baseline_id: Some(phase4_baseline.baseline_id.clone()),
-                assigned_issue_ids: resolution_drafts
+        let phase5_started = !phase_step_indices(record, MP_PHASE5_ID).is_empty();
+        let phase4_baseline = match record.response.current_baseline.clone() {
+            Some(current) if phase4_started && current.phase_id == MP_PHASE4_ID => current,
+            _ => capture_input_baseline(
+                &self.data_root,
+                &record.response.goal,
+                1,
+                MP_PHASE4_ID,
+                &[],
+                record.response.workspace_path.as_deref(),
+                current_millis(),
+            ),
+        };
+        let p4_resume = if !phase4_started {
+            let draft_ids: Vec<String> = resolution_drafts
+                .iter()
+                .map(|d| d.issue_id.clone())
+                .collect();
+            Some(DebaterPhaseResume::fresh(
+                debaters
                     .iter()
-                    .map(|d| d.issue_id.clone())
+                    .map(|d| (d.participant_id.clone(), draft_ids.clone()))
                     .collect(),
-            });
-        }
-        if !self
-            .append_multi_party_steps_fenced(
-                session_id,
+            ))
+        } else if !phase5_started {
+            // Re-run only interrupted seats; a completed seat (valid or not) is final for Phase 4
+            // and recorded honestly in the 4-axis outcome (`AC04`).
+            Some(plan_debater_phase_resume(
                 record,
-                &p4_steps,
-                &p4_attrs,
-                DiscussionPhaseKind::Phase4FinalStance,
-                &budget,
-                control,
-                channel,
-            )
-            .await
+                &turn_attributions,
+                MP_PHASE4_ID,
+                false,
+            ))
+        } else {
+            None
+        };
+        if let Some(resume) = p4_resume
+            && !self
+                .run_debater_phase(
+                    session_id,
+                    record,
+                    &spec,
+                    &debaters,
+                    &mut budget,
+                    &phase4_baseline,
+                    DebaterPhaseRun {
+                        phase: DiscussionPhaseKind::Phase4FinalStance,
+                        phase_id: MP_PHASE4_ID,
+                        template: &PHASE4_STEP_TEMPLATE,
+                        use_closing_reserve: true, // uses Closing Reserve N calls (AC23)
+                        mandatory_future_core_calls: 0,
+                        max_concurrency,
+                    },
+                    resume,
+                    &HashMap::new(),
+                    harness,
+                    process_runner,
+                    runner_client,
+                    runner_instance_id,
+                    &mut turn_attributions,
+                    &mut repaired_envelopes,
+                    control,
+                    channel,
+                )
+                .await
         {
-            return;
-        }
-        let p4_indices: Vec<usize> = (p4_start..p4_start + p4_steps.len()).collect();
-        let turns_before_p4 = record.response.turns.clone();
-        let p4_ok = self
-            .execute_multi_party_parallel_batch(
-                session_id,
-                record,
-                &spec,
-                &mut budget,
-                &phase4_baseline,
-                DiscussionPhaseKind::Phase4FinalStance,
-                &phase4_id,
-                &p4_indices,
-                &HashMap::new(),
-                &turns_before_p4,
-                true, // uses Closing Reserve N calls (AC23)
-                0,
-                max_concurrency,
-                harness,
-                process_runner,
-                runner_client,
-                runner_instance_id,
-                &mut turn_attributions,
-                &mut repaired_envelopes,
-                control,
-                channel,
-            )
-            .await;
-        if !p4_ok {
             return;
         }
 
         // ------------------------------------------------------------------
         // Phase 5: Moderator Synthesis & Machine-Verified 4-Axis Outcome (Closing Reserve 1 call)
         // ------------------------------------------------------------------
-        let phase5_id = "epoch-1:phase_5_synthesis".to_owned();
-        let p5_step = DiscussionStepWire {
-            step_index: record.response.steps.len(),
-            round: 5,
-            role: DiscussionParticipantRole::Moderator,
-            opening: false,
-            blind_parallel: false,
-            convergence_gate: true,
-            is_steering: false,
-            short_label: "5단계 최종 종합".to_owned(),
-            title: "5단계: 최종 종합 및 종결".to_owned(),
-            instruction: "4단계 최종 입장을 인용해 최종 종합과 4축 결과를 제출하라.".to_owned(),
-            status: DiscussionStepStatus::Pending,
-        };
-        let p5_attr = DiscussionStepAttributionWire {
-            step_index: p5_step.step_index,
-            step_id: String::new(),
-            participant_id: moderator.participant_id.clone(),
-            phase_id: phase5_id.clone(),
-            phase_kind: DiscussionPhaseKind::Phase5Synthesis,
-            required: true,
-            parallel_group: None,
-            baseline_id: Some(phase4_baseline.baseline_id.clone()),
-            assigned_issue_ids: resolution_drafts
-                .iter()
-                .map(|d| d.issue_id.clone())
-                .collect(),
-        };
-        if !self
-            .append_multi_party_steps_fenced(
-                session_id,
-                record,
-                &[p5_step],
-                &[p5_attr],
-                DiscussionPhaseKind::Phase5Synthesis,
-                &budget,
-                control,
-                channel,
-            )
-            .await
-        {
-            return;
-        }
-        let p5_idx = record.response.steps.len() - 1;
-        let Some(p5_reply) = self
-            .execute_moderator_structured_phase(
-                session_id,
-                record,
-                &spec,
-                &moderator,
-                &mut budget,
-                &phase4_baseline,
-                DiscussionPhaseKind::Phase5Synthesis,
-                &phase5_id,
-                p5_idx,
-                true, // uses final Closing Reserve call (AC23)
-                harness,
-                process_runner,
-                runner_client,
-                runner_instance_id,
-                &mut turn_attributions,
-                control,
-                channel,
-            )
-            .await
-        else {
-            return;
-        };
+        let p5_done = phase_step_indices(record, MP_PHASE5_ID)
+            .last()
+            .is_some_and(|&idx| {
+                step_completed(record, idx) && step_has_valid_turn(record, &turn_attributions, idx)
+            });
+        if !p5_done {
+            let p5_idx = if let Some(idx) = incomplete_tail_step(record, MP_PHASE5_ID) {
+                idx
+            } else {
+                let p5_step = DiscussionStepWire {
+                    step_index: record.response.steps.len(),
+                    round: 5,
+                    role: DiscussionParticipantRole::Moderator,
+                    opening: false,
+                    blind_parallel: false,
+                    convergence_gate: true,
+                    is_steering: false,
+                    short_label: "5단계 최종 종합".to_owned(),
+                    title: "5단계: 최종 종합 및 종결".to_owned(),
+                    instruction: "4단계 최종 입장을 인용해 최종 종합과 4축 결과를 제출하라."
+                        .to_owned(),
+                    status: DiscussionStepStatus::Pending,
+                };
+                let p5_attr = DiscussionStepAttributionWire {
+                    step_index: p5_step.step_index,
+                    step_id: String::new(),
+                    participant_id: moderator.participant_id.clone(),
+                    phase_id: MP_PHASE5_ID.to_owned(),
+                    phase_kind: DiscussionPhaseKind::Phase5Synthesis,
+                    required: true,
+                    parallel_group: None,
+                    baseline_id: Some(phase4_baseline.baseline_id.clone()),
+                    assigned_issue_ids: resolution_drafts
+                        .iter()
+                        .map(|d| d.issue_id.clone())
+                        .collect(),
+                };
+                if !self
+                    .append_multi_party_steps_fenced(
+                        session_id,
+                        record,
+                        &[p5_step],
+                        &[p5_attr],
+                        DiscussionPhaseKind::Phase5Synthesis,
+                        &budget,
+                        control,
+                        channel,
+                    )
+                    .await
+                {
+                    return;
+                }
+                record.response.steps.len() - 1
+            };
+            let Some(mut parsed_synth) = self
+                .execute_moderator_structured_phase(
+                    session_id,
+                    record,
+                    &spec,
+                    &moderator,
+                    &mut budget,
+                    &phase4_baseline,
+                    DiscussionPhaseKind::Phase5Synthesis,
+                    MP_PHASE5_ID,
+                    p5_idx,
+                    true, // uses final Closing Reserve call (AC23)
+                    harness,
+                    process_runner,
+                    runner_client,
+                    runner_instance_id,
+                    &mut turn_attributions,
+                    |reply, _| {
+                        let (prose, env) =
+                            parse_synthesis_envelope(reply).map_err(|e| e.to_string())?;
+                        validate_synthesis_in_context(&env, &resolution_drafts, &active_issues)
+                            .map_err(|e| e.to_string())?;
+                        Ok((prose, env))
+                    },
+                    control,
+                    channel,
+                )
+                .await
+            else {
+                return;
+            };
 
-        let Ok((_, mut parsed_synth)) =
-            parse_synthesis_envelope(&p5_reply).and_then(|(prose, env)| {
-                validate_synthesis_in_context(&env, &resolution_drafts, &active_issues)?;
-                Ok((prose, env))
-            })
-        else {
-            self.pause_multi_party_review_required(
-                session_id,
-                record,
-                "review_required",
-                "5단계 최종 종합 정형 블록 파싱에 실패해 완료 처리를 보류했습니다.",
-                control,
-                channel,
-            )
-            .await;
-            return;
-        };
-
-        // AC15: Ensure any active issue lacking a published ResolutionDraft is never silently
-        // omitted from `unreviewed_issues`.
-        for iss in &active_issues {
-            if iss.status == DiscussionIssueStatus::Active
-                && !resolution_drafts.iter().any(|d| d.issue_id == iss.issue_id)
-                && !parsed_synth.unreviewed_issues.contains(&iss.issue_id)
-            {
-                parsed_synth.unreviewed_issues.push(iss.issue_id.clone());
+            // AC15: Ensure any active issue lacking a published ResolutionDraft is never silently
+            // omitted from `unreviewed_issues`.
+            for iss in &active_issues {
+                if iss.status == DiscussionIssueStatus::Active
+                    && !resolution_drafts.iter().any(|d| d.issue_id == iss.issue_id)
+                    && !parsed_synth.unreviewed_issues.contains(&iss.issue_id)
+                {
+                    parsed_synth.unreviewed_issues.push(iss.issue_id.clone());
+                }
             }
+
+            let unresolved_questions = evaluate_assigned_question_obligations(
+                &phase_plans,
+                &record.response.turns,
+                &turn_attributions,
+                &repaired_envelopes,
+                reask_skip_reason,
+            );
+            let evidence_receipts = verify_evidence_receipts_from_turns(
+                session_id,
+                record.response.workspace_path.as_deref(),
+                &record.response.turns,
+                &turn_attributions,
+                &repaired_envelopes,
+                current_millis(),
+            );
+            let outcome_axes = evaluate_four_axis_outcome_with_evidence(
+                &spec,
+                &resolution_drafts,
+                &record.response.final_stances,
+                Some(&parsed_synth),
+                &record.response.participant_failures,
+                &parsed_synth.termination_reason,
+                &unresolved_questions,
+                &evidence_receipts,
+            );
+
+            let _ = self
+                .persist_patch_fenced(
+                    record,
+                    MultiPartyStatePatch {
+                        current_phase: Some(DiscussionPhaseKind::Phase5Synthesis),
+                        budget: Some(budget.clone()),
+                        outcome_axes: Some(outcome_axes),
+                        pause_reason: Some(None),
+                        turn_attributions: Some(turn_attributions.clone()),
+                        ..MultiPartyStatePatch::default()
+                    },
+                    channel,
+                )
+                .await;
         }
-
-        let unresolved_questions = evaluate_assigned_question_obligations(
-            &phase_plans,
-            &record.response.turns,
-            &turn_attributions,
-            &repaired_envelopes,
-            reask_skip_reason,
-        );
-        let evidence_receipts = verify_evidence_receipts_from_turns(
-            session_id,
-            record.response.workspace_path.as_deref(),
-            &record.response.turns,
-            &turn_attributions,
-            &repaired_envelopes,
-            current_millis(),
-        );
-        let outcome_axes = evaluate_four_axis_outcome_with_evidence(
-            &spec,
-            &resolution_drafts,
-            &record.response.final_stances,
-            Some(&parsed_synth),
-            &record.response.participant_failures,
-            &parsed_synth.termination_reason,
-            &unresolved_questions,
-            &evidence_receipts,
-        );
-
-        let _ = self
-            .persist_patch_fenced(
-                record,
-                MultiPartyStatePatch {
-                    current_phase: Some(DiscussionPhaseKind::Phase5Synthesis),
-                    budget: Some(budget),
-                    outcome_axes: Some(outcome_axes),
-                    pause_reason: Some(None),
-                    turn_attributions: Some(turn_attributions),
-                    ..MultiPartyStatePatch::default()
-                },
-                channel,
-            )
-            .await;
 
         let fence = record.run_fence();
         let _ = self
             .with_store(move |store| Ok(store.mark_applied_interventions_reviewed_fenced(&fence)?))
             .await;
 
-        let _ = self
+        let still_running = self
             .finalize_fenced_after_commit(
                 session_id,
                 record,
@@ -6121,6 +6511,97 @@ impl DiscussionManager {
                 channel,
             )
             .await;
+        if still_running {
+            // The phase pipeline is finished but finalization left work in `running` (an
+            // incomplete step or a queued follow-up). Never exit the worker with the session
+            // orphaned as `running`: pause visibly so the operator can resume or fork.
+            self.pause_multi_party_review_required(
+                session_id,
+                record,
+                "review_required",
+                "최종 종합 후 미완료 단계가 남아 있어 완료 처리를 보류하고 일시정지했습니다.",
+                &budget,
+                &turn_attributions,
+                control,
+                channel,
+            )
+            .await;
+        }
+    }
+
+    /// Append steps for `resume.fresh` seats and run them together with the interrupted
+    /// `resume.rerun` steps as one bounded parallel batch. `false` means the run stopped/paused.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_debater_phase(
+        &self,
+        session_id: &str,
+        record: &mut StoredDiscussionRecord,
+        spec: &DiscussionSpecWire,
+        debaters: &[DiscussionParticipantSpecWire],
+        budget: &mut DiscussionBudgetStateWire,
+        baseline: &DiscussionInputBaselineWire,
+        run: DebaterPhaseRun<'_>,
+        resume: DebaterPhaseResume,
+        questions_by_participant: &HashMap<String, Vec<String>>,
+        harness: &DiscussionHarnessResponse,
+        process_runner: &LocalProcessRunner,
+        runner_client: &RunnerHttpClient,
+        runner_instance_id: &str,
+        turn_attributions: &mut Vec<DiscussionTurnAttributionWire>,
+        repaired_envelopes: &mut HashMap<u32, ParticipantTurnEnvelope>,
+        control: &Arc<ActiveSessionControl>,
+        channel: &Arc<SessionRuntimeChannel>,
+    ) -> bool {
+        let mut indices = resume.rerun;
+        if !resume.fresh.is_empty() {
+            let start_idx = record.response.steps.len();
+            let (steps, attrs) = build_debater_phase_steps(
+                debaters,
+                &resume.fresh,
+                start_idx,
+                &run,
+                &baseline.baseline_id,
+            );
+            if !steps.is_empty() {
+                if !self
+                    .append_multi_party_steps_fenced(
+                        session_id, record, &steps, &attrs, run.phase, budget, control, channel,
+                    )
+                    .await
+                {
+                    return false;
+                }
+                indices.extend(start_idx..start_idx + steps.len());
+            }
+        }
+        if indices.is_empty() {
+            return true;
+        }
+        let previous_turns = record.response.turns.clone();
+        self.execute_multi_party_parallel_batch(
+            session_id,
+            record,
+            spec,
+            budget,
+            baseline,
+            run.phase,
+            run.phase_id,
+            &indices,
+            questions_by_participant,
+            &previous_turns,
+            run.use_closing_reserve,
+            run.mandatory_future_core_calls,
+            run.max_concurrency,
+            harness,
+            process_runner,
+            runner_client,
+            runner_instance_id,
+            turn_attributions,
+            repaired_envelopes,
+            control,
+            channel,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -6151,6 +6632,9 @@ impl DiscussionManager {
         let sem = Arc::new(Semaphore::new(max_concurrency));
         let mut prepared_seats = Vec::with_capacity(step_indices.len());
         let record_snapshot = record.clone();
+        // Calls reserved below are only spent once dispatched; a pause before dispatch persists
+        // the pre-batch budget so undispatched seats are not charged.
+        let budget_before_batch = budget.clone();
 
         for &step_idx in step_indices {
             let consumed = if use_closing_reserve {
@@ -6169,6 +6653,8 @@ impl DiscussionManager {
                     record,
                     "budget_waiting",
                     "할당된 호출 예산 한도에 도달해 추가 실행을 중단했습니다.",
+                    &budget_before_batch,
+                    turn_attributions,
                     control,
                     channel,
                 )
@@ -6197,6 +6683,11 @@ impl DiscussionManager {
                 .get(&participant.participant_id)
                 .cloned()
                 .unwrap_or_default();
+            let preflight_skills = scoped_skills_for_speaking_seat(
+                &record_snapshot,
+                Some(&participant.participant_id),
+                None,
+            );
             // Fail-closed preflight check on mandatory context budget BEFORE dispatching assistants or turns.
             let preflight = assemble_multi_party_prompt_with_bundle(
                 &MultiPartyPromptInput {
@@ -6209,7 +6700,7 @@ impl DiscussionManager {
                     issues: &record_snapshot.response.issues,
                     resolution_drafts: &record_snapshot.response.resolution_drafts,
                     assigned_questions: &assigned_questions,
-                    skill_instructions: &record_snapshot.skill_instructions,
+                    skill_instructions: &preflight_skills,
                     previous_turns: previous_turns_snapshot,
                     turn_attributions,
                     assistant_briefs: &[],
@@ -6225,6 +6716,8 @@ impl DiscussionManager {
                     record,
                     "context_limit_exceeded",
                     "필수 문맥(전원 1단계 핵심 주장·반증 및 활성 쟁점)이 상한을 초과해 일시정지했습니다.",
+                    &budget_before_batch,
+                    turn_attributions,
                     control,
                     channel,
                 )
@@ -6332,6 +6825,11 @@ impl DiscussionManager {
                     }
                 };
 
+                let speaking_skills = scoped_skills_for_speaking_seat(
+                    &rec_c,
+                    Some(&participant.participant_id),
+                    None,
+                );
                 let prompt = match assemble_multi_party_prompt_with_bundle(
                     &MultiPartyPromptInput {
                         spec: &spec_c,
@@ -6343,7 +6841,7 @@ impl DiscussionManager {
                         issues: &rec_c.response.issues,
                         resolution_drafts: &rec_c.response.resolution_drafts,
                         assigned_questions: &assigned_questions,
-                        skill_instructions: &rec_c.skill_instructions,
+                        skill_instructions: &speaking_skills,
                         previous_turns: &prev_turns_c,
                         turn_attributions: &turn_attrs_c,
                         assistant_briefs: &private_briefs,
@@ -6418,7 +6916,6 @@ impl DiscussionManager {
             }
             match outcome {
                 StepRunOutcome::Completed(mut completed) => {
-                    let mut original_reply = None;
                     let max_committed_seq = previous_turns_snapshot
                         .iter()
                         .map(|t| t.turn_seq)
@@ -6487,12 +6984,17 @@ impl DiscussionManager {
                                     )
                                     .await
                                 {
-                                    original_reply = Some(std::mem::replace(
-                                        &mut completed.reply,
-                                        repaired_reply,
-                                    ));
-                                    repaired = true;
-                                    parse_reply(&completed.reply)
+                                    // Persist the repaired text only when it validates, so a
+                                    // reload re-parses exactly what this run accepted; a failed
+                                    // repair keeps the original reply as the transcript record.
+                                    match parse_reply(&repaired_reply) {
+                                        Ok(ok) => {
+                                            completed.reply = repaired_reply;
+                                            repaired = true;
+                                            Ok(ok)
+                                        }
+                                        Err(repair_err) => Err(repair_err),
+                                    }
                                 } else {
                                     Err(err)
                                 }
@@ -6505,13 +7007,21 @@ impl DiscussionManager {
                     let (prose_text, envelope_valid, parsed_envelope) = match parsed {
                         Ok((prose, env)) => (Some(prose), true, Some(env)),
                         Err(err) => {
+                            let surfaced = bounded_error_text(&err.to_string());
+                            warn!(
+                                session_id,
+                                phase_id,
+                                participant_id = %participant.participant_id,
+                                error = %surfaced,
+                                "multi-party participant envelope rejected"
+                            );
                             failures.push(DiscussionParticipantFailureWire {
                                 participant_id: participant.participant_id.clone(),
                                 step_id: step_id.0.clone(),
                                 phase_id: Some(phase_id.to_owned()),
                                 required: true,
                                 reason_code: "envelope_parse_failed".to_owned(),
-                                message: err.to_string(),
+                                message: surfaced,
                                 retryable: true,
                                 quota_exhausted: false,
                                 failed_at_ms: current_millis(),
@@ -6532,7 +7042,7 @@ impl DiscussionManager {
                             let turn = NewTurnRecord {
                                 role,
                                 model: &model_id,
-                                text: original_reply.as_deref().unwrap_or(&completed.reply),
+                                text: &completed.reply,
                                 reasoning_summary: completed.reasoning_summary.as_deref(),
                                 job_id: &completed.run_id,
                                 round_index: round,
@@ -6678,6 +7188,11 @@ impl DiscussionManager {
             );
             let failures_clone = failures.clone();
             let msg_clone = msg.clone();
+            let pause_patch = MultiPartyStatePatch {
+                budget: Some(budget.clone()),
+                turn_attributions: Some(turn_attributions.clone()),
+                ..MultiPartyStatePatch::default()
+            };
             if let Ok(Some(updated)) = self
                 .with_store(move |store| {
                     Ok(store.record_participant_failures_and_pause(
@@ -6686,6 +7201,7 @@ impl DiscussionManager {
                         "needs_response",
                         &msg_clone,
                         quota_role,
+                        Some(&pause_patch),
                         now_ms,
                     )?)
                 })
@@ -6703,6 +7219,19 @@ impl DiscussionManager {
             }
             return false;
         } else if !failures.is_empty() {
+            // Phase 4: a failed seat counts as NoResponse (AC04). Close its step as `Failed` so the
+            // finished pipeline can finalize instead of keeping a phantom `Running` step.
+            for failure in &failures {
+                let fence = record.run_fence();
+                let step_id = StepIdentity(failure.step_id.clone());
+                let now_ms = current_millis();
+                if let Ok(AttemptMutationOutcome::Applied(updated)) = self
+                    .with_store(move |store| Ok(store.mark_step_failed(&fence, &step_id, now_ms)?))
+                    .await
+                {
+                    *record = *updated;
+                }
+            }
             let mut merged_failures = record.response.participant_failures.clone();
             merged_failures.extend(failures);
             let _ = self
@@ -6720,8 +7249,16 @@ impl DiscussionManager {
         true
     }
 
+    /// Run one moderator structured phase step (`step_index`, appended or re-run on resume).
+    ///
+    /// `validate` is the single parse-and-validate authority for the phase: it decides both whether
+    /// the bounded format-repair call is spent (parse OR context-validation failure, `AC22`) and the
+    /// value handed back to the caller, so the caller never re-parses a reply that could disagree.
+    /// Returns `Some(value)` with the turn committed and its attribution pushed in memory (the caller
+    /// persists it with the phase state). Every other outcome pauses/terminates the run here with
+    /// budget and attributions persisted.
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-    async fn execute_moderator_structured_phase(
+    async fn execute_moderator_structured_phase<T, V>(
         &self,
         session_id: &str,
         record: &mut StoredDiscussionRecord,
@@ -6738,9 +7275,14 @@ impl DiscussionManager {
         runner_client: &RunnerHttpClient,
         runner_instance_id: &str,
         turn_attributions: &mut Vec<DiscussionTurnAttributionWire>,
+        validate: V,
         control: &Arc<ActiveSessionControl>,
         channel: &Arc<SessionRuntimeChannel>,
-    ) -> Option<String> {
+    ) -> Option<T>
+    where
+        V: Fn(&str, &DiscussionBudgetStateWire) -> Result<(String, T), String>,
+    {
+        let budget_before_call = budget.clone();
         let consumed = if use_closing_reserve {
             budget.consume_closing_call()
         } else {
@@ -6752,14 +7294,24 @@ impl DiscussionManager {
                 record,
                 "budget_waiting",
                 "호출 예산 한도에 도달해 중재자 단계를 실행하지 못했습니다.",
+                budget,
+                turn_attributions,
                 control,
                 channel,
             )
             .await;
             return None;
         }
-        let step = record.response.steps.get(step_index)?.clone();
-        let step_id = record.step_ids.get(step_index)?.clone();
+        let (Some(step), Some(step_id)) = (
+            record.response.steps.get(step_index).cloned(),
+            record.step_ids.get(step_index).cloned(),
+        ) else {
+            self.abort_on_commit_failure(session_id, record, control, channel)
+                .await;
+            return None;
+        };
+        let moderator_skills =
+            scoped_skills_for_speaking_seat(record, Some(&moderator.participant_id), None);
         let prompt = match assemble_multi_party_prompt_with_bundle(
             &MultiPartyPromptInput {
                 spec,
@@ -6771,7 +7323,7 @@ impl DiscussionManager {
                 issues: &record.response.issues,
                 resolution_drafts: &record.response.resolution_drafts,
                 assigned_questions: &[],
-                skill_instructions: &record.skill_instructions,
+                skill_instructions: &moderator_skills,
                 previous_turns: &record.response.turns,
                 turn_attributions,
                 assistant_briefs: &[],
@@ -6780,11 +7332,14 @@ impl DiscussionManager {
         ) {
             MultiPartyPromptAssembly::Ready { prompt, .. } => prompt,
             MultiPartyPromptAssembly::ContextLimitExceeded { .. } => {
+                // Nothing was dispatched: persist the pre-call budget.
                 self.pause_multi_party_review_required(
                     session_id,
                     record,
                     "context_limit_exceeded",
                     "필수 문맥이 상한을 초과해 일시정지했습니다.",
+                    &budget_before_call,
+                    turn_attributions,
                     control,
                     channel,
                 )
@@ -6839,6 +7394,17 @@ impl DiscussionManager {
         let mut completed = match outcome {
             StepRunOutcome::Completed(c) => *c,
             StepRunOutcome::Cancelled => {
+                let _ = self
+                    .persist_patch_fenced(
+                        record,
+                        MultiPartyStatePatch {
+                            budget: Some(budget.clone()),
+                            turn_attributions: Some(turn_attributions.clone()),
+                            ..MultiPartyStatePatch::default()
+                        },
+                        channel,
+                    )
+                    .await;
                 self.finalize_aborted(
                     session_id,
                     record,
@@ -6858,16 +7424,28 @@ impl DiscussionManager {
             StepRunOutcome::QuotaExhausted(fail) | StepRunOutcome::Failed(fail) => {
                 let fence = record.run_fence();
                 let now_ms = current_millis();
+                let message = bounded_error_text(&fail.message);
+                warn!(
+                    session_id,
+                    phase_id,
+                    error = %message,
+                    "multi-party moderator step failed"
+                );
                 let failure = DiscussionParticipantFailureWire {
                     participant_id: moderator.participant_id.clone(),
                     step_id: step_id.0.clone(),
                     phase_id: Some(phase_id.to_owned()),
                     required: true,
                     reason_code: "moderator_failed".to_owned(),
-                    message: fail.message.clone(),
+                    message: message.clone(),
                     retryable: true,
                     quota_exhausted: false,
                     failed_at_ms: now_ms,
+                };
+                let pause_patch = MultiPartyStatePatch {
+                    budget: Some(budget.clone()),
+                    turn_attributions: Some(turn_attributions.clone()),
+                    ..MultiPartyStatePatch::default()
                 };
                 if let Ok(Some(updated)) = self
                     .with_store(move |store| {
@@ -6875,8 +7453,9 @@ impl DiscussionManager {
                             &fence,
                             &[failure],
                             "needs_response",
-                            &fail.message,
+                            &message,
                             Some(DiscussionParticipantRole::Moderator),
+                            Some(&pause_patch),
                             now_ms,
                         )?)
                     })
@@ -6896,27 +7475,17 @@ impl DiscussionManager {
             }
         };
 
-        // AC22: Validate moderator structured trailer; allow at most 1 bounded repair call.
+        // AC22: Validate the structured trailer (parse + context); at most 1 bounded repair call.
         let mut repaired = false;
-        let check_valid = |text: &str| -> Result<String, String> {
-            match phase {
-                DiscussionPhaseKind::Phase2IssueStructuring => parse_phase_plan_envelope(text)
-                    .map(|(p, _)| p)
-                    .map_err(|e| e.to_string()),
-                DiscussionPhaseKind::Phase35ResolutionDraft => {
-                    parse_resolution_draft_envelope(text)
-                        .map(|(p, _)| p)
-                        .map_err(|e| e.to_string())
-                }
-                DiscussionPhaseKind::Phase5Synthesis => parse_synthesis_envelope(text)
-                    .map(|(p, _)| p)
-                    .map_err(|e| e.to_string()),
-                _ => Ok(text.to_owned()),
-            }
-        };
-        let (prose_text, envelope_valid) = match check_valid(&completed.reply) {
-            Ok(prose) => (Some(prose), true),
-            Err(err_msg) => {
+        let validated = match validate(&completed.reply, &*budget) {
+            Ok(ok) => Ok(ok),
+            Err(first_err) => {
+                warn!(
+                    session_id,
+                    phase_id,
+                    error = %bounded_error_text(&first_err),
+                    "multi-party moderator envelope rejected; trying bounded format repair"
+                );
                 let repair_allowed = if phase == DiscussionPhaseKind::Phase2IssueStructuring {
                     // Preserve Phase 3.5 Draft Reserve (1) and Closing Reserve (N+1) (`AC10`, `AC23`).
                     budget.consume_optional_general_call(0, false, false, true)
@@ -6928,9 +7497,9 @@ impl DiscussionManager {
                         phase,
                         &moderator.participant_id,
                         &completed.reply,
-                        &err_msg,
+                        &first_err,
                     );
-                    if let Some(repaired_reply) = self
+                    match self
                         .run_single_repair_call(
                             runner_client,
                             process_runner,
@@ -6944,22 +7513,28 @@ impl DiscussionManager {
                         )
                         .await
                     {
-                        completed.reply = repaired_reply;
-                        repaired = true;
-                        match check_valid(&completed.reply) {
-                            Ok(prose) => (Some(prose), true),
-                            Err(_) => (None, false),
-                        }
-                    } else {
-                        (None, false)
+                        Some(repaired_reply) => match validate(&repaired_reply, &*budget) {
+                            Ok(ok) => {
+                                completed.reply = repaired_reply;
+                                repaired = true;
+                                Ok(ok)
+                            }
+                            Err(repair_err) => {
+                                Err(format!("{first_err} (형식 보정 후에도 실패: {repair_err})"))
+                            }
+                        },
+                        None => Err(format!("{first_err} (형식 보정 호출 실패)")),
                     }
                 } else {
-                    (None, false)
+                    Err(format!("{first_err} (형식 보정 예산 없음)"))
                 }
             }
         };
+        let (prose_text, value, failure_text) = match validated {
+            Ok((prose, value)) => (Some(prose), Some(value), None),
+            Err(err) => (None, None, Some(bounded_error_text(&err))),
+        };
 
-        let final_reply = completed.reply.clone();
         let fence = record.run_fence();
         let turn_now = current_millis();
         let model_id = moderator.model_id.clone();
@@ -6990,26 +7565,47 @@ impl DiscussionManager {
                 )?)
             })
             .await;
-        if let Ok(AttemptMutationOutcome::Applied(updated)) = commit_res {
-            let seq = updated.response.turns.last().map_or(0, |t| t.turn_seq);
-            *record = *updated;
-            turn_attributions.push(DiscussionTurnAttributionWire {
-                turn_seq: seq,
-                participant_id: moderator.participant_id.clone(),
-                step_id: Some(step_id.0),
-                phase_id: Some(phase_id.to_owned()),
-                baseline_id: Some(baseline.baseline_id.clone()),
-                legacy_triad: false,
-                envelope_valid,
-                prose_text,
-                format_repaired: repaired,
-            });
-            Some(final_reply)
-        } else {
+        let Ok(AttemptMutationOutcome::Applied(updated)) = commit_res else {
             self.abort_on_commit_failure(session_id, record, control, channel)
                 .await;
-            None
+            return None;
+        };
+        let seq = updated.response.turns.last().map_or(0, |t| t.turn_seq);
+        *record = *updated;
+        turn_attributions.push(DiscussionTurnAttributionWire {
+            turn_seq: seq,
+            participant_id: moderator.participant_id.clone(),
+            step_id: Some(step_id.0),
+            phase_id: Some(phase_id.to_owned()),
+            baseline_id: Some(baseline.baseline_id.clone()),
+            legacy_triad: false,
+            envelope_valid: value.is_some(),
+            prose_text,
+            format_repaired: repaired,
+        });
+        if let Some(err) = failure_text {
+            let label = match phase {
+                DiscussionPhaseKind::Phase2IssueStructuring => "2단계 중재자 정형 PhasePlan",
+                DiscussionPhaseKind::Phase35ResolutionDraft => {
+                    "3.5단계 잠정 결론안(ResolutionDraft) 정형 블록"
+                }
+                DiscussionPhaseKind::Phase5Synthesis => "5단계 최종 종합 정형 블록",
+                _ => "중재자 정형 블록",
+            };
+            self.pause_multi_party_review_required(
+                session_id,
+                record,
+                "review_required",
+                &format!("{label} 검증에 실패해 일시정지했습니다: {err}"),
+                budget,
+                turn_attributions,
+                control,
+                channel,
+            )
+            .await;
+            return None;
         }
+        value
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -7050,12 +7646,16 @@ impl DiscussionManager {
             env_context: RunnerEnvContext::default(),
         };
         let repair_run_id = cli_request.run_id.clone();
+        let session_id = record.response.session_id.as_str();
+        // Register before dispatch (like backstage scouts) so stop/cancel can reap the repair
+        // run even if the Runner never emits `started`.
+        control.register_run_id(repair_run_id.clone());
         let step_live = Arc::new(Mutex::new(Vec::new()));
         let res = self
             .execute_streaming_turn(
                 runner_client,
                 &cli_request,
-                &record.response.session_id,
+                session_id,
                 record.response.revision,
                 active_step,
                 control,
@@ -7068,9 +7668,50 @@ impl DiscussionManager {
             TurnExecutionOutcome::Completed(resp)
                 if resp.execution_status == CliRunExecutionStatus::Completed =>
             {
-                non_empty_trimmed(resp.reply.as_deref())
+                let reply = non_empty_trimmed(resp.reply.as_deref());
+                if reply.is_none() {
+                    warn!(
+                        session_id,
+                        run_id = %repair_run_id,
+                        "discussion format-repair run completed without a reply"
+                    );
+                }
+                reply
             }
-            _ => None,
+            TurnExecutionOutcome::Completed(resp) => {
+                warn!(
+                    session_id,
+                    run_id = %repair_run_id,
+                    execution_status = ?resp.execution_status,
+                    error_code = ?resp.error_code,
+                    "discussion format-repair run did not complete"
+                );
+                None
+            }
+            TurnExecutionOutcome::Failed {
+                detail,
+                error_code,
+                client_error,
+            } => {
+                warn!(
+                    session_id,
+                    run_id = %repair_run_id,
+                    error_code = ?error_code,
+                    client_error = ?client_error,
+                    message = %bounded_error_text(&detail.message),
+                    "discussion format-repair run failed"
+                );
+                None
+            }
+            TurnExecutionOutcome::Cancelled { reaped } => {
+                warn!(
+                    session_id,
+                    run_id = %repair_run_id,
+                    reaped,
+                    "discussion format-repair run cancelled"
+                );
+                None
+            }
         }
     }
 
@@ -7231,6 +7872,11 @@ impl DiscussionManager {
                 return Err(BackstageScoutAbort::Cancelled);
             };
             let focus_slice = assistant_focus_slice(idx, total);
+            let scout_skills = scoped_skills_for_assistant_scout(
+                record,
+                Some(&participant.participant_id),
+                assistant,
+            );
             let prompt = build_multiparty_assistant_scout_prompt_with_bundle(
                 &MultiPartyAssistantScoutPromptInput {
                     harness,
@@ -7244,6 +7890,7 @@ impl DiscussionManager {
                     goal: &record.response.goal,
                     baseline_id: &baseline.baseline_id,
                     workspace_path: verified_cap.prompt_workspace_path.as_deref(),
+                    skill_instructions: &scout_skills,
                     issues: &record.response.issues,
                     assigned_questions,
                     previous_turns,
@@ -7650,18 +8297,35 @@ impl DiscussionManager {
         }
     }
 
+    /// Pause the multi-party run, persisting the in-memory `budget` and `turn_attributions` in the
+    /// same store transaction as the pause so spent calls and attempted turns are never lost.
+    #[allow(clippy::too_many_arguments)]
     async fn pause_multi_party_review_required(
         &self,
         session_id: &str,
         record: &mut StoredDiscussionRecord,
         pause_reason: &str,
         message: &str,
+        budget: &DiscussionBudgetStateWire,
+        turn_attributions: &[DiscussionTurnAttributionWire],
         _control: &Arc<ActiveSessionControl>,
         channel: &Arc<SessionRuntimeChannel>,
     ) {
+        warn!(
+            session_id,
+            phase = ?record.response.current_phase,
+            pause_reason,
+            message,
+            "multi-party discussion paused"
+        );
         let fence = record.run_fence();
         let reason_owned = pause_reason.to_owned();
         let msg_owned = message.to_owned();
+        let patch = MultiPartyStatePatch {
+            budget: Some(budget.clone()),
+            turn_attributions: Some(turn_attributions.to_vec()),
+            ..MultiPartyStatePatch::default()
+        };
         let now_ms = current_millis();
         if let Ok(Some(updated)) = self
             .with_store(move |store| {
@@ -7671,6 +8335,7 @@ impl DiscussionManager {
                     &reason_owned,
                     &msg_owned,
                     None,
+                    Some(&patch),
                     now_ms,
                 )?)
             })

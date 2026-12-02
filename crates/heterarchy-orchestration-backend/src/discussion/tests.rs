@@ -1,4 +1,5 @@
 mod compaction_contracts;
+mod gate_contracts;
 mod upgrade_contracts;
 mod v2_contracts;
 
@@ -340,7 +341,7 @@ async fn write_mock_stream_completion(
             write_mock_stream_success(socket, parsed, call, "", false).await;
         }
         MockRunnerReply::HoldUntilCancelled { notify_started } => {
-            notify_started.notify_waiters();
+            notify_started.notify_one();
             hold_mock_socket_until_closed(socket).await;
         }
         MockRunnerReply::HoldUntilReleased {
@@ -348,8 +349,11 @@ async fn write_mock_stream_completion(
             release,
             reply,
         } => {
-            notify_started.notify_waiters();
-            release.notified().await;
+            let released = release.notified();
+            tokio::pin!(released);
+            released.as_mut().enable();
+            notify_started.notify_one();
+            released.await;
             write_mock_stream_success(socket, parsed, call, &reply, false).await;
         }
         MockRunnerReply::StreamTextPreviewThenFail {
@@ -2158,6 +2162,302 @@ async fn discussion_multimodal_image_paths_create_intervention_merge_forwarding_
     .await?;
     assert_eq!(get_st, StatusCode::OK);
     assert_eq!(fetched["imagePaths"], json!(expected_merged));
+
+    shutdown.cancel();
+    server.await??;
+    state.stop_admission();
+    state.drain().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn discussion_round21_participant_and_assistant_skill_isolation_and_legacy_readback()
+-> TestResult {
+    let dir = TempDir::create("discussion-r21-assistant-skills")?;
+    let runner = MockRunnerServer::start(|call_idx, call| MockRunnerReply::Immediate {
+        reply: if call.run_id.starts_with("disc-assist-")
+            || call.run_id.starts_with("disc-mp-assist-")
+        {
+            format!("조수 조사 리포트 {call_idx}")
+        } else {
+            format!("[DEBATE_STATUS: CONCLUDED]\n발언 완료 {call_idx}")
+        },
+        emit_live_thinking: false,
+    })
+    .await?;
+    let (addr, token, state, _worker, shutdown, server) =
+        start_backend(dir.path(), Some(runner.addr)).await?;
+
+    // 1. Reject invalid assistant.attachedSkills ($-only, control char, >32 total, moderator:assistant scope).
+    let mut bad_empty = sample_create_payload("조수 스킬 빈값 차단");
+    bad_empty["models"]["a"]["assistantCount"] = json!(1);
+    bad_empty["models"]["a"]["assistant"] = json!({
+        "id": "gpt-6-luna", "provider": "codex", "modelId": "gpt-6-luna", "effect": "high",
+        "attachedSkills": ["$"]
+    });
+    let (st, _) = http_json(
+        addr,
+        "POST",
+        "/v1/discussions",
+        Some(&token),
+        Some(&bad_empty),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let mut bad_mod_scope = sample_create_payload("중재자 조수 스킬 스코프 차단");
+    bad_mod_scope["skillInstructions"] = json!([{
+        "id": "source-check", "name": "Source Check", "content": "x", "participantId": "moderator:assistant"
+    }]);
+    let (st, _) = http_json(
+        addr,
+        "POST",
+        "/v1/discussions",
+        Some(&token),
+        Some(&bad_mod_scope),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let mut bad_overflow = sample_create_payload("세션 스킬 32개 초과 차단");
+    bad_overflow["attachedSkills"] = json!((0..30).map(|i| format!("r{i}")).collect::<Vec<_>>());
+    bad_overflow["models"]["a"]["assistantCount"] = json!(1);
+    bad_overflow["models"]["a"]["assistant"] = json!({
+        "id": "gpt-6-luna", "provider": "codex", "modelId": "gpt-6-luna", "effect": "high",
+        "attachedSkills": ["s1", "s2", "s3"]
+    });
+    let (st, _) = http_json(
+        addr,
+        "POST",
+        "/v1/discussions",
+        Some(&token),
+        Some(&bad_overflow),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 2. Triad session with distinct room, debater (seat-1), assistant (seat-1:assistant), seat-2, and moderator skills.
+    let mut payload = sample_create_payload("개별 스킬 vs 조수 스킬 프롬프트 격리 검증");
+    payload["attachedSkills"] = json!(["$shared-rule", "shared-rule"]);
+    payload["models"]["a"]["assistantCount"] = json!(1);
+    payload["models"]["a"]["assistant"] = json!({
+        "id": "gpt-6-luna",
+        "label": "GPT-6 Luna",
+        "provider": "codex",
+        "modelId": "gpt-6-luna",
+        "effect": "high",
+        "attachedSkills": ["$source-check", "source-check"]
+    });
+    payload["skillInstructions"] = json!([
+        {
+            "id": "shared-rule",
+            "name": "Shared Rule",
+            "content": "ROOM_SHARED_SKILL_BODY_R21"
+        },
+        {
+            "id": "counterexample",
+            "name": "Counterexample",
+            "content": "DEBATER_A_ONLY_COUNTEREXAMPLE_R21",
+            "participantId": "seat-1"
+        },
+        {
+            "id": "source-check",
+            "name": "Source Check",
+            "content": "ASSISTANT_A_ONLY_SOURCE_CHECK_R21",
+            "participantId": "seat-1:assistant"
+        },
+        {
+            "id": "perf-audit",
+            "name": "Perf Audit",
+            "content": "DEBATER_B_ONLY_PERF_R21",
+            "participantId": "seat-2"
+        },
+        {
+            "id": "chair-check",
+            "name": "Chair Check",
+            "content": "MODERATOR_ONLY_CHAIR_R21",
+            "participantId": "moderator"
+        }
+    ]);
+    let (create_st, created) = http_json(
+        addr,
+        "POST",
+        "/v1/discussions",
+        Some(&token),
+        Some(&payload),
+    )
+    .await?;
+    assert_eq!(create_st, StatusCode::CREATED);
+    assert_eq!(created["attachedSkills"], json!(["shared-rule"]));
+    assert_eq!(
+        created["models"]["a"]["assistant"]["attachedSkills"],
+        json!(["source-check"])
+    );
+    let sid = created["sessionId"].as_str().ok_or("missing sessionId")?;
+    let _ = collect_sse_until_done(addr, &format!("/v1/discussions/{sid}/stream"), &token).await?;
+
+    let calls: Vec<RecordedRunnerCall> = runner.calls.lock().map_err(|_| "lock poisoned")?.clone();
+    let scout_call = calls
+        .iter()
+        .find(|c| c.run_id.starts_with("disc-assist-"))
+        .ok_or("missing assistant scout call")?;
+    assert!(scout_call.prompt.contains("ROOM_SHARED_SKILL_BODY_R21"));
+    assert!(
+        scout_call
+            .prompt
+            .contains("ASSISTANT_A_ONLY_SOURCE_CHECK_R21")
+    );
+    assert!(
+        !scout_call
+            .prompt
+            .contains("DEBATER_A_ONLY_COUNTEREXAMPLE_R21")
+    );
+    assert!(!scout_call.prompt.contains("DEBATER_B_ONLY_PERF_R21"));
+    assert!(!scout_call.prompt.contains("MODERATOR_ONLY_CHAIR_R21"));
+
+    let debater_a_call = calls
+        .iter()
+        .find(|c| {
+            !c.run_id.starts_with("disc-assist-")
+                && c.prompt.contains("참가자 A")
+                && c.prompt.contains("[DEBATER DELIBERATION CONSTITUTION]")
+                && c.prompt.contains("DEBATER_A_ONLY_COUNTEREXAMPLE_R21")
+        })
+        .ok_or("missing debater A call with counterexample skill")?;
+    assert!(debater_a_call.prompt.contains("ROOM_SHARED_SKILL_BODY_R21"));
+    assert!(
+        !debater_a_call
+            .prompt
+            .contains("ASSISTANT_A_ONLY_SOURCE_CHECK_R21")
+    );
+    assert!(!debater_a_call.prompt.contains("DEBATER_B_ONLY_PERF_R21"));
+    assert!(!debater_a_call.prompt.contains("MODERATOR_ONLY_CHAIR_R21"));
+
+    let second_debater_call = calls
+        .iter()
+        .find(|c| {
+            !c.run_id.starts_with("disc-assist-") && c.prompt.contains("DEBATER_B_ONLY_PERF_R21")
+        })
+        .ok_or("missing debater B call with perf skill")?;
+    assert!(
+        second_debater_call
+            .prompt
+            .contains("ROOM_SHARED_SKILL_BODY_R21")
+    );
+    assert!(
+        !second_debater_call
+            .prompt
+            .contains("DEBATER_A_ONLY_COUNTEREXAMPLE_R21")
+    );
+    assert!(
+        !second_debater_call
+            .prompt
+            .contains("ASSISTANT_A_ONLY_SOURCE_CHECK_R21")
+    );
+    assert!(
+        !second_debater_call
+            .prompt
+            .contains("MODERATOR_ONLY_CHAIR_R21")
+    );
+
+    let moderator_call = calls
+        .iter()
+        .find(|c| {
+            c.prompt
+                .contains("[MODERATOR NEUTRALITY & STEERING CONSTITUTION]")
+        })
+        .ok_or("missing moderator call")?;
+    assert!(moderator_call.prompt.contains("ROOM_SHARED_SKILL_BODY_R21"));
+    assert!(moderator_call.prompt.contains("MODERATOR_ONLY_CHAIR_R21"));
+    assert!(
+        !moderator_call
+            .prompt
+            .contains("DEBATER_A_ONLY_COUNTEREXAMPLE_R21")
+    );
+    assert!(
+        !moderator_call
+            .prompt
+            .contains("ASSISTANT_A_ONLY_SOURCE_CHECK_R21")
+    );
+    assert!(!moderator_call.prompt.contains("DEBATER_B_ONLY_PERF_R21"));
+
+    // 3. Historical SQLite assistant JSON without `attachedSkills` deserializes losslessly to `[]`.
+    let legacy_assistant: super::wire::DiscussionSeatAssistantSpecWire =
+        serde_json::from_value(json!({
+            "id": "gpt-6-luna",
+            "label": "GPT-6 Luna",
+            "provider": "codex",
+            "modelId": "gpt-6-luna",
+            "effect": "high"
+        }))?;
+    assert!(legacy_assistant.attached_skills.is_empty());
+
+    // 4. Multi-party scout & speaking skill isolation (including parent-tagged fallback isolation).
+    let room_skills = vec!["shared-rule".to_owned()];
+    let seat_skills = vec!["counterexample".to_owned()];
+    let asst_skills = vec!["source-check".to_owned()];
+    let all_asst = ["source-check"];
+    let mixed_instructions: Vec<super::wire::DiscussionSkillInstructionWire> =
+        serde_json::from_value(json!([
+            { "id": "shared-rule", "name": "Shared", "content": "ROOM_SHARED_MP" },
+            { "id": "counterexample", "name": "Counter", "content": "DEBATER_ONLY_MP", "participantId": "seat-1" },
+            { "id": "source-check", "name": "Source", "content": "ASST_ONLY_MP", "participantId": "seat-1" },
+            { "id": "other-seat", "name": "Other", "content": "OTHER_SEAT_MP", "participantId": "seat-2" }
+        ]))?;
+    let debater_resolved = super::prompt::resolve_skills_for_speaking_seat(
+        &mixed_instructions,
+        Some("seat-1"),
+        &room_skills,
+        &seat_skills,
+        &asst_skills,
+        &all_asst,
+    );
+    let debater_ids: Vec<&str> = debater_resolved.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(debater_ids, vec!["shared-rule", "counterexample"]);
+    let scout_resolved: Vec<super::wire::DiscussionSkillInstructionWire> =
+        super::prompt::resolve_skills_for_assistant_scout(
+            &mixed_instructions,
+            Some("seat-1"),
+            &room_skills,
+            &asst_skills,
+            &all_asst,
+        )
+        .into_iter()
+        .cloned()
+        .collect();
+    let scout_ids: Vec<&str> = scout_resolved.iter().map(|s| s.id.as_str()).collect();
+    assert!(scout_ids.contains(&"shared-rule"));
+    assert!(scout_ids.contains(&"source-check"));
+    assert!(!scout_ids.contains(&"counterexample"));
+    assert!(!scout_ids.contains(&"other-seat"));
+
+    let harness = crate::discussion_harness::load_default_preset(None)?;
+    let mp_scout_prompt = super::prompt::build_multiparty_assistant_scout_prompt_with_bundle(
+        &super::prompt::MultiPartyAssistantScoutPromptInput {
+            harness: &harness,
+            participant_id: "seat-1",
+            participant_display_name: "참가자 A",
+            phase: super::wire::DiscussionPhaseKind::Phase1Opening,
+            phase_id: "epoch-1:phase_1_opening",
+            assistant_index: 1,
+            assistant_total: 1,
+            focus_slice: "출처 검증",
+            goal: "멀티파티 조수 스킬 검증",
+            baseline_id: "base-1",
+            workspace_path: None,
+            skill_instructions: &scout_resolved,
+            issues: &[],
+            assigned_questions: &[],
+            previous_turns: &[],
+            turn_attributions: &[],
+        },
+        None,
+    );
+    assert!(mp_scout_prompt.contains("ROOM_SHARED_MP"));
+    assert!(mp_scout_prompt.contains("ASST_ONLY_MP"));
+    assert!(!mp_scout_prompt.contains("DEBATER_ONLY_MP"));
+    assert!(!mp_scout_prompt.contains("OTHER_SEAT_MP"));
 
     shutdown.cancel();
     server.await??;

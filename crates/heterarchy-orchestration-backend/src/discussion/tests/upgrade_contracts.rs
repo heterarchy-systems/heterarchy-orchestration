@@ -109,6 +109,7 @@ fn ac01_ac02_bundled_markdown_preserves_exact_assembly_and_ignores_cwd_files() -
         goal: "권한 경계 검토",
         workspace_name: None,
         workspace_path: None,
+        skill_instructions: &[],
         previous_turns: &[],
         round_counter: 1,
         max_rounds: 4,
@@ -522,6 +523,7 @@ async fn ac05_ac06_ac07_trust_boundaries_envelope_context_and_compaction_obligat
         provider: RunnerProvider::Agy,
         model_id: "gemini-4-neon".to_owned(),
         effect: "high".to_owned(),
+        attached_skills: Vec::new(),
     };
     let codex_scout = DiscussionSeatAssistantSpecWire {
         id: "gpt-6-luna".to_owned(),
@@ -529,6 +531,7 @@ async fn ac05_ac06_ac07_trust_boundaries_envelope_context_and_compaction_obligat
         provider: RunnerProvider::Codex,
         model_id: "gpt-6-luna".to_owned(),
         effect: "high".to_owned(),
+        attached_skills: Vec::new(),
     };
 
     // Moderator seat can never run assistants:

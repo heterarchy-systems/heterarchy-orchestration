@@ -253,6 +253,7 @@ fn resolve_binary_override(
     let path: &std::path::Path = match provider {
         RunnerProvider::Codex => resolver.codex_binary(),
         RunnerProvider::Agy => resolver.agy_binary(),
+        RunnerProvider::Claude => resolver.claude_binary(),
     };
     if path.is_absolute() {
         PathBuf::from(path).to_str().map(str::to_owned)

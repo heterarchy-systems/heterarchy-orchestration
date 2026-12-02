@@ -27,6 +27,7 @@ pub const DEFAULT_DISCUSSION_MAX_CONCURRENCY: u32 = 2;
 pub const MAX_ACTIVE_DISCUSSION_ISSUES: usize = 5;
 pub const MAX_MODERATOR_PROMPT_CHARS: usize = 32_000;
 pub const MAX_PARTICIPANT_ID_CHARS: usize = 64;
+pub(crate) const ASSISTANT_SKILL_SCOPE_SUFFIX: &str = ":assistant";
 
 /// Compute lowercase hex SHA-256 digest for arbitrary bytes (e.g. verified local evidence files).
 #[must_use]
@@ -45,10 +46,11 @@ pub fn sha256_hex(input: &str) -> String {
     sha256_bytes_hex(input.as_bytes())
 }
 
-/// Returns `true` iff `(provider, model_id)` belongs to the frozen 4-model
+/// Returns `true` iff `(provider, model_id)` belongs to the frozen 6-model
 /// backstage Discussion assistant pool (provider-independent of parent seat):
 /// - Codex: `gpt-6.1-terra`, `gpt-6-luna`
 /// - AGY: `gemini-4-hydrogen`, `gemini-4-neon`
+/// - Claude: `claude-sonnet-5-5`, `claude-haiku-5-5`
 #[must_use]
 pub fn is_allowed_discussion_assistant_model(provider: RunnerProvider, model_id: &str) -> bool {
     if heterarchy_orchestration_sessions::is_retired_model_id(model_id) {
@@ -64,13 +66,14 @@ pub fn is_allowed_discussion_assistant_model(provider: RunnerProvider, model_id:
         .map_or(without_provider, |(head, _)| head)
         .trim();
     let lower = without_colon.to_ascii_lowercase();
-    let base = ["-low", "-medium", "-high", "-xhigh", "-extra"]
+    let base = ["-low", "-medium", "-high", "-xhigh", "-extra", "-max"]
         .into_iter()
         .find_map(|suffix| lower.strip_suffix(suffix))
         .unwrap_or(lower.as_str());
     match provider {
         RunnerProvider::Codex => matches!(base, "gpt-6.1-terra" | "gpt-6-luna"),
         RunnerProvider::Agy => matches!(base, "gemini-4-hydrogen" | "gemini-4-neon"),
+        RunnerProvider::Claude => matches!(base, "claude-sonnet-5-5" | "claude-haiku-5-5"),
     }
 }
 
@@ -242,13 +245,56 @@ pub enum DiscussionPersonaRoleScope {
     Pack,
 }
 
-/// Seat persona ID references for a `roleScope = "triad"` pack.
+/// Seat persona ID references for a `roleScope = "triad"` or `"pack"` composition pack.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiscussionTriadPersonaSeatsWire {
     pub a: String,
     pub moderator: String,
     pub b: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_debaters: Vec<String>,
+}
+
+/// Optional session-level defaults attached to a `roleScope = "pack"` or `"triad"` persona.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscussionPackDefaultsWire {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moderator_prompt_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rounds: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_web_search: Option<bool>,
+}
+
+/// Optional per-seat model/profile, skill, and assistant preset inside a pack persona.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscussionPackSeatConfigWire {
+    pub seat: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persona_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attached_skills: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assistant_count: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assistant_provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assistant_model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assistant_effect: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assistant_skills: Vec<String>,
 }
 
 /// Persona item returned by `GET /v1/discussion-personas` and `POST /v1/discussion-personas`.
@@ -264,6 +310,18 @@ pub struct DiscussionPersonaItemWire {
     pub instructions: String,
     #[serde(default)]
     pub seats: Option<DiscussionTriadPersonaSeatsWire>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_effect: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pack_defaults: Option<DiscussionPackDefaultsWire>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub seat_configs: Vec<DiscussionPackSeatConfigWire>,
     pub built_in: bool,
     pub updated_at_ms: i64,
 }
@@ -282,6 +340,8 @@ pub struct UpsertDiscussionPersonaRequest {
     #[serde(default)]
     pub file_name: Option<String>,
     pub toml_content: String,
+    #[serde(default)]
+    pub overwrite: bool,
 }
 
 /// Response returned by `DELETE /v1/discussion-personas/{persona_id}`.
@@ -360,6 +420,8 @@ pub struct DiscussionSeatAssistantSpecWire {
     pub provider: RunnerProvider,
     pub model_id: String,
     pub effect: String,
+    #[serde(default)]
+    pub attached_skills: Vec<String>,
 }
 
 /// Configured model & effect assignment for one participant seat.
@@ -420,14 +482,26 @@ pub enum DiscussionSeatRole {
 
 /// Phase identifier inside the v0.2 multi-party deliberation lifecycle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum DiscussionPhaseKind {
+    #[serde(rename = "phase_0_setup", alias = "phase0_setup")]
     Phase0Setup,
+    #[serde(rename = "phase_1_opening", alias = "phase1_opening")]
     Phase1Opening,
+    #[serde(
+        rename = "phase_2_issue_structuring",
+        alias = "phase2_issue_structuring"
+    )]
     Phase2IssueStructuring,
+    #[serde(rename = "phase_3_cross_review", alias = "phase3_cross_review")]
     Phase3CrossReview,
+    #[serde(
+        rename = "phase_3_5_resolution_draft",
+        alias = "phase35_resolution_draft"
+    )]
     Phase35ResolutionDraft,
+    #[serde(rename = "phase_4_final_stance", alias = "phase4_final_stance")]
     Phase4FinalStance,
+    #[serde(rename = "phase_5_synthesis", alias = "phase5_synthesis")]
     Phase5Synthesis,
 }
 
@@ -2360,6 +2434,7 @@ pub(crate) fn validate_participants(
                 "Discussion seat model is retired and cannot be executed.",
             ));
         }
+        normalize_skill_id_list(&mut seat.attached_skills)?;
 
         match seat.role {
             DiscussionSeatRole::Moderator => {
@@ -2544,6 +2619,35 @@ pub(crate) fn validate_phase_plan_before_dispatch(
     Ok(())
 }
 
+pub(crate) fn normalize_skill_id_list(
+    skills: &mut Vec<String>,
+) -> Result<(), DiscussionValidationError> {
+    let mut normalized = Vec::with_capacity(skills.len());
+    let mut seen = HashSet::with_capacity(skills.len());
+    for raw in skills.iter() {
+        let trimmed = raw.trim();
+        let cleaned = trimmed.strip_prefix('$').map_or(trimmed, str::trim);
+        if cleaned.is_empty()
+            || cleaned.chars().count() > 200
+            || cleaned.chars().any(char::is_control)
+        {
+            return Err(DiscussionValidationError::InvalidInput(
+                "Attached skill identifier is invalid.",
+            ));
+        }
+        if seen.insert(cleaned.to_owned()) {
+            normalized.push(cleaned.to_owned());
+        }
+    }
+    if normalized.len() > MAX_ATTACHED_SKILLS {
+        return Err(DiscussionValidationError::InvalidInput(
+            "Too many attached skills supplied.",
+        ));
+    }
+    *skills = normalized;
+    Ok(())
+}
+
 /// Validate resolved bodies without trimming or truncating the frozen instructions.
 /// Fork persistence must also call this on the effective inherited/replaced collection.
 pub(crate) fn validate_skill_instructions(
@@ -2557,12 +2661,21 @@ pub(crate) fn validate_skill_instructions(
     let mut total_skill_chars = 0usize;
     let mut seen_keys = HashSet::new();
     for skill in skills {
-        skill.id = skill.id.trim().to_owned();
+        let trimmed_id = skill.id.trim();
+        skill.id = trimmed_id
+            .strip_prefix('$')
+            .map_or(trimmed_id, str::trim)
+            .to_owned();
         skill.name = skill.name.trim().to_owned();
         if let Some(participant_id) = &mut skill.participant_id {
             *participant_id = participant_id.trim().to_owned();
+            let max_scope_len = if participant_id.ends_with(ASSISTANT_SKILL_SCOPE_SUFFIX) {
+                MAX_PARTICIPANT_ID_CHARS + ASSISTANT_SKILL_SCOPE_SUFFIX.len()
+            } else {
+                MAX_PARTICIPANT_ID_CHARS
+            };
             if participant_id.is_empty()
-                || participant_id.len() > MAX_PARTICIPANT_ID_CHARS
+                || participant_id.len() > max_scope_len
                 || participant_id.chars().any(char::is_control)
             {
                 return Err(DiscussionValidationError::InvalidInput(
@@ -2595,6 +2708,25 @@ pub(crate) fn validate_skill_instructions(
     Ok(())
 }
 
+#[must_use]
+pub(crate) fn is_valid_skill_participant_scope(
+    scope_id: &str,
+    participants: &[DiscussionParticipantSpecWire],
+) -> bool {
+    if participants
+        .iter()
+        .any(|seat| seat.participant_id == scope_id)
+    {
+        return true;
+    }
+    if let Some(base_id) = scope_id.strip_suffix(ASSISTANT_SKILL_SCOPE_SUFFIX) {
+        return participants.iter().any(|seat| {
+            seat.role == DiscussionSeatRole::Debater && seat.participant_id == base_id
+        });
+    }
+    false
+}
+
 pub(crate) fn validate_skill_participants(
     skills: &[DiscussionSkillInstructionWire],
     participants: &[DiscussionParticipantSpecWire],
@@ -2602,8 +2734,8 @@ pub(crate) fn validate_skill_participants(
     if skills.iter().any(|skill| {
         skill
             .participant_id
-            .as_ref()
-            .is_some_and(|id| !participants.iter().any(|seat| &seat.participant_id == id))
+            .as_deref()
+            .is_some_and(|id| !is_valid_skill_participant_scope(id, participants))
     }) {
         return Err(DiscussionValidationError::InvalidInput(
             "Skill instruction references an unknown participantId.",
@@ -2687,18 +2819,22 @@ pub(crate) fn normalize_create_request(
             normalize_optional_text(requested_personas.triad_persona_id.take(), 64)?;
     }
 
-    if request.attached_skills.len() > MAX_ATTACHED_SKILLS {
+    normalize_skill_id_list(&mut request.attached_skills)?;
+    let total_attached_skills: usize = request.attached_skills.len()
+        + participants
+            .iter()
+            .map(|seat| {
+                seat.attached_skills.len()
+                    + seat
+                        .assistant
+                        .as_ref()
+                        .map_or(0, |assistant| assistant.attached_skills.len())
+            })
+            .sum::<usize>();
+    if total_attached_skills > MAX_ATTACHED_SKILLS {
         return Err(DiscussionValidationError::InvalidInput(
-            "Too many attached skills supplied.",
+            "Too many attached skills supplied across room, seats, and assistants.",
         ));
-    }
-    for skill in &mut request.attached_skills {
-        *skill = skill.trim().to_owned();
-        if skill.is_empty() || skill.chars().count() > 200 {
-            return Err(DiscussionValidationError::InvalidInput(
-                "Attached skill identifier is invalid.",
-            ));
-        }
     }
     validate_skill_instructions(&mut request.skill_instructions)?;
     validate_skill_participants(&request.skill_instructions, &participants)?;
@@ -3198,9 +3334,10 @@ fn validate_seat_assistants(
     }
     if !is_allowed_discussion_assistant_model(assistant.provider, &assistant.model_id) {
         return Err(DiscussionValidationError::InvalidInput(
-            "Discussion assistant model is not in the allowed 4-model assistant pool (gpt-6.1-terra, gpt-6-luna, gemini-4-hydrogen, gemini-4-neon).",
+            "Discussion assistant model is not in the allowed 6-model assistant pool (gpt-6.1-terra, gpt-6-luna, gemini-4-hydrogen, gemini-4-neon, claude-sonnet-5-5, claude-haiku-5-5).",
         ));
     }
+    normalize_skill_id_list(&mut assistant.attached_skills)?;
     Ok(())
 }
 
@@ -3408,6 +3545,145 @@ mod boundary_tests {
         assert_eq!(serde_json::to_value(receipt)?, enriched);
         enriched["lifecycle"] = json!("invented");
         assert!(serde_json::from_value::<DiscussionInterventionReceiptWire>(enriched).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn discussion_claude_assistants_and_agy_claude_seats_follow_locked_contract() {
+        assert!(is_allowed_discussion_assistant_model(
+            RunnerProvider::Claude,
+            "claude-sonnet-5-5"
+        ));
+        assert!(is_allowed_discussion_assistant_model(
+            RunnerProvider::Claude,
+            "claude-haiku-5-5"
+        ));
+        assert!(!is_allowed_discussion_assistant_model(
+            RunnerProvider::Claude,
+            "claude-opus-5-5"
+        ));
+        assert!(!is_allowed_discussion_assistant_model(
+            RunnerProvider::Claude,
+            "claude-fable-5-2"
+        ));
+        assert!(!is_allowed_discussion_assistant_model(
+            RunnerProvider::Agy,
+            "agy/claude-sonnet-5-5"
+        ));
+
+        let mut models = DiscussionModelsWire {
+            a: DiscussionSeatSpecWire {
+                id: "claude-fable-5-2".to_owned(),
+                label: Some("Claude Fable 5.2".to_owned()),
+                provider: RunnerProvider::Claude,
+                model_id: "claude-fable-5-2".to_owned(),
+                effect: "xhigh".to_owned(),
+                assistant_count: 1,
+                assistant: Some(DiscussionSeatAssistantSpecWire {
+                    id: "claude-haiku-5-5".to_owned(),
+                    label: Some("Claude Haiku 5.5".to_owned()),
+                    provider: RunnerProvider::Claude,
+                    model_id: "claude-haiku-5-5".to_owned(),
+                    effect: "medium".to_owned(),
+                    attached_skills: Vec::new(),
+                }),
+            },
+            moderator: DiscussionSeatSpecWire {
+                id: "agy/claude-opus-5-5".to_owned(),
+                label: Some("Claude Opus 5.5 (AGY)".to_owned()),
+                provider: RunnerProvider::Agy,
+                model_id: "agy/claude-opus-5-5".to_owned(),
+                effect: "high".to_owned(),
+                assistant_count: 0,
+                assistant: None,
+            },
+            b: DiscussionSeatSpecWire {
+                id: "agy/claude-sonnet-5-5".to_owned(),
+                label: Some("Claude Sonnet 5.5 (AGY)".to_owned()),
+                provider: RunnerProvider::Agy,
+                model_id: "agy/claude-sonnet-5-5".to_owned(),
+                effect: "high".to_owned(),
+                assistant_count: 0,
+                assistant: None,
+            },
+        };
+        assert!(validate_models(&mut models).is_ok());
+
+        models.a.assistant = Some(DiscussionSeatAssistantSpecWire {
+            id: "claude-opus-5-5".to_owned(),
+            label: None,
+            provider: RunnerProvider::Claude,
+            model_id: "claude-opus-5-5".to_owned(),
+            effect: "high".to_owned(),
+            attached_skills: Vec::new(),
+        });
+        assert!(validate_models(&mut models).is_err());
+    }
+
+    #[test]
+    fn discussion_phase_kind_serializes_canonically_and_accepts_legacy_aliases() -> TestResult {
+        let cases = [
+            (
+                DiscussionPhaseKind::Phase0Setup,
+                "phase_0_setup",
+                "phase0_setup",
+            ),
+            (
+                DiscussionPhaseKind::Phase1Opening,
+                "phase_1_opening",
+                "phase1_opening",
+            ),
+            (
+                DiscussionPhaseKind::Phase2IssueStructuring,
+                "phase_2_issue_structuring",
+                "phase2_issue_structuring",
+            ),
+            (
+                DiscussionPhaseKind::Phase3CrossReview,
+                "phase_3_cross_review",
+                "phase3_cross_review",
+            ),
+            (
+                DiscussionPhaseKind::Phase35ResolutionDraft,
+                "phase_3_5_resolution_draft",
+                "phase35_resolution_draft",
+            ),
+            (
+                DiscussionPhaseKind::Phase4FinalStance,
+                "phase_4_final_stance",
+                "phase4_final_stance",
+            ),
+            (
+                DiscussionPhaseKind::Phase5Synthesis,
+                "phase_5_synthesis",
+                "phase5_synthesis",
+            ),
+        ];
+
+        for (variant, canonical, legacy) in cases {
+            assert_eq!(variant.as_str(), canonical);
+            assert_eq!(serde_json::to_value(variant)?, json!(canonical));
+            let from_canonical: DiscussionPhaseKind = serde_json::from_value(json!(canonical))?;
+            let from_legacy: DiscussionPhaseKind = serde_json::from_value(json!(legacy))?;
+            assert_eq!(from_canonical, variant);
+            assert_eq!(from_legacy, variant);
+        }
+
+        // Persisted legacy step attribution JSON deserializes and re-emits canonical snake_case.
+        let legacy_attr: DiscussionStepAttributionWire = serde_json::from_value(json!({
+            "stepIndex": 0,
+            "stepId": "step-1",
+            "participantId": "seat-1",
+            "phaseId": "epoch-1:phase_1_opening",
+            "phaseKind": "phase1_opening",
+            "required": true
+        }))?;
+        assert_eq!(legacy_attr.phase_kind, DiscussionPhaseKind::Phase1Opening);
+        assert_eq!(
+            serde_json::to_value(&legacy_attr)?["phaseKind"],
+            json!("phase_1_opening")
+        );
+        assert!(serde_json::from_value::<DiscussionPhaseKind>(json!("phase_9_unknown")).is_err());
         Ok(())
     }
 }

@@ -657,6 +657,12 @@ fn discussion_error_response(error: &DiscussionError) -> Response {
             "The discussion session cannot accept this operation in its current state.",
             false,
         ),
+        DiscussionError::UnresolvedAttempt => (
+            StatusCode::CONFLICT,
+            "UNRESOLVED_ATTEMPT",
+            "이전 실행의 결과를 아직 확인할 수 없어요(runner에 연결할 수 없거나 아직 실행 중이에요). 잠시 후 다시 시도하거나 포크해서 이어가 주세요.",
+            true,
+        ),
         DiscussionError::ResumeIncompatible { code, message } => {
             (StatusCode::CONFLICT, *code, *message, false)
         }

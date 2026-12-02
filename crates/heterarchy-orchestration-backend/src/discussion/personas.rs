@@ -4,16 +4,18 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+use heterarchy_orchestration_runtime::execution_supervisor::RunnerProvider;
 use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::discussion_harness::DiscussionParticipantRole;
 
 use super::wire::{
-    DiscussionAppliedPersonaWire, DiscussionAppliedPersonasWire, DiscussionPersonaDeleteResponse,
-    DiscussionPersonaItemWire, DiscussionPersonaRoleScope, DiscussionRequestedPersonasWire,
-    DiscussionTriadPersonaSeatsWire, MAX_PERSONA_INSTRUCTIONS_CHARS,
-    UpsertDiscussionPersonaRequest,
+    DiscussionAppliedPersonaWire, DiscussionAppliedPersonasWire, DiscussionPackDefaultsWire,
+    DiscussionPackSeatConfigWire, DiscussionPersonaDeleteResponse, DiscussionPersonaItemWire,
+    DiscussionPersonaRoleScope, DiscussionRequestedPersonasWire, DiscussionTriadPersonaSeatsWire,
+    MAX_DISCUSSION_ASSISTANTS_PER_SEAT, MAX_PERSONA_INSTRUCTIONS_CHARS,
+    UpsertDiscussionPersonaRequest, is_allowed_discussion_assistant_model,
 };
 
 const PERSONAS_DIR_NAME: &str = "personas";
@@ -247,6 +249,64 @@ struct RawPersonaToml {
     instructions: Option<String>,
     #[serde(default)]
     seats: Option<RawTriadSeats>,
+    #[serde(default)]
+    default_profile: Option<String>,
+    #[serde(default)]
+    default_provider: Option<String>,
+    #[serde(default)]
+    default_model: Option<String>,
+    #[serde(default)]
+    default_effect: Option<String>,
+    #[serde(default)]
+    pack_defaults: Option<RawPackDefaultsToml>,
+    #[serde(default)]
+    seat_configs: Vec<RawPackSeatConfigToml>,
+}
+
+const MAX_EXTRA_PACK_DEBATERS: usize = 6;
+const MAX_PACK_SEAT_CONFIGS: usize = 9;
+const MIN_PACK_MAX_ROUNDS: u8 = 2;
+const MAX_PACK_MAX_ROUNDS: u8 = 6;
+const MAX_PACK_SEAT_SKILLS: usize = 16;
+const MAX_PACK_SKILL_CHARS: usize = 200;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPackDefaultsToml {
+    #[serde(default)]
+    moderator_prompt_id: Option<String>,
+    #[serde(default)]
+    max_rounds: Option<u8>,
+    #[serde(default)]
+    enable_web_search: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPackSeatConfigToml {
+    seat: String,
+    #[serde(default)]
+    persona_id: Option<String>,
+    #[serde(default)]
+    profile_id: Option<String>,
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    model_id: Option<String>,
+    #[serde(default)]
+    effect: Option<String>,
+    #[serde(default)]
+    attached_skills: Vec<String>,
+    #[serde(default)]
+    assistant_count: Option<u8>,
+    #[serde(default)]
+    assistant_provider: Option<String>,
+    #[serde(default)]
+    assistant_model_id: Option<String>,
+    #[serde(default)]
+    assistant_effect: Option<String>,
+    #[serde(default)]
+    assistant_skills: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -255,6 +315,8 @@ struct RawTriadSeats {
     a: String,
     moderator: String,
     b: String,
+    #[serde(default)]
+    extra_debaters: Vec<String>,
 }
 
 /// List all built-in and custom `.toml` personas sorted deterministically.
@@ -311,28 +373,48 @@ pub(crate) fn upsert_persona(
 
     let catalog = load_catalog(data_root)?;
     let mut item = validate_raw_persona(raw, false, 0)?;
-    if item.role_scope == DiscussionPersonaRoleScope::Triad {
+    if is_builtin_id(&item.persona_id) {
+        return Err(PersonaRegistryError::InvalidInput(
+            "Built-in personas cannot be overwritten.",
+        ));
+    }
+    if matches!(
+        item.role_scope,
+        DiscussionPersonaRoleScope::Triad | DiscussionPersonaRoleScope::Pack
+    ) {
         let Some(ref seats) = item.seats else {
             return Err(PersonaRegistryError::InvalidInput(
-                "Triad persona requires [seats] configuration.",
+                "Triad or pack persona requires [seats] configuration.",
             ));
         };
+        if seats.a == item.persona_id
+            || seats.moderator == item.persona_id
+            || seats.b == item.persona_id
+            || seats.extra_debaters.iter().any(|id| id == &item.persona_id)
+        {
+            return Err(PersonaRegistryError::InvalidInput(
+                "Triad or pack [seats] cannot reference itself.",
+            ));
+        }
         validate_triad_seat_refs(&catalog, seats)?;
     }
 
     let personas_dir = ensure_personas_dir(data_root)?;
     let target_path = personas_dir.join(format!("{}.toml", item.persona_id));
     ensure_not_symlink_if_exists(&target_path)?;
-    if catalog.contains_key(&item.persona_id) || target_path.exists() {
+    let already_exists = catalog.contains_key(&item.persona_id) || target_path.exists();
+    if already_exists && !req.overwrite {
         return Err(PersonaRegistryError::InvalidInput(
             "Persona ID already exists; existing personas cannot be overwritten.",
         ));
     }
-    let custom_count = catalog.values().filter(|entry| !entry.built_in).count();
-    if custom_count >= MAX_CUSTOM_PERSONAS {
-        return Err(PersonaRegistryError::InvalidInput(
-            "Custom persona limit reached (max 256).",
-        ));
+    if !already_exists {
+        let custom_count = catalog.values().filter(|entry| !entry.built_in).count();
+        if custom_count >= MAX_CUSTOM_PERSONAS {
+            return Err(PersonaRegistryError::InvalidInput(
+                "Custom persona limit reached (max 256).",
+            ));
+        }
     }
 
     write_atomic_toml(&personas_dir, &target_path, req.toml_content.as_str())?;
@@ -399,9 +481,12 @@ pub(crate) fn resolve_requested_personas(
         let triad = catalog.get(tid).ok_or(PersonaRegistryError::InvalidInput(
             "Requested triad persona was not found.",
         ))?;
-        if triad.role_scope != DiscussionPersonaRoleScope::Triad {
+        if !matches!(
+            triad.role_scope,
+            DiscussionPersonaRoleScope::Triad | DiscussionPersonaRoleScope::Pack
+        ) {
             return Err(PersonaRegistryError::InvalidInput(
-                "Requested triadPersonaId does not have roleScope = \"triad\".",
+                "Requested triadPersonaId does not have roleScope = \"triad\" or \"pack\".",
             ));
         }
         let seats = triad
@@ -546,18 +631,41 @@ fn validate_triad_seat_refs(
         if let Some(target) = catalog.get(seat_value) {
             if !is_scope_compatible(target.role_scope, role) {
                 return Err(PersonaRegistryError::InvalidInput(
-                    "Triad [seats] references a persona with incompatible roleScope.",
+                    "Triad or pack [seats] references a persona with incompatible roleScope.",
                 ));
             }
         } else if validate_persona_id(seat_value).is_ok() {
             return Err(PersonaRegistryError::InvalidInput(
-                "Triad [seats] references an unknown persona id.",
+                "Triad or pack [seats] references an unknown persona id.",
             ));
         } else {
             validate_bounded_text(seat_value, MAX_PERSONA_INSTRUCTIONS_CHARS, "instructions")?;
         }
     }
+    for extra_ref in &seats.extra_debaters {
+        let extra_id = validate_persona_id(extra_ref)?;
+        let target = catalog
+            .get(&extra_id)
+            .ok_or(PersonaRegistryError::InvalidInput(
+                "Pack [seats].extra_debaters references an unknown persona id.",
+            ))?;
+        if !is_debater_scope_compatible(target.role_scope) {
+            return Err(PersonaRegistryError::InvalidInput(
+                "Pack [seats].extra_debaters references a persona with incompatible roleScope.",
+            ));
+        }
+    }
     Ok(())
+}
+
+const fn is_debater_scope_compatible(scope: DiscussionPersonaRoleScope) -> bool {
+    matches!(
+        scope,
+        DiscussionPersonaRoleScope::Any
+            | DiscussionPersonaRoleScope::Debater
+            | DiscussionPersonaRoleScope::A
+            | DiscussionPersonaRoleScope::B
+    )
 }
 
 const fn is_scope_compatible(
@@ -651,55 +759,18 @@ fn validate_raw_persona(
     let persona_id = validate_persona_id(&raw.id)?;
     let display_name = validate_bounded_text(&raw.display_name, 120, "display_name")?;
     let description = validate_bounded_text(&raw.description, 500, "description")?;
-    let categories: Vec<String> = {
-        let cleaned: Vec<String> = raw
-            .categories
-            .into_iter()
-            .map(|c| c.trim().to_owned())
-            .filter(|c| !c.is_empty() && c.chars().count() <= 64 && !c.contains('\0'))
-            .take(8)
-            .collect();
-        if cleaned.is_empty() {
-            if built_in {
-                vec!["소프트웨어·아키텍처".to_owned()]
-            } else if raw.role_scope == DiscussionPersonaRoleScope::Moderator {
-                vec!["범용·중재".to_owned()]
-            } else {
-                vec!["미분류".to_owned()]
-            }
-        } else {
-            cleaned
-        }
-    };
+    let binding = validate_default_model_binding(&raw)?;
+    let categories = normalize_persona_categories(raw.categories, raw.role_scope, built_in);
 
     match raw.role_scope {
         DiscussionPersonaRoleScope::Triad | DiscussionPersonaRoleScope::Pack => {
             let raw_seats = raw.seats.ok_or(PersonaRegistryError::InvalidInput(
-                "Triad persona must define [seats] with a, moderator, and b.",
+                "Triad or pack persona must define [seats] with a, moderator, and b.",
             ))?;
-            let seats = DiscussionTriadPersonaSeatsWire {
-                a: validate_bounded_text(&raw_seats.a, MAX_PERSONA_INSTRUCTIONS_CHARS, "seats.a")?,
-                moderator: validate_bounded_text(
-                    &raw_seats.moderator,
-                    MAX_PERSONA_INSTRUCTIONS_CHARS,
-                    "seats.moderator",
-                )?,
-                b: validate_bounded_text(&raw_seats.b, MAX_PERSONA_INSTRUCTIONS_CHARS, "seats.b")?,
-            };
-            let instructions = match raw.instructions {
-                Some(raw_inst) => {
-                    let trimmed = raw_inst.trim().to_owned();
-                    if trimmed.chars().count() > MAX_PERSONA_INSTRUCTIONS_CHARS
-                        || trimmed.chars().any(|ch| ch == '\0')
-                    {
-                        return Err(PersonaRegistryError::InvalidInput(
-                            "Persona instructions exceed bounds or contain NUL bytes.",
-                        ));
-                    }
-                    trimmed
-                }
-                None => String::new(),
-            };
+            let seats = validate_pack_seats(&raw_seats)?;
+            let pack_defaults = validate_pack_defaults(raw.pack_defaults.as_ref())?;
+            let seat_configs = validate_pack_seat_configs(&raw.seat_configs, &seats)?;
+            let instructions = validate_optional_pack_instructions(raw.instructions)?;
             Ok(DiscussionPersonaItemWire {
                 persona_id,
                 display_name,
@@ -708,6 +779,12 @@ fn validate_raw_persona(
                 categories,
                 instructions,
                 seats: Some(seats),
+                default_profile: binding.profile,
+                default_provider: binding.provider,
+                default_model: binding.model,
+                default_effect: binding.effect,
+                pack_defaults,
+                seat_configs,
                 built_in,
                 updated_at_ms,
             })
@@ -719,11 +796,16 @@ fn validate_raw_persona(
         | DiscussionPersonaRoleScope::B => {
             if raw.seats.is_some() {
                 return Err(PersonaRegistryError::InvalidInput(
-                    "Only role_scope = \"triad\" may specify [seats].",
+                    "Only role_scope = \"triad\" or \"pack\" may specify [seats].",
+                ));
+            }
+            if raw.pack_defaults.is_some() || !raw.seat_configs.is_empty() {
+                return Err(PersonaRegistryError::InvalidInput(
+                    "Only role_scope = \"triad\" or \"pack\" may specify [pack_defaults] or [[seat_configs]].",
                 ));
             }
             let raw_inst = raw.instructions.ok_or(PersonaRegistryError::InvalidInput(
-                "Non-triad persona must define non-empty instructions.",
+                "Non-triad/non-pack persona must define non-empty instructions.",
             ))?;
             let instructions =
                 validate_bounded_text(&raw_inst, MAX_PERSONA_INSTRUCTIONS_CHARS, "instructions")?;
@@ -735,11 +817,515 @@ fn validate_raw_persona(
                 categories,
                 instructions,
                 seats: None,
+                default_profile: binding.profile,
+                default_provider: binding.provider,
+                default_model: binding.model,
+                default_effect: binding.effect,
+                pack_defaults: None,
+                seat_configs: Vec::new(),
                 built_in,
                 updated_at_ms,
             })
         }
     }
+}
+
+fn validate_optional_pack_instructions(
+    raw_instructions: Option<String>,
+) -> Result<String, PersonaRegistryError> {
+    match raw_instructions {
+        Some(raw_inst) => {
+            let trimmed = raw_inst.trim().to_owned();
+            if trimmed.chars().count() > MAX_PERSONA_INSTRUCTIONS_CHARS
+                || trimmed.chars().any(|ch| ch == '\0')
+            {
+                return Err(PersonaRegistryError::InvalidInput(
+                    "Persona instructions exceed bounds or contain NUL bytes.",
+                ));
+            }
+            Ok(trimmed)
+        }
+        None => Ok(String::new()),
+    }
+}
+
+struct ValidatedPersonaModelBinding {
+    profile: Option<String>,
+    provider: Option<String>,
+    model: Option<String>,
+    effect: Option<String>,
+}
+
+fn normalize_persona_categories(
+    categories: Vec<String>,
+    role_scope: DiscussionPersonaRoleScope,
+    built_in: bool,
+) -> Vec<String> {
+    let cleaned: Vec<String> = categories
+        .into_iter()
+        .map(|c| c.trim().to_owned())
+        .filter(|c| !c.is_empty() && c.chars().count() <= 64 && !c.contains('\0'))
+        .take(8)
+        .collect();
+    if cleaned.is_empty() {
+        if built_in {
+            vec!["소프트웨어·아키텍처".to_owned()]
+        } else if role_scope == DiscussionPersonaRoleScope::Moderator {
+            vec!["범용·중재".to_owned()]
+        } else {
+            vec!["미분류".to_owned()]
+        }
+    } else {
+        cleaned
+    }
+}
+
+fn validate_optional_binding_token(
+    raw: Option<&str>,
+    max_chars: usize,
+    err_msg: &'static str,
+) -> Result<Option<String>, PersonaRegistryError> {
+    let Some(value) = raw else {
+        return Ok(None);
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > max_chars
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err(PersonaRegistryError::InvalidInput(err_msg));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+fn is_provider_model_compatible(provider: &str, model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    match provider {
+        "codex" => {
+            !lower.starts_with("claude-")
+                && !lower.starts_with("gemini-")
+                && !lower.starts_with("agy/")
+        }
+        "agy" => {
+            lower.starts_with("claude-")
+                || lower.starts_with("gemini-")
+                || lower.starts_with("agy/claude-")
+                || lower.starts_with("agy/gemini-")
+        }
+        "claude" => lower.starts_with("claude-"),
+        _ => false,
+    }
+}
+
+fn parse_runner_provider(provider: &str) -> Option<RunnerProvider> {
+    match provider {
+        "codex" => Some(RunnerProvider::Codex),
+        "agy" => Some(RunnerProvider::Agy),
+        "claude" => Some(RunnerProvider::Claude),
+        _ => None,
+    }
+}
+
+fn is_valid_effort_token(effect: &str) -> bool {
+    matches!(
+        effect,
+        "minimal" | "low" | "medium" | "high" | "xhigh" | "ultra" | "extra" | "max" | "flash"
+    )
+}
+
+fn validate_model_binding_fields(
+    raw_profile: Option<&str>,
+    raw_provider: Option<&str>,
+    raw_model: Option<&str>,
+    raw_effect: Option<&str>,
+) -> Result<ValidatedPersonaModelBinding, PersonaRegistryError> {
+    let profile = validate_optional_binding_token(
+        raw_profile,
+        128,
+        "Persona default_profile must be 1..=128 non-control characters.",
+    )?;
+    let provider = validate_optional_binding_token(
+        raw_provider,
+        32,
+        "Persona default_provider must be one of codex, agy, or claude.",
+    )?
+    .map(|value| value.to_ascii_lowercase());
+    let model = validate_optional_binding_token(
+        raw_model,
+        128,
+        "Persona default_model must be 1..=128 non-control characters.",
+    )?;
+    let effect = validate_optional_binding_token(
+        raw_effect,
+        64,
+        "Persona default_effect must be a valid effort token.",
+    )?
+    .map(|value| value.to_ascii_lowercase());
+
+    if profile.is_some() && model.is_some() {
+        return Err(PersonaRegistryError::InvalidInput(
+            "Persona cannot set both default_profile and default_model.",
+        ));
+    }
+    if (provider.is_some() || effect.is_some()) && model.is_none() {
+        return Err(PersonaRegistryError::InvalidInput(
+            "Persona default_provider and default_effect require default_model.",
+        ));
+    }
+    if let Some(ref provider_name) = provider
+        && parse_runner_provider(provider_name).is_none()
+    {
+        return Err(PersonaRegistryError::InvalidInput(
+            "Persona default_provider must be one of codex, agy, or claude.",
+        ));
+    }
+    if let Some(ref model_id) = model {
+        if heterarchy_orchestration_sessions::is_retired_model_id(model_id) {
+            return Err(PersonaRegistryError::InvalidInput(
+                "Persona default_model references a retired model.",
+            ));
+        }
+        if let Some(ref provider_name) = provider
+            && !is_provider_model_compatible(provider_name, model_id)
+        {
+            return Err(PersonaRegistryError::InvalidInput(
+                "Persona default_model is incompatible with default_provider.",
+            ));
+        }
+    }
+    if let Some(ref effort) = effect
+        && !is_valid_effort_token(effort)
+    {
+        return Err(PersonaRegistryError::InvalidInput(
+            "Persona default_effect must be one of minimal, low, medium, high, xhigh, ultra, extra, max, or flash.",
+        ));
+    }
+
+    Ok(ValidatedPersonaModelBinding {
+        profile,
+        provider,
+        model,
+        effect,
+    })
+}
+
+fn validate_default_model_binding(
+    raw: &RawPersonaToml,
+) -> Result<ValidatedPersonaModelBinding, PersonaRegistryError> {
+    validate_model_binding_fields(
+        raw.default_profile.as_deref(),
+        raw.default_provider.as_deref(),
+        raw.default_model.as_deref(),
+        raw.default_effect.as_deref(),
+    )
+}
+
+fn validate_pack_defaults(
+    raw_defaults: Option<&RawPackDefaultsToml>,
+) -> Result<Option<DiscussionPackDefaultsWire>, PersonaRegistryError> {
+    let Some(raw) = raw_defaults else {
+        return Ok(None);
+    };
+    let moderator_prompt_id = validate_optional_binding_token(
+        raw.moderator_prompt_id.as_deref(),
+        64,
+        "Pack [pack_defaults].moderator_prompt_id must be 1..=64 non-control characters.",
+    )?;
+    if let Some(max_rounds) = raw.max_rounds
+        && !(MIN_PACK_MAX_ROUNDS..=MAX_PACK_MAX_ROUNDS).contains(&max_rounds)
+    {
+        return Err(PersonaRegistryError::InvalidInput(
+            "Pack [pack_defaults].max_rounds must be between 2 and 6.",
+        ));
+    }
+    if moderator_prompt_id.is_none() && raw.max_rounds.is_none() && raw.enable_web_search.is_none()
+    {
+        return Ok(None);
+    }
+    Ok(Some(DiscussionPackDefaultsWire {
+        moderator_prompt_id,
+        max_rounds: raw.max_rounds,
+        enable_web_search: raw.enable_web_search,
+    }))
+}
+
+fn validate_pack_seat_configs(
+    raw_configs: &[RawPackSeatConfigToml],
+    seats: &DiscussionTriadPersonaSeatsWire,
+) -> Result<Vec<DiscussionPackSeatConfigWire>, PersonaRegistryError> {
+    if raw_configs.len() > MAX_PACK_SEAT_CONFIGS {
+        return Err(PersonaRegistryError::InvalidInput(
+            "Pack [[seat_configs]] supports at most 9 entries.",
+        ));
+    }
+    let mut seen_seats = HashSet::with_capacity(raw_configs.len());
+    let mut validated = Vec::with_capacity(raw_configs.len());
+    for raw_cfg in raw_configs {
+        let cfg = validate_single_pack_seat_config(raw_cfg, seats)?;
+        if !seen_seats.insert(cfg.seat.clone()) {
+            return Err(PersonaRegistryError::InvalidInput(
+                "Pack [[seat_configs]] cannot contain duplicate seat entries.",
+            ));
+        }
+        validated.push(cfg);
+    }
+    Ok(validated)
+}
+
+fn resolve_pack_seat_slot<'a>(
+    raw_seat: &str,
+    seats: &'a DiscussionTriadPersonaSeatsWire,
+) -> Result<(String, &'a str, bool), PersonaRegistryError> {
+    let trimmed = raw_seat.trim();
+    match trimmed {
+        "moderator" => Ok((trimmed.to_owned(), seats.moderator.as_str(), true)),
+        "a" => Ok((trimmed.to_owned(), seats.a.as_str(), false)),
+        "b" => Ok((trimmed.to_owned(), seats.b.as_str(), false)),
+        _ => {
+            let Some(suffix) = trimmed.strip_prefix("extra_") else {
+                return Err(PersonaRegistryError::InvalidInput(
+                    "Pack [[seat_configs]].seat must be moderator, a, b, or extra_0..extra_5.",
+                ));
+            };
+            let index = suffix.parse::<usize>().map_err(|_| {
+                PersonaRegistryError::InvalidInput(
+                    "Pack [[seat_configs]].seat must be moderator, a, b, or extra_0..extra_5.",
+                )
+            })?;
+            if index >= MAX_EXTRA_PACK_DEBATERS || suffix != index.to_string() {
+                return Err(PersonaRegistryError::InvalidInput(
+                    "Pack [[seat_configs]].seat must be moderator, a, b, or extra_0..extra_5.",
+                ));
+            }
+            let expected = seats.extra_debaters.get(index).ok_or(
+                PersonaRegistryError::InvalidInput(
+                    "Pack [[seat_configs]] references an extra seat beyond [seats].extra_debaters.",
+                ),
+            )?;
+            Ok((trimmed.to_owned(), expected.as_str(), false))
+        }
+    }
+}
+
+fn validate_pack_skill_list(
+    raw_skills: &[String],
+    err_msg: &'static str,
+) -> Result<Vec<String>, PersonaRegistryError> {
+    if raw_skills.len() > MAX_PACK_SEAT_SKILLS {
+        return Err(PersonaRegistryError::InvalidInput(err_msg));
+    }
+    let mut skills = Vec::with_capacity(raw_skills.len());
+    for raw_skill in raw_skills {
+        let trimmed = raw_skill.trim();
+        if trimmed.is_empty()
+            || trimmed.chars().count() > MAX_PACK_SKILL_CHARS
+            || trimmed.chars().any(char::is_control)
+        {
+            return Err(PersonaRegistryError::InvalidInput(err_msg));
+        }
+        skills.push(trimmed.to_owned());
+    }
+    Ok(skills)
+}
+
+fn is_allowed_pack_assistant_model(provider: Option<&str>, model_id: &str) -> bool {
+    if heterarchy_orchestration_sessions::is_retired_model_id(model_id) {
+        return false;
+    }
+    if let Some(provider_name) = provider {
+        let Some(runner_provider) = parse_runner_provider(provider_name) else {
+            return false;
+        };
+        return is_provider_model_compatible(provider_name, model_id)
+            && is_allowed_discussion_assistant_model(runner_provider, model_id);
+    }
+    [
+        ("codex", RunnerProvider::Codex),
+        ("agy", RunnerProvider::Agy),
+        ("claude", RunnerProvider::Claude),
+    ]
+    .into_iter()
+    .any(|(provider_name, runner_provider)| {
+        is_provider_model_compatible(provider_name, model_id)
+            && is_allowed_discussion_assistant_model(runner_provider, model_id)
+    })
+}
+
+struct ValidatedSeatAssistantConfig {
+    count: Option<u8>,
+    provider: Option<String>,
+    model_id: Option<String>,
+    effect: Option<String>,
+    skills: Vec<String>,
+}
+
+fn validate_seat_assistant_config(
+    is_moderator: bool,
+    raw: &RawPackSeatConfigToml,
+) -> Result<ValidatedSeatAssistantConfig, PersonaRegistryError> {
+    if let Some(count) = raw.assistant_count
+        && count > MAX_DISCUSSION_ASSISTANTS_PER_SEAT
+    {
+        return Err(PersonaRegistryError::InvalidInput(
+            "Pack [[seat_configs]].assistant_count must be between 0 and 3.",
+        ));
+    }
+    let provider = validate_optional_binding_token(
+        raw.assistant_provider.as_deref(),
+        32,
+        "Pack [[seat_configs]].assistant_provider must be one of codex, agy, or claude.",
+    )?
+    .map(|value| value.to_ascii_lowercase());
+    let model_id = validate_optional_binding_token(
+        raw.assistant_model_id.as_deref(),
+        128,
+        "Pack [[seat_configs]].assistant_model_id must be 1..=128 non-control characters.",
+    )?;
+    let effect = validate_optional_binding_token(
+        raw.assistant_effect.as_deref(),
+        64,
+        "Pack [[seat_configs]].assistant_effect must be a valid effort token.",
+    )?
+    .map(|value| value.to_ascii_lowercase());
+    let skills = validate_pack_skill_list(
+        &raw.assistant_skills,
+        "Pack [[seat_configs]].assistant_skills supports at most 16 non-empty entries (1..=200 chars).",
+    )?;
+
+    if is_moderator
+        && (raw.assistant_count.is_some_and(|count| count > 0)
+            || provider.is_some()
+            || model_id.is_some()
+            || effect.is_some()
+            || !skills.is_empty())
+    {
+        return Err(PersonaRegistryError::InvalidInput(
+            "Moderator seat in [[seat_configs]] cannot configure assistants or assistant skills.",
+        ));
+    }
+    if (provider.is_some() || effect.is_some()) && model_id.is_none() {
+        return Err(PersonaRegistryError::InvalidInput(
+            "Pack [[seat_configs]] assistant_provider and assistant_effect require assistant_model_id.",
+        ));
+    }
+    if let Some(ref provider_name) = provider
+        && parse_runner_provider(provider_name).is_none()
+    {
+        return Err(PersonaRegistryError::InvalidInput(
+            "Pack [[seat_configs]].assistant_provider must be one of codex, agy, or claude.",
+        ));
+    }
+    if let Some(ref assistant_model) = model_id
+        && !is_allowed_pack_assistant_model(provider.as_deref(), assistant_model)
+    {
+        return Err(PersonaRegistryError::InvalidInput(
+            "Pack [[seat_configs]].assistant_model_id is not an allowed Discussion assistant model.",
+        ));
+    }
+    if let Some(ref assistant_effect) = effect
+        && !is_valid_effort_token(assistant_effect)
+    {
+        return Err(PersonaRegistryError::InvalidInput(
+            "Pack [[seat_configs]].assistant_effect must be one of minimal, low, medium, high, xhigh, ultra, extra, max, or flash.",
+        ));
+    }
+
+    Ok(ValidatedSeatAssistantConfig {
+        count: raw.assistant_count,
+        provider,
+        model_id,
+        effect,
+        skills,
+    })
+}
+
+fn validate_single_pack_seat_config(
+    raw: &RawPackSeatConfigToml,
+    seats: &DiscussionTriadPersonaSeatsWire,
+) -> Result<DiscussionPackSeatConfigWire, PersonaRegistryError> {
+    let (seat, expected_seat_value, is_moderator) = resolve_pack_seat_slot(&raw.seat, seats)?;
+    let persona_id = match raw.persona_id.as_deref() {
+        Some(raw_pid) => {
+            let pid = validate_persona_id(raw_pid)?;
+            if pid != expected_seat_value {
+                return Err(PersonaRegistryError::InvalidInput(
+                    "Pack [[seat_configs]].persona_id must match the corresponding [seats] persona ID.",
+                ));
+            }
+            Some(pid)
+        }
+        None => None,
+    };
+    let model_binding = validate_model_binding_fields(
+        raw.profile_id.as_deref(),
+        raw.provider.as_deref(),
+        raw.model_id.as_deref(),
+        raw.effect.as_deref(),
+    )?;
+    let attached_skills = validate_pack_skill_list(
+        &raw.attached_skills,
+        "Pack [[seat_configs]].attached_skills supports at most 16 non-empty entries (1..=200 chars).",
+    )?;
+    let assistant = validate_seat_assistant_config(is_moderator, raw)?;
+
+    Ok(DiscussionPackSeatConfigWire {
+        seat,
+        persona_id,
+        profile_id: model_binding.profile,
+        provider: model_binding.provider,
+        model_id: model_binding.model,
+        effect: model_binding.effect,
+        attached_skills,
+        assistant_count: assistant.count,
+        assistant_provider: assistant.provider,
+        assistant_model_id: assistant.model_id,
+        assistant_effect: assistant.effect,
+        assistant_skills: assistant.skills,
+    })
+}
+
+fn validate_pack_seats(
+    raw_seats: &RawTriadSeats,
+) -> Result<DiscussionTriadPersonaSeatsWire, PersonaRegistryError> {
+    if raw_seats.extra_debaters.len() > MAX_EXTRA_PACK_DEBATERS {
+        return Err(PersonaRegistryError::InvalidInput(
+            "Pack [seats].extra_debaters supports at most 6 entries (max 8 debaters total).",
+        ));
+    }
+    let a = validate_bounded_text(&raw_seats.a, MAX_PERSONA_INSTRUCTIONS_CHARS, "seats.a")?;
+    let moderator = validate_bounded_text(
+        &raw_seats.moderator,
+        MAX_PERSONA_INSTRUCTIONS_CHARS,
+        "seats.moderator",
+    )?;
+    let b = validate_bounded_text(&raw_seats.b, MAX_PERSONA_INSTRUCTIONS_CHARS, "seats.b")?;
+    let mut seen_debaters = HashSet::with_capacity(2 + raw_seats.extra_debaters.len());
+    seen_debaters.insert(a.clone());
+    if !seen_debaters.insert(b.clone()) {
+        return Err(PersonaRegistryError::InvalidInput(
+            "Pack [seats] cannot duplicate debater references across a, b, and extra_debaters.",
+        ));
+    }
+    let mut extra_debaters = Vec::with_capacity(raw_seats.extra_debaters.len());
+    for raw_extra in &raw_seats.extra_debaters {
+        let extra = validate_bounded_text(
+            raw_extra,
+            MAX_PERSONA_INSTRUCTIONS_CHARS,
+            "seats.extra_debaters",
+        )?;
+        if !seen_debaters.insert(extra.clone()) {
+            return Err(PersonaRegistryError::InvalidInput(
+                "Pack [seats] cannot duplicate debater references across a, b, and extra_debaters.",
+            ));
+        }
+        extra_debaters.push(extra);
+    }
+    Ok(DiscussionTriadPersonaSeatsWire {
+        a,
+        moderator,
+        b,
+        extra_debaters,
+    })
 }
 
 fn validate_persona_id(raw: &str) -> Result<String, PersonaRegistryError> {
@@ -1030,6 +1616,7 @@ role_scope = "any"
 instructions = "Do not overwrite"
 "#
                     .to_owned(),
+                    overwrite: true,
                 },
             )
             .err(),
@@ -1056,6 +1643,7 @@ instructions = "Valid"
 unexpected = true
 "#
                     .to_owned(),
+                    overwrite: false,
                 },
             ),
             Err(PersonaRegistryError::InvalidInput(_))
@@ -1069,6 +1657,7 @@ unexpected = true
                         "schema_version = 1\nid = \"huge\"\ndisplay_name = \"H\"\ndescription = \"D\"\nrole_scope = \"any\"\ninstructions = \"{}\"\n",
                         "x".repeat(MAX_PERSONA_BYTES + 1)
                     ),
+                    overwrite: false,
                 },
             ),
             Err(PersonaRegistryError::InvalidInput(_))
@@ -1087,6 +1676,7 @@ role_scope = "any"
 instructions = "Valid"
 "#
                     .to_owned(),
+                    overwrite: false,
                 },
             ),
             Err(PersonaRegistryError::InvalidInput(_))
@@ -1110,13 +1700,14 @@ role_scope = "b"
 instructions = "모든 경로의 O(N) 스캔과 불필요한 clone/allocation을 지적하라."
 "#
                 .to_owned(),
+                overwrite: false,
             },
         )
         .map_err(|err| format!("{err:?}"))?;
         assert!(!custom.built_in);
         assert_eq!(custom.role_scope, DiscussionPersonaRoleScope::B);
 
-        // Duplicate custom persona ID overwrite must fail closed until deleted.
+        // Duplicate custom persona ID overwrite must fail closed when overwrite == false.
         assert_eq!(
             upsert_persona(
                 dir.path(),
@@ -1131,6 +1722,7 @@ role_scope = "debater"
 instructions = "기존 페르소나를 덮어쓰지 않아야 한다."
 "#
                     .to_owned(),
+                    overwrite: false,
                 },
             )
             .err(),
@@ -1177,9 +1769,20 @@ instructions = "기존 페르소나를 덮어쓰지 않아야 한다."
             Some("perf-hawk")
         );
 
-        // Self-contained inline 3-seat triad .toml also validates and resolves cleanly.
+        assert_inline_triad_persona_resolves(dir.path())?;
+
+        let deleted = delete_persona(dir.path(), "perf-hawk").map_err(|err| format!("{err:?}"))?;
+        assert!(deleted.deleted);
+        assert_eq!(
+            delete_persona(dir.path(), "perf-hawk").err(),
+            Some(PersonaRegistryError::NotFound)
+        );
+        Ok(())
+    }
+
+    fn assert_inline_triad_persona_resolves(dir: &Path) -> TestResult {
         upsert_persona(
-            dir.path(),
+            dir,
             &UpsertDiscussionPersonaRequest {
                 file_name: Some("custom-triad-pack.toml".to_owned()),
                 toml_content: r#"
@@ -1195,11 +1798,12 @@ moderator = "당신은 중재자로서 핵심 쟁점과 결론을 도출한다."
 b = "당신은 참가자 B로서 실패 모드와 보안 경계를 감사한다."
 "#
                 .to_owned(),
+                overwrite: false,
             },
         )
         .map_err(|err| format!("{err:?}"))?;
         let inline_resolved = resolve_requested_personas(
-            dir.path(),
+            dir,
             Some(&DiscussionRequestedPersonasWire {
                 a: None,
                 moderator: None,
@@ -1217,13 +1821,6 @@ b = "당신은 참가자 B로서 실패 모드와 보안 경계를 감사한다.
                 .moderator
                 .as_ref()
                 .is_some_and(|p| p.instructions.contains("중재자"))
-        );
-
-        let deleted = delete_persona(dir.path(), "perf-hawk").map_err(|err| format!("{err:?}"))?;
-        assert!(deleted.deleted);
-        assert_eq!(
-            delete_persona(dir.path(), "perf-hawk").err(),
-            Some(PersonaRegistryError::NotFound)
         );
         Ok(())
     }
@@ -1256,5 +1853,444 @@ instructions = "Should never load"
         let items = list_personas(dir.path()).map_err(|err| format!("{err:?}"))?;
         assert!(items.iter().all(|item| item.persona_id != "symlinked"));
         Ok(())
+    }
+
+    #[test]
+    fn multi_debater_pack_upserts_roundtrips_and_rejects_invalid_extra_debaters() -> TestResult {
+        let dir = TempDir::create("personas-pack-6")?;
+        let pack_toml = r#"
+schema_version = 1
+id = "pack-six-debaters-test"
+display_name = "6인 종합 팩"
+description = "6인 토론 테스트 팩"
+role_scope = "pack"
+categories = ["창업·비즈니스"]
+instructions = "각 좌석의 전문 관점을 적용한다."
+
+[seats]
+a = "startup-strategist"
+moderator = "business-neutral-moderator"
+b = "customer-validator"
+extra_debaters = [
+  "business-finance-analyst",
+  "sales-growth-strategist",
+  "product-ops-architect",
+  "competitive-strategy-analyst",
+]
+"#;
+        let created = upsert_persona(
+            dir.path(),
+            &UpsertDiscussionPersonaRequest {
+                file_name: Some("pack-six-debaters-test.toml".to_owned()),
+                toml_content: pack_toml.to_owned(),
+                overwrite: false,
+            },
+        )
+        .map_err(|err| format!("{err:?}"))?;
+        assert_eq!(created.role_scope, DiscussionPersonaRoleScope::Pack);
+        let created_json = serde_json::to_value(&created)?;
+        assert_eq!(
+            created_json["seats"]["extraDebaters"],
+            serde_json::json!([
+                "business-finance-analyst",
+                "sales-growth-strategist",
+                "product-ops-architect",
+                "competitive-strategy-analyst"
+            ])
+        );
+
+        let listed = list_personas(dir.path()).map_err(|err| format!("{err:?}"))?;
+        let reloaded = listed
+            .iter()
+            .find(|item| item.persona_id == "pack-six-debaters-test")
+            .ok_or("missing persisted 6-debater pack")?;
+        assert_eq!(
+            reloaded.seats.as_ref().map(|s| s.extra_debaters.len()),
+            Some(4)
+        );
+        // Standard 2-debater packs omit empty extraDebaters in wire JSON.
+        let triad = listed
+            .iter()
+            .find(|item| item.persona_id == "triad-adversarial-audit")
+            .ok_or("missing builtin triad")?;
+        assert!(
+            serde_json::to_value(triad)?["seats"]
+                .get("extraDebaters")
+                .is_none()
+        );
+
+        // Pack role_scope also resolves cleanly via triadPersonaId.
+        let resolved = resolve_requested_personas(
+            dir.path(),
+            Some(&DiscussionRequestedPersonasWire {
+                a: None,
+                moderator: None,
+                b: None,
+                triad_persona_id: Some("pack-six-debaters-test".to_owned()),
+            }),
+        )
+        .map_err(|err| format!("{err:?}"))?;
+        assert_eq!(
+            resolved.a.as_ref().map(|p| p.persona_id.as_str()),
+            Some("startup-strategist")
+        );
+
+        assert_invalid_extra_debaters_rejected(dir.path());
+        Ok(())
+    }
+
+    fn assert_invalid_extra_debaters_rejected(dir: &Path) {
+        for bad_extra in [
+            r#"["business-finance-analyst","sales-growth-strategist","product-ops-architect","competitive-strategy-analyst","pragmatic-builder","security-redteam","minimalist-refactor-guardian"]"#,
+            r#"["business-neutral-moderator"]"#,
+            r#"["nonexistent-persona-id"]"#,
+            r#"["startup-strategist"]"#,
+            r#"["business-finance-analyst","business-finance-analyst"]"#,
+            r#"[""]"#,
+        ] {
+            let bad_toml = format!(
+                "schema_version = 1\nid = \"bad-pack\"\ndisplay_name = \"Bad\"\ndescription = \"Bad\"\nrole_scope = \"pack\"\n[seats]\na = \"startup-strategist\"\nmoderator = \"business-neutral-moderator\"\nb = \"customer-validator\"\nextra_debaters = {bad_extra}\n"
+            );
+            assert!(
+                upsert_persona(
+                    dir,
+                    &UpsertDiscussionPersonaRequest {
+                        file_name: None,
+                        toml_content: bad_toml,
+                        overwrite: false,
+                    },
+                )
+                .is_err(),
+                "expected rejection for extra_debaters = {bad_extra}"
+            );
+        }
+    }
+
+    #[test]
+    fn persona_default_model_and_profile_binding_roundtrips_and_fails_closed() -> TestResult {
+        let dir = TempDir::create("personas-default-bindings")?;
+        let profile_toml = r#"
+schema_version = 1
+id = "profile-bound-debater"
+display_name = "프로파일 연결 토론자"
+description = "특정 AgentProfile을 기본 모델로 지정합니다."
+role_scope = "debater"
+default_profile = "arch-reviewer-v1"
+instructions = "프로파일 기준 모델로 아키텍처를 검토한다."
+"#;
+        let created_profile = upsert_persona(
+            dir.path(),
+            &UpsertDiscussionPersonaRequest {
+                file_name: Some("profile-bound-debater.toml".to_owned()),
+                toml_content: profile_toml.to_owned(),
+                overwrite: false,
+            },
+        )
+        .map_err(|err| format!("{err:?}"))?;
+        let profile_json = serde_json::to_value(&created_profile)?;
+        assert_eq!(profile_json["defaultProfile"], "arch-reviewer-v1");
+        assert!(profile_json.get("defaultModel").is_none());
+        assert!(profile_json.get("defaultProvider").is_none());
+        assert!(profile_json.get("defaultEffect").is_none());
+
+        let direct_toml = r#"
+schema_version = 1
+id = "direct-model-debater"
+display_name = "직접 모델 토론자"
+description = "Claude Code Opus 5.5를 기본 모델로 지정합니다."
+role_scope = "debater"
+default_provider = "claude"
+default_model = "claude-opus-5-5"
+default_effect = "high"
+instructions = "직접 지정된 모델로 검증한다."
+"#;
+        let created_direct = upsert_persona(
+            dir.path(),
+            &UpsertDiscussionPersonaRequest {
+                file_name: Some("direct-model-debater.toml".to_owned()),
+                toml_content: direct_toml.to_owned(),
+                overwrite: false,
+            },
+        )
+        .map_err(|err| format!("{err:?}"))?;
+        let direct_json = serde_json::to_value(&created_direct)?;
+        assert!(direct_json.get("defaultProfile").is_none());
+        assert_eq!(direct_json["defaultProvider"], "claude");
+        assert_eq!(direct_json["defaultModel"], "claude-opus-5-5");
+        assert_eq!(direct_json["defaultEffect"], "high");
+
+        let listed = list_personas(dir.path()).map_err(|err| format!("{err:?}"))?;
+        assert_eq!(
+            listed
+                .iter()
+                .find(|p| p.persona_id == "profile-bound-debater")
+                .and_then(|p| p.default_profile.as_deref()),
+            Some("arch-reviewer-v1")
+        );
+        assert_eq!(
+            listed
+                .iter()
+                .find(|p| p.persona_id == "direct-model-debater")
+                .and_then(|p| p.default_model.as_deref()),
+            Some("claude-opus-5-5")
+        );
+
+        assert_invalid_default_model_bindings_rejected(dir.path());
+        Ok(())
+    }
+
+    fn assert_invalid_default_model_bindings_rejected(dir: &Path) {
+        for bad_fields in [
+            "default_profile = \"p1\"\ndefault_model = \"claude-opus-5-5\"",
+            "default_effect = \"high\"",
+            "default_provider = \"claude\"",
+            "default_provider = \"openai\"\ndefault_model = \"gpt-6.1-sol\"",
+            "default_model = \"gpt-5.6-sol\"",
+            "default_model = \"gemini-3.8-flash\"",
+            "default_provider = \"codex\"\ndefault_model = \"claude-opus-5-5\"",
+            "default_provider = \"agy\"\ndefault_model = \"gpt-6.1-sol\"",
+            "default_provider = \"claude\"\ndefault_model = \"agy/claude-opus-5-5\"",
+            "default_model = \"claude-opus-5-5\"\ndefault_effect = \"turbo\"",
+        ] {
+            let toml = format!(
+                "schema_version = 1\nid = \"bad-binding\"\ndisplay_name = \"Bad\"\ndescription = \"Bad\"\nrole_scope = \"debater\"\n{bad_fields}\ninstructions = \"Reject me\"\n"
+            );
+            assert!(
+                upsert_persona(
+                    dir,
+                    &UpsertDiscussionPersonaRequest {
+                        file_name: None,
+                        toml_content: toml,
+                        overwrite: false,
+                    },
+                )
+                .is_err(),
+                "expected rejection for binding fields:\n{bad_fields}"
+            );
+        }
+    }
+
+    const FULL_PRESET_PACK_TOML: &str = r#"
+schema_version = 1
+id = "pack-full-preset-six"
+display_name = "6인 풀셋 창업 위원회"
+description = "좌석별 모델·프로파일·조수·스킬과 기본 진행 규약을 모두 저장한 팩"
+role_scope = "pack"
+categories = ["창업·비즈니스"]
+instructions = "모든 좌석이 저장된 모델과 스킬로 토론을 수행한다."
+
+[seats]
+a = "startup-strategist"
+moderator = "business-neutral-moderator"
+b = "customer-validator"
+extra_debaters = [
+  "business-finance-analyst",
+  "sales-growth-strategist",
+  "product-ops-architect",
+  "competitive-strategy-analyst",
+]
+
+[pack_defaults]
+moderator_prompt_id = "neutral-business-moderator"
+max_rounds = 4
+enable_web_search = true
+
+[[seat_configs]]
+seat = "moderator"
+persona_id = "business-neutral-moderator"
+provider = "claude"
+model_id = "claude-opus-5-5"
+effect = "high"
+attached_skills = ["discussion-neutral-moderator"]
+assistant_count = 0
+
+[[seat_configs]]
+seat = "a"
+persona_id = "startup-strategist"
+profile_id = "founder-profile-v1"
+attached_skills = ["analyze", "plan"]
+assistant_count = 2
+assistant_provider = "claude"
+assistant_model_id = "claude-haiku-5-5"
+assistant_effect = "medium"
+assistant_skills = ["deepsearch"]
+
+[[seat_configs]]
+seat = "b"
+persona_id = "customer-validator"
+provider = "codex"
+model_id = "gpt-6.1-sol"
+effect = "xhigh"
+assistant_count = 1
+assistant_model_id = "gpt-6.1-terra"
+
+[[seat_configs]]
+seat = "extra_0"
+persona_id = "business-finance-analyst"
+provider = "agy"
+model_id = "gemini-4-carbon"
+effect = "high"
+assistant_count = 1
+assistant_provider = "agy"
+assistant_model_id = "gemini-4-hydrogen"
+assistant_effect = "high"
+
+[[seat_configs]]
+seat = "extra_3"
+persona_id = "competitive-strategy-analyst"
+provider = "claude"
+model_id = "claude-sonnet-5-5"
+effect = "medium"
+"#;
+
+    #[test]
+    fn pack_defaults_and_seat_configs_roundtrip_and_fail_closed() -> TestResult {
+        let dir = TempDir::create("personas-pack-full-preset")?;
+        let created = upsert_persona(
+            dir.path(),
+            &UpsertDiscussionPersonaRequest {
+                file_name: Some("pack-full-preset-six.toml".to_owned()),
+                toml_content: FULL_PRESET_PACK_TOML.to_owned(),
+                overwrite: false,
+            },
+        )
+        .map_err(|err| format!("{err:?}"))?;
+        let created_json = serde_json::to_value(&created)?;
+        assert_eq!(
+            created_json["packDefaults"]["moderatorPromptId"],
+            "neutral-business-moderator"
+        );
+        assert_eq!(created_json["packDefaults"]["maxRounds"], 4);
+        assert_eq!(created_json["packDefaults"]["enableWebSearch"], true);
+        assert_eq!(created.seat_configs.len(), 5);
+        assert_eq!(
+            created_json["seatConfigs"][1]["profileId"],
+            "founder-profile-v1"
+        );
+        assert_eq!(
+            created_json["seatConfigs"][1]["assistantModelId"],
+            "claude-haiku-5-5"
+        );
+        assert_eq!(
+            created_json["seatConfigs"][1]["assistantSkills"],
+            serde_json::json!(["deepsearch"])
+        );
+
+        let listed = list_personas(dir.path()).map_err(|err| format!("{err:?}"))?;
+        let reloaded = listed
+            .iter()
+            .find(|item| item.persona_id == "pack-full-preset-six")
+            .ok_or("missing persisted full preset pack")?;
+        assert_eq!(reloaded.pack_defaults, created.pack_defaults);
+        assert_eq!(reloaded.seat_configs, created.seat_configs);
+        // Legacy built-in packs omit packDefaults and seatConfigs on wire.
+        let builtin = listed
+            .iter()
+            .find(|item| item.persona_id == "triad-adversarial-audit")
+            .ok_or("missing builtin triad")?;
+        let builtin_json = serde_json::to_value(builtin)?;
+        assert!(builtin_json.get("packDefaults").is_none());
+        assert!(builtin_json.get("seatConfigs").is_none());
+
+        assert_custom_pack_overwrite_contract(dir.path())?;
+        assert_invalid_pack_configs_rejected(dir.path());
+        Ok(())
+    }
+
+    fn assert_custom_pack_overwrite_contract(dir: &Path) -> TestResult {
+        let updated_toml = FULL_PRESET_PACK_TOML
+            .replace("6인 풀셋 창업 위원회", "6인 풀셋 창업 위원회 (개정판)")
+            .replace("max_rounds = 4", "max_rounds = 5")
+            .replace("enable_web_search = true", "enable_web_search = false");
+        // Default overwrite = false remains fail-closed on duplicate custom ID.
+        assert_eq!(
+            upsert_persona(
+                dir,
+                &UpsertDiscussionPersonaRequest {
+                    file_name: Some("pack-full-preset-six.toml".to_owned()),
+                    toml_content: updated_toml.clone(),
+                    overwrite: false,
+                },
+            )
+            .err(),
+            Some(PersonaRegistryError::InvalidInput(
+                "Persona ID already exists; existing personas cannot be overwritten."
+            ))
+        );
+        // Explicit overwrite = true atomically updates existing custom pack in place.
+        let updated = upsert_persona(
+            dir,
+            &UpsertDiscussionPersonaRequest {
+                file_name: Some("pack-full-preset-six.toml".to_owned()),
+                toml_content: updated_toml,
+                overwrite: true,
+            },
+        )
+        .map_err(|err| format!("{err:?}"))?;
+        assert_eq!(updated.display_name, "6인 풀셋 창업 위원회 (개정판)");
+        assert_eq!(
+            updated.pack_defaults.as_ref().and_then(|d| d.max_rounds),
+            Some(5)
+        );
+        assert_eq!(
+            updated
+                .pack_defaults
+                .as_ref()
+                .and_then(|d| d.enable_web_search),
+            Some(false)
+        );
+        let listed = list_personas(dir).map_err(|err| format!("{err:?}"))?;
+        let persisted = listed
+            .iter()
+            .find(|item| item.persona_id == "pack-full-preset-six")
+            .ok_or("missing overwritten pack")?;
+        assert_eq!(persisted.display_name, "6인 풀셋 창업 위원회 (개정판)");
+        assert_eq!(
+            persisted.pack_defaults.as_ref().and_then(|d| d.max_rounds),
+            Some(5)
+        );
+        Ok(())
+    }
+
+    fn assert_invalid_pack_configs_rejected(dir: &Path) {
+        let pack_header = "schema_version = 1\nid = \"bad-pack-cfg\"\ndisplay_name = \"Bad\"\ndescription = \"Bad\"\nrole_scope = \"pack\"\n[seats]\na = \"startup-strategist\"\nmoderator = \"business-neutral-moderator\"\nb = \"customer-validator\"\nextra_debaters = [\"business-finance-analyst\"]\n";
+        let cases = [
+            // Non-pack persona cannot define [pack_defaults] or [[seat_configs]].
+            "schema_version = 1\nid = \"bad-nonpack-defaults\"\ndisplay_name = \"Bad\"\ndescription = \"Bad\"\nrole_scope = \"debater\"\ninstructions = \"hi\"\n[pack_defaults]\nmax_rounds = 3\n".to_owned(),
+            "schema_version = 1\nid = \"bad-nonpack-seats\"\ndisplay_name = \"Bad\"\ndescription = \"Bad\"\nrole_scope = \"debater\"\ninstructions = \"hi\"\n[[seat_configs]]\nseat = \"a\"\n".to_owned(),
+            // max_rounds out of 2..=6.
+            format!("{pack_header}[pack_defaults]\nmax_rounds = 1\n"),
+            format!("{pack_header}[pack_defaults]\nmax_rounds = 7\n"),
+            // Moderator with assistant_count > 0 or assistant_skills.
+            format!("{pack_header}[[seat_configs]]\nseat = \"moderator\"\nassistant_count = 1\n"),
+            format!("{pack_header}[[seat_configs]]\nseat = \"moderator\"\nassistant_count = 0\nassistant_skills = [\"deepsearch\"]\n"),
+            // Disallowed assistant model & assistant_count > 3.
+            format!("{pack_header}[[seat_configs]]\nseat = \"a\"\nassistant_provider = \"claude\"\nassistant_model_id = \"claude-opus-5-5\"\n"),
+            format!("{pack_header}[[seat_configs]]\nseat = \"a\"\nassistant_model_id = \"gpt-6.1-sol\"\n"),
+            format!("{pack_header}[[seat_configs]]\nseat = \"a\"\nassistant_provider = \"claude\"\n"),
+            format!("{pack_header}[[seat_configs]]\nseat = \"a\"\nassistant_count = 4\n"),
+            // profile_id + model_id conflict in seat_configs.
+            format!("{pack_header}[[seat_configs]]\nseat = \"a\"\nprofile_id = \"p1\"\nmodel_id = \"gpt-6.1-sol\"\n"),
+            // Duplicate seat key.
+            format!("{pack_header}[[seat_configs]]\nseat = \"a\"\nmodel_id = \"gpt-6.1-sol\"\n[[seat_configs]]\nseat = \"a\"\nmodel_id = \"claude-opus-5-5\"\n"),
+            // extra_1 beyond extra_debaters.len() == 1, unknown seat, mismatched persona_id.
+            format!("{pack_header}[[seat_configs]]\nseat = \"extra_1\"\n"),
+            format!("{pack_header}[[seat_configs]]\nseat = \"extra_6\"\n"),
+            format!("{pack_header}[[seat_configs]]\nseat = \"a\"\npersona_id = \"customer-validator\"\n"),
+        ];
+        for (idx, bad_toml) in cases.into_iter().enumerate() {
+            assert!(
+                upsert_persona(
+                    dir,
+                    &UpsertDiscussionPersonaRequest {
+                        file_name: None,
+                        toml_content: bad_toml,
+                        overwrite: false,
+                    },
+                )
+                .is_err(),
+                "expected rejection for invalid pack config case #{idx}"
+            );
+        }
     }
 }

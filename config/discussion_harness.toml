@@ -19,9 +19,27 @@ injected_steering_prefix = "사용자가 중재자에게 보낸 직접 개입을
 concluded_tag = "CONCLUDED"
 continue_tag = "CONTINUE_ROUND"
 gate_instruction_template = """[MODERATOR CONVERGENCE & SYNTHESIS GATE — ROUND {current_round}/{max_rounds}]
-1. 수렴 완료 시 결론 도출: 핵심 사실 관계가 확인되었고 양측의 주장·대안·적용 경계가 충분히 검증되었다면 첫 줄에 `[DEBATE_STATUS: CONCLUDED]`를 적고, 최종 권고안·합의 사항·검증 필요 전제·남은 이견을 완성된 마크다운 구조로 정리하라.
-2. 미수렴·추가 검증 필요 시 심화 라운드 연장: 아직 결정적인 사실 근거가 확인되지 않았거나 양측의 핵심 전제 충돌이 해소되지 않아 성급히 봉합하면 결론이 왜곡된다면 첫 줄에 `[DEBATE_STATUS: CONTINUE_ROUND]`를 적고, 다음 심화 라운드에서 참가자 A와 참가자 B가 각각 검증·답변해야 할 표적 쟁점과 판단 기준을 명확히 지시하라."""
-final_synthesis_instruction = "지금까지의 모든 라운드 주장·반론·검증 근거를 종합해 최종 권고안, 근거가 확인된 합의 사항, 추가 검증이 필요한 전제, 끝까지 남은 이견을 명료한 마크다운 구조로 최종 정리하라."
+[판정 마커 — 필수] 응답의 맨 앞(첫 줄 또는 짧은 도입 한 줄 바로 뒤)에 아래 두 마커를 각각 독립된 한 줄로 적어라. 코드 블록·인용문·굵게 표시로 감싸지 말고, 괄호 안 값은 아래 선택지 중 정확히 하나를 그대로 적어라.
+  - 진행 판정: `[DEBATE_STATUS: CONCLUDED]` 또는 `[DEBATE_STATUS: CONTINUE_ROUND]`
+  - 합의 판정: `[CONSENSUS_OUTCOME: EXPLICIT_CONSENSUS]`, `[CONSENSUS_OUTCOME: REMAINING_DISAGREEMENT]`, `[CONSENSUS_OUTCOME: INSUFFICIENT_EVIDENCE]` 중 하나
+엔진은 이 두 마커 줄만 읽는다. 마커가 없거나 철자가 다르거나 선택지 밖의 값이면 토론은 종결되지 않고 연장되며, 합의 판정은 본문 추정에 의존하게 된다.
+
+진행 판정 기준:
+1. CONCLUDED: 핵심 사실 관계가 확인되었고 양측의 주장·대안·적용 경계가 충분히 검증되었다면 종결한다. 최종 권고안·합의 사항·검증 필요 전제·남은 이견을 완성된 마크다운 구조로 정리하라.
+2. CONTINUE_ROUND: 아직 결정적인 사실 근거가 확인되지 않았거나 양측의 핵심 전제 충돌이 해소되지 않아 성급히 봉합하면 결론이 왜곡된다면 연장한다. 다음 심화 라운드에서 참가자 A와 참가자 B가 각각 검증·답변해야 할 표적 쟁점과 판단 기준을 명확히 지시하라.
+
+합의 판정 기준:
+- EXPLICIT_CONSENSUS: 모든 쟁점이 합의되어 남은 이견이 없다.
+- REMAINING_DISAGREEMENT: 구체적인 이견이 남아 있다. CONCLUDED와 함께 쓸 수 있으며, 이견을 구현 단계나 사용자 결정으로 이관하며 종결하는 경우가 이에 해당한다.
+- INSUFFICIENT_EVIDENCE: 증거가 부족해 판단을 보류한다.
+본문의 `남은 이견` 절에는 실제로 남은 이견만 적고, 없으면 `없음`이라고만 적어라."""
+final_synthesis_instruction = """[FINAL SYNTHESIS — 최대 라운드 도달, 추가 라운드 없음]
+[판정 마커 — 필수] 응답의 맨 앞(첫 줄 또는 짧은 도입 한 줄 바로 뒤)에 아래 두 마커를 각각 독립된 한 줄로 적어라. 코드 블록·인용문·굵게 표시로 감싸지 말고, 괄호 안 값은 아래 선택지 중 정확히 하나를 그대로 적어라.
+  - 진행 판정: `[DEBATE_STATUS: CONCLUDED]` (이번이 마지막이므로 CONTINUE_ROUND는 효력이 없다)
+  - 합의 판정: `[CONSENSUS_OUTCOME: EXPLICIT_CONSENSUS]`, `[CONSENSUS_OUTCOME: REMAINING_DISAGREEMENT]`, `[CONSENSUS_OUTCOME: INSUFFICIENT_EVIDENCE]` 중 하나
+엔진은 이 두 마커 줄만 읽는다. 마커가 없거나 철자가 다르거나 선택지 밖의 값이면 합의 판정이 본문 문장 추정에 의존하게 되어 부정확해진다.
+
+지금까지의 모든 라운드 주장·반론·검증 근거를 종합해 최종 권고안, 근거가 확인된 합의 사항, 추가 검증이 필요한 전제, 끝까지 남은 이견을 명료한 마크다운 구조로 최종 정리하라. 이견이 남은 채 종결하는 경우에도 `[DEBATE_STATUS: CONCLUDED]`와 `[CONSENSUS_OUTCOME: REMAINING_DISAGREEMENT]`를 함께 적고, 남은 이견은 구현 단계 또는 사용자 결정으로 이관하라. 본문의 `남은 이견` 절에는 실제로 남은 이견만 적고, 없으면 `없음`이라고만 적어라."""
 
 [[initial_steps]]
 round = 1
@@ -68,9 +86,7 @@ role = "moderator"
 convergence_gate = true
 short_label = "중재 수렴 판정"
 title = "중재자 수렴 판정 및 최종 결론 정리"
-instruction = """[MODERATOR CONVERGENCE & SYNTHESIS GATE — ROUND 2/4]
-1. 수렴 완료 시 결론 도출: 핵심 사실 관계가 확인되었고 양측의 주장·대안·적용 경계가 충분히 검증되었다면 첫 줄에 `[DEBATE_STATUS: CONCLUDED]`를 적고, 최종 권고안·합의 사항·검증 필요 전제·남은 이견을 완성된 마크다운 구조로 정리하라.
-2. 미수렴·추가 검증 필요 시 심화 라운드 연장: 아직 결정적인 사실 근거가 확인되지 않았거나 양측의 핵심 전제 충돌이 해소되지 않아 성급히 봉합하면 결론이 왜곡된다면 첫 줄에 `[DEBATE_STATUS: CONTINUE_ROUND]`를 적고, 다음 심화 라운드에서 참가자 A와 참가자 B가 각각 검증·답변해야 할 표적 쟁점과 판단 기준을 명확히 지시하라."""
+instruction = "중재자로서 2라운드까지의 주장·반론·검증 근거를 대조해 수렴 여부를 판정하고, 수렴했다면 최종 권고안과 합의 사항·검증 필요 전제·남은 이견을, 아니라면 다음 라운드의 표적 쟁점을 정리하라."
 
 [[adaptive_round_steps]]
 role = "a"
@@ -92,9 +108,7 @@ short_label = "중재 수렴 판정"
 title = "중재자 {round}라운드 수렴 판정 및 결론 정리"
 final_short_label = "중재 최종 결론"
 final_title = "중재자 최종 합의안 및 결론 정리"
-instruction = """[MODERATOR CONVERGENCE & SYNTHESIS GATE — ROUND {current_round}/{max_rounds}]
-1. 수렴 완료 시 결론 도출: 핵심 사실 관계가 확인되었고 양측의 주장·대안·적용 경계가 충분히 검증되었다면 첫 줄에 `[DEBATE_STATUS: CONCLUDED]`를 적고, 최종 권고안·합의 사항·검증 필요 전제·남은 이견을 완성된 마크다운 구조로 정리하라.
-2. 미수렴·추가 검증 필요 시 심화 라운드 연장: 아직 결정적인 사실 근거가 확인되지 않았거나 양측의 핵심 전제 충돌이 해소되지 않아 성급히 봉합하면 결론이 왜곡된다면 첫 줄에 `[DEBATE_STATUS: CONTINUE_ROUND]`를 적고, 다음 심화 라운드에서 참가자 A와 참가자 B가 각각 검증·답변해야 할 표적 쟁점과 판단 기준을 명확히 지시하라."""
+instruction = "중재자로서 지금까지의 주장·반론·검증 근거를 대조해 수렴 여부를 판정하고, 수렴했다면 최종 권고안과 합의 사항·검증 필요 전제·남은 이견을, 아니라면 다음 라운드의 표적 쟁점을 정리하라."
 
 [[human_followup_steps]]
 role = "moderator"
@@ -119,9 +133,7 @@ role = "moderator"
 convergence_gate = true
 short_label = "중재 결론 갱신"
 title = "중재자 스티어링 논의 수렴 판정 및 결론 정리"
-instruction = """[MODERATOR CONVERGENCE & SYNTHESIS GATE — ROUND {current_round}/{max_rounds}]
-1. 수렴 완료 시 결론 도출: 핵심 사실 관계가 확인되었고 양측의 주장·대안·적용 경계가 충분히 검증되었다면 첫 줄에 `[DEBATE_STATUS: CONCLUDED]`를 적고, 최종 권고안·합의 사항·검증 필요 전제·남은 이견을 완성된 마크다운 구조로 정리하라.
-2. 미수렴·추가 검증 필요 시 심화 라운드 연장: 아직 결정적인 사실 근거가 확인되지 않았거나 양측의 핵심 전제 충돌이 해소되지 않아 성급히 봉합하면 결론이 왜곡된다면 첫 줄에 `[DEBATE_STATUS: CONTINUE_ROUND]`를 적고, 다음 심화 라운드에서 참가자 A와 참가자 B가 각각 검증·답변해야 할 표적 쟁점과 판단 기준을 명확히 지시하라."""
+instruction = "중재자로서 사용자 개입이 반영된 논의의 수렴 여부를 판정하고, 수렴했다면 갱신된 최종 권고안과 합의 사항·검증 필요 전제·남은 이견을, 아니라면 다음 라운드의 표적 쟁점을 정리하라."
 
 [injected_steering_step]
 role = "moderator"
@@ -235,6 +247,4 @@ role = "moderator"
 convergence_gate = true
 short_label = "중재 수렴 판정"
 title = "중재자 블라인드 토론 수렴 판정 및 결론 정리"
-instruction = """[MODERATOR CONVERGENCE & SYNTHESIS GATE — ROUND 2/4]
-1. 수렴 완료 시 결론 도출: 독립 발제 대조와 2라운드 교차 검증으로 핵심 사실·대안·리스크 경계가 충분히 확인되었다면 첫 줄에 `[DEBATE_STATUS: CONCLUDED]`를 적고, 최종 권고안·합의 사항·검증 필요 전제·남은 이견을 완성된 마크다운 구조로 정리하라.
-2. 미수렴·추가 검증 필요 시 심화 라운드 연장: 핵심 전제 충돌이 남아 추가 근거 대조가 필요하다면 첫 줄에 `[DEBATE_STATUS: CONTINUE_ROUND]`를 적고, 다음 라운드에서 참가자 A와 B가 검증해야 할 표적 쟁점을 지시하라."""
+instruction = "중재자로서 독립 발제 대조와 2라운드 교차 검증 결과를 바탕으로 수렴 여부를 판정하고, 수렴했다면 최종 권고안과 합의 사항·검증 필요 전제·남은 이견을, 아니라면 다음 라운드의 표적 쟁점을 정리하라."

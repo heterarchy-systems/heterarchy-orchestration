@@ -61,6 +61,71 @@ fn multiparty_contract_reply(prompt: &str, invalid_b: bool) -> String {
 }
 
 #[tokio::test]
+async fn multiparty_failed_final_stance_seat_counts_as_no_response_and_session_completes()
+-> TestResult {
+    // Regression: a Phase 4 seat whose run failed kept its step `running`, so finalization after
+    // Phase 5 never completed the session. The seat must count as NoResponse (AC04) instead.
+    let dir = TempDir::create("discussion-multiparty-phase4-failure")?;
+    let runner = MockRunnerServer::start(|_, call| {
+        let is_b =
+            call.prompt.contains("participantId: seat-b") || call.prompt.contains("참가자: seat-b");
+        if call.prompt.contains("단계: phase_4_final_stance") && is_b {
+            return MockRunnerReply::StreamTextPreviewThenFail {
+                text_preview: "partial stance".to_owned(),
+                reasoning_summary: String::new(),
+                diagnostic: "provider crashed".to_owned(),
+            };
+        }
+        MockRunnerReply::Immediate {
+            reply: multiparty_contract_reply(&call.prompt, false),
+            emit_live_thinking: false,
+        }
+    })
+    .await?;
+    let (addr, token, state, _worker, shutdown, server) =
+        start_backend(dir.path(), Some(runner.addr)).await?;
+    let (status, created) = http_json(
+        addr,
+        "POST",
+        "/v1/discussions",
+        Some(&token),
+        Some(&multiparty_contract_payload()?),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let sid = created["sessionId"].as_str().ok_or("missing session")?;
+    collect_sse_until_done(addr, &format!("/v1/discussions/{sid}/stream"), &token).await?;
+    let finished = get_discussion(addr, &token, sid).await?;
+    assert_eq!(
+        finished["status"], "completed",
+        "{}",
+        finished["unavailableMessage"]
+    );
+    assert_eq!(
+        finished["outcomeAxes"]["participationCompleteness"]["complete"],
+        false
+    );
+    let failures = finished["participantFailures"]
+        .as_array()
+        .ok_or("missing participantFailures")?;
+    assert!(
+        failures.iter().any(|f| f["participantId"] == "seat-b"),
+        "{failures:?}"
+    );
+    let steps = finished["steps"].as_array().ok_or("missing steps")?;
+    assert!(
+        steps.iter().all(|s| s["status"] != "running"),
+        "no step may stay running after completion"
+    );
+
+    shutdown.cancel();
+    server.await??;
+    state.stop_admission();
+    state.drain().await;
+    Ok(())
+}
+
+#[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn multiparty_engine_rejects_future_stance_preserves_raw_reply_and_failure() -> TestResult {
     let dir = TempDir::create("discussion-multiparty-invalid-stance")?;
@@ -1236,30 +1301,36 @@ async fn blind_parallel_round_one_runs_concurrently_and_resumes_failed_half_clea
     let b_started_ref = Arc::clone(&b_started);
     let release_ref = Arc::clone(&release_both);
 
-    let runner = MockRunnerServer::start(move |call_idx, call| match call_idx {
-        0 => MockRunnerReply::HoldUntilReleased {
-            notify_started: Arc::clone(&a_started_ref),
-            release: Arc::clone(&release_ref),
-            reply: "블라인드 A 독립 발제".to_owned(),
-        },
-        1 => {
-            assert!(!call.prompt.contains("[PREVIOUS TURNS]"));
-            MockRunnerReply::HoldUntilReleased {
-                notify_started: Arc::clone(&b_started_ref),
-                release: Arc::clone(&release_ref),
-                reply: "블라인드 B 독립 발제".to_owned(),
-            }
-        }
-        5 => MockRunnerReply::Immediate {
-            reply: "[DEBATE_STATUS: CONCLUDED]\n블라인드 합의 완료".to_owned(),
-            emit_live_thinking: false,
-        },
-        _ => MockRunnerReply::Immediate {
-            reply: format!("교차 응답 {call_idx}"),
-            emit_live_thinking: false,
-        },
-    })
-    .await?;
+    let runner =
+        MockRunnerServer::start(
+            move |call_idx, call| match (call_idx, call.model_id.as_str()) {
+                (0 | 1, "gpt-6.2-sol") => {
+                    assert!(!call.prompt.contains("[PREVIOUS TURNS]"));
+                    MockRunnerReply::HoldUntilReleased {
+                        notify_started: Arc::clone(&a_started_ref),
+                        release: Arc::clone(&release_ref),
+                        reply: "블라인드 A 독립 발제".to_owned(),
+                    }
+                }
+                (0 | 1, "gemini-4-hydrogen") => {
+                    assert!(!call.prompt.contains("[PREVIOUS TURNS]"));
+                    MockRunnerReply::HoldUntilReleased {
+                        notify_started: Arc::clone(&b_started_ref),
+                        release: Arc::clone(&release_ref),
+                        reply: "블라인드 B 독립 발제".to_owned(),
+                    }
+                }
+                (5, _) => MockRunnerReply::Immediate {
+                    reply: "[DEBATE_STATUS: CONCLUDED]\n블라인드 합의 완료".to_owned(),
+                    emit_live_thinking: false,
+                },
+                _ => MockRunnerReply::Immediate {
+                    reply: format!("교차 응답 {call_idx}"),
+                    emit_live_thinking: false,
+                },
+            },
+        )
+        .await?;
 
     let (addr, token, state, _worker, shutdown, server) =
         start_backend(dir.path(), Some(runner.addr)).await?;
@@ -1329,32 +1400,34 @@ async fn blind_parallel_round_one_runs_concurrently_and_resumes_failed_half_clea
 
 async fn assert_blind_parallel_half_failure_resumes_only_failed_seat() -> TestResult {
     let dir = TempDir::create("discussion-blind-half-fail")?;
-    let runner = MockRunnerServer::start(|call_idx, call| match call_idx {
-        0 => MockRunnerReply::Immediate {
-            reply: "블라인드 A 성공".to_owned(),
-            emit_live_thinking: false,
-        },
-        1 => MockRunnerReply::QuotaExhausted {
-            text_preview: String::new(),
-            diagnostic: "usage limit reached".to_owned(),
-        },
-        2 => {
-            assert!(!call.prompt.contains("블라인드 A 성공"));
-            MockRunnerReply::Immediate {
-                reply: "재개된 블라인드 B".to_owned(),
+    let runner =
+        MockRunnerServer::start(|call_idx, call| match (call_idx, call.model_id.as_str()) {
+            (0 | 1, "gpt-6.2-sol") => MockRunnerReply::Immediate {
+                reply: "블라인드 A 성공".to_owned(),
                 emit_live_thinking: false,
+            },
+            (0 | 1, "gemini-4-hydrogen") => MockRunnerReply::QuotaExhausted {
+                text_preview: String::new(),
+                diagnostic: "usage limit reached".to_owned(),
+            },
+            (2, _) => {
+                assert_eq!(call.model_id, "gemini-4-hydrogen");
+                assert!(!call.prompt.contains("블라인드 A 성공"));
+                MockRunnerReply::Immediate {
+                    reply: "재개된 블라인드 B".to_owned(),
+                    emit_live_thinking: false,
+                }
             }
-        }
-        6 => MockRunnerReply::Immediate {
-            reply: "[DEBATE_STATUS: CONCLUDED]\n최종 결론".to_owned(),
-            emit_live_thinking: false,
-        },
-        _ => MockRunnerReply::Immediate {
-            reply: format!("후속 {call_idx}"),
-            emit_live_thinking: false,
-        },
-    })
-    .await?;
+            (6, _) => MockRunnerReply::Immediate {
+                reply: "[DEBATE_STATUS: CONCLUDED]\n최종 결론".to_owned(),
+                emit_live_thinking: false,
+            },
+            _ => MockRunnerReply::Immediate {
+                reply: format!("후속 {call_idx}"),
+                emit_live_thinking: false,
+            },
+        })
+        .await?;
 
     let (addr, token, state, _worker, shutdown, server) =
         start_backend(dir.path(), Some(runner.addr)).await?;
@@ -2734,6 +2807,52 @@ async fn max_rounds_disagreement_prompts_extension_and_handles_approve_or_declin
 }
 
 #[tokio::test]
+async fn explicit_conclusion_at_max_rounds_completes_without_extension_prompt() -> TestResult {
+    // Regression: a Moderator that explicitly concluded while handing remaining disagreement to
+    // implementation was overridden by text heuristics and pushed into an extension prompt.
+    let dir = TempDir::create("discussion-explicit-conclusion-at-cap")?;
+    let runner = MockRunnerServer::start(|call_idx, _call| MockRunnerReply::Immediate {
+        reply: if call_idx == 5 {
+            "중재자 최종 판정입니다.\n\n[DEBATE_STATUS: CONCLUDED]\n[CONSENSUS_OUTCOME: REMAINING_DISAGREEMENT]\n\n## 최종 권고안\n- SQLite IMMEDIATE 직렬화\n\n## 남은 이견\n- 캐시 무효화 주기는 구현 단계에서 결정".to_owned()
+        } else {
+            format!("명시 종결 테스트 턴 {call_idx}")
+        },
+        emit_live_thinking: false,
+    })
+    .await?;
+    let (addr, token, state, _worker, shutdown, server) =
+        start_backend(dir.path(), Some(runner.addr)).await?;
+
+    let mut req = sample_create_payload("명시 종결");
+    req["maxRounds"] = json!(2);
+    let (_, created) = http_json(addr, "POST", "/v1/discussions", Some(&token), Some(&req)).await?;
+    let sid = created["sessionId"].as_str().ok_or("missing sessionId")?;
+    let _ = collect_sse_until_done(addr, &format!("/v1/discussions/{sid}/stream"), &token).await?;
+    let (_, done) = http_json(
+        addr,
+        "GET",
+        &format!("/v1/discussions/{sid}"),
+        Some(&token),
+        None,
+    )
+    .await?;
+    assert_eq!(done["status"], "completed");
+    assert!(done["pendingExtension"].is_null());
+    assert_eq!(done["latestCompletion"]["terminationReason"], "converged");
+    assert_eq!(
+        done["latestCompletion"]["consensusOutcome"],
+        "remaining_disagreement"
+    );
+    assert_eq!(done["latestCompletion"]["hasConcreteDisagreement"], true);
+
+    shutdown.cancel();
+    server.await??;
+    state.stop_admission();
+    state.drain().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn plan_history_persists_sync_stream_and_patch_launches() -> TestResult {
     let dir = TempDir::create("discussion-plan-history")?;
     let runner = start_handoff_mock_runner().await?;
@@ -3142,4 +3261,596 @@ async fn serve_directive_handoff_conn(mut socket: TcpStream, idx: usize) {
     let _ = write!(payload, "event: final\ndata: {final_ev}\n\n");
     let _ = socket.write_all(payload.as_bytes()).await;
     let _ = socket.shutdown().await;
+}
+
+async fn get_discussion(addr: std::net::SocketAddr, token: &str, sid: &str) -> TestResult<Value> {
+    let (status, body) = http_json(
+        addr,
+        "GET",
+        &format!("/v1/discussions/{sid}"),
+        Some(token),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    Ok(body)
+}
+
+fn phase_attr_count(session: &Value, phase_id: &str) -> TestResult<usize> {
+    Ok(session["stepAttributions"]
+        .as_array()
+        .ok_or("missing step attributions")?
+        .iter()
+        .filter(|a| a["phaseId"] == phase_id)
+        .count())
+}
+
+/// Live incident regression: a moderator `PhasePlan` that fails (here: context validation, which
+/// must also be repair-eligible) pauses with the surfaced error and persisted accounting, and a
+/// session whose Phase 2 turn lost its attribution (pre-fix data) resumes by re-running Phase 2
+/// as a new step even though every existing step is `completed`.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn multiparty_rejected_moderator_plan_surfaces_error_and_resume_reruns_phase_two()
+-> TestResult {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = TempDir::create("discussion-multiparty-phase2-resume")?;
+    let broken = Arc::new(AtomicBool::new(true));
+    let broken_ref = Arc::clone(&broken);
+    let runner = MockRunnerServer::start(move |_, call| {
+        let is_repair = call.prompt.contains("[FORMAT REPAIR");
+        let seat_a_opening = call.prompt.contains("단계: phase_1_opening")
+            && (call.prompt.contains("participantId: seat-a")
+                || call.prompt.contains("참가자: seat-a"));
+        let reply = if seat_a_opening {
+            if is_repair {
+                "Repaired opening\n```heterarchy-discussion-json\n{\"claims\": []}\n```".to_owned()
+            } else {
+                "Opening without the structured block".to_owned()
+            }
+        } else if call.prompt.contains("단계: phase_2_issue_structuring")
+            && broken_ref.load(Ordering::SeqCst)
+        {
+            // Parses, but fails `validate_phase_plan_before_dispatch` (no issues).
+            "Moderator plan\n```heterarchy-discussion-json\n{\"issues\": [], \"assignments\": []}\n```"
+                .to_owned()
+        } else {
+            multiparty_contract_reply(&call.prompt, false)
+        };
+        MockRunnerReply::Immediate {
+            reply,
+            emit_live_thinking: false,
+        }
+    })
+    .await?;
+    let (addr, token, state, _worker, shutdown, server) =
+        start_backend(dir.path(), Some(runner.addr)).await?;
+    let (status, created) = http_json(
+        addr,
+        "POST",
+        "/v1/discussions",
+        Some(&token),
+        Some(&multiparty_contract_payload()?),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let sid = created["sessionId"]
+        .as_str()
+        .ok_or("missing session")?
+        .to_owned();
+    collect_sse_until_done(addr, &format!("/v1/discussions/{sid}/stream"), &token).await?;
+
+    let paused = get_discussion(addr, &token, &sid).await?;
+    assert_eq!(paused["status"], "partial");
+    assert_eq!(paused["pauseReason"], "review_required");
+    assert!(
+        paused["unavailableMessage"]
+            .as_str()
+            .ok_or("missing pause message")?
+            .contains("PhasePlan must declare at least one structured issue"),
+        "pause reason must surface the validation error: {}",
+        paused["unavailableMessage"]
+    );
+    // The validation failure was eligible for exactly one bounded repair, and the moderator call
+    // plus the repair are durable in the budget (not only in the worker's memory): 2 openings +
+    // seat-a repair + moderator + moderator repair.
+    assert_eq!(paused["budget"]["formatRepairCallsUsed"], 2);
+    assert_eq!(paused["budget"]["generalCallsUsed"], 5);
+    // A successful debater repair is stored as the transcript text, so a reload re-parses the
+    // exact envelope the live run accepted.
+    let a_attr = paused["turnAttributions"]
+        .as_array()
+        .ok_or("missing turn attributions")?
+        .iter()
+        .find(|a| a["participantId"] == "seat-a")
+        .ok_or("missing seat-a opening attribution")?;
+    assert_eq!(a_attr["formatRepaired"], true);
+    assert_eq!(a_attr["envelopeValid"], true);
+    let a_turn = paused["turns"]
+        .as_array()
+        .ok_or("missing turns")?
+        .iter()
+        .find(|t| t["turnSeq"] == a_attr["turnSeq"])
+        .ok_or("missing seat-a turn")?;
+    assert!(
+        a_turn["text"]
+            .as_str()
+            .ok_or("missing text")?
+            .starts_with("Repaired opening")
+    );
+    let p2_attr = paused["turnAttributions"]
+        .as_array()
+        .ok_or("missing turn attributions")?
+        .iter()
+        .find(|a| a["phaseId"] == "epoch-1:phase_2_issue_structuring")
+        .ok_or("rejected moderator turn attribution must be persisted at pause")?;
+    assert_eq!(p2_attr["envelopeValid"], false);
+    assert!(
+        paused["steps"]
+            .as_array()
+            .ok_or("missing steps")?
+            .iter()
+            .all(|s| s["status"] == "completed")
+    );
+
+    // Recreate the live pre-fix state: the moderator turn keeps its step_id but its attribution
+    // was never persisted.
+    {
+        let conn = Connection::open(dir.path().join("discussions.sqlite3"))?;
+        let raw: String = conn.query_row(
+            "SELECT turn_attributions_json FROM discussion_sessions WHERE session_id = ?1",
+            [&sid],
+            |row| row.get(0),
+        )?;
+        let mut attrs: Vec<Value> = serde_json::from_str(&raw)?;
+        attrs.retain(|a| a["participantId"] != "moderator");
+        conn.execute(
+            "UPDATE discussion_sessions SET turn_attributions_json = ?1 WHERE session_id = ?2",
+            rusqlite::params![serde_json::to_string(&attrs)?, sid],
+        )?;
+    }
+
+    broken.store(false, Ordering::SeqCst);
+    let (resume_status, resumed) = http_json(
+        addr,
+        "POST",
+        &format!("/v1/discussions/{sid}/resume"),
+        Some(&token),
+        Some(&json!({})),
+    )
+    .await?;
+    assert_eq!(resume_status, StatusCode::OK, "{resumed}");
+    collect_sse_until_done(addr, &format!("/v1/discussions/{sid}/stream"), &token).await?;
+
+    let finished = get_discussion(addr, &token, &sid).await?;
+    assert_ne!(finished["status"], "running");
+    assert_ne!(
+        finished["status"], "partial",
+        "{}",
+        finished["unavailableMessage"]
+    );
+    assert_eq!(
+        phase_attr_count(&finished, "epoch-1:phase_2_issue_structuring")?,
+        2,
+        "Phase 2 must re-run as one new step; the rejected turn stays in the transcript"
+    );
+    assert_eq!(phase_attr_count(&finished, "epoch-1:phase_1_opening")?, 2);
+    assert!(
+        finished["steps"]
+            .as_array()
+            .ok_or("missing steps")?
+            .iter()
+            .all(|s| s["status"] == "completed")
+    );
+    assert!(
+        !finished["issues"]
+            .as_array()
+            .ok_or("missing issues")?
+            .is_empty()
+    );
+    assert!(finished["outcomeAxes"].is_object());
+    {
+        let calls = runner.calls.lock().map_err(|_| "lock poisoned")?;
+        let opening_calls = calls
+            .iter()
+            .filter(|c| {
+                c.prompt.contains("단계: phase_1_opening") && !c.prompt.contains("[FORMAT REPAIR")
+            })
+            .count();
+        assert_eq!(
+            opening_calls, 2,
+            "completed Phase 1 seats must not be re-asked"
+        );
+    }
+    shutdown.cancel();
+    server.await??;
+    state.stop_admission();
+    state.drain().await;
+    Ok(())
+}
+
+/// Phase 3 resume idempotency: after a seat's cross-review envelope is rejected (`needs_response`),
+/// resume re-asks only that seat; seats that already answered are not dispatched again.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn multiparty_cross_review_resume_reasks_only_the_rejected_seat() -> TestResult {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = TempDir::create("discussion-multiparty-phase3-resume")?;
+    let broken = Arc::new(AtomicBool::new(true));
+    let broken_ref = Arc::clone(&broken);
+    let runner = MockRunnerServer::start(move |_, call| {
+        let is_b =
+            call.prompt.contains("participantId: seat-b") || call.prompt.contains("참가자: seat-b");
+        let reply = if call.prompt.contains("[FORMAT REPAIR") && is_b {
+            "Still no structured block".to_owned()
+        } else if call.prompt.contains("단계: phase_2_issue_structuring") {
+            let env = json!({ "issues": [{
+                "issueId": "issue-1", "title": "Tradeoff", "category": "missing_evidence",
+                "description": "Compare the evidence", "status": "active", "priority": 1,
+                "sourceTurnSeqs": [1, 2]
+            }], "assignments": [
+                { "issueId": "issue-1", "participantId": "seat-a", "question": "Defend A?" },
+                { "issueId": "issue-1", "participantId": "seat-b", "question": "Defend B?" }
+            ] });
+            format!("Plan\n```heterarchy-discussion-json\n{env}\n```")
+        } else if call.prompt.contains("단계: phase_3_cross_review") {
+            if is_b && broken_ref.load(Ordering::SeqCst) {
+                "Cross review without the structured block".to_owned()
+            } else {
+                let env = json!({ "claims": [], "issueResponses": [{
+                    "issueId": "issue-1", "disposition": "maintain", "summary": "Answered directly"
+                }] });
+                format!("Cross review\n```heterarchy-discussion-json\n{env}\n```")
+            }
+        } else {
+            multiparty_contract_reply(&call.prompt, false)
+        };
+        MockRunnerReply::Immediate {
+            reply,
+            emit_live_thinking: false,
+        }
+    })
+    .await?;
+    let (addr, token, state, _worker, shutdown, server) =
+        start_backend(dir.path(), Some(runner.addr)).await?;
+    let (status, created) = http_json(
+        addr,
+        "POST",
+        "/v1/discussions",
+        Some(&token),
+        Some(&multiparty_contract_payload()?),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let sid = created["sessionId"]
+        .as_str()
+        .ok_or("missing session")?
+        .to_owned();
+    collect_sse_until_done(addr, &format!("/v1/discussions/{sid}/stream"), &token).await?;
+    let paused = get_discussion(addr, &token, &sid).await?;
+    assert_eq!(paused["status"], "partial");
+    assert_eq!(paused["pauseReason"], "needs_response");
+    assert_eq!(
+        phase_attr_count(&paused, "epoch-1:phase_3_cross_review")?,
+        2
+    );
+
+    broken.store(false, Ordering::SeqCst);
+    let (resume_status, resumed) = http_json(
+        addr,
+        "POST",
+        &format!("/v1/discussions/{sid}/resume"),
+        Some(&token),
+        Some(&json!({})),
+    )
+    .await?;
+    assert_eq!(resume_status, StatusCode::OK, "{resumed}");
+    collect_sse_until_done(addr, &format!("/v1/discussions/{sid}/stream"), &token).await?;
+    let finished = get_discussion(addr, &token, &sid).await?;
+    assert_ne!(
+        finished["status"], "partial",
+        "{}",
+        finished["unavailableMessage"]
+    );
+    assert_eq!(
+        phase_attr_count(&finished, "epoch-1:phase_3_cross_review")?,
+        3
+    );
+    {
+        let calls = runner.calls.lock().map_err(|_| "lock poisoned")?;
+        let cross_review = |seat: &str| {
+            calls
+                .iter()
+                .filter(|c| {
+                    c.prompt.contains("단계: phase_3_cross_review")
+                        && !c.prompt.contains("[FORMAT REPAIR")
+                        && (c.prompt.contains(&format!("participantId: {seat}"))
+                            || c.prompt.contains(&format!("참가자: {seat}")))
+                })
+                .count()
+        };
+        assert_eq!(
+            cross_review("seat-a"),
+            1,
+            "answered seat must not be re-asked"
+        );
+        assert_eq!(cross_review("seat-b"), 2);
+    }
+    shutdown.cancel();
+    server.await??;
+    state.stop_admission();
+    state.drain().await;
+    Ok(())
+}
+
+/// Runner double for unknown-attempt recovery: `/healthz` reports `boot_id`, cancel answers
+/// `cancelled = true` only for run ids in `active`, and every run request is rejected.
+struct RecoveryRunnerMock {
+    addr: std::net::SocketAddr,
+    active: Arc<Mutex<Vec<String>>>,
+    cancel_calls: Arc<Mutex<Vec<String>>>,
+    stop: CancellationToken,
+}
+
+impl Drop for RecoveryRunnerMock {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}
+
+async fn start_recovery_runner_mock(boot_id: &'static str) -> TestResult<RecoveryRunnerMock> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let active = Arc::new(Mutex::new(Vec::<String>::new()));
+    let cancel_calls = Arc::new(Mutex::new(Vec::<String>::new()));
+    let stop = CancellationToken::new();
+    let (active_ref, calls_ref, stop_ref) =
+        (Arc::clone(&active), Arc::clone(&cancel_calls), stop.clone());
+    tokio::spawn(async move {
+        loop {
+            let accepted = tokio::select! {
+                () = stop_ref.cancelled() => break,
+                accepted = listener.accept() => accepted,
+            };
+            let Ok((mut socket, _)) = accepted else { break };
+            let active = Arc::clone(&active_ref);
+            let calls = Arc::clone(&calls_ref);
+            tokio::spawn(async move {
+                let Ok((method, path, _)) = read_http_req(&mut socket).await else {
+                    return;
+                };
+                let (status, body) = if method == "GET" && path == "/healthz" {
+                    (
+                        "200 OK",
+                        json!({
+                            "status": "ok", "service": "heterarchy-runner", "boot_id": boot_id,
+                            "active_runs": 0, "max_concurrent_runs": 4
+                        }),
+                    )
+                } else if let Some(run_id) = path
+                    .strip_prefix("/v1/runs/")
+                    .and_then(|rest| rest.strip_suffix("/cancel"))
+                {
+                    if let Ok(mut guard) = calls.lock() {
+                        guard.push(run_id.to_owned());
+                    }
+                    let cancelled = active
+                        .lock()
+                        .is_ok_and(|guard| guard.iter().any(|id| id == run_id));
+                    (
+                        "200 OK",
+                        json!({ "run_id": run_id, "cancelled": cancelled }),
+                    )
+                } else {
+                    (
+                        "400 Bad Request",
+                        json!({
+                            "code": "TEST_REJECTED", "message": "recovery mock runs no turns"
+                        }),
+                    )
+                };
+                let body = body.to_string();
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    Ok(RecoveryRunnerMock {
+        addr,
+        active,
+        cancel_calls,
+        stop,
+    })
+}
+
+/// Seed a `running` legacy session with one registered attempt; the next store open (backend
+/// warm-up) reconciles it to `unknown`, exactly like a backend restart mid-turn.
+fn seed_session_with_interrupted_attempt(
+    dir: &Path,
+    session_id: &str,
+    run_id: &str,
+    runner_instance_id: &str,
+) -> TestResult {
+    use crate::discussion::store::AttemptIdentity;
+
+    let seat = |id: &str| DiscussionSeatSpecWire {
+        id: id.to_owned(),
+        label: None,
+        provider: heterarchy_orchestration_runtime::execution_supervisor::RunnerProvider::Codex,
+        model_id: id.to_owned(),
+        effect: "high".to_owned(),
+        assistant_count: 0,
+        assistant: None,
+    };
+    let steps: Vec<DiscussionStepWire> = [
+        (0, DiscussionParticipantRole::A),
+        (1, DiscussionParticipantRole::B),
+    ]
+    .into_iter()
+    .map(|(step_index, role)| DiscussionStepWire {
+        step_index,
+        round: 1,
+        role,
+        opening: true,
+        blind_parallel: false,
+        convergence_gate: false,
+        is_steering: false,
+        short_label: format!("seat {step_index}"),
+        title: format!("seat {step_index}"),
+        instruction: "의견을 제시하라".to_owned(),
+        status: DiscussionStepStatus::Pending,
+    })
+    .collect();
+    let mut store = DiscussionStore::open(dir, 1_700_000_000_000)?;
+    let record = store.create_session(&NewSessionRecord {
+        session_id,
+        request_id: &format!("req-{session_id}"),
+        title: "Unknown attempt recovery",
+        goal: "Resume after an unconfirmed runner attempt",
+        preset_id: "standard-debate",
+        harness_version: "2026.11.1",
+        workspace_id: None,
+        workspace_name: None,
+        workspace_path: None,
+        models: &DiscussionModelsWire {
+            a: seat("gpt-6.2-sol"),
+            moderator: seat("gpt-6.2-astra"),
+            b: seat("gpt-6.2-sol"),
+        },
+        attached_skills: &[],
+        skill_instructions: &[],
+        image_paths: &[],
+        personas: &DiscussionAppliedPersonasWire::default(),
+        enable_web_search: false,
+        round_counter: 1,
+        max_rounds: 2,
+        steps: &steps,
+        now_ms: 1_700_000_000_000,
+    })?;
+    let attempt = AttemptIdentity {
+        step_id: record.step_ids[0].clone(),
+        run_id: run_id.to_owned(),
+        runner_instance_id: runner_instance_id.to_owned(),
+    };
+    store.register_attempt(&record.run_fence(), &attempt, None, 1_700_000_000_001)?;
+    Ok(())
+}
+
+fn attempt_state(dir: &Path, session_id: &str, run_id: &str) -> TestResult<String> {
+    let conn = Connection::open(dir.join("discussions.sqlite3"))?;
+    Ok(conn.query_row(
+        "SELECT state FROM discussion_step_attempts WHERE session_id = ?1 AND run_id = ?2",
+        [session_id, run_id],
+        |row| row.get(0),
+    )?)
+}
+
+/// Unknown attempts no longer block resume forever: an attempt owned by a previous Runner boot is
+/// reaped by the pre-resume recovery pass; an attempt the live Runner still reports active keeps
+/// resume blocked with the dedicated `UNRESOLVED_ATTEMPT` conflict until the Runner confirms it
+/// is gone.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn resume_recovers_unknown_attempts_from_runner_evidence_or_reports_unresolved() -> TestResult
+{
+    let dir = TempDir::create("discussion-unknown-attempt-recovery")?;
+    let runner = start_recovery_runner_mock("BOOT-NOW").await?;
+    let current_instance = format!("runner-BOOT-NOW-{}", runner.addr);
+    seed_session_with_interrupted_attempt(
+        dir.path(),
+        "disc-restarted-runner",
+        "disc-turn-old-boot",
+        &format!("runner-BOOT-BEFORE-{}", runner.addr),
+    )?;
+    seed_session_with_interrupted_attempt(
+        dir.path(),
+        "disc-still-active",
+        "disc-turn-still-active",
+        &current_instance,
+    )?;
+    runner
+        .active
+        .lock()
+        .map_err(|_| "lock poisoned")?
+        .push("disc-turn-still-active".to_owned());
+    let (addr, token, state, _worker, shutdown, server) =
+        start_backend(dir.path(), Some(runner.addr)).await?;
+    assert_eq!(
+        attempt_state(dir.path(), "disc-restarted-runner", "disc-turn-old-boot")?,
+        "unknown"
+    );
+
+    // Owning Runner process restarted: reaped without a cancel probe, resume proceeds.
+    let (status, resumed) = http_json(
+        addr,
+        "POST",
+        "/v1/discussions/disc-restarted-runner/resume",
+        Some(&token),
+        Some(&json!({})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{resumed}");
+    assert_eq!(
+        attempt_state(dir.path(), "disc-restarted-runner", "disc-turn-old-boot")?,
+        "reaped"
+    );
+    collect_sse_until_done(addr, "/v1/discussions/disc-restarted-runner/stream", &token).await?;
+
+    // Same Runner still reports the run active after the bounded re-probes: stay blocked.
+    let (status, body) = http_json(
+        addr,
+        "POST",
+        "/v1/discussions/disc-still-active/resume",
+        Some(&token),
+        Some(&json!({})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["code"], "UNRESOLVED_ATTEMPT");
+    assert_eq!(
+        attempt_state(dir.path(), "disc-still-active", "disc-turn-still-active")?,
+        "unknown"
+    );
+    {
+        let calls = runner.cancel_calls.lock().map_err(|_| "lock poisoned")?;
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|id| *id == "disc-turn-still-active")
+                .count(),
+            3
+        );
+        assert!(!calls.iter().any(|id| id == "disc-turn-old-boot"));
+    }
+    let blocked = get_discussion(addr, &token, "disc-still-active").await?;
+    assert_ne!(blocked["status"], "running");
+
+    // Once the Runner reports the run inactive (`cancelled = false`), the same resume succeeds.
+    runner.active.lock().map_err(|_| "lock poisoned")?.clear();
+    let (status, resumed) = http_json(
+        addr,
+        "POST",
+        "/v1/discussions/disc-still-active/resume",
+        Some(&token),
+        Some(&json!({})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{resumed}");
+    assert_eq!(
+        attempt_state(dir.path(), "disc-still-active", "disc-turn-still-active")?,
+        "reaped"
+    );
+    collect_sse_until_done(addr, "/v1/discussions/disc-still-active/stream", &token).await?;
+
+    shutdown.cancel();
+    server.await??;
+    state.stop_admission();
+    state.drain().await;
+    Ok(())
 }
