@@ -162,6 +162,7 @@ async fn validates_requests_and_rejects_oversized_or_malformed_inputs() -> TestR
     let bad_config = RunnerCliConfig {
         codex_path: Some("   ".to_owned()),
         agy_path: None,
+        claude_path: None,
         excluded_build_root: None,
     };
     assert_eq!(
@@ -171,6 +172,7 @@ async fn validates_requests_and_rejects_oversized_or_malformed_inputs() -> TestR
     let bad_excluded_config = RunnerCliConfig {
         codex_path: None,
         agy_path: None,
+        claude_path: None,
         excluded_build_root: Some("/".to_owned()),
     };
     assert_eq!(
@@ -237,6 +239,7 @@ async fn healthz_and_get_cli_config_round_trip() -> TestResult {
         RunnerCliConfig {
             codex_path: Some("/opt/homebrew/bin/codex".to_owned()),
             agy_path: None,
+            claude_path: None,
             excluded_build_root: None,
         }
     );
@@ -254,6 +257,7 @@ async fn put_cli_config_round_trip_and_rejection() -> TestResult {
             Some(json!({
                 "codex_path": "/opt/homebrew/bin/codex",
                 "agy_path": "/usr/local/bin/agy",
+                "claude_path": "/Users/imhaneul/.local/bin/claude",
                 "excluded_build_root": "/Volumes/ExternalSSD/RustBuild",
             }))
         );
@@ -262,6 +266,7 @@ async fn put_cli_config_round_trip_and_rejection() -> TestResult {
             &json!({
                 "codex_path": "/opt/homebrew/bin/codex",
                 "agy_path": "/usr/local/bin/agy",
+                "claude_path": "/Users/imhaneul/.local/bin/claude",
                 "excluded_build_root": "/Volumes/ExternalSSD/RustBuild",
             }),
         )
@@ -272,6 +277,7 @@ async fn put_cli_config_round_trip_and_rejection() -> TestResult {
         .put_cli_config(&RunnerCliConfig {
             codex_path: Some("/opt/homebrew/bin/codex".to_owned()),
             agy_path: Some("/usr/local/bin/agy".to_owned()),
+            claude_path: Some("/Users/imhaneul/.local/bin/claude".to_owned()),
             excluded_build_root: Some("/Volumes/ExternalSSD/RustBuild".to_owned()),
         })
         .await?;
@@ -280,6 +286,10 @@ async fn put_cli_config_round_trip_and_rejection() -> TestResult {
         Some("/opt/homebrew/bin/codex")
     );
     assert_eq!(synced.agy_path.as_deref(), Some("/usr/local/bin/agy"));
+    assert_eq!(
+        synced.claude_path.as_deref(),
+        Some("/Users/imhaneul/.local/bin/claude")
+    );
     assert_eq!(
         synced.excluded_build_root.as_deref(),
         Some("/Volumes/ExternalSSD/RustBuild")
@@ -300,6 +310,7 @@ async fn put_cli_config_round_trip_and_rejection() -> TestResult {
         .put_cli_config(&RunnerCliConfig {
             codex_path: Some("relative/codex".to_owned()),
             agy_path: None,
+            claude_path: None,
             excluded_build_root: None,
         })
         .await

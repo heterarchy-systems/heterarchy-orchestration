@@ -754,8 +754,18 @@ fn is_engine_model_structurally_compatible(engine: CliEngine, model: &str) -> bo
         return false;
     }
     match engine {
-        CliEngine::Codex => !trimmed.starts_with("claude-") && !trimmed.starts_with("gemini-"),
-        CliEngine::Agy => trimmed.starts_with("claude-") || trimmed.starts_with("gemini-"),
+        CliEngine::Codex => {
+            !trimmed.starts_with("claude-")
+                && !trimmed.starts_with("gemini-")
+                && !trimmed.starts_with("agy/")
+        }
+        CliEngine::Agy => {
+            trimmed.starts_with("claude-")
+                || trimmed.starts_with("gemini-")
+                || trimmed.starts_with("agy/claude-")
+                || trimmed.starts_with("agy/gemini-")
+        }
+        CliEngine::Claude => trimmed.starts_with("claude-"),
     }
 }
 
@@ -1068,7 +1078,8 @@ const AGY_CANONICAL_MODEL_FAMILIES: [&str; 6] = [
 const AGY_MODEL_EFFORT_SUFFIXES: [&str; 4] = ["low", "medium", "high", "xhigh"];
 
 fn canonical_agy_model_family(raw: &str) -> Option<&'static str> {
-    let canonical = raw.trim().to_ascii_lowercase();
+    let lower = raw.trim().to_ascii_lowercase();
+    let canonical = lower.strip_prefix("agy/").unwrap_or(&lower);
     for family in AGY_CANONICAL_MODEL_FAMILIES {
         if canonical == family {
             return Some(family);
@@ -3103,6 +3114,8 @@ mod tests {
             (5, "gemini-4-hydrogen-xhigh", "gemini-4-hydrogen", true),
             (6, "claude-opus-5-5", "claude-sonnet-5-5", false),
             (7, "gemini-4-argon", "gemini-4-carbon", false),
+            (8, "agy/claude-opus-5-5", "claude-opus-5-5", true),
+            (9, "agy/claude-sonnet-5-5", "claude-opus-5-5", false),
         ] {
             let snapshot = SnapshotBuilder::new(50 + u128::from(attempt))
                 .attempt(attempt)
@@ -3141,5 +3154,76 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn engine_model_compatibility_isolates_codex_agy_and_native_claude_namespaces() {
+        // Codex accepts GPT models and rejects claude-*, gemini-*, and agy/* namespaces.
+        assert!(is_engine_model_compatible(
+            CliEngine::Codex,
+            "gpt-6.2-astra"
+        ));
+        assert!(!is_engine_model_compatible(
+            CliEngine::Codex,
+            "claude-opus-5-5"
+        ));
+        assert!(!is_engine_model_compatible(
+            CliEngine::Codex,
+            "gemini-4-neon"
+        ));
+        assert!(!is_engine_model_compatible(
+            CliEngine::Codex,
+            "agy/claude-opus-5-5"
+        ));
+
+        // AGY accepts Gemini, legacy claude-*, and explicit agy/* 3P Claude/Gemini IDs.
+        assert!(is_engine_model_compatible(CliEngine::Agy, "gemini-4-neon"));
+        assert!(is_engine_model_compatible(
+            CliEngine::Agy,
+            "claude-opus-5-5"
+        ));
+        assert!(is_engine_model_compatible(
+            CliEngine::Agy,
+            "agy/claude-opus-5-5"
+        ));
+        assert!(is_engine_model_compatible(
+            CliEngine::Agy,
+            "agy/claude-sonnet-5-5"
+        ));
+        assert!(is_engine_model_compatible(
+            CliEngine::Agy,
+            "agy/gemini-4-hydrogen"
+        ));
+        assert!(!is_engine_model_compatible(CliEngine::Agy, "gpt-6.1-sol"));
+
+        // Native Claude accepts claude-* models and rejects agy/*, gemini-*, and gpt-*.
+        assert!(is_engine_model_compatible(
+            CliEngine::Claude,
+            "claude-fable-5-2"
+        ));
+        assert!(is_engine_model_compatible(
+            CliEngine::Claude,
+            "claude-opus-5-5"
+        ));
+        assert!(is_engine_model_compatible(
+            CliEngine::Claude,
+            "claude-sonnet-5-5"
+        ));
+        assert!(is_engine_model_compatible(
+            CliEngine::Claude,
+            "claude-haiku-5-5"
+        ));
+        assert!(!is_engine_model_compatible(
+            CliEngine::Claude,
+            "agy/claude-opus-5-5"
+        ));
+        assert!(!is_engine_model_compatible(
+            CliEngine::Claude,
+            "gemini-4-neon"
+        ));
+        assert!(!is_engine_model_compatible(
+            CliEngine::Claude,
+            "gpt-6.1-sol"
+        ));
     }
 }

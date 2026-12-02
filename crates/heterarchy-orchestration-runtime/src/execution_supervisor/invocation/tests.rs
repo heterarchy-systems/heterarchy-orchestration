@@ -299,6 +299,7 @@ fn sample_snapshot_with_engine_and_write(
     let model = match engine {
         CliEngine::Codex => "gpt-6-luna",
         CliEngine::Agy => "gemini-4-hydrogen",
+        CliEngine::Claude => "claude-sonnet-5-5",
     };
     let preference = ExecutionPreference::new(
         engine,
@@ -616,7 +617,7 @@ fn sample_snapshot_with_perms(
     let digest = RolePromptDigest::new([0x55; 32])?;
     let model = match engine {
         CliEngine::Codex => "gpt-6.1-sol",
-        CliEngine::Agy => "claude-opus-5-5",
+        CliEngine::Agy | CliEngine::Claude => "claude-opus-5-5",
     };
     let preference = ExecutionPreference::new(
         engine,
@@ -874,5 +875,116 @@ fn runtime_excluded_build_root_rejects_cli_binary_and_worktree_paths() -> TestRe
         resolver_bad_wt.resolve_with_env(&snap, env),
         Err(ExecutionSupervisorError::ForbiddenSsdBuildWorktree(_))
     ));
+    Ok(())
+}
+
+fn resolve_args(
+    resolver: &CliExecutableResolver,
+    snapshot: &AssignmentExecutionSnapshot,
+    ctx: &CliExecutionContext,
+) -> TestResult<Vec<String>> {
+    let plan = resolver.resolve_with_env_and_context(snapshot, [("PATH", "/usr/bin:/bin")], ctx)?;
+    Ok(plan
+        .args()
+        .iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect())
+}
+
+#[test]
+fn claude_argv_permissions_effort_and_agy_prefix_normalization() -> TestResult {
+    let ws_id = WorkspaceId::from_uuid(Uuid::from_u128(0xC1AE));
+    let resolver = CliExecutableResolver::new()
+        .with_json_stream(true)
+        .with_claude_binary("/bin/sh")
+        .with_agy_binary("/bin/sh");
+    let ctx = CliExecutionContext::new().with_prompt("inspect contract")?;
+
+    let ro_args = resolve_args(
+        &resolver,
+        &sample_snapshot_with_perms(ws_id, CliEngine::Claude, false, false, false)?,
+        &ctx,
+    )?;
+    assert_eq!(
+        ro_args[0..8],
+        [
+            "-p",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--safe-mode",
+            "--no-session-persistence",
+            "--model",
+            "claude-opus-5-5"
+        ]
+    );
+    assert!(ro_args.windows(2).any(|p| p == ["--effort", "high"]));
+    assert!(
+        ro_args
+            .windows(2)
+            .any(|p| p == ["--permission-mode", "dontAsk"])
+    );
+    assert!(
+        ro_args
+            .windows(2)
+            .any(|p| p == ["--tools", "Read,Glob,Grep"])
+    );
+    assert!(
+        ro_args
+            .windows(2)
+            .any(|p| p == ["--disallowedTools", "WebSearch,WebFetch"])
+    );
+    assert_eq!(&ro_args[ro_args.len() - 2..], ["--", "inspect contract"]);
+
+    let ww_args = resolve_args(
+        &resolver,
+        &sample_snapshot_with_perms(ws_id, CliEngine::Claude, true, true, false)?,
+        &ctx,
+    )?;
+    assert!(
+        ww_args
+            .windows(2)
+            .any(|p| p == ["--permission-mode", "acceptEdits"])
+    );
+    assert!(ww_args.windows(2).any(|p| {
+        p == [
+            "--allowedTools",
+            "Read,Glob,Grep,Edit,Write,NotebookEdit,Bash",
+        ]
+    }));
+    assert!(
+        ww_args
+            .windows(2)
+            .any(|p| p == ["--disallowedTools", "WebSearch,WebFetch"])
+    );
+
+    let fa_args = resolve_args(
+        &resolver,
+        &sample_snapshot_with_perms(ws_id, CliEngine::Claude, true, true, true)?,
+        &ctx,
+    )?;
+    assert!(
+        fa_args
+            .windows(2)
+            .any(|p| p == ["--permission-mode", "bypassPermissions"])
+    );
+    assert!(
+        fa_args
+            .iter()
+            .any(|a| a == "--dangerously-skip-permissions")
+    );
+    assert!(!fa_args.iter().any(|a| a == "--disallowedTools"));
+
+    assert_eq!(super::normalize_claude_reasoning_tier("minimal"), "low");
+    assert_eq!(super::normalize_claude_reasoning_tier("extra"), "xhigh");
+    assert_eq!(super::normalize_claude_reasoning_tier("ultra"), "max");
+    assert_eq!(
+        super::normalize_agy_model_id("agy/claude-opus-5-5", true).as_ref(),
+        "claude-opus-5-5"
+    );
+    assert_eq!(
+        super::normalize_agy_model_id("agy/claude-sonnet-5-5", false).as_ref(),
+        "claude-sonnet-5-5"
+    );
     Ok(())
 }

@@ -208,6 +208,7 @@ impl SnapshotFixtureBuilder {
         let model = self.model_override.as_deref().unwrap_or(match self.engine {
             CliEngine::Codex => dict::MODEL_CODEX,
             CliEngine::Agy => dict::MODEL_AGY,
+            CliEngine::Claude => "claude-sonnet-5-5",
         });
         let preference = ExecutionPreference::new(
             self.engine,

@@ -407,6 +407,172 @@ pub fn parse_codex_jsonl_line(line: &str) -> Result<CliJsonStreamEvent, &'static
     }
 }
 
+/// Parse one line of `claude -p --output-format stream-json --verbose` NDJSON output.
+///
+/// # Errors
+/// Returns a stable parse code for empty, malformed, incomplete, or unsupported events.
+pub fn parse_claude_stream_json_line(line: &str) -> Result<CliJsonStreamEvent, &'static str> {
+    let mut events = parse_claude_stream_json_events(line)?;
+    events
+        .drain(..)
+        .next()
+        .ok_or("claude_event_type_unsupported")
+}
+
+fn parse_claude_stream_json_events(line: &str) -> Result<Vec<CliJsonStreamEvent>, &'static str> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return Err("empty_cli_event");
+    }
+    let value: Value = serde_json::from_str(trimmed).map_err(|_| "malformed_cli_json")?;
+    let event_type = value
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or("missing_claude_event_type")?;
+    match event_type {
+        "system" => {
+            if value.get("subtype").and_then(Value::as_str) != Some("init") {
+                return Err("claude_system_subtype_unsupported");
+            }
+            let session_id = value
+                .get("session_id")
+                .and_then(Value::as_str)
+                .filter(|candidate| is_valid_session_id(candidate))
+                .ok_or("missing_cli_session")?
+                .to_owned();
+            let model = parse_optional_provider_model(value.get("model"))?;
+            Ok(vec![CliJsonStreamEvent::SessionInit {
+                engine: "claude".to_owned(),
+                session_id,
+                model,
+            }])
+        }
+        "assistant" => parse_claude_assistant_blocks(&value),
+        "result" => Ok(vec![parse_claude_result_event(&value)]),
+        _ => Err("claude_event_type_unsupported"),
+    }
+}
+
+fn parse_claude_assistant_blocks(value: &Value) -> Result<Vec<CliJsonStreamEvent>, &'static str> {
+    let content = value
+        .pointer("/message/content")
+        .and_then(Value::as_array)
+        .ok_or("missing_claude_assistant_content")?;
+    let mut events = Vec::new();
+    for block in content {
+        let Some(block_type) = block.get("type").and_then(Value::as_str) else {
+            continue;
+        };
+        match block_type {
+            "thinking" => {
+                if let Some(thinking) = block
+                    .get("thinking")
+                    .or_else(|| block.get("text"))
+                    .or_else(|| block.get("summary"))
+                    .and_then(Value::as_str)
+                    .filter(|candidate| !candidate.trim().is_empty())
+                {
+                    events.push(CliJsonStreamEvent::Reasoning {
+                        engine: "claude".to_owned(),
+                        text: thinking.to_owned(),
+                    });
+                }
+            }
+            "tool_use" => {
+                if let Some(summary) = format_claude_tool_use(block) {
+                    events.push(CliJsonStreamEvent::Plan {
+                        engine: "claude".to_owned(),
+                        text: summary,
+                    });
+                }
+            }
+            "text" => {
+                if let Some(text) = block
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .filter(|candidate| !candidate.is_empty())
+                {
+                    events.push(CliJsonStreamEvent::AgentResponse {
+                        engine: "claude".to_owned(),
+                        text: text.to_owned(),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    if events.is_empty() {
+        return Err("empty_claude_assistant_message");
+    }
+    Ok(events)
+}
+
+fn parse_claude_result_event(value: &Value) -> CliJsonStreamEvent {
+    let is_error = value
+        .get("is_error")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let subtype = value.get("subtype").and_then(Value::as_str).unwrap_or("");
+    let status = if is_error || (!subtype.is_empty() && !subtype.eq_ignore_ascii_case("success")) {
+        "ERROR".to_owned()
+    } else {
+        "SUCCESS".to_owned()
+    };
+    let response = value
+        .get("result")
+        .or_else(|| value.get("error"))
+        .and_then(Value::as_str)
+        .filter(|candidate| !candidate.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            value
+                .get("errors")
+                .and_then(Value::as_array)
+                .and_then(|errors| {
+                    errors
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .find(|candidate| !candidate.trim().is_empty())
+                })
+                .map(str::to_owned)
+        });
+    let thinking_tokens = value
+        .pointer("/usage/thinking_tokens")
+        .or_else(|| value.pointer("/usage/reasoning_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    CliJsonStreamEvent::Completed {
+        engine: "claude".to_owned(),
+        status,
+        response,
+        thinking_tokens,
+    }
+}
+
+fn format_claude_tool_use(block: &Value) -> Option<String> {
+    let name = block
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|candidate| !candidate.is_empty())?;
+    let detail = block.get("input").and_then(|input| {
+        ["file_path", "path", "command", "pattern", "query", "url"]
+            .into_iter()
+            .find_map(|key| {
+                input
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|candidate| !candidate.is_empty())
+            })
+    });
+    let raw = match detail {
+        Some(target) => format!("{name} {target}"),
+        None => name.to_owned(),
+    };
+    Some(normalize_bounded_single_line(&raw, MAX_TOOL_TARGET_CHARS))
+}
+
 fn parse_optional_provider_model(value: Option<&Value>) -> Result<Option<String>, &'static str> {
     match value {
         None => Ok(None),
@@ -2662,7 +2828,7 @@ impl JsonLineParser {
             } else if self.pending.len().saturating_add(segment.len()) <= MAX_EVENT_LINE_BYTES {
                 self.pending.extend_from_slice(segment);
                 if newline.is_some() {
-                    if let Some(event) = parse_event_line(engine, &self.pending) {
+                    for event in parse_event_lines(engine, &self.pending) {
                         self.record_parsed_event(engine, event, &mut events);
                     }
                     self.pending.clear();
@@ -2683,11 +2849,11 @@ impl JsonLineParser {
             self.discarding_line = false;
             return None;
         }
-        let event = parse_event_line(engine, &self.pending);
+        let parsed_events = parse_event_lines(engine, &self.pending);
         self.pending.clear();
         self.discarding_line = false;
         let mut events = Vec::new();
-        if let Some(parsed) = event {
+        for parsed in parsed_events {
             self.record_parsed_event(engine, parsed, &mut events);
         }
         (!events.is_empty()).then_some(events)
@@ -2698,19 +2864,19 @@ impl JsonLineParser {
     }
 }
 
-fn parse_event_line(engine: CliEngine, bytes: &[u8]) -> Option<CliJsonStreamEvent> {
-    let line = std::str::from_utf8(bytes).ok()?;
+fn parse_event_lines(engine: CliEngine, bytes: &[u8]) -> Vec<CliJsonStreamEvent> {
+    let Ok(line) = std::str::from_utf8(bytes) else {
+        return Vec::new();
+    };
     match engine {
-        CliEngine::Codex => parse_codex_jsonl_line(line).ok(),
-        CliEngine::Agy => parse_agy_stream_json_line(line).ok(),
+        CliEngine::Codex => parse_codex_jsonl_line(line).into_iter().collect(),
+        CliEngine::Agy => parse_agy_stream_json_line(line).into_iter().collect(),
+        CliEngine::Claude => parse_claude_stream_json_events(line).unwrap_or_default(),
     }
 }
 
 fn unambiguous_session_model(events: &[CliJsonStreamEvent], engine: CliEngine) -> Option<String> {
-    let expected_engine = match engine {
-        CliEngine::Codex => "codex",
-        CliEngine::Agy => "agy",
-    };
+    let expected_engine = engine.as_str();
     let mut observed_model: Option<&str> = None;
     let mut found_session_init = false;
     for event in events {
@@ -3541,6 +3707,89 @@ mod tests {
         write_completed_agy_snapshot(&bytes_store, b2, base_key, &payload, None)?;
         assert!(!persisted_snapshot_path(&bytes_dir, b1).exists());
         assert!(persisted_snapshot_path(&bytes_dir, b2).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn claude_stream_json_parses_init_multiblock_assistant_and_terminal_results() -> TestResult {
+        let init = parse_claude_stream_json_line(
+            r#"{"type":"system","subtype":"init","session_id":"claude-sess-1","model":"claude-sonnet-5-5"}"#,
+        )
+        .map_err(|code| format!("unexpected init parse failure: {code}"))?;
+        assert_eq!(
+            init,
+            CliJsonStreamEvent::SessionInit {
+                engine: "claude".to_owned(),
+                session_id: "claude-sess-1".to_owned(),
+                model: Some("claude-sonnet-5-5".to_owned()),
+            }
+        );
+        assert_eq!(
+            unambiguous_session_model(&[init], CliEngine::Claude).as_deref(),
+            Some("claude-sonnet-5-5")
+        );
+        assert!(
+            parse_claude_stream_json_line(r#"{"type":"system","subtype":"hook_response"}"#)
+                .is_err()
+        );
+        assert!(parse_claude_stream_json_line(r#"{"type":"rate_limit_event"}"#).is_err());
+
+        let mut parser = JsonLineParser::default();
+        let multi = parser.push(
+            concat!(
+                r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"Inspecting schema"},{"type":"tool_use","name":"Read","input":{"file_path":"/repo/src/lib.rs"}},{"type":"text","text":"Migration ready."}]}}"#,
+                "\n",
+                r#"{"type":"result","subtype":"success","is_error":false,"result":"Migration ready.","usage":{"thinking_tokens":42}}"#,
+                "\n",
+            )
+            .as_bytes(),
+            CliEngine::Claude,
+        );
+        assert_eq!(multi.len(), 4);
+        assert_eq!(
+            multi[0],
+            CliJsonStreamEvent::Reasoning {
+                engine: "claude".to_owned(),
+                text: "Inspecting schema".to_owned(),
+            }
+        );
+        assert_eq!(
+            multi[1],
+            CliJsonStreamEvent::Plan {
+                engine: "claude".to_owned(),
+                text: "Read /repo/src/lib.rs".to_owned(),
+            }
+        );
+        assert_eq!(
+            multi[2],
+            CliJsonStreamEvent::AgentResponse {
+                engine: "claude".to_owned(),
+                text: "Migration ready.".to_owned(),
+            }
+        );
+        assert_eq!(
+            multi[3],
+            CliJsonStreamEvent::Completed {
+                engine: "claude".to_owned(),
+                status: "SUCCESS".to_owned(),
+                response: Some("Migration ready.".to_owned()),
+                thinking_tokens: 42,
+            }
+        );
+
+        let err_result = parse_claude_stream_json_line(
+            r#"{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["auth expired"]}"#,
+        )
+        .map_err(|code| format!("unexpected error result parse failure: {code}"))?;
+        assert_eq!(
+            err_result,
+            CliJsonStreamEvent::Completed {
+                engine: "claude".to_owned(),
+                status: "ERROR".to_owned(),
+                response: Some("auth expired".to_owned()),
+                thinking_tokens: 0,
+            }
+        );
         Ok(())
     }
 }

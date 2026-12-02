@@ -5,6 +5,18 @@ use crate::static_sql::StaticSql;
 pub(super) const PREFERENCES_TABLE_SQL: &str = StaticSql::ddl(
     "CREATE TABLE agent_profile_execution_preferences (
     profile_id BLOB PRIMARY KEY NOT NULL CHECK(length(profile_id) = 16 AND profile_id != zeroblob(16)),
+    cli_engine INTEGER NOT NULL CHECK(cli_engine IN (1, 2, 3)),
+    preferred_model TEXT NOT NULL CHECK(length(CAST(preferred_model AS BLOB)) BETWEEN 1 AND 128),
+    preferred_reasoning TEXT CHECK(preferred_reasoning IS NULL OR length(CAST(preferred_reasoning AS BLOB)) BETWEEN 1 AND 128),
+    role_prompt_digest BLOB CHECK(role_prompt_digest IS NULL OR (length(role_prompt_digest) = 32 AND role_prompt_digest != zeroblob(32))),
+    FOREIGN KEY(profile_id) REFERENCES agent_profiles(profile_id)
+);",
+)
+.as_str();
+
+pub(super) const LEGACY_PREFERENCES_TABLE_SQL: &str = StaticSql::ddl(
+    "CREATE TABLE agent_profile_execution_preferences (
+    profile_id BLOB PRIMARY KEY NOT NULL CHECK(length(profile_id) = 16 AND profile_id != zeroblob(16)),
     cli_engine INTEGER NOT NULL CHECK(cli_engine IN (1, 2)),
     preferred_model TEXT NOT NULL CHECK(length(CAST(preferred_model AS BLOB)) BETWEEN 1 AND 128),
     preferred_reasoning TEXT CHECK(preferred_reasoning IS NULL OR length(CAST(preferred_reasoning AS BLOB)) BETWEEN 1 AND 128),
@@ -25,6 +37,18 @@ pub(super) const CAPABILITIES_TABLE_SQL: &str = StaticSql::ddl(
 .as_str();
 
 pub(super) const MUTATION_PREFERENCES_TABLE_SQL: &str = StaticSql::ddl(
+    "CREATE TABLE agent_profile_mutation_execution_preferences (
+    request_id BLOB PRIMARY KEY NOT NULL CHECK(length(request_id) = 16 AND request_id != zeroblob(16)),
+    cli_engine INTEGER NOT NULL CHECK(cli_engine IN (1, 2, 3)),
+    preferred_model TEXT NOT NULL CHECK(length(CAST(preferred_model AS BLOB)) BETWEEN 1 AND 128),
+    preferred_reasoning TEXT CHECK(preferred_reasoning IS NULL OR length(CAST(preferred_reasoning AS BLOB)) BETWEEN 1 AND 128),
+    role_prompt_digest BLOB CHECK(role_prompt_digest IS NULL OR (length(role_prompt_digest) = 32 AND role_prompt_digest != zeroblob(32))),
+    FOREIGN KEY(request_id) REFERENCES agent_profile_mutation_receipts(request_id)
+);",
+)
+.as_str();
+
+pub(super) const LEGACY_MUTATION_PREFERENCES_TABLE_SQL: &str = StaticSql::ddl(
     "CREATE TABLE agent_profile_mutation_execution_preferences (
     request_id BLOB PRIMARY KEY NOT NULL CHECK(length(request_id) = 16 AND request_id != zeroblob(16)),
     cli_engine INTEGER NOT NULL CHECK(cli_engine IN (1, 2)),

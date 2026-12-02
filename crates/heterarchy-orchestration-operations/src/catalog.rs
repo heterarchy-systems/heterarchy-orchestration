@@ -23,7 +23,7 @@ use uuid::Uuid;
 const APPLICATION_ID: i64 = 0x484F_4F50;
 
 /// Single canonical SQLite `PRAGMA user_version` for the Operations catalog.
-pub const OPERATIONS_SCHEMA_VERSION: i64 = 4;
+pub const OPERATIONS_SCHEMA_VERSION: i64 = 5;
 pub(crate) const VERSION: i64 = OPERATIONS_SCHEMA_VERSION;
 
 use sql::{
@@ -457,6 +457,21 @@ fn initialize_catalog(
     connection: &mut Connection,
     destination: Uuid,
 ) -> Result<(), OperationsError> {
+    // SQLite ignores PRAGMA foreign_keys updates inside transactions; toggle outside
+    // so table rebuild migrations preserve child FK references, then verify
+    // PRAGMA foreign_key_check atomically before commit.
+    connection.pragma_update(None, "foreign_keys", false)?;
+    let result = initialize_catalog_inner(connection, destination);
+    let restore = connection.pragma_update(None, "foreign_keys", true);
+    result?;
+    restore?;
+    Ok(())
+}
+
+fn initialize_catalog_inner(
+    connection: &mut Connection,
+    destination: Uuid,
+) -> Result<(), OperationsError> {
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     match catalog_version(&tx, destination)? {
         0 => {
@@ -470,15 +485,22 @@ fn initialize_catalog(
             crate::workspace_model_policy::migrate_v1_schema(&tx)?;
             crate::team_expansion::migrate_v2_team_capacity_hard_cap(&tx)?;
             crate::assignment_execution_snapshot::schema::migrate_v3_provider_model_receipt(&tx)?;
+            crate::assignment_execution_snapshot::schema::migrate_v4_claude_engine_constraint(&tx)?;
             tx.pragma_update(None, "user_version", VERSION)?;
         }
         2 => {
             crate::team_expansion::migrate_v2_team_capacity_hard_cap(&tx)?;
             crate::assignment_execution_snapshot::schema::migrate_v3_provider_model_receipt(&tx)?;
+            crate::assignment_execution_snapshot::schema::migrate_v4_claude_engine_constraint(&tx)?;
             tx.pragma_update(None, "user_version", VERSION)?;
         }
         3 => {
             crate::assignment_execution_snapshot::schema::migrate_v3_provider_model_receipt(&tx)?;
+            crate::assignment_execution_snapshot::schema::migrate_v4_claude_engine_constraint(&tx)?;
+            tx.pragma_update(None, "user_version", VERSION)?;
+        }
+        4 => {
+            crate::assignment_execution_snapshot::schema::migrate_v4_claude_engine_constraint(&tx)?;
             tx.pragma_update(None, "user_version", VERSION)?;
         }
         VERSION => {}
@@ -903,10 +925,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fresh_open_initializes_canonical_schema_version_four_and_reopens_idempotently()
+    fn fresh_open_initializes_canonical_schema_version_five_and_reopens_idempotently()
     -> Result<(), Box<dyn std::error::Error>> {
-        assert_eq!(OPERATIONS_SCHEMA_VERSION, 4);
-        assert_eq!(VERSION, 4);
+        assert_eq!(OPERATIONS_SCHEMA_VERSION, 5);
+        assert_eq!(VERSION, 5);
         let root = std::env::temp_dir().join(format!("operations-canonical-v1-{}", Uuid::now_v7()));
         std::fs::create_dir(&root)?;
         let path = root.join("operations.sqlite3");
@@ -969,6 +991,148 @@ mod tests {
             OPERATIONS_SCHEMA_VERSION
         );
         validate_schema(&migrated.connection)?;
+        drop(migrated);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    fn sample_migration_snapshot(
+        seed: u128,
+        engine: heterarchy_orchestration_sessions::CliEngine,
+        model: &str,
+        committed_at_ms: i64,
+    ) -> Result<crate::AssignmentExecutionSnapshot, Box<dyn std::error::Error>> {
+        use crate::{
+            AssignmentExecutionSnapshot, AssignmentExecutionSnapshotParts, ExecutionAttemptKey,
+            ExecutionPermissions, ExecutionTimeouts, ForgeWorktreeRef, LeaseRef,
+        };
+        use forge_domain::{ActivityId, AgentAssignmentId, DagNodeId, DagRevisionNumber, GoalId};
+        use heterarchy_orchestration_sessions::{
+            AgentProfileId, AgentProfileRevision, ExecutionPreference,
+        };
+
+        let attempt_key = ExecutionAttemptKey::new(
+            WorkspaceId::from_uuid(Uuid::from_u128(0x4101)),
+            GoalId::from_uuid(Uuid::from_u128(0x4102)),
+            DagRevisionNumber::new(1)?,
+            DagNodeId::from_uuid(Uuid::from_u128(0x4103)),
+            AgentAssignmentId::from_uuid(Uuid::from_u128(seed)),
+            1,
+        )?;
+        let profile_rev = AgentProfileRevision::new(1)?;
+        let pref = ExecutionPreference::new(
+            engine,
+            model.to_owned(),
+            Some("high".to_owned()),
+            Vec::new(),
+            None,
+        )?;
+        Ok(AssignmentExecutionSnapshot::resolve_from_profile(
+            AssignmentExecutionSnapshotParts {
+                snapshot_id: Uuid::from_u128(seed + 1),
+                attempt_key,
+                activity_id: ActivityId::from_uuid(Uuid::from_u128(seed + 2)),
+                profile_id: AgentProfileId::from_uuid(Uuid::from_u128(seed + 3))?,
+                profile_revision: profile_rev,
+                resolved_engine: engine,
+                resolved_model: model.to_owned(),
+                resolved_reasoning: Some("high".to_owned()),
+                role_prompt_digest: None,
+                worktree: ForgeWorktreeRef::new(std::path::PathBuf::from("/tmp/het-v4-migration"))?,
+                lease: LeaseRef::new(Uuid::from_u128(seed + 4), 1, 10_000)?,
+                mcp_grant: None,
+                permissions: ExecutionPermissions::new(false, false, true),
+                timeouts: ExecutionTimeouts::new(5_000, 60_000, 2_000)?,
+                committed_at_ms,
+            },
+            Some(&pref),
+            profile_rev,
+        )?)
+    }
+
+    fn downgrade_execution_snapshots_to_v4(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+        let raw = Connection::open(path)?;
+        let current_ddl: String = raw.query_row(
+            "SELECT sql FROM sqlite_schema WHERE type='table' AND name='ops_assignment_execution_snapshots'",
+            [],
+            |row| row.get(0),
+        )?;
+        let legacy_ddl = current_ddl.replacen("IN('codex','agy','claude')", "IN('codex','agy')", 1);
+        assert!(legacy_ddl.contains("IN('codex','agy')"));
+        let staging_legacy_ddl = legacy_ddl.replacen(
+            "ops_assignment_execution_snapshots",
+            "ops_assignment_execution_snapshots__legacy_v4",
+            1,
+        );
+        raw.pragma_update(None, "foreign_keys", false)?;
+        raw.execute_batch(&staging_legacy_ddl)?;
+        raw.execute_batch(
+            "INSERT INTO ops_assignment_execution_snapshots__legacy_v4
+                 SELECT * FROM ops_assignment_execution_snapshots;
+             DROP TABLE ops_assignment_execution_snapshots;
+             ALTER TABLE ops_assignment_execution_snapshots__legacy_v4
+                 RENAME TO ops_assignment_execution_snapshots;
+             CREATE TRIGGER ops_assignment_execution_snapshots_no_update
+                 BEFORE UPDATE ON ops_assignment_execution_snapshots
+                 BEGIN SELECT RAISE(ABORT,'assignment execution snapshots are immutable'); END;
+             CREATE TRIGGER ops_assignment_execution_snapshots_no_delete
+                 BEFORE DELETE ON ops_assignment_execution_snapshots
+                 BEGIN SELECT RAISE(ABORT,'assignment execution snapshots are immutable'); END;",
+        )?;
+        raw.pragma_update(None, "user_version", 4_i64)?;
+        Ok(())
+    }
+
+    #[test]
+    fn open_migrates_version_four_execution_snapshots_for_claude_engine_losslessly()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use heterarchy_orchestration_sessions::CliEngine;
+
+        let root = std::env::temp_dir().join(format!("operations-v4-claude-{}", Uuid::now_v7()));
+        std::fs::create_dir(&root)?;
+        let path = root.join("operations.sqlite3");
+        let destination = Uuid::now_v7();
+        let codex_snapshot =
+            sample_migration_snapshot(0x4104, CliEngine::Codex, "gpt-6.1-sol", 1_000)?;
+
+        let mut initial = OperationsCatalog::open(&path, destination)?;
+        initial.commit_assignment_execution_snapshot(Uuid::from_u128(0x4109), &codex_snapshot)?;
+        drop(initial);
+
+        downgrade_execution_snapshots_to_v4(&path)?;
+
+        let mut migrated = OperationsCatalog::open(&path, destination)?;
+        assert_eq!(
+            migrated
+                .connection
+                .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
+            OPERATIONS_SCHEMA_VERSION
+        );
+        validate_schema(&migrated.connection)?;
+
+        let (preserved, preserved_ledger) = migrated
+            .get_assignment_execution_snapshot(codex_snapshot.attempt_key())?
+            .ok_or("existing codex snapshot lost during migration")?;
+        assert_eq!(preserved.snapshot_id(), codex_snapshot.snapshot_id());
+        assert_eq!(preserved_ledger.snapshot_id(), codex_snapshot.snapshot_id());
+
+        assert!(
+            migrated
+                .connection
+                .execute(
+                    "DELETE FROM ops_assignment_execution_snapshots WHERE snapshot_id=?1",
+                    params![codex_snapshot.snapshot_id().as_bytes()],
+                )
+                .is_err()
+        );
+
+        let claude_snapshot =
+            sample_migration_snapshot(0x4110, CliEngine::Claude, "claude-sonnet-5-5", 2_000)?;
+        let (committed, _) = migrated
+            .commit_assignment_execution_snapshot(Uuid::from_u128(0x4115), &claude_snapshot)?;
+        assert_eq!(committed.resolved_engine(), CliEngine::Claude);
+        assert_eq!(committed.resolved_model(), "claude-sonnet-5-5");
+
         drop(migrated);
         std::fs::remove_dir_all(root)?;
         Ok(())

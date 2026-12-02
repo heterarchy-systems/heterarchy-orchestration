@@ -66,7 +66,7 @@ pub use runner_client::{
 };
 pub use snapshot_output::{
     CliJsonStreamEvent, SnapshotCliEvents, SnapshotOutputChunk, SnapshotOutputError,
-    parse_agy_stream_json_line, parse_codex_jsonl_line,
+    parse_agy_stream_json_line, parse_claude_stream_json_line, parse_codex_jsonl_line,
 };
 
 const DEFAULT_MAX_CONCURRENT_SUPERVISIONS: usize = 8;

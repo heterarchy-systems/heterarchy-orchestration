@@ -94,6 +94,7 @@ async fn put_cli_config(
     if applied.command_override().is_none()
         && (body.codex_binary.is_some()
             || body.agy_binary.is_some()
+            || body.claude_binary.is_some()
             || body.excluded_build_root.is_some())
         && let Some(runner_addr) = state.process_runner.runner_addr()
     {
@@ -106,6 +107,7 @@ async fn sync_runner_cli_config(runner_addr: SocketAddr, resolver: &CliExecutabl
     let payload = RunnerCliConfig {
         codex_path: path_if_absolute(resolver.codex_binary()),
         agy_path: path_if_absolute(resolver.agy_binary()),
+        claude_path: path_if_absolute(resolver.claude_binary()),
         excluded_build_root: resolver
             .excluded_build_root()
             .map(|path| path.to_string_lossy().into_owned()),
@@ -287,6 +289,7 @@ pub(crate) fn apply_cli_config_update(
 ) -> Result<CliExecutableResolver, LaneError> {
     if body.codex_binary.is_none()
         && body.agy_binary.is_none()
+        && body.claude_binary.is_none()
         && body.json_stream.is_none()
         && body.excluded_build_root.is_none()
     {
@@ -310,6 +313,13 @@ pub(crate) fn apply_cli_config_update(
             "agy",
         );
         resolver = resolver.with_agy_binary(validated);
+    }
+    if let Some(claude_raw) = &body.claude_binary {
+        let validated = prefer_managed_immutable_binary(
+            validate_binary_spec(claude_raw, resolver.excluded_build_root())?,
+            "claude",
+        );
+        resolver = resolver.with_claude_binary(validated);
     }
     if let Some(json_stream) = body.json_stream {
         resolver = resolver.with_json_stream(json_stream);
@@ -366,6 +376,20 @@ mod tests {
         Ok(())
     }
 
+    fn bad_cli_update_req(
+        codex_binary: Option<&str>,
+        claude_binary: Option<&str>,
+        excluded_build_root: Option<&str>,
+    ) -> CliConfigUpdateRequest {
+        CliConfigUpdateRequest {
+            codex_binary: codex_binary.map(str::to_owned),
+            agy_binary: None,
+            claude_binary: claude_binary.map(str::to_owned),
+            json_stream: None,
+            excluded_build_root: excluded_build_root.map(str::to_owned),
+        }
+    }
+
     #[test]
     fn apply_cli_config_update_updates_binaries_and_json_stream_and_rejects_bad_paths()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -377,6 +401,7 @@ mod tests {
             &CliConfigUpdateRequest {
                 codex_binary: Some("/usr/local/bin/codex".to_owned()),
                 agy_binary: Some("/usr/local/bin/agy".to_owned()),
+                claude_binary: Some("/usr/local/bin/claude".to_owned()),
                 json_stream: Some(true),
                 excluded_build_root: Some("/Volumes/ExternalSSD/RustBuild/".to_owned()),
             },
@@ -384,6 +409,7 @@ mod tests {
         .map_err(|_| "expected valid cli config update")?;
         assert_eq!(updated.codex_binary(), Path::new("/usr/local/bin/codex"));
         assert_eq!(updated.agy_binary(), Path::new("/usr/local/bin/agy"));
+        assert_eq!(updated.claude_binary(), Path::new("/usr/local/bin/claude"));
         assert!(updated.json_stream());
         assert_eq!(
             updated.excluded_build_root(),
@@ -395,6 +421,7 @@ mod tests {
             &CliConfigUpdateRequest {
                 codex_binary: None,
                 agy_binary: None,
+                claude_binary: None,
                 json_stream: Some(false),
                 excluded_build_root: None,
             },
@@ -405,16 +432,8 @@ mod tests {
             Some(Path::new("/Volumes/ExternalSSD/RustBuild"))
         );
 
-        let cleared = apply_cli_config_update(
-            unchanged,
-            &CliConfigUpdateRequest {
-                codex_binary: None,
-                agy_binary: None,
-                json_stream: None,
-                excluded_build_root: Some(String::new()),
-            },
-        )
-        .map_err(|_| "expected empty excluded_build_root to clear override")?;
+        let cleared = apply_cli_config_update(unchanged, &bad_cli_update_req(None, None, Some("")))
+            .map_err(|_| "expected empty excluded_build_root to clear override")?;
         assert_eq!(cleared.excluded_build_root(), None);
 
         let resp = CliConfigResponse::from_resolver(&updated);
@@ -422,6 +441,15 @@ mod tests {
         assert_eq!(
             resp.agy_json_flag,
             "--output-format stream-json --print=<prompt>"
+        );
+        assert_eq!(
+            resp.claude_json_flag,
+            "-p --output-format stream-json --verbose"
+        );
+        assert_eq!(resp.claude_binary, "/usr/local/bin/claude");
+        assert_eq!(
+            CliConfigResponse::from_resolver(&cleared).claude_json_flag,
+            "-p"
         );
         assert_eq!(
             resp.excluded_build_root.as_deref(),
@@ -437,12 +465,14 @@ mod tests {
             assert!(
                 apply_cli_config_update(
                     updated.clone(),
-                    &CliConfigUpdateRequest {
-                        codex_binary: Some(bad.to_owned()),
-                        agy_binary: None,
-                        json_stream: None,
-                        excluded_build_root: None,
-                    },
+                    &bad_cli_update_req(Some(bad), None, None)
+                )
+                .is_err()
+            );
+            assert!(
+                apply_cli_config_update(
+                    updated.clone(),
+                    &bad_cli_update_req(None, Some(bad), None)
                 )
                 .is_err()
             );
@@ -451,12 +481,7 @@ mod tests {
             assert!(
                 apply_cli_config_update(
                     initial.clone(),
-                    &CliConfigUpdateRequest {
-                        codex_binary: None,
-                        agy_binary: None,
-                        json_stream: None,
-                        excluded_build_root: Some(bad_root.to_owned()),
-                    },
+                    &bad_cli_update_req(None, None, Some(bad_root)),
                 )
                 .is_err()
             );
@@ -653,6 +678,7 @@ mod tests {
             Json(CliConfigUpdateRequest {
                 codex_binary: Some("/usr/local/bin/codex".to_owned()),
                 agy_binary: Some("/usr/local/bin/agy".to_owned()),
+                claude_binary: Some("/usr/local/bin/claude".to_owned()),
                 json_stream: Some(true),
                 excluded_build_root: Some("/Volumes/ExternalSSD/RustBuild/".to_owned()),
             }),
@@ -661,6 +687,7 @@ mod tests {
         .map_err(|_| "put_cli_config failed against online runner")?;
         assert_eq!(resp.codex_binary, "/usr/local/bin/codex");
         assert_eq!(resp.agy_binary, "/usr/local/bin/agy");
+        assert_eq!(resp.claude_binary, "/usr/local/bin/claude");
         assert!(resp.json_stream);
         assert_eq!(
             resp.excluded_build_root.as_deref(),
@@ -673,6 +700,7 @@ mod tests {
             &[serde_json::json!({
                 "codex_path": "/usr/local/bin/codex",
                 "agy_path": "/usr/local/bin/agy",
+                "claude_path": "/usr/local/bin/claude",
                 "excluded_build_root": "/Volumes/ExternalSSD/RustBuild",
             })]
         );
@@ -689,6 +717,7 @@ mod tests {
             Json(CliConfigUpdateRequest {
                 codex_binary: Some("/usr/bin/true".to_owned()),
                 agy_binary: None,
+                claude_binary: None,
                 json_stream: None,
                 excluded_build_root: None,
             }),
@@ -734,6 +763,7 @@ mod tests {
             Json(CliConfigUpdateRequest {
                 codex_binary: Some("/usr/local/bin/codex".to_owned()),
                 agy_binary: None,
+                claude_binary: None,
                 json_stream: None,
                 excluded_build_root: None,
             }),

@@ -1,11 +1,13 @@
 //! HTTP wire contracts for operator-managed CLI configuration.
-//! Codex (`codex exec --json`) and Antigravity (`agy --output-format stream-json --print=<prompt>`).
+//! Codex (`codex exec --json`), Antigravity (`agy --output-format stream-json --print=<prompt>`),
+//! and Claude Code (`claude -p --output-format stream-json --verbose`).
 
 use heterarchy_orchestration_runtime::execution_supervisor::{
     CliExecutableResolver, SnapshotCliEvents,
 };
 pub use heterarchy_orchestration_runtime::execution_supervisor::{
-    CliJsonStreamEvent, parse_agy_stream_json_line, parse_codex_jsonl_line,
+    CliJsonStreamEvent, parse_agy_stream_json_line, parse_claude_stream_json_line,
+    parse_codex_jsonl_line,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -41,6 +43,8 @@ pub struct CliConfigUpdateRequest {
     #[serde(default)]
     pub agy_binary: Option<String>,
     #[serde(default)]
+    pub claude_binary: Option<String>,
+    #[serde(default)]
     pub json_stream: Option<bool>,
     #[serde(default)]
     pub excluded_build_root: Option<String>,
@@ -51,9 +55,11 @@ pub struct CliConfigUpdateRequest {
 pub struct CliConfigResponse {
     pub codex_binary: String,
     pub agy_binary: String,
+    pub claude_binary: String,
     pub json_stream: bool,
     pub codex_json_flag: String,
     pub agy_json_flag: String,
+    pub claude_json_flag: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub excluded_build_root: Option<String>,
 }
@@ -65,6 +71,7 @@ impl CliConfigResponse {
         Self {
             codex_binary: resolver.codex_binary().to_string_lossy().into_owned(),
             agy_binary: resolver.agy_binary().to_string_lossy().into_owned(),
+            claude_binary: resolver.claude_binary().to_string_lossy().into_owned(),
             json_stream,
             codex_json_flag: if json_stream {
                 "exec --json".to_owned()
@@ -75,6 +82,11 @@ impl CliConfigResponse {
                 "--output-format stream-json --print=<prompt>".to_owned()
             } else {
                 "--print=<prompt>".to_owned()
+            },
+            claude_json_flag: if json_stream {
+                "-p --output-format stream-json --verbose".to_owned()
+            } else {
+                "-p".to_owned()
             },
             excluded_build_root: resolver
                 .excluded_build_root()

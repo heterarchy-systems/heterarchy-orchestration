@@ -48,11 +48,12 @@ pub fn is_retired_model_id(model_id: &str) -> bool {
         || lower.starts_with("gemini-3-8-flash-")
 }
 
-/// Closed set of supported local CLI execution engines in V1.
+/// Closed set of supported local CLI execution engines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CliEngine {
     Codex,
     Agy,
+    Claude,
 }
 
 impl CliEngine {
@@ -61,6 +62,7 @@ impl CliEngine {
         match self {
             Self::Codex => "codex",
             Self::Agy => "agy",
+            Self::Claude => "claude",
         }
     }
 
@@ -72,6 +74,7 @@ impl CliEngine {
         match value {
             "codex" => Ok(Self::Codex),
             "agy" => Ok(Self::Agy),
+            "claude" => Ok(Self::Claude),
             _ => Err(AgentProfileError::InvalidIdentity("cli_engine")),
         }
     }
@@ -80,6 +83,7 @@ impl CliEngine {
         match self {
             Self::Codex => 1,
             Self::Agy => 2,
+            Self::Claude => 3,
         }
     }
 
@@ -87,6 +91,7 @@ impl CliEngine {
         match value {
             1 => Ok(Self::Codex),
             2 => Ok(Self::Agy),
+            3 => Ok(Self::Claude),
             _ => Err(AgentProfileError::Corrupt("invalid cli_engine")),
         }
     }
@@ -297,7 +302,10 @@ mod sql;
 use sql::{
     DELETE_PROFILE_CAPABILITIES_SQL, DELETE_PROFILE_PREFERENCE_SQL, INSERT_MUTATION_CAPABILITY_SQL,
     INSERT_MUTATION_PREFERENCE_SQL, INSERT_PROFILE_CAPABILITY_SQL, INSERT_PROFILE_PREFERENCE_SQL,
-    OBJECTS, SELECT_MUTATION_CAPABILITIES_SQL, SELECT_MUTATION_PREFERENCE_SQL,
+    LEGACY_MUTATION_PREFERENCES_TABLE_SQL, LEGACY_PREFERENCES_TABLE_SQL,
+    MUTATION_PREFERENCES_TABLE_SQL, OBJECTS, PREFERENCES_DELETE_GUARD_SQL,
+    PREFERENCES_INSERT_GUARD_SQL, PREFERENCES_TABLE_SQL, PREFERENCES_UPDATE_GUARD_SQL,
+    SELECT_MUTATION_CAPABILITIES_SQL, SELECT_MUTATION_PREFERENCE_SQL,
     SELECT_PROFILE_CAPABILITIES_SQL, SELECT_PROFILE_EXECUTION_CAPABILITIES_BY_IDS_SQL,
     SELECT_PROFILE_PREFERENCE_SQL, SELECT_PROFILE_PREFERENCES_BY_IDS_SQL, SELECT_SCHEMA_SQL,
 };
@@ -313,6 +321,98 @@ pub(in crate::profile_catalog) fn create_schema(
     Ok(())
 }
 
+fn normalize_schema_object_sql(kind: &str, name: &str, sql: &str) -> String {
+    let normalized = normalize_sql(sql);
+    if kind == "table" {
+        let quoted_spaced = format!("CREATE TABLE \"{name}\" (");
+        if let Some(body) = normalized.strip_prefix(&quoted_spaced) {
+            return format!("CREATE TABLE {name} ({body}");
+        }
+        let quoted_tight = format!("CREATE TABLE \"{name}\"(");
+        if let Some(body) = normalized.strip_prefix(&quoted_tight) {
+            return format!("CREATE TABLE {name}({body}");
+        }
+    }
+    normalized
+}
+
+fn load_normalized_table_sql(
+    connection: &Connection,
+    name: &'static str,
+) -> Result<Option<String>, AgentProfileError> {
+    let found: Option<String> = connection
+        .query_row(SELECT_SCHEMA_SQL, params!["table", name], |row| row.get(0))
+        .optional()?;
+    Ok(found
+        .filter(|sql| sql.len() <= 16 * 1024)
+        .map(|sql| normalize_schema_object_sql("table", name, &sql)))
+}
+
+pub(in crate::profile_catalog) fn needs_cli_engine_check_migration(
+    connection: &Connection,
+) -> Result<bool, AgentProfileError> {
+    let pref_sql = load_normalized_table_sql(connection, "agent_profile_execution_preferences")?;
+    let mut_sql =
+        load_normalized_table_sql(connection, "agent_profile_mutation_execution_preferences")?;
+    let pref_legacy =
+        pref_sql.as_deref() == Some(normalize_sql(LEGACY_PREFERENCES_TABLE_SQL).as_str());
+    let pref_current = pref_sql.as_deref() == Some(normalize_sql(PREFERENCES_TABLE_SQL).as_str());
+    let mut_legacy =
+        mut_sql.as_deref() == Some(normalize_sql(LEGACY_MUTATION_PREFERENCES_TABLE_SQL).as_str());
+    let mut_current =
+        mut_sql.as_deref() == Some(normalize_sql(MUTATION_PREFERENCES_TABLE_SQL).as_str());
+    Ok((pref_legacy && (mut_legacy || mut_current)) || (mut_legacy && pref_current))
+}
+
+pub(in crate::profile_catalog) fn migrate_cli_engine_check(
+    transaction: &Transaction<'_>,
+) -> Result<(), AgentProfileError> {
+    let pref_sql = load_normalized_table_sql(transaction, "agent_profile_execution_preferences")?;
+    if pref_sql.as_deref() == Some(normalize_sql(LEGACY_PREFERENCES_TABLE_SQL).as_str()) {
+        let create_staging = PREFERENCES_TABLE_SQL.replacen(
+            "CREATE TABLE agent_profile_execution_preferences",
+            "CREATE TABLE agent_profile_execution_preferences__v2",
+            1,
+        );
+        transaction.execute_batch(&create_staging)?;
+        transaction.execute_batch(
+            "INSERT INTO agent_profile_execution_preferences__v2(
+                 profile_id, cli_engine, preferred_model, preferred_reasoning, role_prompt_digest
+             )
+             SELECT profile_id, cli_engine, preferred_model, preferred_reasoning, role_prompt_digest
+             FROM agent_profile_execution_preferences;
+             DROP TABLE agent_profile_execution_preferences;
+             ALTER TABLE agent_profile_execution_preferences__v2
+                 RENAME TO agent_profile_execution_preferences;",
+        )?;
+        transaction.execute_batch(PREFERENCES_INSERT_GUARD_SQL)?;
+        transaction.execute_batch(PREFERENCES_UPDATE_GUARD_SQL)?;
+        transaction.execute_batch(PREFERENCES_DELETE_GUARD_SQL)?;
+    }
+
+    let mut_sql =
+        load_normalized_table_sql(transaction, "agent_profile_mutation_execution_preferences")?;
+    if mut_sql.as_deref() == Some(normalize_sql(LEGACY_MUTATION_PREFERENCES_TABLE_SQL).as_str()) {
+        let create_staging = MUTATION_PREFERENCES_TABLE_SQL.replacen(
+            "CREATE TABLE agent_profile_mutation_execution_preferences",
+            "CREATE TABLE agent_profile_mutation_execution_preferences__v2",
+            1,
+        );
+        transaction.execute_batch(&create_staging)?;
+        transaction.execute_batch(
+            "INSERT INTO agent_profile_mutation_execution_preferences__v2(
+                 request_id, cli_engine, preferred_model, preferred_reasoning, role_prompt_digest
+             )
+             SELECT request_id, cli_engine, preferred_model, preferred_reasoning, role_prompt_digest
+             FROM agent_profile_mutation_execution_preferences;
+             DROP TABLE agent_profile_mutation_execution_preferences;
+             ALTER TABLE agent_profile_mutation_execution_preferences__v2
+                 RENAME TO agent_profile_mutation_execution_preferences;",
+        )?;
+    }
+    Ok(())
+}
+
 pub(in crate::profile_catalog) fn validate_schema(
     connection: &Connection,
 ) -> Result<(), AgentProfileError> {
@@ -323,7 +423,9 @@ pub(in crate::profile_catalog) fn validate_schema(
         let Some(found) = found else {
             return Err(AgentProfileError::Schema(name));
         };
-        if found.len() > 16 * 1024 || normalize_sql(&found) != normalize_sql(expected) {
+        if found.len() > 16 * 1024
+            || normalize_schema_object_sql(kind, name, &found) != normalize_sql(expected)
+        {
             return Err(AgentProfileError::Schema(name));
         }
     }

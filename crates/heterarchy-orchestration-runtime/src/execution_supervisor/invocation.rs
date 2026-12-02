@@ -68,6 +68,7 @@ pub const MAX_CLI_PROMPT_BYTES: usize = 128 * 1024;
 
 const DEFAULT_CODEX_BINARY: &str = "codex";
 const DEFAULT_AGY_BINARY: &str = "agy";
+const DEFAULT_CLAUDE_BINARY: &str = "claude";
 const DEFAULT_SAFE_SEARCH_PATH: &str = "/usr/bin:/bin";
 const MAX_MODEL_TOKEN_BYTES: usize = 128;
 const MAX_REASONING_TIER_BYTES: usize = 64;
@@ -469,12 +470,13 @@ fn strip_ascii_prefix_ignore_case<'a>(value: &'a str, prefix: &str) -> Option<&'
 }
 
 fn normalize_agy_model_id(raw: &str, has_explicit_reasoning: bool) -> Cow<'_, str> {
+    let stripped = strip_ascii_prefix_ignore_case(raw, "agy/").unwrap_or(raw);
     if has_explicit_reasoning {
         for family in AGY_KNOWN_BASE_FAMILIES {
-            if raw.eq_ignore_ascii_case(family) {
+            if stripped.eq_ignore_ascii_case(family) {
                 return Cow::Borrowed(family);
             }
-            if let Some(rest) = strip_ascii_prefix_ignore_case(raw, family)
+            if let Some(rest) = strip_ascii_prefix_ignore_case(stripped, family)
                 && let Some(suffix) = rest.strip_prefix('-')
                 && AGY_EFFORT_SUFFIXES
                     .iter()
@@ -484,7 +486,27 @@ fn normalize_agy_model_id(raw: &str, has_explicit_reasoning: bool) -> Cow<'_, st
             }
         }
     }
-    Cow::Borrowed(raw)
+    Cow::Borrowed(stripped)
+}
+
+fn normalize_claude_model_id(raw: &str) -> &str {
+    strip_ascii_prefix_ignore_case(raw, "claude/").unwrap_or(raw)
+}
+
+fn normalize_claude_reasoning_tier(tier: &str) -> &str {
+    if tier.eq_ignore_ascii_case("minimal") || tier.eq_ignore_ascii_case("low") {
+        "low"
+    } else if tier.eq_ignore_ascii_case("medium") {
+        "medium"
+    } else if tier.eq_ignore_ascii_case("high") {
+        "high"
+    } else if tier.eq_ignore_ascii_case("extra") || tier.eq_ignore_ascii_case("xhigh") {
+        "xhigh"
+    } else if tier.eq_ignore_ascii_case("ultra") || tier.eq_ignore_ascii_case("max") {
+        "max"
+    } else {
+        tier
+    }
 }
 
 fn agy_model_supports_xhigh(base_model: &str) -> bool {
@@ -642,6 +664,7 @@ impl CliInvocationPlan {
 pub struct CliExecutableResolver {
     codex_binary: PathBuf,
     agy_binary: PathBuf,
+    claude_binary: PathBuf,
     json_stream: bool,
     command_override: Option<CommandOverride>,
     excluded_build_root: Option<PathBuf>,
@@ -654,8 +677,8 @@ impl Default for CliExecutableResolver {
 }
 
 impl CliExecutableResolver {
-    /// Create a resolver using default `PATH`-resolved `codex` and `agy` binary
-    /// names and any valid `HETERARCHY_EXCLUDED_BUILD_ROOT` override.
+    /// Create a resolver using default `PATH`-resolved `codex`, `agy`, and
+    /// `claude` binary names and any valid `HETERARCHY_EXCLUDED_BUILD_ROOT` override.
     #[must_use]
     pub fn new() -> Self {
         let excluded_build_root = std::env::var_os(EXCLUDED_BUILD_ROOT_ENV)
@@ -664,6 +687,7 @@ impl CliExecutableResolver {
         Self {
             codex_binary: PathBuf::from(DEFAULT_CODEX_BINARY),
             agy_binary: PathBuf::from(DEFAULT_AGY_BINARY),
+            claude_binary: PathBuf::from(DEFAULT_CLAUDE_BINARY),
             json_stream: false,
             command_override: None,
             excluded_build_root,
@@ -684,8 +708,16 @@ impl CliExecutableResolver {
         self
     }
 
+    /// Configure an explicit binary path or name for [`CliEngine::Claude`].
+    #[must_use]
+    pub fn with_claude_binary<P: Into<PathBuf>>(mut self, binary: P) -> Self {
+        self.claude_binary = binary.into();
+        self
+    }
+
     /// Enable or disable structured JSON event streaming on `CLI` invocations
-    /// (`codex exec --json` and `agy --output-format stream-json --print=<prompt>`).
+    /// (`codex exec --json`, `agy --output-format stream-json --print=<prompt>`,
+    /// and `claude -p --output-format stream-json --verbose`).
     #[must_use]
     pub const fn with_json_stream(mut self, json_stream: bool) -> Self {
         self.json_stream = json_stream;
@@ -715,6 +747,11 @@ impl CliExecutableResolver {
     #[must_use]
     pub fn agy_binary(&self) -> &Path {
         &self.agy_binary
+    }
+
+    #[must_use]
+    pub fn claude_binary(&self) -> &Path {
+        &self.claude_binary
     }
 
     #[must_use]
@@ -946,38 +983,111 @@ impl CliExecutableResolver {
                 Ok((self.codex_binary.clone(), args))
             }
             CliEngine::Agy => {
-                let prompt =
-                    context
-                        .prompt()
-                        .ok_or(ExecutionSupervisorError::InvalidExecutionContext(
-                            "Agy print mode requires an explicit prompt",
-                        ))?;
-                let mut args = Vec::new();
-                if self.json_stream {
-                    args.push(OsString::from("--output-format"));
-                    args.push(OsString::from("stream-json"));
-                }
-                args.push(OsString::from("--disable-slash-commands"));
-                append_agy_model_and_effort_args(&mut args, model, snapshot.resolved_reasoning())?;
-                append_agy_permission_args(
-                    &mut args,
-                    permissions,
+                let args = self.build_agy_args(
+                    model,
+                    snapshot,
+                    context,
+                    &canonical_images,
                     effective_allow_write,
                     is_full_access,
-                    context.allow_ssd_build_dir(),
-                );
-                append_agy_image_dirs(&mut args, &canonical_images);
-                let effective_prompt = format_agy_prompt_with_images(prompt, &canonical_images);
-                // Agy's --print option can consume the next flag as its prompt. Keep
-                // every option first and attach the prompt to --print as one argv value.
-                args.push(OsString::from(format!("--print={effective_prompt}")));
+                )?;
                 Ok((self.agy_binary.clone(), args))
+            }
+            CliEngine::Claude => {
+                let args = self.build_claude_args(
+                    model,
+                    snapshot,
+                    context,
+                    &canonical_images,
+                    effective_allow_write,
+                    is_full_access,
+                )?;
+                Ok((self.claude_binary.clone(), args))
             }
         }
     }
+
+    fn build_agy_args(
+        &self,
+        model: &str,
+        snapshot: &AssignmentExecutionSnapshot,
+        context: &CliExecutionContext,
+        canonical_images: &[String],
+        effective_allow_write: bool,
+        is_full_access: bool,
+    ) -> Result<Vec<OsString>, ExecutionSupervisorError> {
+        let prompt = context
+            .prompt()
+            .ok_or(ExecutionSupervisorError::InvalidExecutionContext(
+                "Agy print mode requires an explicit prompt",
+            ))?;
+        let mut args = Vec::new();
+        if self.json_stream {
+            args.push(OsString::from("--output-format"));
+            args.push(OsString::from("stream-json"));
+        }
+        args.push(OsString::from("--disable-slash-commands"));
+        append_agy_model_and_effort_args(&mut args, model, snapshot.resolved_reasoning())?;
+        append_agy_permission_args(
+            &mut args,
+            snapshot.permissions(),
+            effective_allow_write,
+            is_full_access,
+            context.allow_ssd_build_dir(),
+        );
+        append_image_dirs(&mut args, canonical_images);
+        let effective_prompt = format_prompt_with_images(prompt, canonical_images, "read_file");
+        // Agy's --print option can consume the next flag as its prompt. Keep
+        // every option first and attach the prompt to --print as one argv value.
+        args.push(OsString::from(format!("--print={effective_prompt}")));
+        Ok(args)
+    }
+
+    fn build_claude_args(
+        &self,
+        model: &str,
+        snapshot: &AssignmentExecutionSnapshot,
+        context: &CliExecutionContext,
+        canonical_images: &[String],
+        effective_allow_write: bool,
+        is_full_access: bool,
+    ) -> Result<Vec<OsString>, ExecutionSupervisorError> {
+        let prompt = context
+            .prompt()
+            .ok_or(ExecutionSupervisorError::InvalidExecutionContext(
+                "Claude print mode requires an explicit prompt",
+            ))?;
+        let mut args = vec![OsString::from("-p")];
+        if self.json_stream {
+            args.push(OsString::from("--output-format"));
+            args.push(OsString::from("stream-json"));
+            args.push(OsString::from("--verbose"));
+        }
+        args.push(OsString::from("--safe-mode"));
+        args.push(OsString::from("--no-session-persistence"));
+        args.push(OsString::from("--model"));
+        args.push(OsString::from(normalize_claude_model_id(model)));
+        if let Some(reasoning) = snapshot.resolved_reasoning() {
+            let tier = normalize_claude_reasoning_tier(validate_reasoning_tier(reasoning)?);
+            args.push(OsString::from("--effort"));
+            args.push(OsString::from(tier));
+        }
+        append_claude_permission_args(
+            &mut args,
+            snapshot.permissions(),
+            effective_allow_write,
+            is_full_access,
+            context.allow_ssd_build_dir(),
+        );
+        append_image_dirs(&mut args, canonical_images);
+        let effective_prompt = format_prompt_with_images(prompt, canonical_images, "Read");
+        args.push(OsString::from("--"));
+        args.push(OsString::from(effective_prompt.as_ref()));
+        Ok(args)
+    }
 }
 
-fn append_agy_image_dirs(args: &mut Vec<OsString>, image_paths: &[String]) {
+fn append_image_dirs(args: &mut Vec<OsString>, image_paths: &[String]) {
     let mut dirs = BTreeSet::new();
     for image_path in image_paths {
         if let Some(parent) = Path::new(image_path).parent() {
@@ -990,12 +1100,16 @@ fn append_agy_image_dirs(args: &mut Vec<OsString>, image_paths: &[String]) {
     }
 }
 
-fn format_agy_prompt_with_images<'a>(prompt: &'a str, image_paths: &[String]) -> Cow<'a, str> {
+fn format_prompt_with_images<'a>(
+    prompt: &'a str,
+    image_paths: &[String],
+    read_tool_name: &str,
+) -> Cow<'a, str> {
     if image_paths.is_empty() {
         return Cow::Borrowed(prompt);
     }
-    let mut out = String::from(
-        "[ATTACHED_IMAGES]\nThe user attached local image file(s). Inspect each image path directly with read_file before answering:\n",
+    let mut out = format!(
+        "[ATTACHED_IMAGES]\nThe user attached local image file(s). Inspect each image path directly with {read_tool_name} before answering:\n"
     );
     for path in image_paths {
         out.push_str("- ");
@@ -1005,6 +1119,73 @@ fn format_agy_prompt_with_images<'a>(prompt: &'a str, image_paths: &[String]) ->
     out.push('\n');
     out.push_str(prompt);
     Cow::Owned(out)
+}
+
+fn append_claude_permission_args(
+    args: &mut Vec<OsString>,
+    permissions: heterarchy_orchestration_operations::ExecutionPermissions,
+    effective_allow_write: bool,
+    is_full_access: bool,
+    allow_ssd_build_dir: bool,
+) {
+    if is_full_access {
+        args.push(OsString::from("--permission-mode"));
+        args.push(OsString::from("bypassPermissions"));
+        args.push(OsString::from("--allow-dangerously-skip-permissions"));
+        args.push(OsString::from("--dangerously-skip-permissions"));
+        if !permissions.allow_network() {
+            args.push(OsString::from("--disallowedTools"));
+            args.push(OsString::from("WebSearch,WebFetch"));
+        }
+    } else if effective_allow_write {
+        args.push(OsString::from("--permission-mode"));
+        args.push(OsString::from("acceptEdits"));
+        args.push(OsString::from("--permission-prompts"));
+        args.push(OsString::from("none"));
+        let mut allowed = vec!["Read", "Glob", "Grep", "Edit", "Write", "NotebookEdit"];
+        if permissions.allow_local_shell() {
+            allowed.push("Bash");
+        }
+        if permissions.allow_network() {
+            allowed.push("WebSearch");
+            allowed.push("WebFetch");
+        }
+        args.push(OsString::from("--allowedTools"));
+        args.push(OsString::from(allowed.join(",")));
+        if !permissions.allow_network() {
+            args.push(OsString::from("--disallowedTools"));
+            args.push(OsString::from("WebSearch,WebFetch"));
+        }
+        if let Some(ssd_dir) = ssd_build_writable_dir_if_present() {
+            args.push(OsString::from("--add-dir"));
+            args.push(ssd_dir.as_os_str().to_os_string());
+        }
+    } else {
+        args.push(OsString::from("--permission-mode"));
+        args.push(OsString::from("dontAsk"));
+        args.push(OsString::from("--permission-prompts"));
+        args.push(OsString::from("none"));
+        let tools_csv = if permissions.allow_network() {
+            "Read,Glob,Grep,WebSearch,WebFetch"
+        } else {
+            "Read,Glob,Grep"
+        };
+        args.push(OsString::from("--tools"));
+        args.push(OsString::from(tools_csv));
+        args.push(OsString::from("--allowedTools"));
+        args.push(OsString::from(tools_csv));
+        if !permissions.allow_network() {
+            args.push(OsString::from("--disallowedTools"));
+            args.push(OsString::from("WebSearch,WebFetch"));
+        }
+        if allow_ssd_build_dir
+            && permissions.allow_local_shell()
+            && let Some(ssd_dir) = ssd_build_writable_dir_if_present()
+        {
+            args.push(OsString::from("--add-dir"));
+            args.push(ssd_dir.as_os_str().to_os_string());
+        }
+    }
 }
 
 fn ssd_build_writable_dir_if_present() -> Option<&'static Path> {

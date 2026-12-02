@@ -72,6 +72,12 @@ impl LocalProcessRunnerConfig {
     }
 
     #[must_use]
+    pub fn with_claude_binary<P: Into<PathBuf>>(mut self, binary: P) -> Self {
+        self.resolver = self.resolver.with_claude_binary(binary);
+        self
+    }
+
+    #[must_use]
     pub fn with_json_stream(mut self, json_stream: bool) -> Self {
         self.resolver = self.resolver.with_json_stream(json_stream);
         self

@@ -1612,6 +1612,10 @@ fn initialize_or_validate(connection: &mut Connection) -> Result<(), AgentProfil
             AGENT_PROFILE_SCHEMA_VERSION,
             AGENT_PROFILE_OBJECT_COUNT,
         ) => {
+            if execution_preference::needs_cli_engine_check_migration(&snapshot)? {
+                snapshot.commit()?;
+                return migrate_execution_preference_cli_engine(connection);
+            }
             validate_schema(&snapshot)?;
             snapshot.commit()?;
             Ok(())
@@ -1625,6 +1629,42 @@ fn initialize_or_validate(connection: &mut Connection) -> Result<(), AgentProfil
             })
         }
     }
+}
+
+fn migrate_execution_preference_cli_engine(
+    connection: &mut Connection,
+) -> Result<(), AgentProfileError> {
+    // SQLite ignores PRAGMA foreign_keys changes inside a transaction; toggle outside
+    // so dropping/renaming the parent preference tables preserves child FK references,
+    // then verify PRAGMA foreign_key_check atomically via validate_schema before commit.
+    connection.pragma_update(None, "foreign_keys", false)?;
+    let migration_result = (|| -> Result<(), AgentProfileError> {
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let ownership = catalog_ownership(&transaction)?;
+        if ownership
+            != (
+                AGENT_PROFILE_APPLICATION_ID,
+                AGENT_PROFILE_SCHEMA_VERSION,
+                AGENT_PROFILE_OBJECT_COUNT,
+            )
+        {
+            return Err(AgentProfileError::Ownership {
+                application_id: ownership.0,
+                user_version: ownership.1,
+                object_count: ownership.2,
+            });
+        }
+        if execution_preference::needs_cli_engine_check_migration(&transaction)? {
+            execution_preference::migrate_cli_engine_check(&transaction)?;
+        }
+        validate_schema(&transaction)?;
+        transaction.commit()?;
+        Ok(())
+    })();
+    let restore_result = connection.pragma_update(None, "foreign_keys", true);
+    migration_result?;
+    restore_result?;
+    Ok(())
 }
 
 fn catalog_ownership(connection: &Connection) -> Result<(i64, i64, i64), AgentProfileError> {
@@ -5105,6 +5145,153 @@ mod tests {
             Some("gpt-6-sol")
         );
 
+        drop(reopened);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    fn downgrade_profile_catalog_cli_engine_check(db_path: &Path) -> Result<(), Box<dyn Error>> {
+        let raw = Connection::open(db_path)?;
+        let pref_ddl: String = raw.query_row(
+            "SELECT sql FROM sqlite_schema WHERE type='table' AND name='agent_profile_execution_preferences'",
+            [],
+            |row| row.get(0),
+        )?;
+        let mut_ddl: String = raw.query_row(
+            "SELECT sql FROM sqlite_schema WHERE type='table' AND name='agent_profile_mutation_execution_preferences'",
+            [],
+            |row| row.get(0),
+        )?;
+        let legacy_pref_ddl = pref_ddl.replacen("IN (1, 2, 3)", "IN (1, 2)", 1).replacen(
+            "agent_profile_execution_preferences",
+            "agent_profile_execution_preferences__legacy",
+            1,
+        );
+        let legacy_mut_ddl = mut_ddl.replacen("IN (1, 2, 3)", "IN (1, 2)", 1).replacen(
+            "agent_profile_mutation_execution_preferences",
+            "agent_profile_mutation_execution_preferences__legacy",
+            1,
+        );
+        raw.pragma_update(None, "foreign_keys", false)?;
+        raw.execute_batch(&legacy_pref_ddl)?;
+        raw.execute_batch(
+            "INSERT INTO agent_profile_execution_preferences__legacy
+                 SELECT * FROM agent_profile_execution_preferences;
+             DROP TABLE agent_profile_execution_preferences;
+             ALTER TABLE agent_profile_execution_preferences__legacy
+                 RENAME TO agent_profile_execution_preferences;",
+        )?;
+        raw.execute_batch(&legacy_mut_ddl)?;
+        raw.execute_batch(
+            "INSERT INTO agent_profile_mutation_execution_preferences__legacy
+                 SELECT * FROM agent_profile_mutation_execution_preferences;
+             DROP TABLE agent_profile_mutation_execution_preferences;
+             ALTER TABLE agent_profile_mutation_execution_preferences__legacy
+                 RENAME TO agent_profile_mutation_execution_preferences;",
+        )?;
+        raw.execute_batch(
+            "CREATE TRIGGER agent_profile_execution_preferences_home_acceptance_insert_guard
+             BEFORE INSERT ON agent_profile_execution_preferences
+             WHEN EXISTS(SELECT 1 FROM agent_profile_home_acceptance_pins h
+                          WHERE h.profile_id=NEW.profile_id AND h.state=1)
+             BEGIN SELECT RAISE(ABORT,'Profile execution preference is pinned by a Home acceptance'); END;
+             CREATE TRIGGER agent_profile_execution_preferences_home_acceptance_update_guard
+             BEFORE UPDATE ON agent_profile_execution_preferences
+             WHEN (NEW.profile_id IS NOT OLD.profile_id
+                OR NEW.cli_engine IS NOT OLD.cli_engine
+                OR NEW.preferred_model IS NOT OLD.preferred_model
+                OR NEW.preferred_reasoning IS NOT OLD.preferred_reasoning
+                OR NEW.role_prompt_digest IS NOT OLD.role_prompt_digest)
+              AND (EXISTS(SELECT 1 FROM agent_profile_home_acceptance_pins h
+                           WHERE h.profile_id=OLD.profile_id AND h.state=1)
+                OR EXISTS(SELECT 1 FROM agent_profile_home_acceptance_pins h
+                           WHERE h.profile_id=NEW.profile_id AND h.state=1))
+             BEGIN SELECT RAISE(ABORT,'Profile execution preference is pinned by a Home acceptance'); END;
+             CREATE TRIGGER agent_profile_execution_preferences_home_acceptance_delete_guard
+             BEFORE DELETE ON agent_profile_execution_preferences
+             WHEN EXISTS(SELECT 1 FROM agent_profile_home_acceptance_pins h
+                          WHERE h.profile_id=OLD.profile_id AND h.state=1)
+             BEGIN SELECT RAISE(ABORT,'Profile execution preference is pinned by a Home acceptance'); END;",
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn open_migrates_legacy_cli_engine_check_constraint_losslessly_and_accepts_claude()
+    -> Result<(), Box<dyn Error>> {
+        let (db_path, root) = database("legacy-cli-engine-migration")?;
+        let mut catalog = AgentProfileCatalog::open(&db_path)?;
+        let existing_id = AgentProfileId::from_uuid(Uuid::from_u128(0xC101))?;
+        let existing_pref = ExecutionPreference::new(
+            CliEngine::Agy,
+            "agy/claude-opus-5-5".to_owned(),
+            Some("high".to_owned()),
+            vec!["review".to_owned(), "rust".to_owned()],
+            None,
+        )?;
+        let create_existing = CreateAgentProfile::new(
+            existing_id,
+            Uuid::from_u128(0xC102),
+            "legacy-agy-profile".to_owned(),
+            "Legacy Agy Profile".to_owned(),
+            Some("agy/claude-opus-5-5".to_owned()),
+            Some("high".to_owned()),
+            vec!["rust".to_owned()],
+            AgentProfileCreationOrigin::UserManual,
+            TimestampMillis::new(100)?,
+        )?
+        .with_execution_preference(Some(existing_pref.clone()));
+        catalog.create_profile(&create_existing)?;
+        drop(catalog);
+
+        downgrade_profile_catalog_cli_engine_check(&db_path)?;
+
+        let mut migrated = AgentProfileCatalog::open(&db_path)?;
+        let loaded_existing = migrated
+            .list_profiles(10)?
+            .into_iter()
+            .find(|p| p.id() == existing_id)
+            .ok_or("existing profile lost after migration")?;
+        assert_eq!(loaded_existing.execution_preference(), Some(&existing_pref));
+
+        let claude_id = AgentProfileId::from_uuid(Uuid::from_u128(0xC103))?;
+        let claude_pref = ExecutionPreference::new(
+            CliEngine::Claude,
+            "claude-fable-5-2".to_owned(),
+            Some("xhigh".to_owned()),
+            vec!["analysis".to_owned()],
+            None,
+        )?;
+        let create_claude = CreateAgentProfile::new(
+            claude_id,
+            Uuid::from_u128(0xC104),
+            "claude-native".to_owned(),
+            "Claude Native".to_owned(),
+            Some("claude-fable-5-2".to_owned()),
+            Some("xhigh".to_owned()),
+            vec!["analysis".to_owned()],
+            AgentProfileCreationOrigin::UserManual,
+            TimestampMillis::new(200)?,
+        )?
+        .with_execution_preference(Some(claude_pref.clone()));
+        migrated.create_profile(&create_claude)?;
+        let loaded_claude = migrated
+            .list_profiles(10)?
+            .into_iter()
+            .find(|p| p.id() == claude_id)
+            .ok_or("claude profile missing after insert")?;
+        assert_eq!(loaded_claude.execution_preference(), Some(&claude_pref));
+
+        drop(migrated);
+        let reopened = AgentProfileCatalog::open(&db_path)?;
+        assert_eq!(
+            reopened
+                .list_profiles(10)?
+                .into_iter()
+                .find(|p| p.id() == claude_id)
+                .and_then(|p| p.execution_preference().cloned()),
+            Some(claude_pref)
+        );
         drop(reopened);
         fs::remove_dir_all(root)?;
         Ok(())

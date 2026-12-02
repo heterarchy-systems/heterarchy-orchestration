@@ -12,9 +12,11 @@ use heterarchy_orchestration_operations::{
     ScopeResolutionError, ScopeUnregisterCommand, SnapshotValidationError, WorkCorrelationKey,
     WorkspaceDagSettlementAuthority, WorkspaceParticipationId, WorkspaceProjectScope,
 };
+#[cfg(test)]
+use heterarchy_orchestration_sessions::CliEngine;
 use heterarchy_orchestration_sessions::{
     AgentProfileCreationOrigin, AgentProfileError, AgentProfileId, AgentProfileLifecycleState,
-    CliEngine, CreateAgentProfile, ExecutionPreference, RolePromptDigest,
+    CreateAgentProfile, ExecutionPreference, RolePromptDigest,
 };
 use uuid::Uuid;
 
@@ -41,10 +43,7 @@ impl ExecutionPreferenceSummary {
     #[must_use]
     pub fn from_domain(pref: &ExecutionPreference) -> Self {
         Self {
-            cli_engine: match pref.cli_engine() {
-                CliEngine::Codex => "codex",
-                CliEngine::Agy => "agy",
-            },
+            cli_engine: pref.cli_engine().as_str(),
             preferred_model: pref.preferred_model().to_owned(),
             preferred_reasoning: pref.preferred_reasoning().map(str::to_owned),
             capabilities: pref.capabilities().to_vec(),

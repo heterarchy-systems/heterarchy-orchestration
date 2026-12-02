@@ -102,6 +102,8 @@ pub struct RunnerCliConfig {
     #[serde(default)]
     pub agy_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub excluded_build_root: Option<String>,
 }
 
@@ -111,6 +113,7 @@ pub struct RunnerCliConfig {
 pub enum RunnerProvider {
     Codex,
     Agy,
+    Claude,
 }
 
 impl From<CliEngine> for RunnerProvider {
@@ -118,6 +121,7 @@ impl From<CliEngine> for RunnerProvider {
         match engine {
             CliEngine::Codex => Self::Codex,
             CliEngine::Agy => Self::Agy,
+            CliEngine::Claude => Self::Claude,
         }
     }
 }
@@ -233,6 +237,7 @@ impl CliRunRequest {
         let configured_binary = match provider {
             RunnerProvider::Codex => resolver.codex_binary(),
             RunnerProvider::Agy => resolver.agy_binary(),
+            RunnerProvider::Claude => resolver.claude_binary(),
         };
         if resolver.excluded_build_root().is_some_and(|excluded_root| {
             (configured_binary.is_absolute()
@@ -616,7 +621,7 @@ impl RunnerHttpClient {
 }
 
 fn validate_cli_config(config: &RunnerCliConfig) -> Result<(), RunnerClientError> {
-    for candidate in [&config.codex_path, &config.agy_path] {
+    for candidate in [&config.codex_path, &config.agy_path, &config.claude_path] {
         if let Some(path) = candidate
             && (path.trim().is_empty() || path.contains('\0'))
         {

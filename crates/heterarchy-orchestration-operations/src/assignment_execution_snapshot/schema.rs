@@ -62,6 +62,41 @@ pub(crate) fn migrate_v3_provider_model_receipt(
     Ok(())
 }
 
+pub(crate) fn migrate_v4_claude_engine_constraint(
+    transaction: &Transaction<'_>,
+) -> Result<(), OperationsError> {
+    let create_staging = SNAPSHOTS_SQL.replacen(
+        "CREATE TABLE ops_assignment_execution_snapshots",
+        "CREATE TABLE ops_assignment_execution_snapshots__v5",
+        1,
+    );
+    transaction.execute_batch(&create_staging)?;
+    transaction.execute_batch(
+        "INSERT INTO ops_assignment_execution_snapshots__v5(
+             snapshot_id,request_id,payload_digest,workspace_id,goal_id,dag_revision,node_id,
+             assignment_id,attempt,activity_id,profile_id,profile_revision,resolved_engine,
+             resolved_model,resolved_reasoning,role_prompt_digest,worktree_path,lease_id,
+             lease_revision,lease_expires_at_ms,mcp_grant_token_id,mcp_grant_issued_at_ms,
+             mcp_grant_expires_at_ms,allow_workspace_write,allow_local_shell,allow_network,
+             startup_timeout_ms,execution_timeout_ms,termination_grace_ms,committed_at_ms
+         )
+         SELECT
+             snapshot_id,request_id,payload_digest,workspace_id,goal_id,dag_revision,node_id,
+             assignment_id,attempt,activity_id,profile_id,profile_revision,resolved_engine,
+             resolved_model,resolved_reasoning,role_prompt_digest,worktree_path,lease_id,
+             lease_revision,lease_expires_at_ms,mcp_grant_token_id,mcp_grant_issued_at_ms,
+             mcp_grant_expires_at_ms,allow_workspace_write,allow_local_shell,allow_network,
+             startup_timeout_ms,execution_timeout_ms,termination_grace_ms,committed_at_ms
+         FROM ops_assignment_execution_snapshots;
+         DROP TABLE ops_assignment_execution_snapshots;
+         ALTER TABLE ops_assignment_execution_snapshots__v5
+             RENAME TO ops_assignment_execution_snapshots;",
+    )?;
+    transaction.execute_batch(SNAPSHOTS_NO_UPDATE_SQL)?;
+    transaction.execute_batch(SNAPSHOTS_NO_DELETE_SQL)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use rusqlite::Connection;
