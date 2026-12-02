@@ -75,11 +75,11 @@ use super::wire::{
     PlanDiscussionHandoffRequest, ResumeDiscussionRequest, StoredPromptBundleState,
     UpdateDiscussionRequest, UpsertDiscussionPersonaRequest, UpsertModeratorSystemPromptRequest,
     compute_spec_sha256, legacy_models_from_participants, models_contain_retired,
-    normalize_create_request, participants_contain_retired, sha256_hex, validate_adr_draft_request,
-    validate_create_compaction_request, validate_fork_request, validate_intervention_request,
-    validate_moderator_prompt_upsert, validate_phase_plan_before_dispatch,
-    validate_plan_handoff_request, validate_resume_request, validate_session_id,
-    validate_update_request,
+    normalize_create_request, participants_contain_retired, phase_plan_budget_shortfall,
+    sha256_hex, validate_adr_draft_request, validate_create_compaction_request,
+    validate_fork_request, validate_intervention_request, validate_moderator_prompt_upsert,
+    validate_phase_plan_before_dispatch, validate_plan_handoff_request, validate_resume_request,
+    validate_session_id, validate_update_request,
 };
 
 const MAX_ACTIVE_DISCUSSIONS: usize = 8;
@@ -5609,6 +5609,9 @@ impl DiscussionManager {
                 .await;
             return;
         };
+        // A running session is not waiting for a top-up: a resume without extra budget proceeds
+        // on what remains (optional phases degrade), so the waiting marker must not outlive it.
+        budget.clear_top_up_wait();
         let baseline = record.response.current_baseline.clone().unwrap_or_else(|| {
             capture_input_baseline(
                 &self.data_root,
@@ -5696,6 +5699,36 @@ impl DiscussionManager {
         }
         let mut active_issues: Vec<DiscussionIssueWire> = record.response.issues.clone();
         let mut phase_plans: Vec<DiscussionPhasePlanWire> = record.response.phase_plans.clone();
+        let later_phases_started = !phase_step_indices(record, MP_PHASE35_ID).is_empty()
+            || !record.response.resolution_drafts.is_empty();
+        if active_issues.is_empty()
+            && !later_phases_started
+            && !budget.can_dispatch_optional_general(1)
+        {
+            // Phase 2 is a core phase: never skip it silently when its own call is unaffordable.
+            // Nothing is dispatched; the top-up range covers the moderator call and, at most, one
+            // cross-review call per debater.
+            let required = budget.optional_general_shortfall(1);
+            let debater_calls = u32::try_from(debaters.len()).unwrap_or(u32::MAX);
+            let mut waiting = budget.clone();
+            waiting.mark_waiting_for_top_up(required, required.saturating_add(debater_calls));
+            self.pause_multi_party_with_patch(
+                session_id,
+                record,
+                "budget_waiting",
+                &format!(
+                    "2단계 중재자 쟁점 정리를 실행할 일반 호출 예산이 없어 일시정지했습니다. 호출 예산을 {required}회 이상 추가한 뒤 재개하세요."
+                ),
+                MultiPartyStatePatch {
+                    budget: Some(waiting),
+                    turn_attributions: Some(turn_attributions.clone()),
+                    ..MultiPartyStatePatch::default()
+                },
+                channel,
+            )
+            .await;
+            return;
+        }
         if active_issues.is_empty() && budget.can_dispatch_optional_general(1) {
             let p2_idx = if let Some(idx) = incomplete_tail_step(record, MP_PHASE2_ID) {
                 idx
@@ -5742,6 +5775,8 @@ impl DiscussionManager {
                 record.response.steps.len() - 1
             };
             let max_seq_before_p2 = max_turn_seq(record);
+            // Stated in the prompt so the plan fits the budget left after this moderator call.
+            let p2_assignee_cap = budget.plan_assignee_cap(false, 0);
             let Some(parsed_plan) = self
                 .execute_moderator_structured_phase(
                     session_id,
@@ -5754,23 +5789,23 @@ impl DiscussionManager {
                     MP_PHASE2_ID,
                     p2_idx,
                     false,
+                    Some(p2_assignee_cap),
                     harness,
                     process_runner,
                     runner_client,
                     runner_instance_id,
                     &mut turn_attributions,
-                    |reply, budget_now| {
+                    |reply| {
+                        // Structural validation only: a plan over budget is not a format error
+                        // and must never spend the bounded format repair (checked below).
                         let (prose, plan) =
                             parse_phase_plan_envelope(reply).map_err(|e| e.to_string())?;
-                        validate_phase_plan_before_dispatch(
-                            &spec,
-                            &plan,
-                            max_seq_before_p2,
-                            budget_now,
-                        )
-                        .map_err(|err| match err {
-                            DiscussionValidationError::InvalidInput(reason) => reason.to_owned(),
-                        })?;
+                        validate_phase_plan_before_dispatch(&spec, &plan, max_seq_before_p2)
+                            .map_err(|err| match err {
+                                DiscussionValidationError::InvalidInput(reason) => {
+                                    reason.to_owned()
+                                }
+                            })?;
                         Ok((prose, plan))
                     },
                     control,
@@ -5805,29 +5840,56 @@ impl DiscussionManager {
                 assignments: parsed_plan.assignments,
                 deferred_issues: deferred,
             };
+            let shortfall = phase_plan_budget_shortfall(&plan_wire.assignments, &budget);
             phase_plans.push(plan_wire);
-            let _ = self
-                .persist_patch_fenced(
+            let mut patch = MultiPartyStatePatch {
+                current_phase: Some(DiscussionPhaseKind::Phase2IssueStructuring),
+                budget: Some(budget.clone()),
+                issues: Some(active_issues.clone()),
+                phase_plans: Some(phase_plans.clone()),
+                turn_attributions: Some(turn_attributions.clone()),
+                ..MultiPartyStatePatch::default()
+            };
+            if let Some(shortfall) = shortfall {
+                // The validated plan is kept (persisted atomically with the pause and the charged
+                // moderator call): resume skips Phase 2 and dispatches this plan in Phase 3 once
+                // the top-up covers it, so no moderator call is spent twice.
+                let assistant_calls: u32 = phase_plans.last().map_or(0, |plan| {
+                    group_plan_assignments(&plan.assignments, None)
+                        .1
+                        .iter()
+                        .filter_map(|(pid, _)| spec.participant(pid))
+                        .map(|seat| u32::from(seat.assistant_count))
+                        .sum()
+                });
+                let mut waiting = budget.clone();
+                waiting.mark_waiting_for_top_up(
+                    shortfall.required_extra,
+                    shortfall.required_extra.saturating_add(assistant_calls),
+                );
+                patch.budget = Some(waiting);
+                self.pause_multi_party_with_patch(
+                    session_id,
                     record,
-                    MultiPartyStatePatch {
-                        current_phase: Some(DiscussionPhaseKind::Phase2IssueStructuring),
-                        budget: Some(budget.clone()),
-                        issues: Some(active_issues.clone()),
-                        phase_plans: Some(phase_plans.clone()),
-                        turn_attributions: Some(turn_attributions.clone()),
-                        ..MultiPartyStatePatch::default()
-                    },
+                    "budget_waiting",
+                    &format!(
+                        "2단계 중재자 PhasePlan이 {}명에게 교차 검토를 배정했지만 남은 일반 호출 예산은 {}회뿐입니다. 이 계획을 실행하려면 호출 예산이 {}회 더 필요합니다. 예산을 추가해 재개하면 검증된 계획 그대로 3단계를 진행하고, 추가 없이 재개하면 교차 검토를 건너뜁니다.",
+                        shortfall.needed, shortfall.available, shortfall.required_extra
+                    ),
+                    patch,
                     channel,
                 )
                 .await;
+                return;
+            }
+            let _ = self.persist_patch_fenced(record, patch, channel).await;
         }
 
         // ------------------------------------------------------------------
         // Phase 3: Directed Bundled Cross-Review (ONLY within optional general pool, AC23)
         // ------------------------------------------------------------------
-        let phase3_superseded = !phase_step_indices(record, MP_PHASE35_ID).is_empty()
-            || !record.response.resolution_drafts.is_empty();
-        if !phase3_superseded
+        // Phase 2 never adds Phase 3.5 steps or drafts, so the pre-Phase-2 check still holds.
+        if !later_phases_started
             && let Some(cycle1_plan) = phase_plans
                 .iter()
                 .find(|p| p.phase_id == MP_PHASE3_ID)
@@ -5944,6 +6006,13 @@ impl DiscussionManager {
                 record.response.steps.len() - 1
             };
             let max_seq_before_p35 = max_turn_seq(record);
+            // Extra review must leave +1 call for the refreshed draft after this publication.
+            let p35_assignee_cap =
+                if budget.extra_review_cycles_used < budget.max_extra_review_cycles {
+                    budget.plan_assignee_cap(true, 1)
+                } else {
+                    0
+                };
             let Some(parsed_drafts) = self
                 .execute_moderator_structured_phase(
                     session_id,
@@ -5956,12 +6025,13 @@ impl DiscussionManager {
                     MP_PHASE35_ID,
                     p35_idx,
                     false,
+                    Some(p35_assignee_cap),
                     harness,
                     process_runner,
                     runner_client,
                     runner_instance_id,
                     &mut turn_attributions,
-                    |reply, _| {
+                    |reply| {
                         parse_and_validate_resolution_drafts(
                             reply,
                             &active_issues,
@@ -6220,12 +6290,13 @@ impl DiscussionManager {
                         MP_PHASE35_R2_ID,
                         p35_r2_idx,
                         false,
+                        None,
                         harness,
                         process_runner,
                         runner_client,
                         runner_instance_id,
                         &mut turn_attributions,
-                        |reply, _| {
+                        |reply| {
                             parse_and_validate_resolution_drafts(
                                 reply,
                                 &active_issues,
@@ -6423,12 +6494,13 @@ impl DiscussionManager {
                     MP_PHASE5_ID,
                     p5_idx,
                     true, // uses final Closing Reserve call (AC23)
+                    None,
                     harness,
                     process_runner,
                     runner_client,
                     runner_instance_id,
                     &mut turn_attributions,
-                    |reply, _| {
+                    |reply| {
                         let (prose, env) =
                             parse_synthesis_envelope(reply).map_err(|e| e.to_string())?;
                         validate_synthesis_in_context(&env, &resolution_drafts, &active_issues)
@@ -6704,6 +6776,7 @@ impl DiscussionManager {
                     previous_turns: previous_turns_snapshot,
                     turn_attributions,
                     assistant_briefs: &[],
+                    plan_assignee_cap: None,
                 },
                 record_snapshot.frozen_prompt_bundle(),
             );
@@ -6845,6 +6918,7 @@ impl DiscussionManager {
                         previous_turns: &prev_turns_c,
                         turn_attributions: &turn_attrs_c,
                         assistant_briefs: &private_briefs,
+                        plan_assignee_cap: None,
                     },
                     rec_c.frozen_prompt_bundle(),
                 ) {
@@ -7270,6 +7344,7 @@ impl DiscussionManager {
         phase_id: &str,
         step_index: usize,
         use_closing_reserve: bool,
+        plan_assignee_cap: Option<u32>,
         harness: &DiscussionHarnessResponse,
         process_runner: &LocalProcessRunner,
         runner_client: &RunnerHttpClient,
@@ -7280,7 +7355,7 @@ impl DiscussionManager {
         channel: &Arc<SessionRuntimeChannel>,
     ) -> Option<T>
     where
-        V: Fn(&str, &DiscussionBudgetStateWire) -> Result<(String, T), String>,
+        V: Fn(&str) -> Result<(String, T), String>,
     {
         let budget_before_call = budget.clone();
         let consumed = if use_closing_reserve {
@@ -7327,6 +7402,7 @@ impl DiscussionManager {
                 previous_turns: &record.response.turns,
                 turn_attributions,
                 assistant_briefs: &[],
+                plan_assignee_cap,
             },
             record.frozen_prompt_bundle(),
         ) {
@@ -7477,7 +7553,7 @@ impl DiscussionManager {
 
         // AC22: Validate the structured trailer (parse + context); at most 1 bounded repair call.
         let mut repaired = false;
-        let validated = match validate(&completed.reply, &*budget) {
+        let validated = match validate(&completed.reply) {
             Ok(ok) => Ok(ok),
             Err(first_err) => {
                 warn!(
@@ -7513,7 +7589,7 @@ impl DiscussionManager {
                         )
                         .await
                     {
-                        Some(repaired_reply) => match validate(&repaired_reply, &*budget) {
+                        Some(repaired_reply) => match validate(&repaired_reply) {
                             Ok(ok) => {
                                 completed.reply = repaired_reply;
                                 repaired = true;
@@ -8311,6 +8387,32 @@ impl DiscussionManager {
         _control: &Arc<ActiveSessionControl>,
         channel: &Arc<SessionRuntimeChannel>,
     ) {
+        self.pause_multi_party_with_patch(
+            session_id,
+            record,
+            pause_reason,
+            message,
+            MultiPartyStatePatch {
+                budget: Some(budget.clone()),
+                turn_attributions: Some(turn_attributions.to_vec()),
+                ..MultiPartyStatePatch::default()
+            },
+            channel,
+        )
+        .await;
+    }
+
+    /// Pause the multi-party run, writing `patch` (which must carry the in-memory budget and turn
+    /// attributions) in the same store transaction as the pause.
+    async fn pause_multi_party_with_patch(
+        &self,
+        session_id: &str,
+        record: &mut StoredDiscussionRecord,
+        pause_reason: &str,
+        message: &str,
+        patch: MultiPartyStatePatch,
+        channel: &Arc<SessionRuntimeChannel>,
+    ) {
         warn!(
             session_id,
             phase = ?record.response.current_phase,
@@ -8321,11 +8423,6 @@ impl DiscussionManager {
         let fence = record.run_fence();
         let reason_owned = pause_reason.to_owned();
         let msg_owned = message.to_owned();
-        let patch = MultiPartyStatePatch {
-            budget: Some(budget.clone()),
-            turn_attributions: Some(turn_attributions.to_vec()),
-            ..MultiPartyStatePatch::default()
-        };
         let now_ms = current_millis();
         if let Ok(Some(updated)) = self
             .with_store(move |store| {

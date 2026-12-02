@@ -1295,6 +1295,37 @@ impl DiscussionStore {
             completed_indices.push(step_index);
         }
 
+        // A committed turn supersedes the seat's earlier failures in the same phase (a resumed or
+        // re-asked step), so recovered seats never surface stale failure cards or count as
+        // missing in the outcome. Failures recorded after this commit (e.g. a rejected envelope)
+        // are appended afterwards and stay.
+        let (failures_json, step_attrs_json): (String, String) = tx.query_row(
+            "SELECT participant_failures_json, step_attributions_json FROM discussion_sessions WHERE session_id = ?1",
+            params![fence.session_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let mut failures: Vec<DiscussionParticipantFailureWire> =
+            serde_json::from_str(&failures_json)?;
+        let failures_before = failures.len();
+        if failures_before > 0 {
+            let step_attrs: Vec<DiscussionStepAttributionWire> =
+                serde_json::from_str(&step_attrs_json)?;
+            for (item, &step_index) in completed.iter().zip(&completed_indices) {
+                let attr = step_attrs.iter().find(|a| a.step_index == step_index);
+                failures.retain(|f| {
+                    let same_step = f.step_id == item.attempt.step_id.0;
+                    let same_seat_phase = attr.is_some_and(|a| {
+                        f.participant_id == a.participant_id
+                            && f.phase_id.as_deref() == Some(a.phase_id.as_str())
+                    });
+                    !(same_step || same_seat_phase)
+                });
+            }
+        }
+        let failures_update = (failures.len() != failures_before)
+            .then(|| serde_json::to_string(&failures))
+            .transpose()?;
+
         let mut moderator_start_seq = None;
         for item in completed {
             let turn_seq = insert_fenced_turn_in_tx(
@@ -1355,6 +1386,7 @@ impl DiscussionStore {
             SET steps_json = ?1,
                 active_step_json = CASE WHEN ?2 THEN NULL ELSE active_step_json END,
                 step_started_at_ms = CASE WHEN ?2 THEN NULL ELSE step_started_at_ms END,
+                participant_failures_json = COALESCE(?6, participant_failures_json),
                 updated_at_ms = ?3,
                 revision = revision + 1
             WHERE session_id = ?4 AND run_generation = ?5 AND status = 'running'
@@ -1366,6 +1398,7 @@ impl DiscussionStore {
                 fence.session_id,
                 i64::try_from(fence.generation)
                     .map_err(|_| DiscussionStoreError::CorruptDatabase)?,
+                failures_update,
             ],
         )?;
         if changed != 1 {

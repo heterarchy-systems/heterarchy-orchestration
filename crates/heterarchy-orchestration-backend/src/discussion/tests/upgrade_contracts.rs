@@ -157,6 +157,7 @@ fn ac01_ac02_bundled_markdown_preserves_exact_assembly_and_ignores_cwd_files() -
         previous_turns: &[],
         turn_attributions: &[],
         assistant_briefs: &[],
+        plan_assignee_cap: None,
     });
     let MultiPartyPromptAssembly::Ready {
         prompt: debater_p,
@@ -764,6 +765,7 @@ async fn ac05_ac06_ac07_trust_boundaries_envelope_context_and_compaction_obligat
         previous_turns: &turns,
         turn_attributions: &attrs,
         assistant_briefs: &[malicious_brief],
+        plan_assignee_cap: None,
     });
     let MultiPartyPromptAssembly::Ready {
         prompt: mp_text,

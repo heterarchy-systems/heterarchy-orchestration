@@ -454,6 +454,7 @@ fn multiparty_skill_bodies_are_isolated_by_seat_and_session() -> TestResult {
                 previous_turns: &[],
                 turn_attributions: &[],
                 assistant_briefs: &[],
+                plan_assignee_cap: None,
             })
         };
         let MultiPartyPromptAssembly::Ready { prompt, .. } = build(&skills) else {
@@ -3848,6 +3849,243 @@ async fn resume_recovers_unknown_attempts_from_runner_evidence_or_reports_unreso
     );
     collect_sse_until_done(addr, "/v1/discussions/disc-still-active/stream", &token).await?;
 
+    shutdown.cancel();
+    server.await??;
+    state.stop_admission();
+    state.drain().await;
+    Ok(())
+}
+
+/// Live incident regression: a structurally valid Phase 2 `PhasePlan` that assigns more seats
+/// than the optional budget allows is a budget condition, not a format error. It must pause as
+/// `budget_waiting` (no format repair spent, top-up size surfaced), keep the validated plan, and
+/// after a top-up resume dispatch that plan without re-asking the moderator.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn multiparty_phase_plan_over_budget_waits_for_top_up_and_resumes_with_kept_plan()
+-> TestResult {
+    let dir = TempDir::create("discussion-multiparty-plan-over-budget")?;
+    let runner = MockRunnerServer::start(|_, call| {
+        let reply = if call.prompt.contains("단계: phase_2_issue_structuring") {
+            let env = json!({ "issues": [{
+                "issueId": "issue-1", "title": "Tradeoff", "category": "missing_evidence",
+                "description": "Compare the evidence", "status": "active", "priority": 1,
+                "sourceTurnSeqs": [1, 2]
+            }], "assignments": [
+                { "issueId": "issue-1", "participantId": "seat-a", "question": "Defend A?" },
+                { "issueId": "issue-1", "participantId": "seat-b", "question": "Defend B?" }
+            ] });
+            format!("Plan\n```heterarchy-discussion-json\n{env}\n```")
+        } else if call.prompt.contains("단계: phase_3_cross_review") {
+            let env = json!({ "claims": [], "issueResponses": [{
+                "issueId": "issue-1", "disposition": "maintain", "summary": "Answered directly"
+            }] });
+            format!("Cross review\n```heterarchy-discussion-json\n{env}\n```")
+        } else {
+            multiparty_contract_reply(&call.prompt, false)
+        };
+        MockRunnerReply::Immediate {
+            reply,
+            emit_live_thinking: false,
+        }
+    })
+    .await?;
+    let (addr, token, state, _worker, shutdown, server) =
+        start_backend(dir.path(), Some(runner.addr)).await?;
+    // N=2, total 8: closing 3, general 5. After Phase 1 (2) and the moderator (1), only 1
+    // optional call is left (draft slot protected) while the plan needs 2.
+    let mut payload = multiparty_contract_payload()?;
+    payload["totalCallBudget"] = json!(8);
+    let (status, created) = http_json(
+        addr,
+        "POST",
+        "/v1/discussions",
+        Some(&token),
+        Some(&payload),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let sid = created["sessionId"]
+        .as_str()
+        .ok_or("missing session")?
+        .to_owned();
+    collect_sse_until_done(addr, &format!("/v1/discussions/{sid}/stream"), &token).await?;
+
+    let paused = get_discussion(addr, &token, &sid).await?;
+    assert_eq!(paused["status"], "partial");
+    assert_eq!(paused["pauseReason"], "budget_waiting");
+    assert_eq!(paused["budget"]["budgetExhaustedWaiting"], true);
+    assert_eq!(paused["budget"]["requiredExtraCallsMin"], 1);
+    assert_eq!(paused["budget"]["formatRepairCallsUsed"], 0);
+    assert_eq!(
+        paused["budget"]["generalCallsUsed"], 3,
+        "the moderator call that produced the plan must stay charged"
+    );
+    assert!(
+        paused["unavailableMessage"]
+            .as_str()
+            .ok_or("missing pause message")?
+            .contains("1회 더 필요"),
+        "{}",
+        paused["unavailableMessage"]
+    );
+    let p2_attr = paused["turnAttributions"]
+        .as_array()
+        .ok_or("missing turn attributions")?
+        .iter()
+        .find(|a| a["phaseId"] == "epoch-1:phase_2_issue_structuring")
+        .ok_or("moderator plan turn attribution must be persisted at pause")?;
+    assert_eq!(p2_attr["envelopeValid"], true);
+    assert_eq!(
+        paused["phasePlans"]
+            .as_array()
+            .ok_or("missing phase plans")?
+            .len(),
+        1,
+        "the validated plan is kept for resume"
+    );
+    {
+        let calls = runner.calls.lock().map_err(|_| "lock poisoned")?;
+        let p2_prompt = calls
+            .iter()
+            .find(|c| c.prompt.contains("단계: phase_2_issue_structuring"))
+            .ok_or("missing Phase 2 call")?;
+        assert!(
+            p2_prompt.prompt.contains("최대 1명"),
+            "Phase 2 prompt must state the budget cap on distinct assignees"
+        );
+        assert!(!calls.iter().any(|c| c.prompt.contains("[FORMAT REPAIR")));
+    }
+
+    let (resume_status, resumed) = http_json(
+        addr,
+        "POST",
+        &format!("/v1/discussions/{sid}/resume"),
+        Some(&token),
+        Some(&json!({ "extraCallBudget": 1 })),
+    )
+    .await?;
+    assert_eq!(resume_status, StatusCode::OK, "{resumed}");
+    collect_sse_until_done(addr, &format!("/v1/discussions/{sid}/stream"), &token).await?;
+
+    let finished = get_discussion(addr, &token, &sid).await?;
+    assert_eq!(
+        finished["status"], "completed",
+        "{}",
+        finished["unavailableMessage"]
+    );
+    assert_eq!(finished["budget"]["budgetExhaustedWaiting"], false);
+    assert_eq!(
+        phase_attr_count(&finished, "epoch-1:phase_2_issue_structuring")?,
+        1
+    );
+    assert_eq!(
+        phase_attr_count(&finished, "epoch-1:phase_3_cross_review")?,
+        2
+    );
+    {
+        let calls = runner.calls.lock().map_err(|_| "lock poisoned")?;
+        let moderator_p2_calls = calls
+            .iter()
+            .filter(|c| c.prompt.contains("단계: phase_2_issue_structuring"))
+            .count();
+        assert_eq!(
+            moderator_p2_calls, 1,
+            "resume must dispatch the kept plan, not re-ask the moderator"
+        );
+    }
+    shutdown.cancel();
+    server.await??;
+    state.stop_admission();
+    state.drain().await;
+    Ok(())
+}
+
+/// A seat whose Phase 1 opening failed and later succeeded on resume must not keep its stale
+/// failure: the failure list and the participation outcome reflect the recovered seat.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn multiparty_recovered_seat_failure_is_cleared_on_successful_retry() -> TestResult {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = TempDir::create("discussion-multiparty-stale-failure")?;
+    let broken = Arc::new(AtomicBool::new(true));
+    let broken_ref = Arc::clone(&broken);
+    let runner = MockRunnerServer::start(move |_, call| {
+        let seat_b_opening = call.prompt.contains("단계: phase_1_opening")
+            && (call.prompt.contains("participantId: seat-b")
+                || call.prompt.contains("참가자: seat-b"));
+        if seat_b_opening && broken_ref.load(Ordering::SeqCst) {
+            return MockRunnerReply::StreamTextPreviewThenFail {
+                text_preview: "partial opening".to_owned(),
+                reasoning_summary: String::new(),
+                diagnostic: "provider crashed".to_owned(),
+            };
+        }
+        MockRunnerReply::Immediate {
+            reply: multiparty_contract_reply(&call.prompt, false),
+            emit_live_thinking: false,
+        }
+    })
+    .await?;
+    let (addr, token, state, _worker, shutdown, server) =
+        start_backend(dir.path(), Some(runner.addr)).await?;
+    let (status, created) = http_json(
+        addr,
+        "POST",
+        "/v1/discussions",
+        Some(&token),
+        Some(&multiparty_contract_payload()?),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let sid = created["sessionId"]
+        .as_str()
+        .ok_or("missing session")?
+        .to_owned();
+    collect_sse_until_done(addr, &format!("/v1/discussions/{sid}/stream"), &token).await?;
+
+    let paused = get_discussion(addr, &token, &sid).await?;
+    assert_eq!(paused["status"], "partial");
+    assert_eq!(paused["pauseReason"], "needs_response");
+    assert!(
+        paused["participantFailures"]
+            .as_array()
+            .ok_or("missing participantFailures")?
+            .iter()
+            .any(|f| f["participantId"] == "seat-b" && f["phaseId"] == "epoch-1:phase_1_opening"),
+        "{}",
+        paused["participantFailures"]
+    );
+
+    broken.store(false, Ordering::SeqCst);
+    let (resume_status, resumed) = http_json(
+        addr,
+        "POST",
+        &format!("/v1/discussions/{sid}/resume"),
+        Some(&token),
+        Some(&json!({})),
+    )
+    .await?;
+    assert_eq!(resume_status, StatusCode::OK, "{resumed}");
+    collect_sse_until_done(addr, &format!("/v1/discussions/{sid}/stream"), &token).await?;
+
+    let finished = get_discussion(addr, &token, &sid).await?;
+    assert_eq!(
+        finished["status"], "completed",
+        "{}",
+        finished["unavailableMessage"]
+    );
+    assert_eq!(
+        finished["participantFailures"],
+        json!([]),
+        "a recovered seat must not keep its stale failure"
+    );
+    assert_eq!(
+        finished["outcomeAxes"]["participationCompleteness"]["complete"], true,
+        "{}",
+        finished["outcomeAxes"]["participationCompleteness"]
+    );
     shutdown.cancel();
     server.await??;
     state.stop_admission();

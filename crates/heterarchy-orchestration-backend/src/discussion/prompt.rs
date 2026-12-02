@@ -2822,6 +2822,33 @@ category 의미: fact_conflict=검증 가능한 사실 충돌, causal_model_diff
     }
 }
 
+/// Engine-enforced budget cap on distinct plan assignees, stated next to the phase's allowed
+/// values so the moderator never proposes a plan the remaining call budget cannot execute.
+fn plan_assignee_cap_section(
+    phase: DiscussionPhaseKind,
+    cap: u32,
+    spec: &DiscussionSpecWire,
+) -> Option<String> {
+    let debaters = u32::try_from(spec.debaters().count()).unwrap_or(u32::MAX);
+    let cap = cap.min(debaters);
+    let body = match phase {
+        DiscussionPhaseKind::Phase2IssueStructuring if cap == 0 => {
+            "현재 호출 예산으로는 3단계 교차 검토를 배정할 수 없다. assignments는 빈 배열([])로 두고 쟁점(issues, deferredIssues)만 정리하라.".to_owned()
+        }
+        DiscussionPhaseKind::Phase2IssueStructuring => format!(
+            "허용 상한 — assignments에 등장하는 서로 다른 participantId는 최대 {cap}명이다(한 참가자에게 여러 쟁점 질문을 배정해도 1명으로 센다). 상한을 넘긴 계획은 실행되지 않고 예산 대기로 일시정지되므로, 가장 결정적인 참가자에게만 배정하라."
+        ),
+        DiscussionPhaseKind::Phase35ResolutionDraft if cap == 0 => {
+            "현재 호출 예산으로는 추가 교차 검토를 실행할 수 없다. requestExtraCrossReview는 false, extraReviewAssignments는 빈 배열([])로 두어라.".to_owned()
+        }
+        DiscussionPhaseKind::Phase35ResolutionDraft => format!(
+            "허용 상한 — extraReviewAssignments에 등장하는 서로 다른 participantId는 최대 {cap}명이다(한 참가자에게 여러 질문을 배정해도 1명으로 센다). 상한을 넘기면 추가 교차 검토는 실행되지 않는다."
+        ),
+        _ => return None,
+    };
+    Some(format!("[CALL BUDGET CAP — ENGINE-ENFORCED]\n{body}"))
+}
+
 /// Multi-party prompt input for Phases 0..=5 (including 3.5) under v0.2 contract.
 pub(crate) struct MultiPartyPromptInput<'a> {
     pub spec: &'a DiscussionSpecWire,
@@ -2837,6 +2864,9 @@ pub(crate) struct MultiPartyPromptInput<'a> {
     pub previous_turns: &'a [DiscussionTurnWire],
     pub turn_attributions: &'a [DiscussionTurnAttributionWire],
     pub assistant_briefs: &'a [AssistantScoutBrief],
+    /// Budget-derived maximum of distinct debaters a moderator plan in this phase may assign
+    /// (Phase 2 `assignments`, Phase 3.5 `extraReviewAssignments`); `None` when not applicable.
+    pub plan_assignee_cap: Option<u32>,
 }
 
 /// Result of multi-party context assembly enforcing Phase-1 falsification preservation (`AC12`).
@@ -3048,6 +3078,11 @@ pub(crate) fn assemble_multi_party_prompt_with_bundle(
         ));
     }
     footer_parts.push(engine_fixed_envelope_wrapper(input.phase).to_owned());
+    if let Some(cap) = input.plan_assignee_cap
+        && let Some(cap_section) = plan_assignee_cap_section(input.phase, cap, input.spec)
+    {
+        footer_parts.push(cap_section);
+    }
     let footer = footer_parts.join("\n\n");
 
     // Fail-closed check: mandatory header + footer alone must fit budget (`AC12`).

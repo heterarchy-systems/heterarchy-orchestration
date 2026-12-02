@@ -1013,6 +1013,64 @@ impl DiscussionBudgetStateWire {
         true
     }
 
+    /// Distinct debater seats a plan proposed by the next moderator call may assign without
+    /// invading Closing Reserve or the protected draft slot: optional headroom left after the
+    /// moderator call itself and `follow_up_reserved` later calls are charged.
+    /// `releases_draft_reserve` is set when the moderator call publishes the Phase 3.5 draft.
+    #[must_use]
+    pub const fn plan_assignee_cap(
+        &self,
+        releases_draft_reserve: bool,
+        follow_up_reserved: u32,
+    ) -> u32 {
+        let optional = if releases_draft_reserve {
+            self.available_general_for_draft()
+        } else {
+            self.available_general_for_optional()
+        };
+        let total_remaining = self
+            .total_call_limit
+            .saturating_sub(self.total_calls_used());
+        let headroom = if optional < total_remaining {
+            optional
+        } else {
+            total_remaining
+        };
+        headroom
+            .saturating_sub(1)
+            .saturating_sub(follow_up_reserved)
+    }
+
+    /// Extra calls a user top-up must add so `needed` optional general calls become dispatchable
+    /// (`0` when they already are). A top-up raises the general pool and the total limit equally.
+    #[must_use]
+    pub const fn optional_general_shortfall(&self, needed: u32) -> u32 {
+        let optional = self.available_general_for_optional();
+        let total_remaining = self
+            .total_call_limit
+            .saturating_sub(self.total_calls_used());
+        let headroom = if optional < total_remaining {
+            optional
+        } else {
+            total_remaining
+        };
+        needed.saturating_sub(headroom)
+    }
+
+    /// Park this budget as waiting for an explicit user top-up of `required_min..=required_max`.
+    pub const fn mark_waiting_for_top_up(&mut self, required_min: u32, required_max: u32) {
+        self.budget_exhausted_waiting = true;
+        self.required_extra_calls_min = Some(required_min);
+        self.required_extra_calls_max = Some(required_max);
+    }
+
+    /// Drop the waiting-for-top-up marker (the session runs again).
+    pub const fn clear_top_up_wait(&mut self) {
+        self.budget_exhausted_waiting = false;
+        self.required_extra_calls_min = None;
+        self.required_extra_calls_max = None;
+    }
+
     /// Add explicit user-authorized budget for follow-up epochs (`AC19`: never auto-increased).
     pub fn apply_user_top_up(&mut self, extra_calls: u32) {
         if extra_calls == 0 {
@@ -1020,9 +1078,7 @@ impl DiscussionBudgetStateWire {
         }
         self.total_call_limit = self.total_call_limit.saturating_add(extra_calls);
         self.general_pool_limit = self.general_pool_limit.saturating_add(extra_calls);
-        self.budget_exhausted_waiting = false;
-        self.required_extra_calls_min = None;
-        self.required_extra_calls_max = None;
+        self.clear_top_up_wait();
     }
 }
 
@@ -2548,12 +2604,13 @@ pub(crate) fn validate_moderator_prompt_upsert(
 /// - duplicate assignments for the same `(participantId, issueId)`
 /// - nonexistent or future `sourceTurnSeq` (`> max_committed_turn_seq`)
 /// - unknown `issueId`
-/// - required call count exceeding available general budget (excluding Closing Reserve + 3.5 draft)
+///
+/// Budget is deliberately not checked here: a structurally valid plan that exceeds the budget is
+/// not a format error (repair cannot fix it), see [`phase_plan_budget_shortfall`].
 pub(crate) fn validate_phase_plan_before_dispatch(
     spec: &DiscussionSpecWire,
     plan: &ModeratorPhasePlanEnvelope,
     max_committed_turn_seq: u32,
-    budget: &DiscussionBudgetStateWire,
 ) -> Result<(), DiscussionValidationError> {
     if plan.issues.is_empty() {
         return Err(DiscussionValidationError::InvalidInput(
@@ -2579,7 +2636,6 @@ pub(crate) fn validate_phase_plan_before_dispatch(
     let valid_debaters: HashSet<&str> =
         spec.debaters().map(|p| p.participant_id.as_str()).collect();
     let mut seen_pair = HashSet::new();
-    let mut unique_assignees = HashSet::new();
 
     for assignment in &plan.assignments {
         if !valid_debaters.contains(assignment.participant_id.as_str()) {
@@ -2607,16 +2663,41 @@ pub(crate) fn validate_phase_plan_before_dispatch(
                 "PhasePlan assignment references nonexistent or future sourceTurnSeq.",
             ));
         }
-        unique_assignees.insert(assignment.participant_id.as_str());
-    }
-
-    let needed_calls = u32::try_from(unique_assignees.len()).unwrap_or(u32::MAX);
-    if needed_calls > 0 && !budget.can_dispatch_optional_general(needed_calls) {
-        return Err(DiscussionValidationError::InvalidInput(
-            "PhasePlan dispatch exceeds available general execution budget (closing reserve locked).",
-        ));
     }
     Ok(())
+}
+
+/// A structurally valid `PhasePlan` whose distinct assignees exceed the optional general budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PhasePlanBudgetShortfall {
+    /// One call per distinct assigned debater.
+    pub needed: u32,
+    /// Optional general calls dispatchable without invading Closing Reserve or the draft slot.
+    pub available: u32,
+    /// Minimum user top-up that makes the plan dispatchable.
+    pub required_extra: u32,
+}
+
+/// Budget check for a validated `PhasePlan` (`AC23`): `Some` when its distinct assignees cannot be
+/// dispatched without invading Closing Reserve (`N+1`) or the Phase 3.5 draft slot (`1`).
+pub(crate) fn phase_plan_budget_shortfall(
+    assignments: &[DiscussionPhasePlanAssignmentWire],
+    budget: &DiscussionBudgetStateWire,
+) -> Option<PhasePlanBudgetShortfall> {
+    let unique_assignees: HashSet<&str> = assignments
+        .iter()
+        .map(|a| a.participant_id.as_str())
+        .collect();
+    let needed = u32::try_from(unique_assignees.len()).unwrap_or(u32::MAX);
+    if needed == 0 || budget.can_dispatch_optional_general(needed) {
+        return None;
+    }
+    let required_extra = budget.optional_general_shortfall(needed).max(1);
+    Some(PhasePlanBudgetShortfall {
+        needed,
+        available: needed.saturating_sub(required_extra),
+        required_extra,
+    })
 }
 
 pub(crate) fn normalize_skill_id_list(
