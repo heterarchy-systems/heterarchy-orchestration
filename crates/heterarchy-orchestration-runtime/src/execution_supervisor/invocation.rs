@@ -1137,11 +1137,15 @@ fn build_agy_read_only_settings_json(allow_network: bool) -> String {
         "command(uv run pytest*)",
         "command(python3 *)",
     ];
-    const DENY_RULES: [&str; 4] = [
+    // `mcp(*)` is an explicit deny, not an absent rule: absent rules fall back to
+    // "ask", which headless `agy` auto-denies by ending the turn with no output
+    // (built-in tools such as the browser subagent's DevTools tools are MCP-class).
+    const DENY_RULES: [&str; 5] = [
         "write_file(*)",
         "download_url(*)",
         "execute_url(*)",
         "unsandboxed(*)",
+        "mcp(*)",
     ];
     let mut allow: Vec<&str> = ALLOW_BASE.to_vec();
     if allow_network {

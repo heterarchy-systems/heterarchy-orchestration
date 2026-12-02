@@ -648,7 +648,8 @@ async fn agy_verifier_dispatch_snapshot_guards_flag_like_prompt_with_double_dash
                 "write_file(*)",
                 "download_url(*)",
                 "execute_url(*)",
-                "unsandboxed(*)"
+                "unsandboxed(*)",
+                "mcp(*)"
             ],
             "allow": [
                 "command(ls)",

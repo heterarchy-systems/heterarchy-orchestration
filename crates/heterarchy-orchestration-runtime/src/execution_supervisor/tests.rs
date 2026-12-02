@@ -617,7 +617,8 @@ fn resolver_rejects_forbidden_ssd_worktree_and_scrubs_sensitive_and_ssd_env() ->
                 "write_file(*)",
                 "download_url(*)",
                 "execute_url(*)",
-                "unsandboxed(*)"
+                "unsandboxed(*)",
+                "mcp(*)"
             ],
             "allow": [
                 "command(ls)",
