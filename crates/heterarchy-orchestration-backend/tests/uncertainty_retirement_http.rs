@@ -153,7 +153,10 @@ async fn scoped_query_preserves_exact_legacy_unknown_receipt() -> TestResult {
 async fn operation_history_requires_auth_and_exact_workspace_path() -> TestResult {
     let root = std::env::temp_dir().join(format!("operation-history-http-{}", Uuid::now_v7()));
     std::fs::create_dir_all(&root)?;
-    let catalog = McpTokenCatalog::open(root.join("operator-tokens.sqlite3"))?;
+    let pg_schema = heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema::create()?;
+    let database_url =
+        heterarchy_orchestration_auth::PostgresDatabaseUrl::parse(pg_schema.database_url())?;
+    let catalog = McpTokenCatalog::open(&database_url)?;
     let (token_client, token_worker) =
         McpTokenWorker::start(McpTokenService::new(TOKEN_KEY, catalog))?;
     let issued = token_client.issue(McpTokenIssueRequest::new(
@@ -164,7 +167,7 @@ async fn operation_history_requires_auth_and_exact_workspace_path() -> TestResul
     let principal = AuthenticatedPrincipal::DirectToken(DirectTokenId::from_uuid(
         issued.metadata().id().into_uuid(),
     ));
-    let runtime = OrchestrationRuntime::open(&root)?
+    let runtime = OrchestrationRuntime::open(&root, pg_schema.database_url())?
         .with_operator_policy(OperatorPolicy::new(vec![principal])?);
     let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
     let address = listener.local_addr()?;

@@ -398,7 +398,9 @@ mod tests {
         let data_root =
             std::env::temp_dir().join(format!("qualification-rule-auth-{}", Uuid::now_v7()));
         std::fs::create_dir_all(&data_root)?;
-        let runtime = OrchestrationRuntime::open(&data_root)?
+        let pg_schema =
+            heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema::create()?;
+        let runtime = OrchestrationRuntime::open(&data_root, pg_schema.database_url())?
             .with_operator_policy(OperatorPolicy::new(Vec::new())?);
         let state = BackendState::new(runtime, Arc::new(RealtimeHub::new()));
         // This principal represents successful bearer authentication. The

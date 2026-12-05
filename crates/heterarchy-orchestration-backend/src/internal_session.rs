@@ -420,7 +420,9 @@ mod tests {
     };
     use forge_persistence::GlobalRegistry;
     use forge_workspace::LocationService;
-    use heterarchy_orchestration_sessions::{AgentSessionCatalog, SessionCatalogAuthority};
+    use heterarchy_orchestration_sessions::{
+        AgentSessionCatalog, SessionCatalogAuthority, test_postgres::TestPostgresSchema,
+    };
     use serde_json::Value;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use uuid::Uuid;
@@ -461,10 +463,10 @@ mod tests {
     }
 
     fn seed_orchestration_closed(
-        path: &std::path::Path,
+        database_url: &str,
         request: &OpenAgentSession,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut catalog = AgentSessionCatalog::open(path)?;
+        let mut catalog = AgentSessionCatalog::open(database_url)?;
         let open = catalog.open_session(request)?;
         let _closed = catalog.close(
             open.session().id(),
@@ -590,6 +592,7 @@ mod tests {
         server: InternalSessionServerHandle,
         client: ForgeControlClient,
         worker: ForgeControlWorker,
+        _pg_schema: TestPostgresSchema,
     }
 
     async fn start_default_control(
@@ -612,9 +615,9 @@ mod tests {
     async fn start_remote_control(
         fixture: &SessionFixture,
     ) -> Result<RunningRemote, Box<dyn std::error::Error>> {
-        let orchestration_path = fixture.root.join("orchestration-sessions.sqlite3");
-        seed_orchestration_closed(&orchestration_path, &fixture.session)?;
-        let authority = Arc::new(SessionCatalogAuthority::new(orchestration_path));
+        let pg_schema = TestPostgresSchema::create()?;
+        seed_orchestration_closed(pg_schema.database_url(), &fixture.session)?;
+        let authority = Arc::new(SessionCatalogAuthority::new(pg_schema.database_url())?);
         let config = InternalSessionServerConfig::new(
             SocketAddr::from(([127, 0, 0, 1], 0)),
             SERVICE_SECRET,
@@ -640,6 +643,7 @@ mod tests {
             server,
             client,
             worker,
+            _pg_schema: pg_schema,
         })
     }
 
@@ -679,9 +683,8 @@ mod tests {
     async fn partial_request_body_is_cancelled_before_listener_join()
     -> Result<(), Box<dyn std::error::Error>> {
         let fixture = fixture()?;
-        let authority = Arc::new(SessionCatalogAuthority::new(
-            fixture.root.join("sessions.sqlite3"),
-        ));
+        let pg_schema = TestPostgresSchema::create()?;
+        let authority = Arc::new(SessionCatalogAuthority::new(pg_schema.database_url())?);
         let config = InternalSessionServerConfig::new(
             SocketAddr::from(([127, 0, 0, 1], 0)),
             SERVICE_SECRET,
@@ -712,9 +715,8 @@ mod tests {
     async fn failed_listener_is_observed_and_terminal_join_is_retained()
     -> Result<(), Box<dyn std::error::Error>> {
         let fixture = fixture()?;
-        let authority = Arc::new(SessionCatalogAuthority::new(
-            fixture.root.join("sessions.sqlite3"),
-        ));
+        let pg_schema = TestPostgresSchema::create()?;
+        let authority = Arc::new(SessionCatalogAuthority::new(pg_schema.database_url())?);
         let config = InternalSessionServerConfig::new(
             SocketAddr::from(([127, 0, 0, 1], 0)),
             SERVICE_SECRET,

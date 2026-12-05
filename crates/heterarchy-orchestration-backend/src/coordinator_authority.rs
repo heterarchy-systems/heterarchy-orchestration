@@ -1100,6 +1100,7 @@ mod tests {
 
     struct RegistryFixture {
         runtime: heterarchy_orchestration_runtime::OrchestrationRuntime,
+        _pg_schema: heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema,
         _dir: TempDir,
     }
 
@@ -1111,8 +1112,17 @@ mod tests {
             ));
             std::fs::create_dir_all(&path)?;
             let dir = TempDir(path);
-            let runtime = heterarchy_orchestration_runtime::OrchestrationRuntime::open(&dir.0)?;
-            Ok(Self { runtime, _dir: dir })
+            let pg_schema =
+                heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema::create()?;
+            let runtime = heterarchy_orchestration_runtime::OrchestrationRuntime::open(
+                &dir.0,
+                pg_schema.database_url(),
+            )?;
+            Ok(Self {
+                runtime,
+                _pg_schema: pg_schema,
+                _dir: dir,
+            })
         }
     }
 

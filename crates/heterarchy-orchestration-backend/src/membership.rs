@@ -5,15 +5,14 @@ use crate::{
     app_support::{LaneError, validate_workspace_reference},
     forge_membership::MembershipSourceReference,
     wire::membership::{
-        DurableRequestIdPolicyWire, LegacyEnvelopeRequestIdPolicyWire, MemberActivateRequest,
-        MemberActivateResponse, MemberActivationWire, MemberBindingRejectRequest,
-        MemberBindingRejectResponse, MemberBindingRejectionQueryRequest,
-        MemberBindingRejectionQueryResponse, MemberBindingRejectionReasonWire,
-        MemberBindingRejectionReconcileRequest, MemberBindingRejectionReconcileResponse,
-        MemberBindingRejectionWire, MemberCommitWire, MemberConfirmRequest, MemberConfirmResponse,
-        MemberPhaseWire, MemberPrincipalWire, MemberProgressWire, MemberRegisterRequest,
-        MemberRegisterResponse, MemberRegistrationQueryRequest, MemberRegistrationQueryResponse,
-        MemberTarget, MemberTransportWire, SourceRequestIdPolicyWire,
+        MemberActivateRequest, MemberActivateResponse, MemberActivationWire,
+        MemberBindingRejectRequest, MemberBindingRejectResponse,
+        MemberBindingRejectionQueryRequest, MemberBindingRejectionQueryResponse,
+        MemberBindingRejectionReasonWire, MemberBindingRejectionWire, MemberCommitWire,
+        MemberConfirmRequest, MemberConfirmResponse, MemberPhaseWire, MemberPrincipalWire,
+        MemberProgressWire, MemberRegisterRequest, MemberRegisterResponse,
+        MemberRegistrationQueryRequest, MemberRegistrationQueryResponse, MemberTarget,
+        MemberTransportWire,
     },
 };
 use axum::{
@@ -24,9 +23,8 @@ use axum::{
 use forge_domain::{AgentTransportKind, AuthenticatedPrincipal, TimestampMillis};
 use heterarchy_orchestration_operations::{
     AgentBindingActivationRequest, AgentBindingRejectionReason, BindingRejectionAttemptDisposition,
-    BindingRejectionAttemptRequest, BindingRejectionSourceRequestPolicy,
-    LegacyBindingRejectionEnvelopePolicy, RegistrationBindingRejectionReceipt, RegistrationPhase,
-    RegistrationRequest, ResolveBindingRejectionAttempt,
+    BindingRejectionAttemptRequest, RegistrationBindingRejectionReceipt, RegistrationPhase,
+    RegistrationRequest,
 };
 use heterarchy_orchestration_runtime::{
     RuntimeError,
@@ -63,10 +61,6 @@ pub(crate) fn routes() -> Router<BackendState> {
         .route(
             "/internal/v1/workspaces/{workspace_id}/members/binding-rejection/settle",
             post(binding_rejection_settle),
-        )
-        .route(
-            "/internal/v1/workspaces/{workspace_id}/members/binding-rejection/reconcile-pre-admission-no-effect",
-            post(binding_rejection_reconcile),
         )
 }
 
@@ -227,18 +221,17 @@ impl BackendState {
                 attempt.manifest_digest(),
             )
             .map_err(|_| ApiError::WorkspaceScopeUnavailable)?;
-            let consume_attempt = attempt.clone();
-            let disposition = self
-                .catalog_job(move |runtime| {
-                    runtime.consume_member_binding_rejection_resolution(
-                        target,
-                        principal,
-                        consume_attempt.request_id(),
-                        now().map_err(|_| RuntimeError::InvalidInput)?,
-                    )
-                })
-                .await?;
-            return Ok((authority, reference, attempt, disposition));
+            self.catalog_job(move |runtime| {
+                runtime.require_operator(principal)?;
+                runtime.require_open_session(target.session_id, principal)
+            })
+            .await?;
+            return Ok((
+                authority,
+                reference,
+                attempt,
+                BindingRejectionAttemptDisposition::ReadbackRequired,
+            ));
         }
 
         let (authority, reference) = self.member_admit(selected, principal).await?;
@@ -326,19 +319,6 @@ async fn binding_rejection_settle(
 ) -> Result<Json<MemberBindingRejectResponse>, LaneError> {
     let _target = validate(&path, &body.target, Some(body.request_id))?;
     Box::pin(state.reject_member_binding(principal, body))
-        .await
-        .map(Json)
-}
-
-async fn binding_rejection_reconcile(
-    State(state): State<BackendState>,
-    Path(path): Path<String>,
-    Extension(principal): Extension<AuthenticatedPrincipal>,
-    Json(body): Json<MemberBindingRejectionReconcileRequest>,
-) -> Result<Json<MemberBindingRejectionReconcileResponse>, LaneError> {
-    let _target = validate(&path, &body.target, Some(body.request_id))?;
-    state
-        .reconcile_member_binding_rejection_attempt(principal, body)
         .await
         .map(Json)
 }
@@ -658,106 +638,6 @@ impl BackendState {
         })
     }
 
-    pub(crate) async fn reconcile_member_binding_rejection_attempt(
-        &self,
-        principal: AuthenticatedPrincipal,
-        body: MemberBindingRejectionReconcileRequest,
-    ) -> Result<MemberBindingRejectionReconcileResponse, LaneError> {
-        let target = validate(
-            &body.target.scope.workspace_id.to_string(),
-            &body.target,
-            Some(body.request_id),
-        )?;
-        let expected_attempt = digest32(&body.expected_attempt_request_digest)?;
-        let expected_artifact = digest32(&body.expected_legacy_artifact_digest)?;
-        let selected = body.target.clone();
-        let request_id = body.request_id;
-        let resolution_request_id = body.resolution_request_id;
-        let owner = self.clone();
-        let resolution = self
-            .run_owned(async move {
-                owner
-                    .catalog_job(move |runtime| runtime.require_operator(principal))
-                    .await?;
-                let plan = owner
-                    .catalog_job(move |runtime| {
-                        runtime.member_binding_rejection_plan(target, principal, request_id)
-                    })
-                    .await?;
-                let attempt = plan.attempt().cloned().ok_or(ApiError::NotFound)?;
-                if plan.rejection().is_some() || attempt.request_digest() != expected_attempt {
-                    return Err(ApiError::Runtime(RuntimeError::Conflict));
-                }
-                owner.workspace_scope_proof(selected.scope.clone()).await?;
-                let authority = owner
-                    .coordinator_authority
-                    .clone()
-                    .ok_or(ApiError::WorkspaceScopeUnavailable)?;
-                let reference = MembershipSourceReference::new(
-                    attempt.issuer_id(),
-                    attempt.destination_id(),
-                    attempt.migration_id(),
-                    attempt.freeze_revision(),
-                    attempt.manifest_digest(),
-                )
-                .map_err(|_| ApiError::WorkspaceScopeUnavailable)?;
-                let binding = plan.progress().request().binding().clone();
-                let found = authority
-                    .membership_rejection(
-                        selected.scope.clone(),
-                        reference,
-                        binding,
-                        attempt.request_digest(),
-                        owner.member_source_slot().await?,
-                    )
-                    .await
-                    .map_err(source_effect_error)?;
-                if found.is_some() {
-                    return Err(ApiError::Runtime(RuntimeError::Conflict));
-                }
-                let observed_at = now()?;
-                let proof = ResolveBindingRejectionAttempt {
-                    request_id,
-                    resolution_request_id,
-                    expected_attempt_request_digest: expected_attempt,
-                    expected_legacy_client_artifact_digest: expected_artifact,
-                    source_get_observed_at: observed_at,
-                    operator_principal: principal,
-                    resolved_at: observed_at,
-                };
-                owner
-                    .catalog_job(move |runtime| {
-                        runtime.resolve_member_binding_rejection_attempt(target, principal, &proof)
-                    })
-                    .await
-            })
-            .await?;
-        if resolution.durable_uuid_version() != 8 {
-            return Err(ApiError::Runtime(RuntimeError::Conflict).into());
-        }
-        Ok(MemberBindingRejectionReconcileResponse {
-            target: body.target,
-            request_id,
-            resolution_request_id: resolution.resolution_request_id(),
-            attempt_request_digest: hex(&resolution.attempt_request_digest()),
-            legacy_artifact_digest: hex(&resolution.legacy_client_artifact_digest()),
-            legacy_envelope_request_id_policy: match resolution.envelope_policy() {
-                LegacyBindingRejectionEnvelopePolicy::GeneratedUuidV7 => {
-                    LegacyEnvelopeRequestIdPolicyWire::GeneratedUuidV7
-                }
-            },
-            durable_request_id_policy: DurableRequestIdPolicyWire::PersistedUuidV8,
-            source_request_id_policy: match resolution.source_request_policy() {
-                BindingRejectionSourceRequestPolicy::BodyEqualsEnvelope => {
-                    SourceRequestIdPolicyWire::BodyEqualsEnvelope
-                }
-            },
-            source_get_observed_at_ms: resolution.source_get_observed_at().get(),
-            resolved_at_ms: resolution.resolved_at().get(),
-            consumed: resolution.consumed_at().is_some(),
-        })
-    }
-
     pub(crate) async fn query_member(
         &self,
         principal: AuthenticatedPrincipal,
@@ -931,24 +811,6 @@ fn hex16(bytes: &[u8; 16]) -> String {
         output.push(char::from(DIGITS[usize::from(byte & 15)]));
     }
     output
-}
-fn digest32(value: &str) -> Result<[u8; 32], LaneError> {
-    if value.len() != 64
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
-    {
-        return Err(LaneError::InvalidIdentity);
-    }
-    let mut digest = [0_u8; 32];
-    for (index, slot) in digest.iter_mut().enumerate() {
-        *slot = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16)
-            .map_err(|_| LaneError::InvalidIdentity)?;
-    }
-    if digest == [0; 32] {
-        return Err(LaneError::InvalidIdentity);
-    }
-    Ok(digest)
 }
 fn hex(bytes: &[u8; 32]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";

@@ -17,10 +17,12 @@ use crate::wire::swarm::{
     CreateSwarmRunResponse, CreateSwarmVerificationPanelRequest, DispatchSwarmTurnRequest,
     DispatchSwarmTurnResponse, FailSwarmTurnRequest, ForgeConvergeSwarmRequest,
     ForgeConvergeSwarmResponse, ForgeSettleSwarmRequest, ForgeSettleSwarmResponse,
-    KillSwarmMemberRequest, KillSwarmMemberResponse, ListSwarmRunsQuery, PostSwarmMessageRequest,
-    PostSwarmMessageResponse, ReadSwarmMessagesQuery, RecordSwarmVerdictRequest,
-    SettleSwarmRequest, SubscribeSwarmChannelRequest, SubscribeSwarmChannelResponse,
-    SwarmBoardPageResponse, SwarmChannelWire, SwarmMemberWire, SwarmModelSwitchResponse,
+    KillSwarmMemberRequest, KillSwarmMemberResponse, LaunchAutonomousSwarmRequest,
+    LaunchAutonomousSwarmResponse, ListSwarmRunsQuery, PauseAutonomousSwarmRequest,
+    PostSwarmMessageRequest, PostSwarmMessageResponse, ReadSwarmMessagesQuery,
+    RecordSwarmVerdictRequest, ResumeAutonomousSwarmRequest, SettleSwarmRequest,
+    SubscribeSwarmChannelRequest, SubscribeSwarmChannelResponse, SwarmBoardPageResponse,
+    SwarmChannelWire, SwarmDriverControlResponse, SwarmMemberWire, SwarmModelSwitchResponse,
     SwarmRunInspectionResponse, SwarmRunListResponse, SwarmRunWire, SwarmStallCheckRequest,
     SwarmStallCheckResponse, SwarmVerdictWire, SwarmVerificationPanelWire, SwarmWakeupBatchWire,
     SwitchSwarmMemberModelRequest, SyncAutonomyOutboxRequest, SyncAutonomyOutboxResponse,
@@ -79,6 +81,145 @@ impl OrchestrationHttpClient {
             || response.main_channel.workspace_id != workspace_id
             || response.main_channel.swarm_run_id != response.run.swarm_run_id
             || response.main_channel.channel_id.is_nil()
+        {
+            return Err(ClientError::UnknownOutcome { readback });
+        }
+        Ok(response)
+    }
+
+    /// Launch an autonomous, staged-wave, or manual-roster Swarm run executed natively
+    /// inside the Orchestration backend daemon.
+    ///
+    /// # Errors
+    /// Rejects malformed identities/inputs, bounded transport failures, typed
+    /// service rejections, or uncertain launch outcomes.
+    pub async fn launch_autonomous_swarm(
+        &self,
+        authorization: &HeaderValue,
+        workspace_id: Uuid,
+        request: &LaunchAutonomousSwarmRequest,
+    ) -> Result<LaunchAutonomousSwarmResponse, ClientError> {
+        require_identity(workspace_id)?;
+        let nonce = canonical_identity(&request.request_id)?;
+        if request.prompt.trim().is_empty()
+            || !(1..=12).contains(&request.count)
+            || request.coordinator_provider.trim().is_empty()
+            || request.coordinator_model_id.trim().is_empty()
+            || request.coordinator_effect.trim().is_empty()
+            || request.default_worktree_path.trim().is_empty()
+        {
+            return Err(ClientError::InvalidRequest);
+        }
+        if let Some(forge_sid) = &request.forge_session_id {
+            let _ = canonical_identity(forge_sid)?;
+        }
+        if let Some(pid) = &request.participant_id {
+            let _ = canonical_identity(pid)?;
+        }
+        let readback = ReadbackTarget::SwarmRunCreate {
+            workspace_id,
+            request_id: nonce,
+        };
+        let response: LaunchAutonomousSwarmResponse = self
+            .call(
+                authorization,
+                Method::POST,
+                format!("/v1/workspaces/{workspace_id}/swarms/launch"),
+                Some(request),
+                Some(readback.clone()),
+            )
+            .await?;
+        if !valid_swarm_run(&response.run, workspace_id)
+            || response.main_channel.workspace_id != workspace_id
+            || response.main_channel.swarm_run_id != response.run.swarm_run_id
+            || response.main_channel.channel_id.is_nil()
+            || response.driver_status.is_empty()
+        {
+            return Err(ClientError::UnknownOutcome { readback });
+        }
+        Ok(response)
+    }
+
+    /// Cooperatively pause an active autonomous Swarm driver while keeping the run `ACTIVE`.
+    ///
+    /// # Errors
+    /// Rejects nil identities, bounded transport failures, typed service rejections,
+    /// or uncorrelated control responses.
+    pub async fn pause_autonomous_swarm(
+        &self,
+        authorization: &HeaderValue,
+        workspace_id: Uuid,
+        swarm_run_id: Uuid,
+        request: &PauseAutonomousSwarmRequest,
+    ) -> Result<SwarmDriverControlResponse, ClientError> {
+        require_identity(workspace_id)?;
+        require_identity(swarm_run_id)?;
+        let request_id = request
+            .request_id
+            .as_deref()
+            .map(canonical_identity)
+            .transpose()?;
+        let readback = ReadbackTarget::SwarmRunMutation {
+            workspace_id,
+            swarm_run_id,
+            request_id,
+        };
+        let response: SwarmDriverControlResponse = self
+            .call(
+                authorization,
+                Method::POST,
+                format!("/v1/workspaces/{workspace_id}/swarms/{swarm_run_id}/pause"),
+                Some(request),
+                Some(readback.clone()),
+            )
+            .await?;
+        if response.run.swarm_run_id != swarm_run_id
+            || !valid_swarm_run(&response.run, workspace_id)
+            || response.driver_status.is_empty()
+        {
+            return Err(ClientError::UnknownOutcome { readback });
+        }
+        Ok(response)
+    }
+
+    /// Resume a paused or idle `ACTIVE` autonomous Swarm run from durable board/member watermarks.
+    ///
+    /// # Errors
+    /// Rejects malformed identities/paths, bounded transport failures, typed service
+    /// rejections, or uncorrelated control responses.
+    pub async fn resume_autonomous_swarm(
+        &self,
+        authorization: &HeaderValue,
+        workspace_id: Uuid,
+        swarm_run_id: Uuid,
+        request: &ResumeAutonomousSwarmRequest,
+    ) -> Result<SwarmDriverControlResponse, ClientError> {
+        require_identity(workspace_id)?;
+        require_identity(swarm_run_id)?;
+        let request_id = canonical_identity(&request.request_id)?;
+        if request.default_worktree_path.trim().is_empty() {
+            return Err(ClientError::InvalidRequest);
+        }
+        if let Some(forge_sid) = &request.forge_session_id {
+            let _ = canonical_identity(forge_sid)?;
+        }
+        let readback = ReadbackTarget::SwarmRunMutation {
+            workspace_id,
+            swarm_run_id,
+            request_id: Some(request_id),
+        };
+        let response: SwarmDriverControlResponse = self
+            .call(
+                authorization,
+                Method::POST,
+                format!("/v1/workspaces/{workspace_id}/swarms/{swarm_run_id}/resume"),
+                Some(request),
+                Some(readback.clone()),
+            )
+            .await?;
+        if response.run.swarm_run_id != swarm_run_id
+            || !valid_swarm_run(&response.run, workspace_id)
+            || response.driver_status.is_empty()
         {
             return Err(ClientError::UnknownOutcome { readback });
         }

@@ -37,9 +37,9 @@ const DEADLINE: Duration = Duration::from_secs(5);
 async fn retired_routes_are_absent_and_generic_history_remains() -> TestResult {
     let root = std::env::temp_dir().join(format!("provider-retirement-{}", Uuid::now_v7()));
     std::fs::create_dir_all(&root)?;
-    let (token_client, token_worker, bearer, principal) = token_authority(&root)?;
+    let (pg_schema, token_client, token_worker, bearer, principal) = token_authority()?;
 
-    let runtime = OrchestrationRuntime::open(&root)?
+    let runtime = OrchestrationRuntime::open(&root, pg_schema.database_url())?
         .with_operator_policy(OperatorPolicy::new(vec![principal])?);
     let profile_request_id = Uuid::now_v7();
     let profile_command = || AgentProfileCreateCommand {
@@ -241,15 +241,17 @@ async fn assert_provider_route_contracts(
     Ok(())
 }
 
-fn token_authority(
-    root: &std::path::Path,
-) -> TestResult<(
+fn token_authority() -> TestResult<(
+    heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema,
     heterarchy_orchestration_auth::McpTokenClient,
     McpTokenWorker<McpTokenCatalog>,
     HeaderValue,
     AuthenticatedPrincipal,
 )> {
-    let catalog = McpTokenCatalog::open(root.join("operator-tokens.sqlite3"))?;
+    let pg_schema = heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema::create()?;
+    let database_url =
+        heterarchy_orchestration_auth::PostgresDatabaseUrl::parse(pg_schema.database_url())?;
+    let catalog = McpTokenCatalog::open(&database_url)?;
     let (client, worker) = McpTokenWorker::start(McpTokenService::new([0x74; 32], catalog))?;
     let issued = client.issue(McpTokenIssueRequest::new(
         McpTokenLabel::new("provider retirement HTTP fixture".to_owned())?,
@@ -260,7 +262,7 @@ fn token_authority(
     let principal = AuthenticatedPrincipal::DirectToken(DirectTokenId::from_uuid(
         issued.metadata().id().into_uuid(),
     ));
-    Ok((client, worker, bearer, principal))
+    Ok((pg_schema, client, worker, bearer, principal))
 }
 
 fn admission_request(session_id: Uuid) -> AgentRequestAdmissionRequest {

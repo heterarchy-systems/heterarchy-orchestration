@@ -8,7 +8,6 @@ pub mod approval;
 pub mod auth;
 pub mod autonomy_cli;
 pub mod autonomy_loop;
-pub mod binding_rejection_trust;
 mod broker_config;
 mod catalog_execution;
 mod cli_config;
@@ -31,6 +30,7 @@ mod handoff;
 mod mission_evaluation;
 mod mission_evidence;
 mod mission_t2_checkpoint;
+pub mod model_catalog_http;
 mod node_assignment_admission;
 pub mod node_chat;
 pub mod node_team;
@@ -54,6 +54,7 @@ pub mod realtime;
 pub mod session_process;
 mod sessions;
 pub mod swarm_cli;
+mod swarm_driver;
 pub mod swarm_http;
 pub mod teams;
 pub mod token_cli;
@@ -76,10 +77,11 @@ use axum::{Extension, Json, Router};
 use forge_domain::{AuthenticatedPrincipal, ForgeBackendId, OrchestrationIssuerId};
 use heterarchy_orchestration_auth::{
     McpTokenBootstrapMode, McpTokenClient, McpTokenRuntime, McpTokenRuntimeError,
+    PostgresDatabaseUrl,
 };
 use heterarchy_orchestration_operations::{
     BrokerClusterConfig, ConfigureAdmissionIssuerCommand, MAX_ADMISSION_TTL_MS,
-    MIN_ADMISSION_TTL_MS, TrustedLegacyBindingRejectionDeployment,
+    MIN_ADMISSION_TTL_MS,
 };
 use heterarchy_orchestration_runtime::execution_supervisor::{
     LocalProcessRunner, LocalProcessRunnerConfig,
@@ -181,12 +183,12 @@ impl SwarmHostOptions {
 pub struct BackendConfig {
     listen: SocketAddr,
     data_root: std::path::PathBuf,
+    database_url: PostgresDatabaseUrl,
     pepper_file: Option<std::path::PathBuf>,
     token_authority: TokenAuthorityBootstrap,
     operator_policy: heterarchy_orchestration_runtime::access::OperatorPolicy,
     coordinator_authority: Option<coordinator_authority::CoordinatorAuthority>,
     admission_issuer: Option<AdmissionIssuerBootstrap>,
-    trusted_binding_rejection_legacy_deployments: Vec<TrustedLegacyBindingRejectionDeployment>,
     broker_cluster: Option<BrokerClusterConfig>,
     embedded_session_authority: Option<session_process::EmbeddedSessionAuthorityConfig>,
     swarm_options: SwarmHostOptions,
@@ -278,13 +280,18 @@ impl BackendConfig {
     /// # Errors
     /// Rejects non-loopback listeners because authenticated remote ingress is a
     /// separate capability and is not part of this cutover slice.
-    pub fn new(listen: SocketAddr, data_root: std::path::PathBuf) -> Result<Self, BackendError> {
+    pub fn new(
+        listen: SocketAddr,
+        data_root: std::path::PathBuf,
+        database_url: PostgresDatabaseUrl,
+    ) -> Result<Self, BackendError> {
         if !listen.ip().is_loopback() {
             return Err(BackendError::NonLoopbackListener);
         }
         Ok(Self {
             listen,
             data_root,
+            database_url,
             pepper_file: None,
             token_authority: TokenAuthorityBootstrap::AppGlobal(
                 McpTokenBootstrapMode::ExistingAuthority,
@@ -292,11 +299,15 @@ impl BackendConfig {
             operator_policy: heterarchy_orchestration_runtime::access::OperatorPolicy::default(),
             coordinator_authority: None,
             admission_issuer: None,
-            trusted_binding_rejection_legacy_deployments: Vec::new(),
             broker_cluster: None,
             embedded_session_authority: None,
             swarm_options: SwarmHostOptions::default(),
         })
+    }
+
+    #[must_use]
+    pub const fn database_url(&self) -> &PostgresDatabaseUrl {
+        &self.database_url
     }
 
     /// Configure a bearer-token file path injected as `HETERARCHY_ORCHESTRATION_BEARER_FILE`
@@ -400,15 +411,6 @@ impl BackendConfig {
     }
 
     #[must_use]
-    pub fn with_trusted_binding_rejection_legacy_deployments(
-        mut self,
-        deployments: Vec<TrustedLegacyBindingRejectionDeployment>,
-    ) -> Self {
-        self.trusted_binding_rejection_legacy_deployments = deployments;
-        self
-    }
-
-    #[must_use]
     pub const fn admission_issuer(&self) -> Option<AdmissionIssuerBootstrap> {
         self.admission_issuer
     }
@@ -428,6 +430,7 @@ fn start_authorities(
     bootstrap: TokenAuthorityBootstrap,
     data_root: &Path,
     pepper_file: Option<std::path::PathBuf>,
+    database_url: &PostgresDatabaseUrl,
 ) -> Result<McpTokenRuntime, BackendError> {
     match bootstrap {
         TokenAuthorityBootstrap::AppGlobal(mode) => {
@@ -446,8 +449,8 @@ fn start_authorities(
                         .map_err(BackendError::TokenPaths)?;
                 }
             }
-            let tokens =
-                McpTokenRuntime::start(&paths, mode).map_err(BackendError::TokenAuthority)?;
+            let tokens = McpTokenRuntime::start(database_url, &paths, mode)
+                .map_err(BackendError::TokenAuthority)?;
             Ok(tokens)
         }
         TokenAuthorityBootstrap::Runtime(tokens) => Ok(tokens),
@@ -462,6 +465,47 @@ fn pepper_candidate_exists(path: &Path) -> Result<bool, BackendError> {
     }
 }
 
+fn attach_swarm_snapshot_committed_hook(
+    dispatcher: SwarmRuntimeDispatcher<LocalProcessRunner>,
+    realtime: Arc<RealtimeHub>,
+) -> SwarmRuntimeDispatcher<LocalProcessRunner> {
+    dispatcher.with_snapshot_committed_hook(move |wakeup_batch, committed_snapshot| {
+        let occurred_at_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))
+            .unwrap_or_default();
+        let member = wakeup_batch.member();
+        let workspace_id = Some(member.workspace_id().into_uuid());
+        let revision = member.attempt_epoch().max(1);
+        if let Err(error) = realtime.publish(RealtimeEvent {
+            kind: RealtimeEventKind::ExecutionSnapshotCommitted,
+            resource_id: committed_snapshot.snapshot_id(),
+            resource_revision: revision,
+            workspace_id,
+            occurred_at_ms,
+        }) {
+            warn!(
+                ?error,
+                snapshot_id = %committed_snapshot.snapshot_id(),
+                "realtime ExecutionSnapshotCommitted publish rejected after snapshot commit"
+            );
+        }
+        if let Err(error) = realtime.publish(RealtimeEvent {
+            kind: RealtimeEventKind::SwarmMemberStateChanged,
+            resource_id: member.member_id(),
+            resource_revision: revision,
+            workspace_id,
+            occurred_at_ms,
+        }) {
+            warn!(
+                ?error,
+                member_id = %member.member_id(),
+                "realtime SwarmMemberStateChanged publish rejected after snapshot commit"
+            );
+        }
+    })
+}
+
 #[derive(Debug, Clone)]
 struct BackendState {
     runtime: Arc<OrchestrationRuntime>,
@@ -471,9 +515,13 @@ struct BackendState {
     forge_query_slots: Arc<Semaphore>,
     discussion_harness_slots: Arc<Semaphore>,
     discussion_harness_path: Option<std::path::PathBuf>,
+    model_catalog_store: Option<
+        Arc<heterarchy_orchestration_runtime::swarm_autonomous::model_catalog::ModelCatalogStore>,
+    >,
     discussion_manager: discussion::DiscussionManager,
     process_runner: LocalProcessRunner,
     swarm_dispatcher: Arc<SwarmRuntimeDispatcher<LocalProcessRunner>>,
+    swarm_drivers: swarm_driver::SwarmAutonomousDriverRegistry,
     autonomy_outbox: heterarchy_orchestration_runtime::AutonomyOutboxBridge,
 }
 
@@ -488,9 +536,9 @@ impl BackendState {
             LocalProcessRunnerConfig::new()
                 .with_snapshot_output_dir(Some(runtime.data_root().join("snapshot-outputs"))),
         );
-        let swarm_dispatcher = Arc::new(SwarmRuntimeDispatcher::from_runtime(
-            runtime.as_ref(),
-            process_runner.clone(),
+        let swarm_dispatcher = Arc::new(attach_swarm_snapshot_committed_hook(
+            SwarmRuntimeDispatcher::from_runtime(runtime.as_ref(), process_runner.clone()),
+            Arc::clone(&realtime),
         ));
         let discussion_manager =
             discussion::DiscussionManager::new(runtime.data_root().to_path_buf());
@@ -503,9 +551,11 @@ impl BackendState {
             forge_query_slots: Arc::new(Semaphore::new(4)),
             discussion_harness_slots: Arc::new(Semaphore::new(4)),
             discussion_harness_path: None,
+            model_catalog_store: None,
             discussion_manager,
             process_runner,
             swarm_dispatcher,
+            swarm_drivers: swarm_driver::SwarmAutonomousDriverRegistry::new(),
             autonomy_outbox,
         }
     }
@@ -517,10 +567,21 @@ impl BackendState {
     }
 
     #[cfg(test)]
+    pub(crate) fn with_model_catalog_store(
+        mut self,
+        store: Arc<
+            heterarchy_orchestration_runtime::swarm_autonomous::model_catalog::ModelCatalogStore,
+        >,
+    ) -> Self {
+        self.model_catalog_store = Some(store);
+        self
+    }
+
+    #[cfg(test)]
     pub(crate) fn with_process_runner(mut self, process_runner: LocalProcessRunner) -> Self {
-        let swarm_dispatcher = Arc::new(SwarmRuntimeDispatcher::from_runtime(
-            self.runtime.as_ref(),
-            process_runner.clone(),
+        let swarm_dispatcher = Arc::new(attach_swarm_snapshot_committed_hook(
+            SwarmRuntimeDispatcher::from_runtime(self.runtime.as_ref(), process_runner.clone()),
+            Arc::clone(&self.realtime),
         ));
         self.process_runner = process_runner;
         self.swarm_dispatcher = swarm_dispatcher;
@@ -1202,15 +1263,26 @@ impl BackendState {
     }
 
     fn stop_admission(&self) {
+        self.swarm_drivers.stop_admission(&self.swarm_dispatcher);
         self.catalog_execution.stop_admission();
         self.discussion_manager.stop_admission();
         self.realtime.shutdown();
     }
 
     async fn drain(&self) {
+        self.swarm_drivers.drain().await;
         self.discussion_manager.drain().await;
         self.catalog_execution.drain().await;
     }
+}
+
+async fn bootstrap_process_model_catalog() -> Result<(), BackendError> {
+    tokio::task::spawn_blocking(
+        heterarchy_orchestration_runtime::swarm_autonomous::model_catalog::init_process_model_catalog,
+    )
+    .await
+    .map_err(|_| BackendError::ModelCatalogJobFailed)??;
+    Ok(())
 }
 
 /// Start the standalone Orchestration backend and serve until cancellation.
@@ -1221,23 +1293,26 @@ pub async fn serve(
     config: BackendConfig,
     cancellation: CancellationToken,
 ) -> Result<(), BackendError> {
+    bootstrap_process_model_catalog().await?;
     let listen = config.listen();
     let data_root = config.data_root().to_path_buf();
     let admission_issuer = config.admission_issuer;
-    let token_runtime = start_authorities(config.token_authority, &data_root, config.pepper_file)?;
-    let mut runtime = match config.broker_cluster {
-        Some(cluster) => OrchestrationRuntime::open_with_broker_cluster(&data_root, cluster)?,
-        None => OrchestrationRuntime::open(&data_root)?,
+    let database_url = config.database_url;
+    let token_runtime = start_authorities(
+        config.token_authority,
+        &data_root,
+        config.pepper_file,
+        &database_url,
+    )?;
+    let runtime = match config.broker_cluster {
+        Some(cluster) => OrchestrationRuntime::open_with_broker_cluster(
+            &data_root,
+            database_url.as_str(),
+            cluster,
+        )?,
+        None => OrchestrationRuntime::open(&data_root, database_url.as_str())?,
     }
     .with_operator_policy(config.operator_policy);
-    if !config
-        .trusted_binding_rejection_legacy_deployments
-        .is_empty()
-    {
-        runtime = runtime.with_trusted_binding_rejection_legacy_deployments(
-            config.trusted_binding_rejection_legacy_deployments,
-        );
-    }
     if let Some(issuer) = admission_issuer {
         let now_ms = startup_timestamp_millis()?;
         runtime
@@ -1250,8 +1325,7 @@ pub async fn serve(
             .map(|_| ())?;
     }
     let embedded_session =
-        start_embedded_session_authority(&data_root, listen, config.embedded_session_authority)
-            .await?;
+        start_embedded_session_authority(listen, config.embedded_session_authority).await?;
     let result = supervise_http_and_session_authority(
         Arc::new(runtime),
         listen,
@@ -1268,7 +1342,6 @@ pub async fn serve(
 }
 
 async fn start_embedded_session_authority(
-    data_root: &Path,
     backend_listen: SocketAddr,
     config: Option<session_process::EmbeddedSessionAuthorityConfig>,
 ) -> Result<Option<session_process::EmbeddedSessionAuthorityHandle>, BackendError> {
@@ -1279,16 +1352,6 @@ async fn start_embedded_session_authority(
         return Err(BackendError::SessionAuthority(
             session_process::SessionAuthorityProcessError::InvalidConfiguration,
         ));
-    }
-    let default_session_catalog = data_root.join("agent-sessions.sqlite3");
-    if session_cfg.catalog_path() == default_session_catalog {
-        let init_path = default_session_catalog;
-        tokio::task::spawn_blocking(move || {
-            heterarchy_orchestration_sessions::AgentSessionCatalog::open(init_path).map(|_| ())
-        })
-        .await
-        .map_err(session_process::SessionAuthorityProcessError::PreparationJoin)?
-        .map_err(session_process::SessionAuthorityProcessError::Catalog)?;
     }
     session_process::EmbeddedSessionAuthorityHandle::start(session_cfg)
         .await
@@ -1384,6 +1447,7 @@ pub async fn serve_with_runtime_and_swarm_options(
     if !listen.ip().is_loopback() {
         return Err(BackendError::NonLoopbackListener);
     }
+    bootstrap_process_model_catalog().await?;
     let coordinator_authority = match coordinator_authority {
         Some(authority) => {
             let configured_scopes = authority
@@ -1405,14 +1469,17 @@ pub async fn serve_with_runtime_and_swarm_options(
             .with_snapshot_output_dir(Some(runtime.data_root().join("snapshot-outputs")));
     }
     let process_runner = LocalProcessRunner::new(process_runner_config);
-    let swarm_dispatcher =
+    let realtime = Arc::new(RealtimeHub::new());
+    let swarm_dispatcher = attach_swarm_snapshot_committed_hook(
         SwarmRuntimeDispatcher::from_runtime(runtime.as_ref(), process_runner.clone())
             .with_orchestration_backend_addr(address)
             .map_err(|_| BackendError::SwarmDispatcherBootstrap)?
             .with_optional_worker_bearer_file(swarm_options.worker_bearer_file)
-            .map_err(|_| BackendError::SwarmDispatcherBootstrap)?;
+            .map_err(|_| BackendError::SwarmDispatcherBootstrap)?,
+        Arc::clone(&realtime),
+    );
     let destination_id = runtime.destination_id();
-    let mut state = BackendState::new_shared(runtime, Arc::new(RealtimeHub::new()));
+    let mut state = BackendState::new_shared(runtime, realtime);
     state.coordinator_authority = coordinator_authority;
     state.process_runner = process_runner;
     state.swarm_dispatcher = Arc::new(swarm_dispatcher);
@@ -1425,6 +1492,30 @@ pub async fn serve_with_runtime_and_swarm_options(
         "heterarchy orchestration backend ready"
     );
 
+    let catalog_poller_cancel = cancellation.child_token();
+    let catalog_poller =
+        heterarchy_orchestration_runtime::swarm_autonomous::model_catalog::process_model_catalog_is_file_backed()
+            .then(|| {
+                let stop = catalog_poller_cancel.clone();
+                tokio::spawn(async move {
+                    let mut ticker = tokio::time::interval(std::time::Duration::from_secs(2));
+                    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    ticker.tick().await;
+                    loop {
+                        tokio::select! {
+                            biased;
+                            () = stop.cancelled() => break,
+                            _ = ticker.tick() => {
+                                let _ = tokio::task::spawn_blocking(
+                                    heterarchy_orchestration_runtime::swarm_autonomous::model_catalog::refresh_model_catalog_blocking,
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                })
+            });
+
     let shutdown_state = state.clone();
     let shutdown_auth = authorizer.clone();
     let shutdown = async move {
@@ -1435,6 +1526,10 @@ pub async fn serve_with_runtime_and_swarm_options(
     let serve_result = axum::serve(connections::BoundedListener::new(listener), router)
         .with_graceful_shutdown(shutdown)
         .await;
+    catalog_poller_cancel.cancel();
+    if let Some(poller) = catalog_poller {
+        let _ = poller.await;
+    }
     state.stop_admission();
     state.drain().await;
     authorizer.stop_admission();
@@ -1478,7 +1573,8 @@ fn router(state: BackendState, authorizer: auth::BearerAuthorizer) -> Router {
         .merge(broker_config::routes())
         .merge(cli_config::routes())
         .merge(discussion_harness::routes())
-        .merge(discussion::routes())
+        .merge(model_catalog_http::routes())
+        .merge(discussion::routes(state.clone()))
         .merge(approval::routes())
         .merge(leadership::routes())
         .merge(provisioning::routes())
@@ -1940,6 +2036,13 @@ pub enum BackendError {
     SessionAuthority(#[from] session_process::SessionAuthorityProcessError),
     #[error("Orchestration startup clock is unavailable")]
     StartupClock,
+    #[error("model catalog bootstrap failed: {0}")]
+    ModelCatalog(
+        #[from]
+        heterarchy_orchestration_runtime::swarm_autonomous::model_catalog::ModelCatalogError,
+    ),
+    #[error("model catalog bootstrap task failed to join")]
+    ModelCatalogJobFailed,
     #[error("Orchestration runtime bootstrap failed")]
     Runtime(#[from] RuntimeError),
     #[error("Orchestration listener failed")]
@@ -1957,28 +2060,26 @@ mod tests {
         McpTokenCatalog, McpTokenRuntime, McpTokenService, McpTokenWorker,
     };
     use heterarchy_orchestration_runtime::RuntimeError;
+    use heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema;
 
     fn test_token_runtime(
-        label: &str,
-    ) -> Result<(McpTokenRuntime, std::path::PathBuf), Box<dyn std::error::Error>> {
-        let root = std::env::temp_dir().join(format!(
-            "backend-admission-issuer-token-{label}-{}",
-            Uuid::now_v7()
-        ));
-        std::fs::create_dir_all(&root)?;
-        let catalog = McpTokenCatalog::open(root.join("mcp-tokens.sqlite3"))?;
+        database_url: &PostgresDatabaseUrl,
+    ) -> Result<McpTokenRuntime, Box<dyn std::error::Error>> {
+        let catalog = McpTokenCatalog::open(database_url)?;
         let (client, worker) = McpTokenWorker::start(McpTokenService::new([0x5a; 32], catalog))?;
-        Ok((McpTokenRuntime::from_parts(client, worker), root))
+        Ok(McpTokenRuntime::from_parts(client, worker))
     }
 
     async fn serve_once(
         root: &std::path::Path,
+        database_url: &PostgresDatabaseUrl,
         issuer: AdmissionIssuerBootstrap,
         token_runtime: McpTokenRuntime,
     ) -> Result<(), BackendError> {
         let config = BackendConfig::new(
             std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
             root.to_path_buf(),
+            database_url.clone(),
         )?
         .with_admission_issuer(issuer)
         .with_token_authority(TokenAuthorityBootstrap::Runtime(token_runtime));
@@ -2000,10 +2101,15 @@ mod tests {
     }
 
     #[test]
-    fn backend_config_defaults_to_no_admission_issuer_bootstrap() -> Result<(), BackendError> {
+    fn backend_config_defaults_to_no_admission_issuer_bootstrap()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let database_url = PostgresDatabaseUrl::parse(
+            "postgresql://heterarchy:heterarchy@127.0.0.1:5433/heterarchy_orchestration_test",
+        )?;
         let config = BackendConfig::new(
             std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
             std::env::temp_dir(),
+            database_url,
         )?;
         assert!(config.admission_issuer().is_none());
         Ok(())
@@ -2015,27 +2121,27 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("backend-admission-issuer-{}", Uuid::now_v7()));
         std::fs::create_dir_all(&root)?;
+        let pg_schema = TestPostgresSchema::create()?;
+        let database_url = PostgresDatabaseUrl::parse(pg_schema.database_url())?;
         let issuer = AdmissionIssuerBootstrap::new(
             OrchestrationIssuerId::from_uuid(Uuid::from_u128(0xA101)),
             ForgeBackendId::from_uuid(Uuid::from_u128(0xA102)),
             300_000,
         )?;
 
-        let (token, token_root) = test_token_runtime("first")?;
-        serve_once(&root, issuer, token).await?;
-        std::fs::remove_dir_all(token_root)?;
+        let token = test_token_runtime(&database_url)?;
+        serve_once(&root, &database_url, issuer, token).await?;
         let first = stored_issuer(&root)?;
 
-        let (token, token_root) = test_token_runtime("replay")?;
-        serve_once(&root, issuer, token).await?;
-        std::fs::remove_dir_all(token_root)?;
+        let token = test_token_runtime(&database_url)?;
+        serve_once(&root, &database_url, issuer, token).await?;
         let replay = stored_issuer(&root)?;
         assert_eq!(replay, first);
         assert_eq!(replay.issuer(), issuer.issuer_id());
         assert_eq!(replay.backend_id(), issuer.backend_id());
         assert_eq!(replay.admission_ttl_ms(), issuer.admission_ttl_ms());
 
-        let reopened = OrchestrationRuntime::open(&root)?;
+        let reopened = OrchestrationRuntime::open(&root, database_url.as_str())?;
         drop(reopened);
         std::fs::remove_dir_all(root)?;
         Ok(())
@@ -2049,6 +2155,8 @@ mod tests {
             Uuid::now_v7()
         ));
         std::fs::create_dir_all(&root)?;
+        let pg_schema = TestPostgresSchema::create()?;
+        let database_url = PostgresDatabaseUrl::parse(pg_schema.database_url())?;
         let first = AdmissionIssuerBootstrap::new(
             OrchestrationIssuerId::from_uuid(Uuid::from_u128(0xA201)),
             ForgeBackendId::from_uuid(Uuid::from_u128(0xA202)),
@@ -2060,21 +2168,19 @@ mod tests {
             300_000,
         )?;
 
-        let (token, token_root) = test_token_runtime("conflict-first")?;
-        serve_once(&root, first, token).await?;
-        std::fs::remove_dir_all(token_root)?;
+        let token = test_token_runtime(&database_url)?;
+        serve_once(&root, &database_url, first, token).await?;
         let original = stored_issuer(&root)?;
 
-        let (token, token_root) = test_token_runtime("conflict-second")?;
-        let result = serve_once(&root, second, token).await;
-        std::fs::remove_dir_all(token_root)?;
+        let token = test_token_runtime(&database_url)?;
+        let result = serve_once(&root, &database_url, second, token).await;
         assert!(matches!(
             result,
             Err(BackendError::Runtime(RuntimeError::Conflict))
         ));
         assert_eq!(stored_issuer(&root)?, original);
 
-        let reopened = OrchestrationRuntime::open(&root)?;
+        let reopened = OrchestrationRuntime::open(&root, database_url.as_str())?;
         drop(reopened);
         std::fs::remove_dir_all(root)?;
         Ok(())
@@ -2085,7 +2191,8 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let root = std::env::temp_dir().join(format!("readiness-scope-{}", Uuid::now_v7()));
         std::fs::create_dir_all(&root)?;
-        let runtime = OrchestrationRuntime::open(&root)?;
+        let pg_schema = TestPostgresSchema::create()?;
+        let runtime = OrchestrationRuntime::open(&root, pg_schema.database_url())?;
         let state = BackendState::new(runtime, Arc::new(RealtimeHub::new()));
         let Json(response) = ready(State(state.clone()))
             .await
@@ -2107,7 +2214,8 @@ mod tests {
         use heterarchy_orchestration_runtime::provisioning::AgentRequestSubmit;
         let root = std::env::temp_dir().join(format!("coordinator-authority-{}", Uuid::now_v7()));
         std::fs::create_dir(&root)?;
-        let runtime = OrchestrationRuntime::open(&root)?;
+        let pg_schema = TestPostgresSchema::create()?;
+        let runtime = OrchestrationRuntime::open(&root, pg_schema.database_url())?;
         let principal = AuthenticatedPrincipal::DirectToken(
             forge_domain::DirectTokenId::from_uuid(Uuid::now_v7()),
         );
@@ -2157,12 +2265,14 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("leadership-scope-unavailable-{}", Uuid::now_v7()));
         std::fs::create_dir(&root)?;
+        let pg_schema = TestPostgresSchema::create()?;
         let principal = AuthenticatedPrincipal::DirectToken(
             forge_domain::DirectTokenId::from_uuid(Uuid::now_v7()),
         );
-        let runtime = OrchestrationRuntime::open(&root)?.with_operator_policy(
-            heterarchy_orchestration_runtime::access::OperatorPolicy::new(vec![principal])?,
-        );
+        let runtime = OrchestrationRuntime::open(&root, pg_schema.database_url())?
+            .with_operator_policy(
+                heterarchy_orchestration_runtime::access::OperatorPolicy::new(vec![principal])?,
+            );
         let state = BackendState::new(runtime, Arc::new(RealtimeHub::new()));
         let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let projection_ran = ran.clone();
@@ -2198,7 +2308,8 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let root = std::env::temp_dir().join(format!("approval-scope-{}", Uuid::now_v7()));
         std::fs::create_dir(&root)?;
-        let runtime = OrchestrationRuntime::open(&root)?;
+        let pg_schema = TestPostgresSchema::create()?;
+        let runtime = OrchestrationRuntime::open(&root, pg_schema.database_url())?;
         let principal = AuthenticatedPrincipal::DirectToken(
             forge_domain::DirectTokenId::from_uuid(Uuid::now_v7()),
         );
@@ -2295,8 +2406,9 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let root = std::env::temp_dir().join(format!("profile-events-{}", Uuid::now_v7()));
         std::fs::create_dir(&root)?;
+        let pg_schema = TestPostgresSchema::create()?;
         let state = BackendState::new(
-            OrchestrationRuntime::open(&root)?,
+            OrchestrationRuntime::open(&root, pg_schema.database_url())?,
             Arc::new(RealtimeHub::new()),
         );
         let nonce = Uuid::now_v7();
@@ -2348,8 +2460,9 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let root = std::env::temp_dir().join(format!("catalog-drain-{}", Uuid::now_v7()));
         std::fs::create_dir(&root)?;
+        let pg_schema = TestPostgresSchema::create()?;
         let state = BackendState::new(
-            OrchestrationRuntime::open(&root)?,
+            OrchestrationRuntime::open(&root, pg_schema.database_url())?,
             Arc::new(RealtimeHub::new()),
         );
         let blocked = state
@@ -2411,23 +2524,27 @@ mod tests {
         const CHILD_MODE_ENV: &str = "HETERARCHY_TEST_AUTH_BOOTSTRAP_MODE";
         const CHILD_DATA_ENV: &str = "HETERARCHY_TEST_AUTH_BOOTSTRAP_DATA";
         const CHILD_PEPPER_ENV: &str = "HETERARCHY_TEST_AUTH_BOOTSTRAP_PEPPER";
+        const CHILD_DB_URL_ENV: &str = "HETERARCHY_TEST_AUTH_BOOTSTRAP_DB_URL";
 
-        if let (Some(mode), Some(data_dir)) = (
+        if let (Some(mode), Some(data_dir), Some(db_url)) = (
             std::env::var_os(CHILD_MODE_ENV),
             std::env::var_os(CHILD_DATA_ENV),
+            std::env::var_os(CHILD_DB_URL_ENV),
         ) {
             let data_dir = std::path::PathBuf::from(data_dir);
             let explicit_pepper = std::env::var_os(CHILD_PEPPER_ENV).map(std::path::PathBuf::from);
+            let database_url = PostgresDatabaseUrl::parse(db_url.to_string_lossy().as_ref())?;
             let bootstrap = if mode == "init" {
                 TokenAuthorityBootstrap::AppGlobal(McpTokenBootstrapMode::InitializeAuthority)
             } else {
                 TokenAuthorityBootstrap::AppGlobal(McpTokenBootstrapMode::ExistingAuthority)
             };
-            let runtime = start_authorities(bootstrap, &data_dir, explicit_pepper)?;
+            let runtime = start_authorities(bootstrap, &data_dir, explicit_pepper, &database_url)?;
             drop(runtime);
             return Ok(());
         }
 
+        let pg_schema = TestPostgresSchema::create()?;
         let root = std::env::temp_dir()
             .canonicalize()?
             .join(format!("backend-pepper-bootstrap-{}", Uuid::now_v7()));
@@ -2444,33 +2561,42 @@ mod tests {
         let exe = std::env::current_exe()?;
         let test_name =
             "tests::start_authorities_uses_explicit_env_and_data_dir_pepper_without_keychain";
+        let run_child = |mode: &str,
+                         env_pepper: Option<&std::path::Path>,
+                         arg_pepper: Option<&std::path::Path>|
+         -> std::io::Result<std::process::ExitStatus> {
+            let mut command = Command::new(&exe);
+            command
+                .args(["--exact", test_name])
+                .env("HOME", &home)
+                .env_remove("XDG_DATA_HOME")
+                .env(CHILD_MODE_ENV, mode)
+                .env(CHILD_DATA_ENV, &data_dir)
+                .env(CHILD_DB_URL_ENV, pg_schema.database_url());
+            if let Some(path) = env_pepper {
+                command.env(
+                    heterarchy_orchestration_auth::TokenAuthorityPaths::PEPPER_FILE_ENV,
+                    path,
+                );
+            } else {
+                command.env_remove(
+                    heterarchy_orchestration_auth::TokenAuthorityPaths::PEPPER_FILE_ENV,
+                );
+            }
+            if let Some(path) = arg_pepper {
+                command.env(CHILD_PEPPER_ENV, path);
+            }
+            command.status()
+        };
 
-        let init_status = Command::new(&exe)
-            .args(["--exact", test_name])
-            .env("HOME", &home)
-            .env_remove("XDG_DATA_HOME")
-            .env(
-                heterarchy_orchestration_auth::TokenAuthorityPaths::PEPPER_FILE_ENV,
-                &pepper_path,
-            )
-            .env(CHILD_MODE_ENV, "init")
-            .env(CHILD_DATA_ENV, &data_dir)
-            .status()?;
+        let init_status = run_child("init", Some(&pepper_path), None)?;
         assert!(
             init_status.success(),
             "env pepper init failed: {init_status}"
         );
         assert_eq!(std::fs::read(&pepper_path)?.len(), 32);
 
-        let reopen_status = Command::new(&exe)
-            .args(["--exact", test_name])
-            .env("HOME", &home)
-            .env_remove("XDG_DATA_HOME")
-            .env_remove(heterarchy_orchestration_auth::TokenAuthorityPaths::PEPPER_FILE_ENV)
-            .env(CHILD_MODE_ENV, "existing")
-            .env(CHILD_DATA_ENV, &data_dir)
-            .env(CHILD_PEPPER_ENV, &pepper_path)
-            .status()?;
+        let reopen_status = run_child("existing", None, Some(&pepper_path))?;
         assert!(
             reopen_status.success(),
             "explicit BackendConfig pepper reopen failed: {reopen_status}"
@@ -2479,14 +2605,7 @@ mod tests {
         let data_pepper = data_dir.join(heterarchy_orchestration_auth::DEFAULT_PEPPER_FILE_NAME);
         std::fs::copy(&pepper_path, &data_pepper)?;
         std::fs::set_permissions(&data_pepper, std::fs::Permissions::from_mode(0o400))?;
-        let data_dir_status = Command::new(&exe)
-            .args(["--exact", test_name])
-            .env("HOME", &home)
-            .env_remove("XDG_DATA_HOME")
-            .env_remove(heterarchy_orchestration_auth::TokenAuthorityPaths::PEPPER_FILE_ENV)
-            .env(CHILD_MODE_ENV, "existing")
-            .env(CHILD_DATA_ENV, &data_dir)
-            .status()?;
+        let data_dir_status = run_child("existing", None, None)?;
         assert!(
             data_dir_status.success(),
             "data_dir 0400 pepper fallback failed: {data_dir_status}"
@@ -2495,14 +2614,7 @@ mod tests {
         std::fs::set_permissions(&data_pepper, std::fs::Permissions::from_mode(0o600))?;
         std::fs::remove_file(&data_pepper)?;
         symlink(&pepper_path, &data_pepper)?;
-        let symlink_status = Command::new(&exe)
-            .args(["--exact", test_name])
-            .env("HOME", &home)
-            .env_remove("XDG_DATA_HOME")
-            .env_remove(heterarchy_orchestration_auth::TokenAuthorityPaths::PEPPER_FILE_ENV)
-            .env(CHILD_MODE_ENV, "existing")
-            .env(CHILD_DATA_ENV, &data_dir)
-            .status()?;
+        let symlink_status = run_child("existing", None, None)?;
         assert!(
             !symlink_status.success(),
             "symlinked data_dir pepper must fail closed instead of falling back"

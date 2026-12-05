@@ -322,9 +322,10 @@ struct AuthFixture {
     workers: Vec<Box<dyn std::any::Any + Send + Sync>>,
 }
 
-fn start_auth(auth_root: &std::path::Path) -> Result<AuthFixture, Box<dyn std::error::Error>> {
-    std::fs::create_dir_all(auth_root)?;
-    let token_catalog = McpTokenCatalog::open(auth_root.join("tokens.sqlite3"))?;
+fn start_auth(
+    database_url: &heterarchy_orchestration_auth::PostgresDatabaseUrl,
+) -> Result<AuthFixture, Box<dyn std::error::Error>> {
+    let token_catalog = McpTokenCatalog::open(database_url)?;
     let (token_client, token_worker) =
         McpTokenWorker::start(McpTokenService::new(OPERATOR_SECRET, token_catalog))?;
     let operator_token = token_client.issue(McpTokenIssueRequest::new(
@@ -366,21 +367,26 @@ async fn start_fixture_with_scopes(
     let dir = tempfile_guard::create("forge-reads-http")?;
     let root = &dir.0;
 
-    let auth = start_auth(&root.join("auth"))?;
+    let pg_schema = heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema::create()?;
+    let database_url =
+        heterarchy_orchestration_auth::PostgresDatabaseUrl::parse(pg_schema.database_url())?;
+    let auth = start_auth(&database_url)?;
     let AuthFixture {
         token_client,
         operator_bearer,
         foreign_bearer,
         operator_principal,
-        workers,
+        mut workers,
     } = auth;
     let runtime_root = root.join("runtime");
     std::fs::create_dir_all(&runtime_root)?;
     let runtime = OrchestrationRuntime::open_with_broker_cluster(
         runtime_root.as_path(),
+        pg_schema.database_url(),
         broker_cluster.orchestration_config()?,
     )?
     .with_operator_policy(OperatorPolicy::new(vec![operator_principal])?);
+    workers.push(Box::new(pg_schema));
 
     let location_root = location_root_locator()?.encode();
     let child = child_locator()?.encode();

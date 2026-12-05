@@ -234,9 +234,10 @@ struct IssuedTokens {
     operator_principal: AuthenticatedPrincipal,
 }
 
-fn start_tokens(auth_dir: &Path) -> TestResult<IssuedTokens> {
-    fs::create_dir_all(auth_dir)?;
-    let catalog = McpTokenCatalog::open(auth_dir.join("tokens.sqlite3"))?;
+fn start_tokens(
+    database_url: &heterarchy_orchestration_auth::PostgresDatabaseUrl,
+) -> TestResult<IssuedTokens> {
+    let catalog = McpTokenCatalog::open(database_url)?;
     let (client, worker) = McpTokenWorker::start(McpTokenService::new(TOKEN_PEPPER, catalog))?;
     let operator_issued = client.issue(McpTokenIssueRequest::new(
         McpTokenLabel::new("swarm-operator".to_owned())?,
@@ -272,6 +273,7 @@ struct RunningSwarmBackend {
     runtime: Arc<OrchestrationRuntime>,
     runtime_root: PathBuf,
     token_runtime: McpTokenRuntime,
+    _pg_schema: heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema,
     address: SocketAddr,
     bearer: String,
     non_operator_bearer: String,
@@ -283,12 +285,17 @@ impl RunningSwarmBackend {
     async fn start(label: &str) -> TestResult<Self> {
         let dir = TempDir::create(label)?;
         let broker = FakeSingleNodeBroker::start().await?;
-        let tokens = start_tokens(&dir.path().join("auth"))?;
+        let pg_schema =
+            heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema::create()?;
+        let database_url =
+            heterarchy_orchestration_auth::PostgresDatabaseUrl::parse(pg_schema.database_url())?;
+        let tokens = start_tokens(&database_url)?;
         let runtime_root = dir.path().join("runtime");
         fs::create_dir_all(&runtime_root)?;
         let runtime = Arc::new(
             OrchestrationRuntime::open_with_broker_cluster(
                 &runtime_root,
+                pg_schema.database_url(),
                 broker.cluster_config()?,
             )?
             .with_operator_policy(OperatorPolicy::new(vec![tokens.operator_principal])?),
@@ -309,6 +316,7 @@ impl RunningSwarmBackend {
             runtime,
             runtime_root,
             token_runtime: tokens.token_runtime,
+            _pg_schema: pg_schema,
             address,
             bearer: tokens.operator_bearer,
             non_operator_bearer: tokens.non_operator_bearer,
@@ -324,7 +332,11 @@ impl RunningSwarmBackend {
     ) -> TestResult<(Self, PathBuf)> {
         let dir = TempDir::create(label)?;
         let broker = FakeSingleNodeBroker::start().await?;
-        let tokens = start_tokens(&dir.path().join("auth"))?;
+        let pg_schema =
+            heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema::create()?;
+        let database_url =
+            heterarchy_orchestration_auth::PostgresDatabaseUrl::parse(pg_schema.database_url())?;
+        let tokens = start_tokens(&database_url)?;
         let raw_reveal = tokens
             .operator_bearer
             .strip_prefix("Bearer ")
@@ -339,6 +351,7 @@ impl RunningSwarmBackend {
         let runtime = Arc::new(
             OrchestrationRuntime::open_with_broker_cluster(
                 &runtime_root,
+                pg_schema.database_url(),
                 broker.cluster_config()?,
             )?
             .with_operator_policy(OperatorPolicy::new(vec![tokens.operator_principal])?),
@@ -367,6 +380,7 @@ impl RunningSwarmBackend {
                 runtime,
                 runtime_root,
                 token_runtime: tokens.token_runtime,
+                _pg_schema: pg_schema,
                 address,
                 bearer: tokens.operator_bearer,
                 non_operator_bearer: tokens.non_operator_bearer,
@@ -4855,12 +4869,17 @@ mod live_east_west_bridge_e2e {
         let scratch = VarTmpScratch::create("e2e7-east-west")?;
         let orch_dir = TempDir::create("e2e7-orch")?;
         let broker = FakeSingleNodeBroker::start().await?;
-        let tokens = start_tokens(&orch_dir.path().join("auth"))?;
+        let pg_schema =
+            heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema::create()?;
+        let database_url =
+            heterarchy_orchestration_auth::PostgresDatabaseUrl::parse(pg_schema.database_url())?;
+        let tokens = start_tokens(&database_url)?;
         let runtime_root = orch_dir.path().join("runtime");
         fs::create_dir_all(&runtime_root)?;
         let runtime = Arc::new(
             OrchestrationRuntime::open_with_broker_cluster(
                 &runtime_root,
+                pg_schema.database_url(),
                 broker.cluster_config()?,
             )?
             .with_operator_policy(OperatorPolicy::new(vec![tokens.operator_principal])?),

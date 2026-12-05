@@ -152,7 +152,10 @@ async fn supervise_and_read_http(
 ) -> TestResult<(SnapshotCliEventsResponse, usize)> {
     let root = TestRoot(std::env::temp_dir().join(format!("cli-events-http-{}", Uuid::now_v7())));
     std::fs::create_dir(&root.0)?;
-    let catalog = McpTokenCatalog::open(root.0.join("tokens.sqlite3"))?;
+    let pg_schema = heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema::create()?;
+    let database_url =
+        heterarchy_orchestration_auth::PostgresDatabaseUrl::parse(pg_schema.database_url())?;
+    let catalog = McpTokenCatalog::open(&database_url)?;
     let (tokens, _worker) = McpTokenWorker::start(McpTokenService::new([0x51; 32], catalog))?;
     let issued = tokens.issue(McpTokenIssueRequest::new(
         McpTokenLabel::new("cli-event-smoke".to_owned())?,
@@ -161,7 +164,7 @@ async fn supervise_and_read_http(
     let operator = AuthenticatedPrincipal::DirectToken(DirectTokenId::from_uuid(
         issued.metadata().id().into_uuid(),
     ));
-    let runtime = OrchestrationRuntime::open(&root.0)?
+    let runtime = OrchestrationRuntime::open(&root.0, pg_schema.database_url())?
         .with_operator_policy(OperatorPolicy::new(vec![operator])?);
     let snapshot = prepare_snapshot(&runtime, model, timeouts)?;
     let state = BackendState::new(runtime, Arc::new(RealtimeHub::new()));

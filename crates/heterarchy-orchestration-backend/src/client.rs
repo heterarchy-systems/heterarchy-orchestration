@@ -36,7 +36,6 @@ mod leadership_lifecycle;
 mod leadership_recalls;
 mod leadership_reviews;
 mod leadership_statements;
-mod legacy_slot_recovery;
 mod member_list;
 mod membership;
 mod mission_evaluation;
@@ -122,10 +121,6 @@ pub enum ReadbackTarget {
     TeamPermanentTransferConsent(
         Box<crate::wire::team_permanent_transfer::TeamPermanentTransferConsentRequest>,
     ),
-    /// Preserve the exact original approval slot and legacy-recovery request.
-    LegacyTeamExpansionSlotRecovery(
-        Box<crate::wire::legacy_slot_recovery::LegacySlotRecoveryReadbackRequest>,
-    ),
     /// Preserve the original operator rule mutation for authorized readback.
     ReviewerQualificationRuleMutation(
         Box<crate::wire::reviewer_qualification_rule::ReviewerQualificationRuleMutationRequest>,
@@ -164,13 +159,6 @@ pub enum ReadbackTarget {
         activity_id: Uuid,
         session_id: Uuid,
         request_id: Uuid,
-    },
-    MemberBindingRejectionResolution {
-        workspace_id: Uuid,
-        activity_id: Uuid,
-        session_id: Uuid,
-        request_id: Uuid,
-        resolution_request_id: Uuid,
     },
     /// Observe the exact leadership scope after an uncertain advance.
     LeadershipScope {

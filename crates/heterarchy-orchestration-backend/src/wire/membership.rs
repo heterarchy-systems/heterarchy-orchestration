@@ -91,50 +91,6 @@ pub struct MemberBindingRejectResponse {
     pub rejection: MemberBindingRejectionWire,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct MemberBindingRejectionReconcileRequest {
-    pub target: MemberTarget,
-    pub request_id: Uuid,
-    pub resolution_request_id: Uuid,
-    pub expected_attempt_request_digest: String,
-    pub expected_legacy_artifact_digest: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct MemberBindingRejectionReconcileResponse {
-    pub target: MemberTarget,
-    pub request_id: Uuid,
-    pub resolution_request_id: Uuid,
-    pub attempt_request_digest: String,
-    pub legacy_artifact_digest: String,
-    pub legacy_envelope_request_id_policy: LegacyEnvelopeRequestIdPolicyWire,
-    pub durable_request_id_policy: DurableRequestIdPolicyWire,
-    pub source_request_id_policy: SourceRequestIdPolicyWire,
-    pub source_get_observed_at_ms: i64,
-    pub resolved_at_ms: i64,
-    pub consumed: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LegacyEnvelopeRequestIdPolicyWire {
-    GeneratedUuidV7,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DurableRequestIdPolicyWire {
-    PersistedUuidV8,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SourceRequestIdPolicyWire {
-    BodyEqualsEnvelope,
-}
-
 /// Historical owner readback selector for one terminal rejection.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

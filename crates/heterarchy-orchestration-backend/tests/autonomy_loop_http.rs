@@ -388,9 +388,10 @@ struct IssuedOperatorAuth {
     principal: AuthenticatedPrincipal,
 }
 
-fn start_operator_auth(auth_dir: &Path) -> TestResult<IssuedOperatorAuth> {
-    fs::create_dir_all(auth_dir)?;
-    let catalog = McpTokenCatalog::open(auth_dir.join("tokens.sqlite3"))?;
+fn start_operator_auth(
+    database_url: &heterarchy_orchestration_auth::PostgresDatabaseUrl,
+) -> TestResult<IssuedOperatorAuth> {
+    let catalog = McpTokenCatalog::open(database_url)?;
     let (client, worker) = McpTokenWorker::start(McpTokenService::new(TOKEN_PEPPER, catalog))?;
     let issued = client.issue(McpTokenIssueRequest::new(
         McpTokenLabel::new("autonomy-loop-operator".to_owned())?,
@@ -420,6 +421,7 @@ struct RunningBackend {
     _broker: FakeSingleNodeBroker,
     _forge_stub: Option<FakeForgeHttpStub>,
     token_runtime: McpTokenRuntime,
+    _pg_schema: heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema,
     address: SocketAddr,
     bearer: String,
     cancellation: CancellationToken,
@@ -460,11 +462,16 @@ impl RunningBackend {
         pre_serve_seed: Option<&(dyn Fn(&Path) -> TestResult + Sync)>,
     ) -> TestResult<Self> {
         let broker = FakeSingleNodeBroker::start().await?;
-        let auth = start_operator_auth(&dir.path().join("auth"))?;
+        let pg_schema =
+            heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema::create()?;
+        let database_url =
+            heterarchy_orchestration_auth::PostgresDatabaseUrl::parse(pg_schema.database_url())?;
+        let auth = start_operator_auth(&database_url)?;
         let runtime_root = dir.path().join("runtime");
         fs::create_dir_all(&runtime_root)?;
         let runtime = OrchestrationRuntime::open_with_broker_cluster(
             &runtime_root,
+            pg_schema.database_url(),
             broker.cluster_config()?,
         )?
         .with_operator_policy(OperatorPolicy::new(vec![auth.principal])?);
@@ -490,6 +497,7 @@ impl RunningBackend {
             _broker: broker,
             _forge_stub: forge_stub,
             token_runtime: auth.token_runtime,
+            _pg_schema: pg_schema,
             address,
             bearer: auth.bearer,
             cancellation,
@@ -875,17 +883,24 @@ async fn slice_2_embedded_session_authority_initializes_catalog_serves_ready_and
     fs::set_permissions(&secret_file, fs::Permissions::from_mode(0o600))?;
 
     let broker = FakeSingleNodeBroker::start().await?;
-    let auth = start_operator_auth(&dir.path().join("auth"))?;
+    let pg_schema = heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema::create()?;
+    let database_url =
+        heterarchy_orchestration_auth::PostgresDatabaseUrl::parse(pg_schema.database_url())?;
+    let auth = start_operator_auth(&database_url)?;
     let listen_addr = reserve_loopback_addr()?;
-    let session_catalog_path = data_root.join("agent-sessions.sqlite3");
-    assert!(!session_catalog_path.exists());
+    assert!(
+        heterarchy_orchestration_sessions::AgentSessionCatalog::open_existing_read_only(
+            pg_schema.database_url()
+        )?
+        .is_none()
+    );
 
     let embedded_cfg = EmbeddedSessionAuthorityConfig::new(
         SocketAddr::from(([127, 0, 0, 1], 0)),
-        session_catalog_path.clone(),
+        database_url.clone(),
         secret_file,
     )?;
-    let config = BackendConfig::new(listen_addr, data_root)?
+    let config = BackendConfig::new(listen_addr, data_root, database_url)?
         .with_token_authority(TokenAuthorityBootstrap::Runtime(auth.token_runtime))
         .with_operator_policy(OperatorPolicy::new(vec![auth.principal])?)
         .with_broker_cluster(broker.cluster_config()?)
@@ -894,7 +909,12 @@ async fn slice_2_embedded_session_authority_initializes_catalog_serves_ready_and
     let cancellation = CancellationToken::new();
     let serve_handle = tokio::spawn(serve(config, cancellation.clone()));
     wait_for_ready(listen_addr).await?;
-    assert!(session_catalog_path.is_file());
+    assert!(
+        heterarchy_orchestration_sessions::AgentSessionCatalog::open_existing_read_only(
+            pg_schema.database_url()
+        )?
+        .is_some()
+    );
 
     let (ready_status, ready_body) = send_http_raw(listen_addr, "GET", "/ready", None, b"").await?;
     assert_eq!(ready_status, StatusCode::OK);

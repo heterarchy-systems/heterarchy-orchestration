@@ -428,23 +428,16 @@ mod tests {
     }
 
     #[test]
-    fn home_owner_uncertain_mutations_require_exact_readback()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn home_owner_uncertain_mutations_require_exact_readback() {
         use heterarchy_orchestration_sessions::{
             AgentProfileError, AgentSessionCatalogError, HomeAcceptanceSessionError,
-        };
-        let OperationsError::Sqlite(profile_source) = corrupt_catalog_error()? else {
-            return Err("expected SQLite failure fixture".into());
-        };
-        let OperationsError::Sqlite(session_source) = corrupt_catalog_error()? else {
-            return Err("expected SQLite failure fixture".into());
         };
         let acceptance_id = Uuid::from_u128(8);
         let errors = [
             RuntimeError::ProfileCatalog(
                 AgentProfileError::HomeAcceptanceProfileCommitUnconfirmed {
                     acceptance_id,
-                    source: profile_source,
+                    detail: "synthetic profile commit failure".to_owned(),
                 },
             ),
             RuntimeError::ProfileCatalog(
@@ -456,7 +449,7 @@ mod tests {
             RuntimeError::SessionCatalog(AgentSessionCatalogError::HomeAcceptance(Box::new(
                 HomeAcceptanceSessionError::CommitUnconfirmed {
                     acceptance_id,
-                    source: Box::new(session_source),
+                    detail: "synthetic session commit failure".to_owned(),
                 },
             ))),
             RuntimeError::SessionCatalog(AgentSessionCatalogError::HomeAcceptance(Box::new(
@@ -473,9 +466,8 @@ mod tests {
             assert_eq!(status, StatusCode::CONFLICT);
             assert_eq!(body.code, "COMMITTED_BUT_UNCONFIRMED");
             assert!(!body.retryable);
-            assert!(!body.message.contains("synthetic readback failure"));
+            assert!(!body.message.contains("synthetic"));
         }
-        Ok(())
     }
 
     fn corrupt_catalog_error() -> Result<OperationsError, Box<dyn std::error::Error>> {

@@ -8,9 +8,10 @@
 //! verdicts, `converged_diff_digest` quorum convergence/settlement, and
 //! deterministic zero-token Rust stall/livelock remediation.
 
+mod autonomous;
 mod error_mapping;
-mod forge_bridge;
-mod projections;
+pub(crate) mod forge_bridge;
+pub(crate) mod projections;
 
 use std::time::Duration;
 
@@ -72,11 +73,16 @@ use projections::{
 const SWARM_ABORT_TERMINATION_WAIT: Duration = Duration::from_secs(5);
 
 /// Register strict bearer-authenticated, operator-gated Swarm HTTP endpoints.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn routes() -> Router<BackendState> {
     Router::new()
         .route(
             "/v1/workspaces/{workspace_id}/swarms",
             get(list_swarms).post(create_swarm),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/swarms/launch",
+            post(autonomous::launch_autonomous_swarm),
         )
         .route(
             "/v1/workspaces/{workspace_id}/swarms/forge-create",
@@ -85,6 +91,14 @@ pub(crate) fn routes() -> Router<BackendState> {
         .route(
             "/v1/workspaces/{workspace_id}/swarms/{swarm_run_id}",
             get(get_swarm_inspection),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/swarms/{swarm_run_id}/pause",
+            post(autonomous::pause_autonomous_swarm),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/swarms/{swarm_run_id}/resume",
+            post(autonomous::resume_autonomous_swarm),
         )
         .route(
             "/v1/workspaces/{workspace_id}/swarms/{swarm_run_id}/channels",
@@ -582,10 +596,11 @@ async fn get_swarm_inspection(
 ) -> Result<SwarmReply<SwarmRunInspectionResponse>, ApiError> {
     let (workspace_id, swarm_run_id) =
         authorize_run_scope(&state, principal, &workspace_path, &run_path)?;
+    let drivers = state.swarm_drivers.clone();
     let outcome = state
         .run_catalog(move |runtime| {
             runtime.require_operator(principal)?;
-            load_full_inspection(runtime, workspace_id, swarm_run_id)
+            load_full_inspection(runtime, &drivers, workspace_id, swarm_run_id)
         })
         .await?;
     match outcome {
@@ -1423,9 +1438,13 @@ async fn abort_swarm(
         .await?;
     match outcome {
         Ok(aborted) => {
-            let _ = state
-                .swarm_dispatcher
-                .cancel_and_wait_inflight_run(swarm_run_id, SWARM_ABORT_TERMINATION_WAIT)
+            state
+                .swarm_drivers
+                .cancel_and_wait_driver(
+                    swarm_run_id,
+                    &state.swarm_dispatcher,
+                    SWARM_ABORT_TERMINATION_WAIT,
+                )
                 .await;
             Ok(SwarmReply::Success(
                 StatusCode::OK,
@@ -1487,9 +1506,13 @@ async fn check_stall(
     match outcome {
         Ok((response, abort_run, stopped_ids)) => {
             if abort_run {
-                let _ = state
-                    .swarm_dispatcher
-                    .cancel_and_wait_inflight_run(swarm_run_id, SWARM_ABORT_TERMINATION_WAIT)
+                state
+                    .swarm_drivers
+                    .cancel_and_wait_driver(
+                        swarm_run_id,
+                        &state.swarm_dispatcher,
+                        SWARM_ABORT_TERMINATION_WAIT,
+                    )
                     .await;
             } else {
                 for stopped_member_id in stopped_ids {

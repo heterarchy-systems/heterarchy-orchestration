@@ -44,17 +44,19 @@ use broker_cluster::{Cluster, TestResult};
 const DEADLINE: Duration = Duration::from_secs(8);
 const TOKEN_KEY: [u8; 32] = [0x67; 32];
 
-fn token_runtime(root: &Path) -> Result<McpTokenRuntime, Box<dyn std::error::Error>> {
-    let catalog = McpTokenCatalog::open(root.join("operator-tokens.sqlite3"))?;
+fn token_runtime(
+    database_url: &heterarchy_orchestration_auth::PostgresDatabaseUrl,
+) -> Result<McpTokenRuntime, Box<dyn std::error::Error>> {
+    let catalog = McpTokenCatalog::open(database_url)?;
     let (client, worker) = McpTokenWorker::start(McpTokenService::new(TOKEN_KEY, catalog))?;
     Ok(McpTokenRuntime::from_parts(client, worker))
 }
 
 /// Issue the single operator bearer used across backend incarnations.
 fn issue_bearer(
-    root: &Path,
+    database_url: &heterarchy_orchestration_auth::PostgresDatabaseUrl,
 ) -> Result<(HeaderValue, AuthenticatedPrincipal), Box<dyn std::error::Error>> {
-    let catalog = McpTokenCatalog::open(root.join("operator-tokens.sqlite3"))?;
+    let catalog = McpTokenCatalog::open(database_url)?;
     let (client, worker) = McpTokenWorker::start(McpTokenService::new(TOKEN_KEY, catalog))?;
     let issued = client.issue(McpTokenIssueRequest::new(
         McpTokenLabel::new("broker session e2e operator".to_owned())?,
@@ -80,13 +82,18 @@ struct Backend {
 impl Backend {
     async fn start(
         data_root: &Path,
+        database_url: &heterarchy_orchestration_auth::PostgresDatabaseUrl,
         cluster: BrokerClusterConfig,
         principal: AuthenticatedPrincipal,
         bearer: &HeaderValue,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        let runtime = OrchestrationRuntime::open_with_broker_cluster(data_root, cluster)?
-            .with_operator_policy(OperatorPolicy::new(vec![principal])?);
-        let token = token_runtime(data_root.parent().ok_or("data root has no parent")?)?;
+        let runtime = OrchestrationRuntime::open_with_broker_cluster(
+            data_root,
+            database_url.as_str(),
+            cluster,
+        )?
+        .with_operator_policy(OperatorPolicy::new(vec![principal])?);
+        let token = token_runtime(database_url)?;
         let reserved = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let address: SocketAddr = reserved.local_addr()?;
         drop(reserved);
@@ -164,10 +171,13 @@ async fn http_sessions_over_real_three_node_cluster() -> TestResult {
     let root = cluster.root.join("http");
     let data_root = root.join("orchestration");
     std::fs::create_dir_all(&data_root)?;
-    let (bearer, principal) = issue_bearer(&root)?;
+    let pg_schema = heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema::create()?;
+    let database_url =
+        heterarchy_orchestration_auth::PostgresDatabaseUrl::parse(pg_schema.database_url())?;
+    let (bearer, principal) = issue_bearer(&database_url)?;
 
     // --- A. normal path ---------------------------------------------------
-    let backend = Backend::start(&data_root, config, principal, &bearer).await?;
+    let backend = Backend::start(&data_root, &database_url, config, principal, &bearer).await?;
     let client = &backend.client;
     let first_request = Uuid::now_v7();
     let opened = client
@@ -274,7 +284,7 @@ async fn http_sessions_over_real_three_node_cluster() -> TestResult {
     let stale_state = root.join("previous-incarnation-owner.json");
     std::fs::copy(data_root.join("broker-command-session.json"), &stale_state)?;
     backend.stop().await?;
-    let restarted = Backend::start(&data_root, config, principal, &bearer).await?;
+    let restarted = Backend::start(&data_root, &database_url, config, principal, &bearer).await?;
     let client = &restarted.client;
     let survived = client.session(&bearer, session.session_id).await?;
     assert_eq!(survived.session_id, closed_readback.session_id);
@@ -338,8 +348,11 @@ async fn ambiguous_client_deadline_never_duplicates_a_session() -> TestResult {
     let root = cluster.root.join("ambiguity");
     let data_root = root.join("orchestration");
     std::fs::create_dir_all(&data_root)?;
-    let (bearer, principal) = issue_bearer(&root)?;
-    let backend = Backend::start(&data_root, config, principal, &bearer).await?;
+    let pg_schema = heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema::create()?;
+    let database_url =
+        heterarchy_orchestration_auth::PostgresDatabaseUrl::parse(pg_schema.database_url())?;
+    let (bearer, principal) = issue_bearer(&database_url)?;
+    let backend = Backend::start(&data_root, &database_url, config, principal, &bearer).await?;
     let impatient = OrchestrationHttpClient::new(backend.address, Duration::from_millis(1))?;
     for _ in 0..8 {
         let request_id = Uuid::now_v7();

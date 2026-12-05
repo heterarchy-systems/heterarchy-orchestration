@@ -257,17 +257,16 @@ mod tests {
         authorizer: BearerAuthorizer,
         runtime: McpTokenRuntime,
         issued_bearer: String,
+        database_url: heterarchy_orchestration_auth::PostgresDatabaseUrl,
+        _pg_schema: heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema,
     }
 
     fn start_temp_authority(label: &str) -> Result<TempAuthority, Box<dyn std::error::Error>> {
-        let root = std::env::temp_dir().join(format!(
-            "backend-auth-{label}-{}-{}",
-            std::process::id(),
-            Uuid::now_v7()
-        ));
-        std::fs::create_dir_all(&root)?;
-        let catalog =
-            heterarchy_orchestration_auth::McpTokenCatalog::open(root.join("mcp-tokens.sqlite3"))?;
+        let pg_schema =
+            heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema::create()?;
+        let database_url =
+            heterarchy_orchestration_auth::PostgresDatabaseUrl::parse(pg_schema.database_url())?;
+        let catalog = heterarchy_orchestration_auth::McpTokenCatalog::open(&database_url)?;
         let (client, worker) = McpTokenWorker::start(McpTokenService::new([0x5a; 32], catalog))?;
         let issued = client.issue(McpTokenIssueRequest::new(
             McpTokenLabel::new(label.to_owned())?,
@@ -280,6 +279,8 @@ mod tests {
             authorizer,
             runtime,
             issued_bearer,
+            database_url,
+            _pg_schema: pg_schema,
         })
     }
 
@@ -361,17 +362,18 @@ mod tests {
         drop(reservation);
         let root = std::env::temp_dir().join(format!("stream-revoke-{}", Uuid::now_v7()));
         std::fs::create_dir(&root)?;
-        let config = crate::BackendConfig::new(address, root.clone())?
-            .with_operator_policy(
-                heterarchy_orchestration_runtime::access::OperatorPolicy::new(vec![
-                    AuthenticatedPrincipal::DirectToken(
-                        claim
-                            .direct_token_id()
-                            .ok_or("direct token principal missing")?,
-                    ),
-                ])?,
-            )
-            .with_token_authority(crate::TokenAuthorityBootstrap::Runtime(authority.runtime));
+        let config =
+            crate::BackendConfig::new(address, root.clone(), authority.database_url.clone())?
+                .with_operator_policy(
+                    heterarchy_orchestration_runtime::access::OperatorPolicy::new(vec![
+                        AuthenticatedPrincipal::DirectToken(
+                            claim
+                                .direct_token_id()
+                                .ok_or("direct token principal missing")?,
+                        ),
+                    ])?,
+                )
+                .with_token_authority(crate::TokenAuthorityBootstrap::Runtime(authority.runtime));
         let cancellation = CancellationToken::new();
         let server = tokio::spawn(crate::serve(config, cancellation.clone()));
         wait_for_listener(address).await;
@@ -444,7 +446,10 @@ mod tests {
                 .direct_token_id()
                 .ok_or("direct token principal missing")?,
         );
-        let seed = heterarchy_orchestration_runtime::OrchestrationRuntime::open(&root)?;
+        let seed = heterarchy_orchestration_runtime::OrchestrationRuntime::open(
+            &root,
+            authority.database_url.as_str(),
+        )?;
         let owned_session = seed.open_session(Uuid::now_v7(), principal, 1)?.session;
         let closed = seed.open_session(Uuid::now_v7(), principal, 1)?.session;
         seed.close_session(closed.session_id, principal, closed.revision, 2)?;
@@ -459,17 +464,19 @@ mod tests {
             .authenticate(foreign_bearer.clone())
             .await?
             .ok_or("operator token principal missing")?;
-        let config = crate::BackendConfig::new(address, root.clone())?
-            .with_operator_policy(
-                heterarchy_orchestration_runtime::access::OperatorPolicy::new(vec![
-                    AuthenticatedPrincipal::DirectToken(
-                        foreign_claim
-                            .direct_token_id()
-                            .ok_or("direct token principal missing")?,
-                    ),
-                ])?,
-            )
-            .with_token_authority(crate::TokenAuthorityBootstrap::Runtime(authority.runtime));
+        let operator_principal = AuthenticatedPrincipal::DirectToken(
+            foreign_claim
+                .direct_token_id()
+                .ok_or("direct token principal missing")?,
+        );
+        let config =
+            crate::BackendConfig::new(address, root.clone(), authority.database_url.clone())?
+                .with_operator_policy(
+                    heterarchy_orchestration_runtime::access::OperatorPolicy::new(vec![
+                        operator_principal,
+                    ])?,
+                )
+                .with_token_authority(crate::TokenAuthorityBootstrap::Runtime(authority.runtime));
         let cancellation = CancellationToken::new();
         let server = tokio::spawn(crate::serve(config, cancellation.clone()));
         wait_for_listener(address).await;
@@ -479,11 +486,7 @@ mod tests {
             "GET /internal/v1/agent-profiles HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
         )
         .await?;
-        assert!(
-            unauthenticated.starts_with("HTTP/1.1 401"),
-            "expected 401 for the unauthenticated internal request"
-        );
-
+        assert!(unauthenticated.starts_with("HTTP/1.1 401"));
         let authorized = raw_request(
             address,
             &format!(
@@ -492,11 +495,8 @@ mod tests {
             ),
         )
         .await?;
-        let status = authorized.lines().next().unwrap_or("<empty>").to_owned();
-        assert!(
-            !status.starts_with("HTTP/1.1 401") && !status.starts_with("HTTP/1.1 5"),
-            "authenticated request must pass the bearer layer, got {status}"
-        );
+        let status = authorized.lines().next().unwrap_or("<empty>");
+        assert!(!status.starts_with("HTTP/1.1 401") && !status.starts_with("HTTP/1.1 5"));
         assert_operator_profile_read(address, &foreign_bearer).await?;
 
         assert_session_access_http(

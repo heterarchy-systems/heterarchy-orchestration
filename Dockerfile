@@ -10,6 +10,7 @@ ENV CARGO_TARGET_DIR=/workspace/target \
 COPY heterarchy-orchestration/Cargo.toml heterarchy-orchestration/Cargo.lock heterarchy-orchestration/rust-toolchain.toml ./
 COPY heterarchy-orchestration/crates ./crates
 COPY heterarchy-orchestration/xtask ./xtask
+COPY heterarchy-orchestration/config ./config
 COPY heterarchy-forge/Cargo.toml heterarchy-forge/Cargo.lock heterarchy-forge/rust-toolchain.toml ../heterarchy-forge/
 COPY heterarchy-forge/crates ../heterarchy-forge/crates
 COPY heterarchy-forge/xtask ../heterarchy-forge/xtask
@@ -18,7 +19,7 @@ COPY heterarchy-broker/Cargo.toml heterarchy-broker/Cargo.lock heterarchy-broker
 COPY heterarchy-broker/crates ../heterarchy-broker/crates
 COPY heterarchy-broker/xtask ../heterarchy-broker/xtask
 RUN mkdir -p /workspace/tmp && chmod 0700 /workspace/tmp
-RUN cargo test --locked -p heterarchy-orchestration-auth --lib
+RUN cargo test --locked -p heterarchy-orchestration-auth --lib -- --skip ::postgres_
 RUN cargo build --locked --release -p heterarchy-orchestration-backend
 
 FROM debian:trixie-slim AS runtime

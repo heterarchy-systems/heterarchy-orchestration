@@ -2,10 +2,10 @@ use std::env;
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use forge_domain::{AuthenticatedPrincipal, DirectTokenId, ForgeBackendId, OrchestrationIssuerId};
-use heterarchy_orchestration_auth::McpTokenBootstrapMode;
+use heterarchy_orchestration_auth::{McpTokenBootstrapMode, PostgresDatabaseUrl};
 use heterarchy_orchestration_backend::{
     AdmissionIssuerBootstrap, BackendConfig, BackendError, TokenAuthorityBootstrap, autonomy_cli,
     profile_cli, serve, session_process, swarm_cli, token_cli,
@@ -28,11 +28,8 @@ const FORGE_SOURCE_CONFIG_ENV: &str = "HETERARCHY_ORCHESTRATION_FORGE_SOURCE_CON
 const ADMISSION_ISSUER_ID_ENV: &str = "HETERARCHY_ORCHESTRATION_ADMISSION_ISSUER_ID";
 const ADMISSION_BACKEND_ID_ENV: &str = "HETERARCHY_ORCHESTRATION_ADMISSION_BACKEND_ID";
 const ADMISSION_TTL_MS_ENV: &str = "HETERARCHY_ORCHESTRATION_ADMISSION_TTL_MS";
-const BINDING_REJECTION_TRUST_MANIFEST_ENV: &str =
-    "HETERARCHY_ORCHESTRATION_BINDING_REJECTION_TRUST_MANIFEST";
 const BROKER_ADDR_ENV: &str = "HETERARCHY_ORCHESTRATION_BROKER_ADDR";
 const SESSION_AUTHORITY_ADDR_ENV: &str = "HETERARCHY_ORCHESTRATION_SESSION_AUTHORITY_ADDR";
-const SESSION_AUTHORITY_CATALOG_ENV: &str = "HETERARCHY_ORCHESTRATION_SESSION_AUTHORITY_CATALOG";
 const SESSION_AUTHORITY_SECRET_FILE_ENV: &str =
     "HETERARCHY_ORCHESTRATION_SESSION_AUTHORITY_SECRET_FILE";
 const WORKER_BEARER_FILE_ENV: &str = "HETERARCHY_ORCHESTRATION_WORKER_BEARER_FILE";
@@ -180,7 +177,9 @@ async fn run_daemon_from_env() -> Result<(), MainError> {
         .unwrap_or_else(|| DEFAULT_LISTEN.to_owned())
         .parse::<SocketAddr>()
         .map_err(|_| MainError::InvalidListen)?;
-    let mut config = BackendConfig::new(listen, data_root.clone())?;
+    let database_url =
+        PostgresDatabaseUrl::require_from_env().map_err(|_| MainError::InvalidDatabaseUrl)?;
+    let mut config = BackendConfig::new(listen, data_root.clone(), database_url.clone())?;
     if let Some(broker_cluster) = parse_broker_cluster_env()? {
         config = config.with_broker_cluster(broker_cluster);
     }
@@ -192,7 +191,6 @@ async fn run_daemon_from_env() -> Result<(), MainError> {
     {
         config = config.with_operator_policy(parse_operator_policy(&raw)?);
     }
-    config = with_binding_rejection_trust(config, &data_root)?;
     // Default policy requires an already-initialized app-global token
     // authority; first-run bootstrapping is an explicit operator decision.
     if env::var(TOKEN_BOOTSTRAP_ENV).as_deref() == Ok("initialize") {
@@ -206,7 +204,9 @@ async fn run_daemon_from_env() -> Result<(), MainError> {
                 .map_err(|_| MainError::InvalidForgeSource)?;
         config = config.with_coordinator_authority(authority);
     }
-    if let Some(embedded_session_authority) = parse_embedded_session_authority_config()? {
+    if let Some(embedded_session_authority) =
+        parse_embedded_session_authority_config(&database_url)?
+    {
         config = config.with_embedded_session_authority(embedded_session_authority);
     }
     if let Some(worker_bearer) = env::var_os(WORKER_BEARER_FILE_ENV) {
@@ -247,21 +247,6 @@ async fn serve_until_shutdown(config: BackendConfig) -> Result<(), MainError> {
     }
 }
 
-fn with_binding_rejection_trust(
-    config: BackendConfig,
-    data_root: &Path,
-) -> Result<BackendConfig, MainError> {
-    let Some(path) = env::var_os(BINDING_REJECTION_TRUST_MANIFEST_ENV) else {
-        return Ok(config);
-    };
-    let deployments = heterarchy_orchestration_backend::binding_rejection_trust::load(
-        &PathBuf::from(path),
-        data_root,
-    )
-    .map_err(|_| MainError::InvalidBindingRejectionTrustManifest)?;
-    Ok(config.with_trusted_binding_rejection_legacy_deployments(deployments))
-}
-
 fn usage_text() -> String {
     let mut out = String::with_capacity(1280);
     let _ = writeln!(
@@ -282,6 +267,10 @@ fn usage_text() -> String {
     let _ = writeln!(
         out,
         "  HETERARCHY_ORCHESTRATION_DATA_DIR (required): daemon-owned data root"
+    );
+    let _ = writeln!(
+        out,
+        "  HETERARCHY_ORCHESTRATION_DATABASE_URL / HETERARCHY_ORCHESTRATION_POSTGRES_URL (required): PostgreSQL URL for authoritative token, logical session, and agent profile catalogs"
     );
     let _ = writeln!(
         out,
@@ -309,10 +298,6 @@ fn usage_text() -> String {
     );
     let _ = writeln!(
         out,
-        "  HETERARCHY_ORCHESTRATION_BINDING_REJECTION_TRUST_MANIFEST: sealed legacy deployment allowlist path"
-    );
-    let _ = writeln!(
-        out,
         "  HETERARCHY_ORCHESTRATION_ADMISSION_ISSUER_ID: explicit Forge admission issuer UUID"
     );
     let _ = writeln!(
@@ -329,7 +314,7 @@ fn usage_text() -> String {
     );
     let _ = writeln!(
         out,
-        "  HETERARCHY_ORCHESTRATION_SESSION_AUTHORITY_ADDR / _CATALOG / _SECRET_FILE: optional in-process loopback Session Authority supervision"
+        "  HETERARCHY_ORCHESTRATION_SESSION_AUTHORITY_ADDR / _SECRET_FILE: optional in-process loopback Session Authority supervision"
     );
     let _ = write!(
         out,
@@ -454,36 +439,39 @@ fn parse_admission_issuer_values(
     .map_err(|_| MainError::InvalidAdmissionIssuer)
 }
 
-fn parse_embedded_session_authority_config() -> Result<
+fn parse_embedded_session_authority_config(
+    database_url: &PostgresDatabaseUrl,
+) -> Result<
     Option<heterarchy_orchestration_backend::session_process::EmbeddedSessionAuthorityConfig>,
     MainError,
 > {
     let addr = optional_utf8_env(SESSION_AUTHORITY_ADDR_ENV, || {
         MainError::InvalidEmbeddedSessionAuthority
     })?;
-    let catalog = env::var_os(SESSION_AUTHORITY_CATALOG_ENV).map(PathBuf::from);
     let secret = env::var_os(SESSION_AUTHORITY_SECRET_FILE_ENV).map(PathBuf::from);
-    parse_embedded_session_authority_values(addr.as_deref(), catalog, secret)
+    parse_embedded_session_authority_values(addr.as_deref(), secret, database_url)
 }
 
 fn parse_embedded_session_authority_values(
     addr: Option<&str>,
-    catalog: Option<PathBuf>,
     secret: Option<PathBuf>,
+    database_url: &PostgresDatabaseUrl,
 ) -> Result<
     Option<heterarchy_orchestration_backend::session_process::EmbeddedSessionAuthorityConfig>,
     MainError,
 > {
-    let (addr, catalog, secret) = match (addr, catalog, secret) {
-        (Some(addr), Some(catalog), Some(secret)) => (addr, catalog, secret),
-        (None, None, None) => return Ok(None),
+    let (addr, secret) = match (addr, secret) {
+        (Some(addr), Some(secret)) => (addr, secret),
+        (None, None) => return Ok(None),
         _ => return Err(MainError::InvalidEmbeddedSessionAuthority),
     };
     let listen = addr
         .parse::<SocketAddr>()
         .map_err(|_| MainError::InvalidEmbeddedSessionAuthority)?;
     heterarchy_orchestration_backend::session_process::EmbeddedSessionAuthorityConfig::new(
-        listen, catalog, secret,
+        listen,
+        database_url.clone(),
+        secret,
     )
     .map(Some)
     .map_err(|_| MainError::InvalidEmbeddedSessionAuthority)
@@ -520,6 +508,10 @@ enum MainError {
     Swarm(#[from] swarm_cli::SwarmCliError),
     #[error("autonomy command failed: {0}")]
     Autonomy(#[from] autonomy_cli::AutonomyCliError),
+    #[error(
+        "HETERARCHY_ORCHESTRATION_DATABASE_URL (or HETERARCHY_ORCHESTRATION_POSTGRES_URL) is required and must be a valid PostgreSQL URL"
+    )]
+    InvalidDatabaseUrl,
     #[error("unexpected CLI arguments; run with --help for usage")]
     UnexpectedArguments,
     #[error("HETERARCHY_ORCHESTRATION_DATA_DIR is required")]
@@ -543,11 +535,9 @@ enum MainError {
     #[error("HETERARCHY_RUNNER_ADDR is invalid or non-loopback")]
     InvalidRunnerAddr,
     #[error(
-        "HETERARCHY_ORCHESTRATION_SESSION_AUTHORITY_ADDR, HETERARCHY_ORCHESTRATION_SESSION_AUTHORITY_CATALOG, and HETERARCHY_ORCHESTRATION_SESSION_AUTHORITY_SECRET_FILE must be supplied together with loopback and absolute paths"
+        "HETERARCHY_ORCHESTRATION_SESSION_AUTHORITY_ADDR and HETERARCHY_ORCHESTRATION_SESSION_AUTHORITY_SECRET_FILE must be supplied together with a loopback address and absolute secret path"
     )]
     InvalidEmbeddedSessionAuthority,
-    #[error("HETERARCHY_ORCHESTRATION_BINDING_REJECTION_TRUST_MANIFEST is invalid or unavailable")]
-    InvalidBindingRejectionTrustManifest,
     #[error("structured tracing initialization failed")]
     Tracing,
     #[error("signal handling failed")]
@@ -708,9 +698,43 @@ mod tests {
         assert!(rendered.contains(profile_cli::PROFILE_CLI_USAGE));
         assert!(rendered.contains(swarm_cli::SWARM_CLI_USAGE));
         assert!(rendered.contains(autonomy_cli::AUTONOMY_CLI_USAGE));
+        assert!(rendered.contains("HETERARCHY_ORCHESTRATION_DATABASE_URL"));
         assert!(rendered.contains("HETERARCHY_ORCHESTRATION_BEARER_FILE"));
         assert!(rendered.contains("HETERARCHY_ORCHESTRATION_WORKER_BEARER_FILE"));
         assert!(rendered.contains("HETERARCHY_RUNNER_ADDR"));
+        assert!(!rendered.contains("pg-migrate"));
+        assert!(!rendered.contains("SESSION_AUTHORITY_CATALOG"));
+    }
+
+    #[test]
+    fn embedded_session_authority_requires_addr_and_secret_pair()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let database_url = PostgresDatabaseUrl::parse(
+            "postgresql://heterarchy:heterarchy@127.0.0.1:5433/heterarchy_orchestration_test",
+        )?;
+        assert!(parse_embedded_session_authority_values(None, None, &database_url)?.is_none());
+        assert!(
+            parse_embedded_session_authority_values(Some("127.0.0.1:8799"), None, &database_url)
+                .is_err()
+        );
+        assert!(
+            parse_embedded_session_authority_values(
+                None,
+                Some(PathBuf::from("/tmp/secret")),
+                &database_url,
+            )
+            .is_err()
+        );
+        let parsed = parse_embedded_session_authority_values(
+            Some("127.0.0.1:8799"),
+            Some(PathBuf::from("/tmp/secret")),
+            &database_url,
+        )?
+        .ok_or("expected embedded session authority config")?;
+        assert_eq!(parsed.listen(), SocketAddr::from(([127, 0, 0, 1], 8799)));
+        assert_eq!(parsed.secret_path(), std::path::Path::new("/tmp/secret"));
+        assert_eq!(parsed.database_url(), &database_url);
+        Ok(())
     }
 
     #[test]

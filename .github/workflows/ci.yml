@@ -15,7 +15,7 @@ permissions:
   contents: read
 
 env:
-  FORGE_SOURCE_REF: 0e90331766beea58d70717f09a49119df846493b
+  FORGE_SOURCE_REF: 7522e09350c96efc836a82623ac06ec52619a895
   BROKER_SOURCE_REF: c61c9bf185399777f3791a9f6a9aaaf4a7ecb313
 
 concurrency:
@@ -77,9 +77,41 @@ jobs:
           cargo +1.98.0 build --locked --bin agentbrokerd
           printf 'AGENT_BROKERD_BIN=%s/heterarchy-orchestration-target/debug/agentbrokerd\n' "${RUNNER_TEMP}" >> "${GITHUB_ENV}"
 
+      - name: Start local PostgreSQL test server on port 5433
+        shell: bash
+        run: |
+          if ! brew list postgresql@17 >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install postgresql@17
+          fi
+          PG_BIN="$(brew --prefix postgresql@17)/bin"
+          PGDATA="${RUNNER_TEMP}/heterarchy-pg17-data"
+          PGLOG="${RUNNER_TEMP}/heterarchy-pg17.log"
+          "${PG_BIN}/initdb" --username=postgres --auth=trust --encoding=UTF8 --no-locale "$PGDATA"
+          "${PG_BIN}/pg_ctl" -D "$PGDATA" -l "$PGLOG" -o "-h 127.0.0.1 -p 5433 -k /tmp -c max_connections=300" start
+          for attempt in {1..30}; do
+            if "${PG_BIN}/pg_isready" -h 127.0.0.1 -p 5433 -U postgres >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          "${PG_BIN}/psql" -h 127.0.0.1 -p 5433 -U postgres -d postgres -v ON_ERROR_STOP=1 \
+            -c "CREATE ROLE heterarchy WITH LOGIN PASSWORD 'heterarchy' CREATEDB;" \
+            -c "CREATE DATABASE heterarchy_orchestration_test OWNER heterarchy;"
+          printf 'HETERARCHY_ORCHESTRATION_TEST_DATABASE_URL=postgresql://heterarchy:heterarchy@127.0.0.1:5433/heterarchy_orchestration_test\n' >> "${GITHUB_ENV}"
+          printf 'PG_BIN=%s\n' "${PG_BIN}" >> "${GITHUB_ENV}"
+          printf 'PGDATA=%s\n' "${PGDATA}" >> "${GITHUB_ENV}"
+
       - name: Run canonical CI harness
         working-directory: heterarchy-orchestration
         run: make ci
+
+      - name: Stop local PostgreSQL test server
+        if: always()
+        shell: bash
+        run: |
+          if [[ -n "${PG_BIN:-}" && -n "${PGDATA:-}" && -d "${PGDATA}" ]]; then
+            "${PG_BIN}/pg_ctl" -D "${PGDATA}" -m fast stop || true
+          fi
 
       - name: Validate container helper syntax
         working-directory: heterarchy-orchestration

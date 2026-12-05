@@ -6,15 +6,22 @@ use std::collections::{BTreeMap, BTreeSet};
 use forge_domain::WorkspaceId;
 use heterarchy_orchestration_operations::{
     LatestExecutionSnapshot, RecordSwarmConvergenceCommand, ReviewVerdictOutcome,
-    SettleStandaloneSwarmCommand, SwarmCommitOid, SwarmConvergenceGateOutcome, SwarmError,
-    SwarmMemberRecord, SwarmRoleKind, SwarmRunMode, SwarmRunRecord, SwarmRunState,
-    SwarmVerdictRecord, SwarmVerificationPanelRecord, SwarmWakeupBatch,
+    SWARM_MAIN_CHANNEL_NAME, SettleStandaloneSwarmCommand, SwarmCommitOid,
+    SwarmConvergenceGateOutcome, SwarmError, SwarmMemberRecord, SwarmMemberState, SwarmRoleKind,
+    SwarmRunMode, SwarmRunRecord, SwarmRunSnapshot, SwarmRunState, SwarmVerdictRecord,
+    SwarmVerificationPanelRecord, SwarmWakeupBatch,
+};
+use heterarchy_orchestration_runtime::swarm_autonomous::{
+    CoordinatorSynthesisDisposition, TerminalBoardMessageRef,
+    extract_coordinator_terminal_board_run, resolve_authoritative_terminal_projection,
 };
 use heterarchy_orchestration_runtime::{
     OrchestrationRuntime, RuntimeError, SwarmDispatchedTurnOutcome, SwarmModelSwitchOutcome,
     SwarmMonitorActionReport, SwarmStallMonitorPolicy,
 };
 use uuid::Uuid;
+
+use crate::swarm_driver::{SwarmAutonomousDriverRegistry, SwarmDriverStatus};
 
 use crate::wire::autonomy_loop::ExecutionPreferenceWire;
 use crate::wire::swarm::{
@@ -24,19 +31,19 @@ use crate::wire::swarm::{
 };
 use crate::{ApiError, BackendState, current_timestamp_millis};
 
-pub(super) struct ParsedConvergenceInput {
-    pub(super) request_id: Uuid,
-    pub(super) workspace_id: WorkspaceId,
-    pub(super) swarm_run_id: Uuid,
-    pub(super) converged_commit_oid: SwarmCommitOid,
-    pub(super) converged_tree_blake3: [u8; 32],
-    pub(super) converged_diff_digest: [u8; 32],
-    pub(super) target: Option<SwarmConvergenceTarget>,
-    pub(super) stage_candidate_only: bool,
-    pub(super) observed_at_ms: i64,
+pub(crate) struct ParsedConvergenceInput {
+    pub(crate) request_id: Uuid,
+    pub(crate) workspace_id: WorkspaceId,
+    pub(crate) swarm_run_id: Uuid,
+    pub(crate) converged_commit_oid: SwarmCommitOid,
+    pub(crate) converged_tree_blake3: [u8; 32],
+    pub(crate) converged_diff_digest: [u8; 32],
+    pub(crate) target: Option<SwarmConvergenceTarget>,
+    pub(crate) stage_candidate_only: bool,
+    pub(crate) observed_at_ms: i64,
 }
 
-pub(super) type ConvergenceExecutionOutcome =
+pub(crate) type ConvergenceExecutionOutcome =
     Result<(SwarmRunRecord, bool, Option<SwarmConvergenceGateOutcome>), SwarmError>;
 
 fn resolve_latest_snapshots_for_members(
@@ -166,8 +173,111 @@ pub(super) async fn enrich_dispatch_turn_response(
     )
 }
 
+const TERMINAL_SUMMARY_BOARD_TAIL_LIMIT: usize = 32;
+
+pub(super) struct ResolvedDriverProjection {
+    pub(super) driver_status: SwarmDriverStatus,
+    pub(super) terminal_disposition: Option<CoordinatorSynthesisDisposition>,
+    pub(super) terminal_summary: Option<String>,
+}
+
+/// Resolve authoritative `(driver_status, terminal_disposition, terminal_summary)` for a Swarm
+/// snapshot. Performs a bounded tail read on `#main` ONLY when the driver is `Idle`, the run is
+/// neither `Aborted` nor `Converging`, and no member is `WORKING` or `WAKE_QUEUED`.
+pub(super) fn resolve_swarm_driver_projection(
+    runtime: &OrchestrationRuntime,
+    drivers: &SwarmAutonomousDriverRegistry,
+    snapshot: &SwarmRunSnapshot,
+) -> Result<Result<ResolvedDriverProjection, SwarmError>, RuntimeError> {
+    let run = snapshot.run();
+    let run_state = run.state();
+    let (driver_status, explicit_disposition) =
+        drivers.status_and_disposition(run.swarm_run_id(), run_state);
+
+    let has_inflight_member = snapshot.members().iter().any(|member| {
+        matches!(
+            member.member_state(),
+            SwarmMemberState::Working | SwarmMemberState::WakeQueued
+        )
+    });
+    if driver_status != SwarmDriverStatus::Idle
+        || matches!(
+            run_state,
+            SwarmRunState::Aborted | SwarmRunState::Converging
+        )
+        || has_inflight_member
+    {
+        let fallback_disposition = explicit_disposition.or_else(|| {
+            (driver_status == SwarmDriverStatus::Idle && run_state == SwarmRunState::Settled)
+                .then_some(CoordinatorSynthesisDisposition::Delivered)
+        });
+        return Ok(Ok(ResolvedDriverProjection {
+            driver_status,
+            terminal_disposition: fallback_disposition,
+            terminal_summary: None,
+        }));
+    }
+
+    let main_channel = snapshot
+        .channels()
+        .iter()
+        .find(|ch| ch.name() == SWARM_MAIN_CHANNEL_NAME)
+        .or_else(|| snapshot.channels().first());
+
+    let recent_messages = if let Some(channel) = main_channel {
+        match runtime.read_recent_swarm_board_messages(
+            run.workspace_id(),
+            run.swarm_run_id(),
+            channel.channel_id(),
+            TERMINAL_SUMMARY_BOARD_TAIL_LIMIT,
+        )? {
+            Ok(messages) => messages,
+            Err(err) => return Ok(Err(err)),
+        }
+    } else {
+        Vec::new()
+    };
+
+    let coordinator_member_ids: BTreeSet<Uuid> = snapshot
+        .members()
+        .iter()
+        .filter(|member| {
+            member.role_kind() == SwarmRoleKind::Coordinator
+                || member.roster_name().eq_ignore_ascii_case("coordinator")
+        })
+        .map(SwarmMemberRecord::member_id)
+        .collect();
+    let message_refs: Vec<TerminalBoardMessageRef<'_>> = recent_messages
+        .iter()
+        .map(|msg| TerminalBoardMessageRef {
+            sequence: msg.sequence(),
+            author_member_id: msg.author_member_id(),
+            author_display_name: msg.author_roster_name(),
+            body: msg.body(),
+        })
+        .collect();
+    let extraction = extract_coordinator_terminal_board_run(&message_refs, &coordinator_member_ids);
+    let all_members_zero_turns = snapshot
+        .members()
+        .iter()
+        .all(|member| member.turns_used() == 0);
+    let (terminal_disposition, terminal_summary) = resolve_authoritative_terminal_projection(
+        run_state,
+        all_members_zero_turns,
+        explicit_disposition,
+        extraction,
+    );
+
+    Ok(Ok(ResolvedDriverProjection {
+        driver_status,
+        terminal_disposition,
+        terminal_summary,
+    }))
+}
+
 pub(super) fn load_full_inspection(
     runtime: &OrchestrationRuntime,
+    drivers: &SwarmAutonomousDriverRegistry,
     workspace_id: WorkspaceId,
     swarm_run_id: Uuid,
 ) -> Result<Result<Option<SwarmRunInspectionResponse>, SwarmError>, RuntimeError> {
@@ -203,6 +313,10 @@ pub(super) fn load_full_inspection(
     } else {
         BTreeMap::new()
     };
+    let projection = match resolve_swarm_driver_projection(runtime, drivers, &snapshot)? {
+        Ok(proj) => proj,
+        Err(err) => return Ok(Err(err)),
+    };
     Ok(Ok(Some(
         SwarmRunInspectionResponse::from_parts_with_preferences_and_snapshots(
             &snapshot,
@@ -210,11 +324,18 @@ pub(super) fn load_full_inspection(
             &verdicts,
             &preferences,
             &latest_snapshots,
+        )
+        .with_driver_state(
+            Some(projection.driver_status.as_str().to_owned()),
+            projection
+                .terminal_disposition
+                .map(|d| d.as_str().to_owned()),
+            projection.terminal_summary,
         ),
     )))
 }
 
-pub(super) fn execute_converge_swarm(
+pub(crate) fn execute_converge_swarm(
     runtime: &OrchestrationRuntime,
     input: &ParsedConvergenceInput,
 ) -> Result<ConvergenceExecutionOutcome, RuntimeError> {

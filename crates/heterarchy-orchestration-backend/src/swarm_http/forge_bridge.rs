@@ -80,13 +80,20 @@ pub struct ForgeMaterializeHybridResponse {
     pub purged_ephemeral: bool,
 }
 
-pub(super) async fn dispatch_with_forge_session(
+/// Execute a Forge-backed Swarm member turn (worktree provision + optional verifier
+/// auto-converge + clean-exit capture hook) and return the raw dispatcher outcome.
+pub(crate) async fn dispatch_turn_with_forge_session_raw(
     state: &BackendState,
     principal: AuthenticatedPrincipal,
     mut dispatch_request: SwarmDispatchTurnRequest,
-    raw_session_id: &str,
-) -> Result<SwarmReply<DispatchSwarmTurnResponse>, ApiError> {
-    let forge_session_id = canonical_uuid(raw_session_id)?;
+    forge_session_id: Uuid,
+) -> Result<
+    Result<
+        heterarchy_orchestration_runtime::SwarmDispatchedTurnOutcome,
+        SwarmReply<DispatchSwarmTurnResponse>,
+    >,
+    ApiError,
+> {
     let authority = state
         .coordinator_authority
         .clone()
@@ -108,7 +115,7 @@ pub(super) async fn dispatch_with_forge_session(
     .await?
     {
         Ok(pair) => pair,
-        Err(reply) => return Ok(reply),
+        Err(reply) => return Ok(Err(reply)),
     };
     let worktree = match provision_member_worktree(
         state,
@@ -121,7 +128,7 @@ pub(super) async fn dispatch_with_forge_session(
     .await?
     {
         Ok(valid) => valid,
-        Err(rejected) => return Ok(rejected),
+        Err(rejected) => return Ok(Err(rejected)),
     };
     dispatch_request.default_worktree = worktree;
 
@@ -170,11 +177,26 @@ pub(super) async fn dispatch_with_forge_session(
         )
         .await?;
     match outcome {
+        Ok(dispatched) => Ok(Ok(dispatched)),
+        Err(err) => map_swarm_dispatch_error(err).map(Err),
+    }
+}
+
+pub(super) async fn dispatch_with_forge_session(
+    state: &BackendState,
+    principal: AuthenticatedPrincipal,
+    dispatch_request: SwarmDispatchTurnRequest,
+    raw_session_id: &str,
+) -> Result<SwarmReply<DispatchSwarmTurnResponse>, ApiError> {
+    let forge_session_id = canonical_uuid(raw_session_id)?;
+    match dispatch_turn_with_forge_session_raw(state, principal, dispatch_request, forge_session_id)
+        .await?
+    {
         Ok(dispatched) => Ok(SwarmReply::Success(
             StatusCode::OK,
             enrich_dispatch_turn_response(state, &dispatched).await?,
         )),
-        Err(err) => map_swarm_dispatch_error(err),
+        Err(reply) => Ok(reply),
     }
 }
 
@@ -1477,7 +1499,10 @@ mod tests {
 
     type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
-    struct TempRuntimeDir(PathBuf);
+    struct TempRuntimeDir(
+        PathBuf,
+        heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema,
+    );
 
     impl TempRuntimeDir {
         fn new(label: &str) -> TestResult<Self> {
@@ -1487,7 +1512,13 @@ mod tests {
                 Uuid::now_v7()
             ));
             fs::create_dir_all(&dir)?;
-            Ok(Self(dir))
+            let pg_schema =
+                heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema::create()?;
+            Ok(Self(dir, pg_schema))
+        }
+
+        fn database_url(&self) -> &str {
+            self.1.database_url()
         }
     }
 
@@ -1731,7 +1762,7 @@ mod tests {
         let dir = TempRuntimeDir::new("outbox-delta")?;
         let principal =
             AuthenticatedPrincipal::DirectToken(DirectTokenId::from_uuid(Uuid::from_u128(0x800)));
-        let runtime = OrchestrationRuntime::open(&dir.0)?
+        let runtime = OrchestrationRuntime::open(&dir.0, dir.database_url())?
             .with_operator_policy(OperatorPolicy::new(vec![principal])?);
         let ws = Uuid::from_u128(0x801);
         let migration_id = Uuid::from_u128(0x802);
@@ -1917,7 +1948,7 @@ mod tests {
         let dir = TempRuntimeDir::new("aborted-preflight")?;
         let principal =
             AuthenticatedPrincipal::DirectToken(DirectTokenId::from_uuid(Uuid::from_u128(0x850)));
-        let runtime = OrchestrationRuntime::open(&dir.0)?
+        let runtime = OrchestrationRuntime::open(&dir.0, dir.database_url())?
             .with_operator_policy(OperatorPolicy::new(vec![principal])?);
         let ws = WorkspaceId::from_uuid(Uuid::from_u128(0x851));
         let run_id = seed_aborted_candidate_ready_run(&runtime, ws)?;
@@ -2096,7 +2127,7 @@ mod tests {
         let dir = TempRuntimeDir::new("hybrid-preflight")?;
         let principal =
             AuthenticatedPrincipal::DirectToken(DirectTokenId::from_uuid(Uuid::from_u128(0x950)));
-        let runtime = OrchestrationRuntime::open(&dir.0)?
+        let runtime = OrchestrationRuntime::open(&dir.0, dir.database_url())?
             .with_operator_policy(OperatorPolicy::new(vec![principal])?);
         let ws = WorkspaceId::from_uuid(Uuid::from_u128(0x951));
         let seeded = seed_hybrid_preflight_runs(&runtime, ws)?;
@@ -2671,7 +2702,7 @@ mod tests {
         let principal =
             AuthenticatedPrincipal::DirectToken(DirectTokenId::from_uuid(Uuid::from_u128(0x980)));
         let runtime = Arc::new(
-            OrchestrationRuntime::open(&dir.0)?
+            OrchestrationRuntime::open(&dir.0, dir.database_url())?
                 .with_operator_policy(OperatorPolicy::new(vec![principal])?),
         );
         let mut seeded = seed_hybrid_forge_workspace(principal, runtime.destination_id())?;
@@ -2823,12 +2854,15 @@ mod tests {
         let principal =
             AuthenticatedPrincipal::DirectToken(DirectTokenId::from_uuid(Uuid::from_u128(0x9B0)));
         let runtime = Arc::new(
-            OrchestrationRuntime::open_with_broker_cluster(&dir.0, broker.cluster_config()?)?
-                .with_operator_policy(OperatorPolicy::new(vec![principal])?),
+            OrchestrationRuntime::open_with_broker_cluster(
+                &dir.0,
+                dir.database_url(),
+                broker.cluster_config()?,
+            )?
+            .with_operator_policy(OperatorPolicy::new(vec![principal])?),
         );
         let mut seeded = seed_hybrid_forge_workspace(principal, runtime.destination_id())?;
-        let mut sessions =
-            AgentSessionCatalog::open(runtime.data_root().join("agent-sessions.sqlite3"))?;
+        let mut sessions = AgentSessionCatalog::open(dir.database_url())?;
         let _opened_session = sessions.open_session(&forge_domain::OpenAgentSession::new(
             forge_domain::AgentSessionId::from_uuid(seeded.session_id.into_uuid()),
             forge_domain::AgentSessionOpenRequestId::from_uuid(Uuid::now_v7()),

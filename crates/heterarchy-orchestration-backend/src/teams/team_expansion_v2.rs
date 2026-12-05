@@ -11,7 +11,6 @@ use heterarchy_orchestration_runtime::{
     leadership::member_agent_id,
     participation::ParticipationTarget,
     team_expansion::{
-        LegacyTeamExpansionSlotRecoveryIntentSpec, RecoverLegacyTeamExpansionSlotSpec,
         TeamExpansionActorTarget, TeamExpansionDecideSpec, TeamExpansionDecideV2Spec,
         TeamExpansionDecisionSpec, TeamExpansionDecisionV2SlotSpec,
         TeamExpansionDecisionV2TargetSpec,
@@ -19,9 +18,7 @@ use heterarchy_orchestration_runtime::{
 };
 
 use crate::app_support::{LaneError, validate_workspace_reference};
-use crate::wire::{
-    WorkspaceQueryScope, legacy_slot_recovery as recovery_wire, team_expansion_v2 as wire,
-};
+use crate::wire::{WorkspaceQueryScope, team_expansion_v2 as wire};
 use crate::{ApiError, BackendState};
 
 pub(super) fn routes() -> Router<BackendState> {
@@ -33,14 +30,6 @@ pub(super) fn routes() -> Router<BackendState> {
         .route(
             "/internal/v2/workspaces/{workspace_id}/teams/expansion/readback",
             post(readback_expansion_v2),
-        )
-        .route(
-            "/internal/v2/workspaces/{workspace_id}/teams/expansion/legacy-slot-recovery",
-            post(recover_legacy_slot_v2),
-        )
-        .route(
-            "/internal/v2/workspaces/{workspace_id}/teams/expansion/legacy-slot-recovery/readback",
-            post(readback_legacy_slot_v2),
         )
         .layer(DefaultBodyLimit::max(
             crate::wire::team_expansion::MAX_TEAM_EXPANSION_BODY_BYTES,
@@ -174,113 +163,6 @@ async fn readback_expansion_v2(
         }),
     };
     if !wire::valid_decision_v2_readback_response(&response, &request) {
-        return Err(LaneError::InvalidIdentity);
-    }
-    Ok(Json(response))
-}
-
-fn recovery_intent(
-    intent: recovery_wire::LegacySlotRecoveryIntentWire,
-) -> LegacyTeamExpansionSlotRecoveryIntentSpec {
-    LegacyTeamExpansionSlotRecoveryIntentSpec {
-        recovery_request_id: intent.recovery_request_id,
-        approval_id: intent.approval_id,
-        ordinal: intent.ordinal,
-        workspace_id: intent.workspace_id,
-        team_id: intent.team_id,
-        expected_team_revision: intent.expected_team_revision,
-        expected_capacity_revision: intent.expected_capacity_revision,
-        target_profile_id: intent.target_profile_id,
-        target_participation_id: intent.target_participation_id,
-    }
-}
-
-fn recovery_receipt(
-    receipt: &heterarchy_orchestration_operations::LegacySlotRecoveryReceipt,
-) -> recovery_wire::LegacySlotRecoveryReceiptWire {
-    let actor = receipt.actor();
-    let intent = receipt.intent();
-    recovery_wire::LegacySlotRecoveryReceiptWire {
-        intent: recovery_wire::LegacySlotRecoveryIntentWire {
-            workspace_id: intent.workspace_id().into_uuid(),
-            recovery_request_id: intent.request_id(),
-            approval_id: intent.slot().approval_id(),
-            ordinal: intent.slot().ordinal(),
-            team_id: intent.team_id(),
-            expected_team_revision: intent.expected_team_revision(),
-            expected_capacity_revision: intent.expected_capacity_revision(),
-            target_profile_id: intent.target_profile_id(),
-            target_participation_id: intent.target_participation_id().into_uuid(),
-        },
-        approval_request_id: receipt.approval_request_id(),
-        leadership_revision: receipt.leadership_revision(),
-        actor: crate::wire::team_expansion::TeamExpansionActorReceiptWire {
-            activity_id: actor.activity_id().into_uuid(),
-            agent_id: actor.agent_id().into_uuid(),
-            session_id: actor.session_id().into_uuid(),
-            participation_id: actor.participation_id().into_uuid(),
-            profile_id: actor.profile_id(),
-            participant_id: actor.participant_id(),
-            display_name: actor.display_name().to_owned(),
-        },
-        recorded_at_ms: receipt.recorded_at().get(),
-        replayed: receipt.replayed(),
-    }
-}
-
-async fn recover_legacy_slot_v2(
-    State(state): State<BackendState>,
-    Path(workspace_path): Path<String>,
-    Extension(principal): Extension<AuthenticatedPrincipal>,
-    Json(request): Json<recovery_wire::LegacySlotRecoveryRequest>,
-) -> Result<Json<recovery_wire::LegacySlotRecoveryResponse>, LaneError> {
-    validate_actor_path(&workspace_path, &request.actor)?;
-    if !recovery_wire::valid_legacy_slot_recovery_request(&request) {
-        return Err(LaneError::InvalidIdentity);
-    }
-    let actor = actor_target(&request.actor);
-    let scope = request.actor.scope.clone();
-    let spec = RecoverLegacyTeamExpansionSlotSpec {
-        actor,
-        intent: recovery_intent(request.intent),
-        expected_leadership_revision: request.expected_leadership_revision,
-    };
-    let receipt = run_v2_mutation(&state, scope, actor, principal, move |runtime| {
-        runtime.recover_legacy_team_expansion_slot(spec, principal)
-    })
-    .await?;
-    let response = recovery_wire::LegacySlotRecoveryResponse {
-        request: request.clone(),
-        receipt: recovery_receipt(&receipt),
-    };
-    if !recovery_wire::valid_legacy_slot_recovery_response(&response, &request) {
-        return Err(ApiError::SourceBindingUnconfirmed.into());
-    }
-    Ok(Json(response))
-}
-
-async fn readback_legacy_slot_v2(
-    State(state): State<BackendState>,
-    Path(workspace_path): Path<String>,
-    Extension(principal): Extension<AuthenticatedPrincipal>,
-    Json(request): Json<recovery_wire::LegacySlotRecoveryReadbackRequest>,
-) -> Result<Json<recovery_wire::LegacySlotRecoveryReadbackResponse>, LaneError> {
-    validate_actor_path(&workspace_path, &request.current_actor)?;
-    if !recovery_wire::valid_legacy_slot_recovery_readback_request(&request) {
-        return Err(LaneError::InvalidIdentity);
-    }
-    let reader = actor_target(&request.current_actor);
-    let scope = request.current_actor.scope.clone();
-    let intent = recovery_intent(request.intent);
-    let result = run_v2_query(&state, scope, reader, principal, move |runtime| {
-        runtime.legacy_team_expansion_slot_recovery(reader, intent, principal)
-    })
-    .await?;
-    let response = recovery_wire::LegacySlotRecoveryReadbackResponse {
-        request: request.clone(),
-        result: result.as_ref().map(recovery_receipt),
-    };
-    if !recovery_wire::valid_legacy_slot_recovery_readback_response(&response, &request) {
         return Err(LaneError::InvalidIdentity);
     }
     Ok(Json(response))

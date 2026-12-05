@@ -8,10 +8,16 @@ environment reference file, and this guide.
 ## Configure the user-owned service
 
 Run the daemon as the same macOS user who bootstraps its access token. The
-native token authority uses that user's existing application-support catalog
-and Keychain item. A system LaunchDaemon running as `root` has a different
-home directory and Keychain identity, so use a per-user LaunchAgent for this
-configuration.
+native token authority uses that user's Keychain pepper (or explicit private
+pepper file) and the configured PostgreSQL database. A system LaunchDaemon
+running as `root` has a different home directory and Keychain identity, so use
+a per-user LaunchAgent for this configuration.
+
+Provision a PostgreSQL database (for example `heterarchy_orchestration`) for the
+authoritative token, logical session, and agent profile catalogs, and supply its
+connection URL via `HETERARCHY_ORCHESTRATION_DATABASE_URL` (alias
+`HETERARCHY_ORCHESTRATION_POSTGRES_URL`). Both `HETERARCHY_ORCHESTRATION_DATA_DIR`
+and `HETERARCHY_ORCHESTRATION_DATABASE_URL` are required.
 
 Create user-owned service paths and restrict them to the account:
 
@@ -30,11 +36,14 @@ file. Keep configuration files user-owned and mode `0600`; do not put bearer
 secrets in environment variables.
 
 The `HETERARCHY_ORCHESTRATION_DATA_DIR` setting selects the daemon's
-user-owned operational data root. It is separate from the app-global token
-catalog and Keychain pepper, which remain owned by the existing native auth
-runtime. The launchd template rendered by the package uses `/var/lib` as a
-placeholder default. Before loading it as a LaunchAgent, replace the data
-root and both log paths with absolute paths under the user's home directory.
+user-owned local operational data root (`agent-operations.sqlite3`,
+`runtime-owner.sqlite3`, and `discussions.sqlite3`). Authoritative MCP tokens,
+logical sessions, and agent profiles are stored exclusively in PostgreSQL via
+`HETERARCHY_ORCHESTRATION_DATABASE_URL`, while the token pepper remains owned
+by the native auth runtime. The launchd template rendered by the package uses
+`/var/lib` and a placeholder PostgreSQL URL as defaults. Before loading it as a
+LaunchAgent, replace the data root, PostgreSQL URL, and both log paths with
+your user-owned settings.
 
 ## Bootstrap one backend access token
 
@@ -45,6 +54,7 @@ mode-`0600` file before it touches the native token authority.
 
 ```sh
 TOKEN_FILE="$HOME/.config/heterarchy-orchestration/backend-token"
+HETERARCHY_ORCHESTRATION_DATABASE_URL="postgresql://heterarchy:CHANGE_ME@127.0.0.1:5433/heterarchy_orchestration" \
 /usr/local/bin/heterarchy-orchestration-backend token issue \
     --initialize-authority \
     --label "local backend operator" \
@@ -60,15 +70,16 @@ outcome, follow its displayed token ID readback guidance and do not rerun the
 issue command blindly.
 
 After bootstrap, leave token-authority initialization unset for daemon
-startup. The daemon opens the same existing app-global catalog and Keychain
+startup. The daemon connects to the same PostgreSQL database and Keychain
 pepper under the owning macOS account.
 
 ## Run under launchd
 
-Edit the packaged plist so `HETERARCHY_ORCHESTRATION_DATA_DIR`, `StandardOutPath`,
-and `StandardErrorPath` all point to absolute user-owned paths. Add any other
-configuration values directly to its `EnvironmentVariables` dictionary;
-launchd will not source `backend.env.example`.
+Edit the packaged plist so `HETERARCHY_ORCHESTRATION_DATA_DIR`,
+`HETERARCHY_ORCHESTRATION_DATABASE_URL`, `StandardOutPath`, and
+`StandardErrorPath` all point to your configured database and absolute
+user-owned paths. Add any other configuration values directly to its
+`EnvironmentVariables` dictionary; launchd will not source `backend.env.example`.
 
 Place the edited file at
 `$HOME/Library/LaunchAgents/systems.heterarchy.orchestration.backend.plist`,
@@ -129,17 +140,18 @@ The same headless executable can serve the existing read-only Session resolver
 independently of the public daemon. This replaces the retired MCP launcher.
 It does not create a catalog, issue a user access token, or grant work admission.
 
-Select the exact existing logical Session catalog used by the Backend, and a
-separate service-to-service issuer secret file. Keep that file canonical,
-regular, and private (mode0600 or0400); symlink paths and group/world access
-are rejected. The secret is not the Backend user bearer token. Configure
-Forge's RemoteAgentSessionAuthority with the matching loopback address and
-issuer secret through Forge's supported configuration.
+Select the exact PostgreSQL database used by the Backend (via `--database-url`
+or `HETERARCHY_ORCHESTRATION_DATABASE_URL`), and a separate service-to-service
+issuer secret file. Keep that file canonical, regular, and private (mode `0600`);
+symlink paths and group/world access are rejected. The secret is not the Backend
+user bearer token. Configure Forge's `RemoteAgentSessionAuthority` with the
+matching loopback address and issuer secret through Forge's supported
+configuration.
 
 ```sh
 /usr/local/bin/heterarchy-orchestration-backend session-authority \
   --port 8799 \
-  --catalog /absolute/path/to/existing-logical-session-catalog.sqlite3 \
+  --database-url "postgresql://heterarchy:CHANGE_ME@127.0.0.1:5433/heterarchy_orchestration" \
   --issuer-secret-file /absolute/path/to/private-session-issuer-secret
 ```
 

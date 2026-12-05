@@ -10,12 +10,32 @@ image=$1
 expected_version=$2
 container="orchestration-image-smoke-${GITHUB_RUN_ID:-local}-$$"
 initializer="$container-init"
+pg_container="$container-pg"
+network="$container-net"
 volume="$container-state"
+pg_user="heterarchy"
+pg_password="heterarchy-smoke-password"
+pg_db="heterarchy_orchestration"
+db_url="postgresql://${pg_user}:${pg_password}@${pg_container}:5432/${pg_db}"
+
 cleanup() {
-    docker rm --force "$container" "$initializer" >/dev/null 2>&1 || true
+    docker rm --force "$container" "$initializer" "$pg_container" >/dev/null 2>&1 || true
+    docker network rm "$network" >/dev/null 2>&1 || true
     docker volume rm "$volume" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
+
+wait_for_postgres() {
+    for attempt in {1..30}; do
+        if docker exec "$pg_container" pg_isready -U "$pg_user" -d "$pg_db" >/dev/null 2>&1; then
+            return
+        fi
+        sleep 1
+    done
+    docker logs "$pg_container" >&2
+    printf 'Ephemeral PostgreSQL container did not become ready.\n' >&2
+    exit 1
+}
 
 wait_for_health() {
     for attempt in {1..45}; do
@@ -43,15 +63,26 @@ assert_authenticated() {
     [[ "$rejected" == 401 ]]
 }
 
+docker network create "$network" >/dev/null
 docker volume create "$volume" >/dev/null
+docker run --detach --name "$pg_container" --network "$network" \
+    -e "POSTGRES_USER=${pg_user}" \
+    -e "POSTGRES_PASSWORD=${pg_password}" \
+    -e "POSTGRES_DB=${pg_db}" \
+    postgres:17-alpine >/dev/null
+wait_for_postgres
+
 version=$(docker run --rm --entrypoint /usr/local/bin/heterarchy-orchestration-backend "$image" --version)
 [[ "$version" == "heterarchy-orchestration-backend $expected_version" ]]
-docker run --rm --name "$initializer" --volume "$volume:/state" --read-only \
+docker run --rm --name "$initializer" --network "$network" --volume "$volume:/state" --read-only \
     --tmpfs /tmp:rw,nosuid,nodev,size=64m,mode=1777 \
+    -e "HETERARCHY_ORCHESTRATION_DATABASE_URL=${db_url}" \
     "$image" token issue --initialize-authority --label container-smoke --output /state/smoke-bearer
-docker run --detach --name "$container" --network host --volume "$volume:/state" \
+docker run --detach --name "$container" --network "$network" --volume "$volume:/state" \
     --read-only --tmpfs /tmp:rw,nosuid,nodev,size=64m,mode=1777 \
-    --cap-drop ALL --security-opt no-new-privileges:true "$image" >/dev/null
+    --cap-drop ALL --security-opt no-new-privileges:true \
+    -e "HETERARCHY_ORCHESTRATION_DATABASE_URL=${db_url}" \
+    "$image" >/dev/null
 wait_for_health
 key_metadata=$(docker exec "$container" stat --format '%a %s %u' \
     '/state/auth/Heterarchy Forge/mcp-token-pepper-v1')
@@ -60,4 +91,4 @@ assert_authenticated
 docker restart --time 15 "$container" >/dev/null
 wait_for_health
 assert_authenticated
-printf 'Normal Orchestration CLI, private auth, health and persisted-token restart verified.\n'
+printf 'Normal Orchestration CLI, private auth, PostgreSQL health and persisted-token restart verified.\n'

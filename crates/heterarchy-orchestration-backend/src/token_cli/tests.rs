@@ -130,12 +130,14 @@ fn execute_initializes_file_backed_pepper_via_cli_and_env_without_keychain()
             label: McpTokenLabel::new("isolated-operator".to_owned())?,
             output_path: PathBuf::from(output),
             pepper_file: Some(PathBuf::from(pepper)),
+            database_url: None,
         };
         let metadata = super::execute(&options)?;
         assert_eq!(metadata.label(), "isolated-operator");
         return Ok(());
     }
 
+    let pg_schema = heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema::create()?;
     let root = std::env::temp_dir()
         .canonicalize()?
         .join(format!("heterarchy-token-cli-exec-{}", Uuid::now_v7()));
@@ -156,6 +158,10 @@ fn execute_initializes_file_backed_pepper_via_cli_and_env_without_keychain()
         .env_remove("XDG_DATA_HOME")
         .env_remove("HETERARCHY_ORCHESTRATION_PEPPER_FILE")
         .env_remove("HETERARCHY_ORCHESTRATION_DATA_DIR")
+        .env(
+            heterarchy_orchestration_auth::DATABASE_URL_ENV,
+            pg_schema.database_url(),
+        )
         .env(CHILD_HOME_ENV, &home)
         .env(CHILD_PEPPER_ENV, &pepper_file)
         .env(CHILD_OUT_ENV, &token_output)
@@ -358,6 +364,7 @@ fn options(
         label: McpTokenLabel::new(label.to_owned())?,
         output_path: path.to_path_buf(),
         pepper_file: None,
+        database_url: None,
     })
 }
 

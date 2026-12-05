@@ -1417,7 +1417,9 @@ mod tests {
         let data_root =
             std::env::temp_dir().join(format!("mission-evidence-body-{}", Uuid::now_v7()));
         std::fs::create_dir_all(&data_root)?;
-        let runtime = OrchestrationRuntime::open(&data_root)?;
+        let pg_schema =
+            heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema::create()?;
+        let runtime = OrchestrationRuntime::open(&data_root, pg_schema.database_url())?;
         let state = BackendState::new(runtime, Arc::new(RealtimeHub::new()));
         let principal =
             AuthenticatedPrincipal::DirectToken(DirectTokenId::from_uuid(Uuid::from_u128(0xE701)));

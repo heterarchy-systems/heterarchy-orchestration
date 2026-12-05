@@ -33,9 +33,15 @@ use crate::wire::autonomy_loop::{
 };
 use crate::{ApiError, RuntimeError, canonical_uuid};
 
+mod autonomous;
 mod dispatch;
 mod forge_bridge;
 
+pub(crate) use autonomous::resolve_launch_permissions;
+pub use autonomous::{
+    LaunchAutonomousSwarmRequest, LaunchAutonomousSwarmResponse, LaunchSwarmAgentSlotWire,
+    PauseAutonomousSwarmRequest, ResumeAutonomousSwarmRequest, SwarmDriverControlResponse,
+};
 pub use dispatch::{
     CommittedExecutionSnapshotWire, DispatchSwarmTurnRequest, DispatchSwarmTurnResponse,
     DispatchedTurnDispositionWire, DispatchedTurnSupervisionWire,
@@ -44,6 +50,8 @@ pub use forge_bridge::{
     ForgeConvergeSwarmRequest, ForgeConvergeSwarmResponse, ForgeSettleSwarmRequest,
     ForgeSettleSwarmResponse, SyncAutonomyOutboxRequest, SyncAutonomyOutboxResponse,
 };
+
+pub use heterarchy_orchestration_runtime::swarm_autonomous::MAX_TERMINAL_SUMMARY_BYTES;
 
 /// Maximum JSON request body size accepted by Swarm HTTP endpoints (`128 KiB`).
 pub const MAX_SWARM_HTTP_BODY_BYTES: usize = 131_072;
@@ -966,9 +974,29 @@ pub struct SwarmRunInspectionResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verification_panel: Option<SwarmVerificationPanelWire>,
     pub verdicts: Vec<SwarmVerdictWire>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_disposition: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_summary: Option<String>,
 }
 
 impl SwarmRunInspectionResponse {
+    /// Attach live autonomous driver status, optional terminal synthesis disposition, and optional
+    /// authoritative terminal summary.
+    #[must_use]
+    pub fn with_driver_state(
+        mut self,
+        driver_status: Option<String>,
+        terminal_disposition: Option<String>,
+        terminal_summary: Option<String>,
+    ) -> Self {
+        self.driver_status = driver_status;
+        self.terminal_disposition = terminal_disposition;
+        self.terminal_summary = terminal_summary;
+        self
+    }
     #[must_use]
     pub fn from_parts(
         snapshot: &SwarmRunSnapshot,
@@ -1035,6 +1063,9 @@ impl SwarmRunInspectionResponse {
                 .collect(),
             verification_panel: panel.map(SwarmVerificationPanelWire::from),
             verdicts: verdicts.iter().map(SwarmVerdictWire::from).collect(),
+            driver_status: None,
+            terminal_disposition: None,
+            terminal_summary: None,
         }
     }
 }

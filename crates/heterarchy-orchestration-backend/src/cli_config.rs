@@ -149,7 +149,7 @@ fn validate_binary_spec(
     excluded_build_root: Option<&Path>,
 ) -> Result<String, LaneError> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.contains('\0') || trimmed.starts_with('-') {
+    if trimmed.is_empty() || raw.chars().any(char::is_control) || trimmed.starts_with('-') {
         return Err(LaneError::InvalidIdentity);
     }
     let path = Path::new(trimmed);
@@ -346,10 +346,12 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let root = std::env::temp_dir().join(format!("cli-events-auth-{}", Uuid::now_v7()));
         std::fs::create_dir(&root)?;
+        let pg_schema =
+            heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema::create()?;
         let operator =
             AuthenticatedPrincipal::DirectToken(DirectTokenId::from_uuid(Uuid::now_v7()));
         let other = AuthenticatedPrincipal::DirectToken(DirectTokenId::from_uuid(Uuid::now_v7()));
-        let runtime = OrchestrationRuntime::open(&root)?
+        let runtime = OrchestrationRuntime::open(&root, pg_schema.database_url())?
             .with_operator_policy(OperatorPolicy::new(vec![operator])?);
         let state = BackendState::new(runtime, Arc::new(RealtimeHub::new()));
         let snapshot_id = Uuid::now_v7().to_string();
@@ -460,6 +462,9 @@ mod tests {
             "",
             "-danger",
             "../codex",
+            "/usr/local/bin/codex\n--flag",
+            "/usr/local/bin/codex\r",
+            "/usr/local/bin/codex\0",
             "/Volumes/ExternalSSD/RustBuild/bin/codex",
         ] {
             assert!(
@@ -661,9 +666,11 @@ mod tests {
 
         let root = std::env::temp_dir().join(format!("cli-config-online-{}", Uuid::now_v7()));
         std::fs::create_dir_all(&root)?;
+        let pg_schema =
+            heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema::create()?;
         let operator =
             AuthenticatedPrincipal::DirectToken(DirectTokenId::from_uuid(Uuid::now_v7()));
-        let runtime = OrchestrationRuntime::open(&root)?
+        let runtime = OrchestrationRuntime::open(&root, pg_schema.database_url())?
             .with_operator_policy(OperatorPolicy::new(vec![operator])?);
         let (runner_addr, received, hits, server) = spawn_mock_runner_sync_server().await?;
 
@@ -750,7 +757,9 @@ mod tests {
         let offline_addr = closed_listener.local_addr()?;
         drop(closed_listener);
 
-        let runtime = OrchestrationRuntime::open(&root)?
+        let pg_schema =
+            heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema::create()?;
+        let runtime = OrchestrationRuntime::open(&root, pg_schema.database_url())?
             .with_operator_policy(OperatorPolicy::new(vec![operator])?);
         let state = BackendState::new(runtime, Arc::new(RealtimeHub::new())).with_process_runner(
             LocalProcessRunner::new(
@@ -859,8 +868,11 @@ mod tests {
 
         let root = std::env::temp_dir().join(format!("cli-config-http-{}", Uuid::now_v7()));
         std::fs::create_dir_all(&root)?;
-        let token_catalog =
-            heterarchy_orchestration_auth::McpTokenCatalog::open(root.join("tokens.sqlite3"))?;
+        let pg_schema =
+            heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema::create()?;
+        let database_url =
+            heterarchy_orchestration_auth::PostgresDatabaseUrl::parse(pg_schema.database_url())?;
+        let token_catalog = heterarchy_orchestration_auth::McpTokenCatalog::open(&database_url)?;
         let (tokens, _token_worker) = heterarchy_orchestration_auth::McpTokenWorker::start(
             heterarchy_orchestration_auth::McpTokenService::new([0x53; 32], token_catalog),
         )?;
@@ -871,7 +883,7 @@ mod tests {
         let operator = AuthenticatedPrincipal::DirectToken(DirectTokenId::from_uuid(
             issued.metadata().id().into_uuid(),
         ));
-        let runtime = OrchestrationRuntime::open(&root)?
+        let runtime = OrchestrationRuntime::open(&root, pg_schema.database_url())?
             .with_operator_policy(OperatorPolicy::new(vec![operator])?);
         let (runner_addr, runner_seen, _hits, runner_task) =
             spawn_mock_runner_sync_server().await?;

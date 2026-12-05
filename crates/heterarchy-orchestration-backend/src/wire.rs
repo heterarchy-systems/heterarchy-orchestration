@@ -10,7 +10,6 @@ use uuid::Uuid;
 pub mod coordination;
 pub mod departure;
 pub mod handoff;
-pub mod legacy_slot_recovery;
 pub mod member_list;
 pub mod membership;
 pub mod mission_evaluation;

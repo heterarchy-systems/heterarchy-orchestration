@@ -11,15 +11,13 @@ use uuid::Uuid;
 
 use crate::wire::WorkspaceQueryScope;
 use crate::wire::membership::{
-    DurableRequestIdPolicyWire, LegacyEnvelopeRequestIdPolicyWire, MemberActivateRequest,
-    MemberActivateResponse, MemberActivationWire, MemberBindingRejectRequest,
-    MemberBindingRejectResponse, MemberBindingRejectionQueryRequest,
+    MemberActivateRequest, MemberActivateResponse, MemberActivationWire,
+    MemberBindingRejectRequest, MemberBindingRejectResponse, MemberBindingRejectionQueryRequest,
     MemberBindingRejectionQueryResponse, MemberBindingRejectionReasonWire,
-    MemberBindingRejectionReconcileRequest, MemberBindingRejectionReconcileResponse,
     MemberBindingRejectionWire, MemberCommitWire, MemberConfirmRequest, MemberConfirmResponse,
     MemberPhaseWire, MemberPrincipalWire, MemberProgressWire, MemberRegisterRequest,
     MemberRegisterResponse, MemberRegistrationQueryRequest, MemberRegistrationQueryResponse,
-    MemberTarget, SourceRequestIdPolicyWire,
+    MemberTarget,
 };
 
 use super::{ClientError, OrchestrationHttpClient, ReadbackTarget, require_identity};
@@ -216,61 +214,6 @@ impl OrchestrationHttpClient {
             })
         {
             return Err(ClientError::Protocol);
-        }
-        Ok(response)
-    }
-
-    /// Persist or replay the operator-approved no-effect reconciliation proof.
-    ///
-    /// # Errors
-    /// Returns invalid input, typed service rejection, bounded transport
-    /// failure, an unknown outcome requiring exact readback, or malformed
-    /// response evidence.
-    pub async fn reconcile_member_binding_rejection_attempt(
-        &self,
-        authorization: &HeaderValue,
-        request: &MemberBindingRejectionReconcileRequest,
-    ) -> Result<MemberBindingRejectionReconcileResponse, ClientError> {
-        validate_registration_request(&request.target, request.request_id)?;
-        require_identity(request.resolution_request_id)?;
-        if !valid_digest(&request.expected_attempt_request_digest)
-            || !valid_digest(&request.expected_legacy_artifact_digest)
-        {
-            return Err(ClientError::InvalidRequest);
-        }
-        let readback = ReadbackTarget::MemberBindingRejectionResolution {
-            workspace_id: request.target.scope.workspace_id,
-            activity_id: request.target.activity_id,
-            session_id: request.target.session_id,
-            request_id: request.request_id,
-            resolution_request_id: request.resolution_request_id,
-        };
-        let response: MemberBindingRejectionReconcileResponse = self
-            .call(
-                authorization,
-                Method::POST,
-                member_path(
-                    &request.target,
-                    "binding-rejection/reconcile-pre-admission-no-effect",
-                ),
-                Some(request),
-                Some(readback.clone()),
-            )
-            .await?;
-        if response.target != request.target
-            || response.request_id != request.request_id
-            || response.resolution_request_id != request.resolution_request_id
-            || response.attempt_request_digest != request.expected_attempt_request_digest
-            || response.legacy_artifact_digest != request.expected_legacy_artifact_digest
-            || response.legacy_envelope_request_id_policy
-                != LegacyEnvelopeRequestIdPolicyWire::GeneratedUuidV7
-            || response.durable_request_id_policy != DurableRequestIdPolicyWire::PersistedUuidV8
-            || response.source_request_id_policy != SourceRequestIdPolicyWire::BodyEqualsEnvelope
-            || response.source_get_observed_at_ms < 0
-            || response.resolved_at_ms < response.source_get_observed_at_ms
-            || response.consumed
-        {
-            return Err(ClientError::UnknownOutcome { readback });
         }
         Ok(response)
     }

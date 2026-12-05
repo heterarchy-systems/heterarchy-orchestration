@@ -7,6 +7,8 @@
 !heterarchy-orchestration/crates/**
 !heterarchy-orchestration/xtask/
 !heterarchy-orchestration/xtask/**
+!heterarchy-orchestration/config/
+!heterarchy-orchestration/config/**
 !heterarchy-forge/
 !heterarchy-forge/Cargo.toml
 !heterarchy-forge/Cargo.lock

@@ -13,7 +13,7 @@ use serde::Serialize;
 use crate::ApiError;
 use crate::wire::swarm::SwarmErrorResponse;
 
-pub(super) enum SwarmReply<T> {
+pub(crate) enum SwarmReply<T> {
     Success(StatusCode, T),
     DomainRejected(StatusCode, SwarmErrorResponse),
 }

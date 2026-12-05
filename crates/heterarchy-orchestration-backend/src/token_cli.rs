@@ -16,12 +16,12 @@ use forge_domain::TimestampMillis;
 use heterarchy_orchestration_auth::{
     MAX_MCP_TOKEN_LIST_RESULTS, MCP_TOKEN_REVEAL_CHARS, McpTokenBootstrapMode, McpTokenClientError,
     McpTokenId, McpTokenIssueRequest, McpTokenIssued, McpTokenLabel, McpTokenMetadata,
-    McpTokenRuntime, TokenAuthorityPaths,
+    McpTokenRuntime, PostgresDatabaseUrl, TokenAuthorityPaths,
 };
 use thiserror::Error;
 
 /// Usage text for the explicit token bootstrap command.
-pub const TOKEN_ISSUE_USAGE: &str = "usage: heterarchy-orchestration-backend token issue --initialize-authority --label <label> --output <new-private-file> [--pepper-file <private-file>]";
+pub const TOKEN_ISSUE_USAGE: &str = "usage: heterarchy-orchestration-backend token issue --initialize-authority --label <label> --output <new-private-file> [--pepper-file <private-file>] [--database-url <postgresql://...>]";
 
 /// Parsed backend command. Non-token arguments remain owned by the daemon CLI.
 #[derive(Debug, PartialEq, Eq)]
@@ -40,6 +40,7 @@ pub struct TokenIssueOptions {
     label: McpTokenLabel,
     output_path: PathBuf,
     pepper_file: Option<PathBuf>,
+    database_url: Option<PostgresDatabaseUrl>,
 }
 
 impl TokenIssueOptions {
@@ -59,6 +60,12 @@ impl TokenIssueOptions {
     #[must_use]
     pub fn pepper_file(&self) -> Option<&Path> {
         self.pepper_file.as_deref()
+    }
+
+    /// Optional explicit PostgreSQL URL overriding `HETERARCHY_ORCHESTRATION_DATABASE_URL`.
+    #[must_use]
+    pub const fn database_url(&self) -> Option<&PostgresDatabaseUrl> {
+        self.database_url.as_ref()
     }
 }
 
@@ -97,6 +104,10 @@ pub enum TokenCliError {
     MissingOutput,
     #[error("token --pepper-file must be a canonical absolute file path")]
     InvalidPepperFile,
+    #[error(
+        "token issue requires a valid PostgreSQL URL via --database-url or HETERARCHY_ORCHESTRATION_DATABASE_URL"
+    )]
+    InvalidDatabaseUrl,
     #[error("token output must be a new private file; an existing path is never overwritten")]
     OutputAlreadyExists,
     #[error("could not create the private token output file")]
@@ -161,6 +172,7 @@ pub fn parse(arguments: &[OsString]) -> Result<TokenCliCommand, TokenCliError> {
     let mut label = None;
     let mut output_path = None;
     let mut pepper_file = None;
+    let mut database_url = None;
     let mut index = 2;
     while index < arguments.len() {
         match arguments[index].to_str() {
@@ -202,6 +214,17 @@ pub fn parse(arguments: &[OsString]) -> Result<TokenCliCommand, TokenCliError> {
                 pepper_file = Some(path);
                 index += 2;
             }
+            Some("--database-url") if database_url.is_none() => {
+                let value = arguments
+                    .get(index + 1)
+                    .and_then(|argument| argument.to_str())
+                    .ok_or(TokenCliError::InvalidDatabaseUrl)?;
+                database_url = Some(
+                    PostgresDatabaseUrl::parse(value)
+                        .map_err(|_| TokenCliError::InvalidDatabaseUrl)?,
+                );
+                index += 2;
+            }
             _ => return Err(TokenCliError::InvalidArguments),
         }
     }
@@ -213,6 +236,7 @@ pub fn parse(arguments: &[OsString]) -> Result<TokenCliCommand, TokenCliError> {
         label: label.ok_or(TokenCliError::InvalidLabel)?,
         output_path: output_path.ok_or(TokenCliError::MissingOutput)?,
         pepper_file,
+        database_url,
     }))
 }
 
@@ -225,6 +249,11 @@ pub fn parse(arguments: &[OsString]) -> Result<TokenCliCommand, TokenCliError> {
 /// # Errors
 /// Returns a redacted bootstrap, durable readback, worker, or output-file error.
 pub fn execute(options: &TokenIssueOptions) -> Result<TokenIssueMetadata, TokenCliError> {
+    let database_url = match &options.database_url {
+        Some(url) => url.clone(),
+        None => PostgresDatabaseUrl::require_from_env()
+            .map_err(|_| TokenCliError::InvalidDatabaseUrl)?,
+    };
     let mut output = PrivateTokenOutput::reserve(&options.output_path)?;
     let mut paths = TokenAuthorityPaths::discover().map_err(TokenCliError::AuthorityPaths)?;
     if let Some(pepper_file) = &options.pepper_file {
@@ -232,8 +261,12 @@ pub fn execute(options: &TokenIssueOptions) -> Result<TokenIssueMetadata, TokenC
             .with_pepper_file(pepper_file.clone())
             .map_err(|_| TokenCliError::InvalidPepperFile)?;
     }
-    let mut runtime = McpTokenRuntime::start(&paths, McpTokenBootstrapMode::InitializeAuthority)
-        .map_err(TokenCliError::AuthorityBootstrap)?;
+    let mut runtime = McpTokenRuntime::start(
+        &database_url,
+        &paths,
+        McpTokenBootstrapMode::InitializeAuthority,
+    )
+    .map_err(TokenCliError::AuthorityBootstrap)?;
     let result = issue_reserved(&mut runtime, &mut output, &options.label);
     match (result, runtime.shutdown()) {
         (Ok(metadata), Ok(())) => Ok(metadata),

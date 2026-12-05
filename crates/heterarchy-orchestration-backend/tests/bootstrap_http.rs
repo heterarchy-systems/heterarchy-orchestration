@@ -115,8 +115,6 @@ use uuid::Uuid;
 
 #[path = "../../heterarchy-orchestration-runtime/tests/support/broker_cluster.rs"]
 mod broker_cluster;
-#[path = "bootstrap_http/legacy_slot_recovery.rs"]
-mod legacy_slot_recovery;
 #[path = "bootstrap_http/mission_evaluation.rs"]
 mod mission_evaluation;
 #[path = "bootstrap_http/mission_evidence.rs"]
@@ -309,9 +307,9 @@ impl ForgeHost {
 }
 
 fn token_authority(
-    root: &Path,
+    database_url: &heterarchy_orchestration_auth::PostgresDatabaseUrl,
 ) -> TestResult<(McpTokenRuntime, HeaderValue, AuthenticatedPrincipal)> {
-    let catalog = McpTokenCatalog::open(root.join("operator-tokens.sqlite3"))?;
+    let catalog = McpTokenCatalog::open(database_url)?;
     let (client, worker) = McpTokenWorker::start(McpTokenService::new([0x67; 32], catalog))?;
     let issued = client.issue(McpTokenIssueRequest::new(
         McpTokenLabel::new("isolated bootstrap operator".to_owned())?,
@@ -3773,18 +3771,6 @@ async fn real_broker_verified_membership_coordinator_and_agent_request_admission
     result
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires AGENT_BROKERD_BIN for isolated real three-node Broker cluster"]
-async fn real_broker_synthetic_pre_hold_legacy_slot_recovery_http() -> TestResult {
-    let cluster = broker_cluster::Cluster::start().await?;
-    let result = Box::pin(legacy_slot_recovery::run_synthetic_pre_hold_recovery(
-        cluster.orchestration_config()?,
-    ))
-    .await;
-    drop(cluster);
-    result
-}
-
 fn fixture_source_authority(source: &ForgeHost) -> TestResult<CoordinatorAuthority> {
     Ok(CoordinatorAuthority::from_http(
         ForgeSourceHttpClient::new(ForgeCommandHttpClient::new(
@@ -3799,14 +3785,16 @@ fn fixture_source_authority(source: &ForgeHost) -> TestResult<CoordinatorAuthori
 
 fn configured_fixture_runtime(
     data_root: &Path,
+    database_url: &str,
     broker_cluster: BrokerClusterConfig,
     principal: AuthenticatedPrincipal,
     issuer: OrchestrationIssuerId,
     backend: ForgeBackendId,
     now_ms: i64,
 ) -> TestResult<OrchestrationRuntime> {
-    let runtime = OrchestrationRuntime::open_with_broker_cluster(data_root, broker_cluster)?
-        .with_operator_policy(OperatorPolicy::new(vec![principal])?);
+    let runtime =
+        OrchestrationRuntime::open_with_broker_cluster(data_root, database_url, broker_cluster)?
+            .with_operator_policy(OperatorPolicy::new(vec![principal])?);
     let receipt = runtime.ensure_admission_issuer(ConfigureAdmissionIssuerCommand {
         issuer,
         backend_id: backend,
@@ -3822,17 +3810,15 @@ fn configured_fixture_runtime(
 /// owner has stopped. Only source-scoped reads are performed: no replayed
 /// Team creation, Approval decision, `AgentRequest` admission, or Provider work.
 async fn assert_restarted_control_plane_readback(
-    data_root: &Path,
-    broker_cluster: BrokerClusterConfig,
-    principal: AuthenticatedPrincipal,
-    source: &ForgeHost,
-    token: &McpTokenRuntime,
-    bearer: &HeaderValue,
-    prepare: &ImportPrepareRequest,
+    context: &RestartReadbackContext<'_>,
 ) -> TestResult {
-    let runtime = OrchestrationRuntime::open_with_broker_cluster(data_root, broker_cluster)?
-        .with_operator_policy(OperatorPolicy::new(vec![principal])?);
-    assert_eq!(runtime.destination_id(), prepare.destination_id);
+    let runtime = OrchestrationRuntime::open_with_broker_cluster(
+        context.data_root,
+        context.database_url,
+        context.broker_cluster,
+    )?
+    .with_operator_policy(OperatorPolicy::new(vec![context.principal])?);
+    assert_eq!(runtime.destination_id(), context.prepare.destination_id);
     let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
     let address = listener.local_addr()?;
     drop(listener);
@@ -3840,103 +3826,131 @@ async fn assert_restarted_control_plane_readback(
     let server = tokio::spawn(serve_with_runtime(
         Arc::new(runtime),
         address,
-        token.client(),
-        Some(fixture_source_authority(source)?),
+        context.token.client(),
+        Some(fixture_source_authority(context.source)?),
         cancellation.clone(),
     ));
+    let bearer = context.bearer;
+    let prepare = context.prepare;
     let client = OrchestrationHttpClient::new(address, DEADLINE)?;
-    let result: TestResult = async {
-        let progress = tokio::time::timeout(DEADLINE, async {
-            loop {
-                match client.import_progress(bearer, prepare.migration_id).await {
-                    Err(ClientError::Unavailable) => tokio::task::yield_now().await,
-                    response => return response,
-                }
-            }
-        })
-        .await??
-        .ok_or("Verified import disappeared after Orchestration restart")?;
-        assert_eq!(progress.phase, ImportPhaseWire::Verified);
-        let scope = prepare.scope.clone();
-        let teams = client
-            .team_list(
-                bearer,
-                &TeamListQueryRequest {
-                    scope: scope.clone(),
-                    session_id: None,
-                    limit: 10,
-                },
-            )
-            .await?;
-        assert_eq!(teams.teams.len(), 2);
-        assert!(!teams.truncated);
-        assert!(
-            teams
-                .teams
-                .iter()
-                .any(|team| team.name == "Source evidence review")
-        );
-        assert!(
-            teams
-                .teams
-                .iter()
-                .any(|team| team.name == "Temporary dispatch receiving")
-        );
-        let requests = client
-            .agent_requests(
-                bearer,
-                &AgentRequestListQueryRequest {
-                    scope: scope.clone(),
-                    session_id: None,
-                    limit: 10,
-                },
-            )
-            .await?;
-        assert_eq!(requests.items.len(), 1);
-        assert!(!requests.truncated);
-        let policy = client
-            .approval_policy(
-                bearer,
-                &ApprovalPolicyQueryRequest {
-                    scope: scope.clone(),
-                    session_id: None,
-                },
-            )
-            .await?
-            .ok_or("approval policy missing after restart")?;
-        assert_eq!(policy.revision, 1);
-        assert!(policy.enabled);
-        let approvals = client
-            .approval_requests(
-                bearer,
-                &ApprovalListQueryRequest {
-                    scope,
-                    session_id: None,
-                    state: None,
-                    limit: 10,
-                },
-            )
-            .await?;
-        assert_eq!(approvals.len(), 2);
-        assert!(approvals.iter().any(|item| item.state == "approved"));
-        assert!(approvals.iter().any(|item| item.state == "rejected"));
-        Ok(())
-    }
-    .await;
+    let result = verify_restarted_control_plane_queries(&client, bearer, prepare).await;
     cancellation.cancel();
     tokio::time::timeout(DEADLINE, server).await???;
     result
 }
 
-fn fixture_storage(broker_cluster: BrokerClusterConfig) -> TestResult<(PathBuf, PathBuf, Uuid)> {
+async fn verify_restarted_control_plane_queries(
+    client: &OrchestrationHttpClient,
+    bearer: &HeaderValue,
+    prepare: &ImportPrepareRequest,
+) -> TestResult {
+    let progress = tokio::time::timeout(DEADLINE, async {
+        loop {
+            match client.import_progress(bearer, prepare.migration_id).await {
+                Err(ClientError::Unavailable) => tokio::task::yield_now().await,
+                response => return response,
+            }
+        }
+    })
+    .await??
+    .ok_or("Verified import disappeared after Orchestration restart")?;
+    assert_eq!(progress.phase, ImportPhaseWire::Verified);
+    let scope = prepare.scope.clone();
+    let teams = client
+        .team_list(
+            bearer,
+            &TeamListQueryRequest {
+                scope: scope.clone(),
+                session_id: None,
+                limit: 10,
+            },
+        )
+        .await?;
+    assert_eq!(teams.teams.len(), 2);
+    assert!(!teams.truncated);
+    assert!(
+        teams
+            .teams
+            .iter()
+            .any(|team| team.name == "Source evidence review")
+    );
+    assert!(
+        teams
+            .teams
+            .iter()
+            .any(|team| team.name == "Temporary dispatch receiving")
+    );
+    let requests = client
+        .agent_requests(
+            bearer,
+            &AgentRequestListQueryRequest {
+                scope: scope.clone(),
+                session_id: None,
+                limit: 10,
+            },
+        )
+        .await?;
+    assert_eq!(requests.items.len(), 1);
+    assert!(!requests.truncated);
+    let policy = client
+        .approval_policy(
+            bearer,
+            &ApprovalPolicyQueryRequest {
+                scope: scope.clone(),
+                session_id: None,
+            },
+        )
+        .await?
+        .ok_or("approval policy missing after restart")?;
+    assert_eq!(policy.revision, 1);
+    assert!(policy.enabled);
+    let approvals = client
+        .approval_requests(
+            bearer,
+            &ApprovalListQueryRequest {
+                scope,
+                session_id: None,
+                state: None,
+                limit: 10,
+            },
+        )
+        .await?;
+    assert_eq!(approvals.len(), 2);
+    assert!(approvals.iter().any(|item| item.state == "approved"));
+    assert!(approvals.iter().any(|item| item.state == "rejected"));
+    Ok(())
+}
+
+struct FixtureStorage {
+    pg_schema: heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema,
+    database_url: heterarchy_orchestration_auth::PostgresDatabaseUrl,
+    root: PathBuf,
+    data_root: PathBuf,
+    destination: Uuid,
+}
+
+fn fixture_storage(broker_cluster: BrokerClusterConfig) -> TestResult<FixtureStorage> {
+    let pg_schema = heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema::create()?;
+    let database_url =
+        heterarchy_orchestration_auth::PostgresDatabaseUrl::parse(pg_schema.database_url())?;
     let root = std::env::temp_dir().join(format!("cooperation-bootstrap-http-{}", Uuid::now_v7()));
     std::fs::create_dir(&root)?;
     let data_root = root.join("orchestration");
     std::fs::create_dir(&data_root)?;
-    let runtime = OrchestrationRuntime::open_with_broker_cluster(&data_root, broker_cluster)?;
+    let runtime = OrchestrationRuntime::open_with_broker_cluster(
+        &data_root,
+        pg_schema.database_url(),
+        broker_cluster,
+    )?;
     let destination = runtime.destination_id();
     drop(runtime);
-    Ok((root, data_root, destination))
+    Ok(FixtureStorage {
+        pg_schema,
+        database_url,
+        root,
+        data_root,
+        destination,
+    })
 }
 
 fn fixture_http_address() -> TestResult<std::net::SocketAddr> {
@@ -4034,11 +4048,9 @@ fn assert_forge_execution_survives_worker_restart(
 }
 
 async fn start_fixture_session_resolver(
-    data_root: &Path,
+    database_url: &str,
 ) -> TestResult<InternalSessionServerHandle> {
-    let authority = Arc::new(SessionCatalogAuthority::new(
-        data_root.join("agent-sessions.sqlite3"),
-    ));
+    let authority = Arc::new(SessionCatalogAuthority::new(database_url)?);
     Ok(InternalSessionServerHandle::start(
         authority,
         InternalSessionServerConfig::new(
@@ -4073,7 +4085,7 @@ async fn freeze_fixture_source(
 
 async fn start_isolated_forge_fixture(
     root: &Path,
-    data_root: &Path,
+    database_url: &str,
     destination: Uuid,
     verified_ci: bool,
 ) -> TestResult<(
@@ -4082,7 +4094,7 @@ async fn start_isolated_forge_fixture(
     OrchestrationIssuerId,
     ForgeHost,
 )> {
-    let session_server = start_fixture_session_resolver(data_root).await?;
+    let session_server = start_fixture_session_resolver(database_url).await?;
     let backend = ForgeBackendId::from_uuid(Uuid::now_v7());
     let issuer = OrchestrationIssuerId::from_uuid(Uuid::now_v7());
     let source = ForgeHost::start(
@@ -4130,6 +4142,7 @@ async fn run_bootstrap_http_flow(flow: &BootstrapHttpFlow<'_>) -> TestResult {
 
 struct RestartReadbackContext<'a> {
     data_root: &'a Path,
+    database_url: &'a str,
     broker_cluster: BrokerClusterConfig,
     principal: AuthenticatedPrincipal,
     source: &'a ForgeHost,
@@ -4140,20 +4153,11 @@ struct RestartReadbackContext<'a> {
 }
 
 async fn restart_readback_after_success(
-    context: RestartReadbackContext<'_>,
+    context: &RestartReadbackContext<'_>,
     flow_succeeded: bool,
 ) -> TestResult {
     if context.actual_broker && flow_succeeded {
-        assert_restarted_control_plane_readback(
-            context.data_root,
-            context.broker_cluster,
-            context.principal,
-            context.source,
-            context.token,
-            context.bearer,
-            context.prepare,
-        )
-        .await
+        assert_restarted_control_plane_readback(context).await
     } else {
         Ok(())
     }
@@ -4267,41 +4271,48 @@ async fn bootstrap_fixture_with_broker_options(
     verified_ci: bool,
     transfer_exercise: TransferExercise,
 ) -> TestResult {
-    let (root, data_root, destination) = fixture_storage(broker_cluster)?;
+    let storage = fixture_storage(broker_cluster)?;
+    let db_url = storage.pg_schema.database_url();
     let (session_server, backend, issuer, source) =
-        start_isolated_forge_fixture(&root, &data_root, destination, verified_ci).await?;
+        start_isolated_forge_fixture(&storage.root, db_url, storage.destination, verified_ci)
+            .await?;
     let (activity_id, activity_runtime, now_ms) = bootstrap_fixture_activity(&source)?;
-    let (freeze, prepare) = freeze_fixture_source(&source, destination).await?;
+    let (freeze, prepare) = freeze_fixture_source(&source, storage.destination).await?;
     let (authority, source_proxy) = fixture_source_authority_with_probe(
         &source,
         backend,
         issuer,
-        destination,
+        storage.destination,
         transfer_exercise,
     )
     .await?;
-    let (token, bearer, principal) = token_authority(&root)?;
+    let (token, bearer, principal) = token_authority(&storage.database_url)?;
     let non_operator = actual_broker
         .then(|| reviewer_qualification_rule::issue_nonoperator_credential(&token))
         .transpose()?;
-    let address = fixture_http_address()?;
-    let runtime = configured_fixture_runtime(
-        &data_root,
-        broker_cluster,
-        principal,
-        issuer,
-        backend,
-        now_ms,
+    let (address, cancellation, server) = spawn_bootstrap_backend(
+        configured_fixture_runtime(
+            &storage.data_root,
+            db_url,
+            broker_cluster,
+            principal,
+            issuer,
+            backend,
+            now_ms,
+        )?,
+        &token,
+        authority,
     )?;
-    let cancellation = CancellationToken::new();
-    let server = tokio::spawn(serve_with_runtime(
-        Arc::new(runtime),
-        address,
-        token.client(),
-        Some(authority),
-        cancellation.clone(),
-    ));
     let client = OrchestrationHttpClient::new(address, DEADLINE)?;
+    let broker_case = actual_broker.then_some((
+        &source,
+        activity_id.into_uuid(),
+        ForgeExecutionService {
+            backend,
+            issuer,
+            activity_runtime,
+        },
+    ));
     let http_flow = BootstrapHttpFlow {
         client: &client,
         bearer: &bearer,
@@ -4312,46 +4323,35 @@ async fn bootstrap_fixture_with_broker_options(
         prepare: &prepare,
         source: &source,
         freeze: &freeze,
-        destination,
+        destination: storage.destination,
         actual_broker,
         transfer_exercise,
-        broker_case: actual_broker.then_some((
-            &source,
-            activity_id.into_uuid(),
-            ForgeExecutionService {
-                backend,
-                issuer,
-                activity_runtime,
-            },
-        )),
+        broker_case,
     };
     let completion =
         run_and_stop_bootstrap_http(&http_flow, cancellation, server, source_proxy).await?;
-    let restart_result = restart_readback_after_success(
-        RestartReadbackContext {
-            data_root: &data_root,
-            broker_cluster,
-            principal,
-            source: &source,
-            token: &token,
-            bearer: &bearer,
-            prepare: &prepare,
-            actual_broker,
-        },
-        completion.result.is_ok(),
-    )
-    .await;
-    let (source_scope, immutable_verification_fixture) =
+    let restart_ctx = RestartReadbackContext {
+        data_root: &storage.data_root,
+        database_url: db_url,
+        broker_cluster,
+        principal,
+        source: &source,
+        token: &token,
+        bearer: &bearer,
+        prepare: &prepare,
+        actual_broker,
+    };
+    let restart_result =
+        restart_readback_after_success(&restart_ctx, completion.result.is_ok()).await;
+    let (source_scope, immutable_verification) =
         stop_bootstrap_source_fixtures(source, session_server).await?;
-    // A failed live flow must retain its original error. Do not replace it
-    // with a misleading "missing execution" assertion during teardown.
     let persisted = PersistedBootstrapContext {
-        root: &root,
-        data_root: &data_root,
+        root: &storage.root,
+        data_root: &storage.data_root,
         source_scope: &source_scope,
         activity_id,
         actual_broker,
-        immutable_verification: immutable_verification_fixture,
+        immutable_verification,
         issuer,
         backend,
         workspace_id: prepare.scope.workspace_id,
@@ -4366,6 +4366,30 @@ async fn bootstrap_fixture_with_broker_options(
         transfer_exercise,
         completion.source_call_counts,
     )
+}
+
+type BootstrapServerHandle =
+    tokio::task::JoinHandle<Result<(), heterarchy_orchestration_backend::BackendError>>;
+
+fn spawn_bootstrap_backend(
+    runtime: OrchestrationRuntime,
+    token: &McpTokenRuntime,
+    authority: CoordinatorAuthority,
+) -> TestResult<(
+    std::net::SocketAddr,
+    CancellationToken,
+    BootstrapServerHandle,
+)> {
+    let address = fixture_http_address()?;
+    let cancellation = CancellationToken::new();
+    let server = tokio::spawn(serve_with_runtime(
+        Arc::new(runtime),
+        address,
+        token.client(),
+        Some(authority),
+        cancellation.clone(),
+    ));
+    Ok((address, cancellation, server))
 }
 
 struct BootstrapHttpCompletion {

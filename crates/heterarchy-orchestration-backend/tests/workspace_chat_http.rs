@@ -481,9 +481,9 @@ fn fake_activate(state: &FakeForgeState, payload: &Value) -> Value {
 }
 
 fn token_authority(
-    root: &Path,
+    database_url: &heterarchy_orchestration_auth::PostgresDatabaseUrl,
 ) -> Result<(McpTokenRuntime, HeaderValue, AuthenticatedPrincipal), Box<dyn Error>> {
-    let catalog = McpTokenCatalog::open(root.join("operator-tokens.sqlite3"))?;
+    let catalog = McpTokenCatalog::open(database_url)?;
     let (client, worker) = McpTokenWorker::start(McpTokenService::new([0x71; 32], catalog))?;
     let issued = client.issue(McpTokenIssueRequest::new(
         McpTokenLabel::new("composed HTTP fixture".to_owned())?,
@@ -506,6 +506,7 @@ struct ComposedFixture {
     runtime: Arc<OrchestrationRuntime>,
     bearer: HeaderValue,
     token: McpTokenRuntime,
+    pg_schema: heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema,
     principal: AuthenticatedPrincipal,
     scope: WorkspaceQueryScope,
     sender_session: Uuid,
@@ -675,9 +676,17 @@ impl ComposedFixture {
     ) -> Result<Self, Box<dyn Error>> {
         let root = std::env::temp_dir().join(format!("composed-http-{}", Uuid::now_v7()));
         std::fs::create_dir_all(&root)?;
-        let (token, bearer, principal) = token_authority(&root)?;
-        let runtime = OrchestrationRuntime::open_with_broker_cluster(&root, broker)?
-            .with_operator_policy(OperatorPolicy::new(vec![principal])?);
+        let pg_schema =
+            heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema::create()?;
+        let database_url =
+            heterarchy_orchestration_auth::PostgresDatabaseUrl::parse(pg_schema.database_url())?;
+        let (token, bearer, principal) = token_authority(&database_url)?;
+        let runtime = OrchestrationRuntime::open_with_broker_cluster(
+            &root,
+            pg_schema.database_url(),
+            broker,
+        )?
+        .with_operator_policy(OperatorPolicy::new(vec![principal])?);
         let identities = seed_identities(&runtime, principal, scope.workspace_id)?;
         let routes = provision_routes();
         seed_operations_catalog(
@@ -693,6 +702,7 @@ impl ComposedFixture {
             runtime: Arc::new(runtime),
             bearer,
             token,
+            pg_schema,
             principal,
             scope,
             sender_session: identities.sender_session,
@@ -2284,6 +2294,7 @@ async fn fake_forge_backend_routes_preserve_admission_history_and_restart_contra
         runtime,
         bearer,
         token,
+        pg_schema,
         principal,
         scope,
         sender_session,
@@ -2294,7 +2305,7 @@ async fn fake_forge_backend_routes_preserve_admission_history_and_restart_contra
     } = fixture;
     drop(runtime);
     let reopened = Arc::new(
-        OrchestrationRuntime::open_with_broker_cluster(&root, broker)?
+        OrchestrationRuntime::open_with_broker_cluster(&root, pg_schema.database_url(), broker)?
             .with_operator_policy(OperatorPolicy::new(vec![principal])?),
     );
     let (restarted_address, restarted_cancel, restarted_server) =
