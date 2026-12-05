@@ -12,6 +12,7 @@ use forge_domain::{
     AgentSessionRevision, HomeHandoffTakeRequest, OrchestrationIssuerId, TimestampMillis,
 };
 use forge_persistence::HomeHandoffAcceptanceOutcomeRecord;
+use postgres::GenericClient;
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -20,6 +21,7 @@ use super::{
     AgentProfileLifecycleState, AgentProfileLogicalSessionLink, AgentProfileRevision,
     logical_session_link_by_session,
 };
+use crate::pg_worker::PgWorkerError;
 use repository::{acquire, get, pending, resolve};
 
 pub use model::{
@@ -35,8 +37,8 @@ pub(super) const MAX_PENDING_PAGE_SIZE: u16 = 64;
 
 #[derive(Debug, Error)]
 pub enum HomeAcceptanceProfileError {
-    #[error(transparent)]
-    Sql(#[from] rusqlite::Error),
+    #[error("PostgreSQL Home Profile pin error: {0}")]
+    Postgres(String),
     #[error(transparent)]
     Domain(#[from] forge_domain::HomeHandoffTakeRequestSnapshotError),
     #[error(transparent)]
@@ -63,14 +65,12 @@ pub enum HomeAcceptanceProfileError {
     },
     #[error("Profile Home-pin schema is missing or damaged at {0}")]
     Schema(&'static str),
-    #[error("Home Profile pin transaction may have committed for acceptance {acceptance_id}")]
-    CommitUnconfirmed {
-        acceptance_id: Uuid,
-        #[source]
-        source: Box<rusqlite::Error>,
-    },
     #[error(
-        "Home Profile pin {acceptance_id} committed but exact catalog binding could not be confirmed"
+        "Home Profile pin transaction may have committed for acceptance {acceptance_id}: {detail}"
+    )]
+    CommitUnconfirmed { acceptance_id: Uuid, detail: String },
+    #[error(
+        "Home Profile pin {acceptance_id} committed but exact catalog readback could not be confirmed"
     )]
     ReadbackRequired {
         acceptance_id: Uuid,
@@ -79,10 +79,16 @@ pub enum HomeAcceptanceProfileError {
     },
 }
 
+impl From<PgWorkerError> for HomeAcceptanceProfileError {
+    fn from(error: PgWorkerError) -> Self {
+        Self::Postgres(error.to_string())
+    }
+}
+
 impl From<HomeAcceptanceProfileError> for AgentProfileError {
     fn from(error: HomeAcceptanceProfileError) -> Self {
         match error {
-            HomeAcceptanceProfileError::Sql(source) => Self::Sql(source),
+            HomeAcceptanceProfileError::Postgres(detail) => Self::Postgres(detail),
             HomeAcceptanceProfileError::Domain(_) => Self::Corrupt("Home take request snapshot"),
             HomeAcceptanceProfileError::Timestamp(source) => Self::Timestamp(source),
             HomeAcceptanceProfileError::Profile(source) => *source,
@@ -110,10 +116,10 @@ impl From<HomeAcceptanceProfileError> for AgentProfileError {
             }
             HomeAcceptanceProfileError::CommitUnconfirmed {
                 acceptance_id,
-                source,
+                detail,
             } => Self::HomeAcceptanceProfileCommitUnconfirmed {
                 acceptance_id,
-                source: *source,
+                detail,
             },
             HomeAcceptanceProfileError::ReadbackRequired {
                 acceptance_id,
@@ -134,17 +140,10 @@ impl From<AgentProfileError> for HomeAcceptanceProfileError {
 
 impl AgentProfileCatalog {
     /// Pin the exact Active recipient Profile for one Source Home request.
-    /// The caller supplies an authenticated Session hold observation; the
-    /// Profile owner then validates the immutable Profile/Session link and
-    /// current Profile revision in this catalog's write transaction.
-    ///
-    /// The Session observation is not a live cross-catalog credential. The
-    /// trusted Runtime authenticates it and Orders owner acquisitions; Source
-    /// Apply remains impossible until the real Operations admission commits.
     ///
     /// # Errors
     /// Rejects changed intent, issuer, stale Profile/link or Session pins,
-    /// invalid schema, and uncertain commit/path readback.
+    /// invalid schema, and uncertain commit/readback.
     pub fn acquire_home_acceptance_profile<C>(
         &mut self,
         intent: &HomeAcceptanceProfileIntent,
@@ -163,16 +162,10 @@ impl AgentProfileCatalog {
         {
             return Err(HomeAcceptanceProfileError::Conflict.into());
         }
-        self.ensure_live_binding()?;
-        let outcome =
-            acquire(self, intent, session_hold, sample_clock).map_err(AgentProfileError::from)?;
-        finish_mutation(self, intent.request().acceptance_id())?;
-        Ok(outcome)
+        acquire(self, intent, session_hold, sample_clock).map_err(AgentProfileError::from)
     }
 
     /// Settle one Profile pin using actual Source and Operations owner reads.
-    /// DTO fields alone are not authenticated; Runtime must source these exact
-    /// records from the configured owners before calling this native API.
     ///
     /// # Errors
     /// Rejects a stale Source terminal, mismatched absorbing Operations
@@ -194,11 +187,8 @@ impl AgentProfileCatalog {
         {
             return Err(HomeAcceptanceProfileError::Conflict.into());
         }
-        self.ensure_live_binding()?;
-        let record = resolve(self, intent, source_terminal, operations, sample_clock)
-            .map_err(AgentProfileError::from)?;
-        finish_mutation(self, intent.request().acceptance_id())?;
-        Ok(record)
+        resolve(self, intent, source_terminal, operations, sample_clock)
+            .map_err(AgentProfileError::from)
     }
 
     /// Read one exact Profile pin. The caller passes its authenticated issuer;
@@ -215,17 +205,17 @@ impl AgentProfileCatalog {
         if configured_issuer != intent.issuer() {
             return Err(HomeAcceptanceProfileError::Conflict.into());
         }
-        self.ensure_live_binding()?;
-        let record = get(&self.connection, intent).map_err(AgentProfileError::from)?;
-        self.ensure_live_binding()?;
-        Ok(record)
+        let intent = *intent;
+        self.worker
+            .exec(move |client| get(client, &intent))
+            .map_err(AgentProfileError::from)
     }
 
     /// Return one bounded owner page of unresolved Profile pins.
     ///
     /// # Errors
     /// Rejects zero/oversized pages, foreign owner, corrupt row/link, or schema
-    /// and SQLite errors.
+    /// and PostgreSQL errors.
     pub fn pending_home_acceptance_profiles(
         &self,
         configured_issuer: OrchestrationIssuerId,
@@ -235,41 +225,29 @@ impl AgentProfileCatalog {
         if configured_issuer.into_uuid().is_nil() {
             return Err(HomeAcceptanceProfileError::Conflict.into());
         }
-        self.ensure_live_binding()?;
-        let page = pending(
-            &self.connection,
-            configured_issuer,
-            after_acceptance_id,
-            limit,
-        )
-        .map_err(AgentProfileError::from)?;
-        self.ensure_live_binding()?;
-        Ok(page)
+        self.worker
+            .exec(move |client| pending(client, configured_issuer, after_acceptance_id, limit))
+            .map_err(AgentProfileError::from)
     }
 }
 
-fn finish_mutation(
-    catalog: &mut AgentProfileCatalog,
-    acceptance_id: Uuid,
-) -> Result<(), AgentProfileError> {
-    catalog
-        .ensure_live_binding()
-        .map_err(|source| HomeAcceptanceProfileError::ReadbackRequired {
-            acceptance_id,
-            source: Box::new(source),
-        })
-        .map_err(AgentProfileError::from)
-}
-
 pub(super) fn ensure_unpinned(
-    connection: &rusqlite::Connection,
+    client: &mut impl GenericClient,
     profile_id: AgentProfileId,
 ) -> Result<(), AgentProfileError> {
-    let held: bool = connection.query_row(
-        sql::HAS_ACTIVE_PIN_FOR_PROFILE_SQL,
-        [profile_id.into_uuid().as_bytes()],
-        |row| row.get(0),
-    )?;
+    let profile_bytes = profile_id.into_uuid().into_bytes();
+    let held: bool = client
+        .query_one(
+            sql::HAS_ACTIVE_PIN_FOR_PROFILE_SQL,
+            &[&profile_bytes.as_slice()],
+        )
+        .map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile home acceptance query",
+                &error,
+            ))
+        })?
+        .get(0);
     if held {
         return Err(
             HomeAcceptanceProfileError::Invalid("Profile is pinned by a Home acceptance").into(),
@@ -279,7 +257,7 @@ pub(super) fn ensure_unpinned(
 }
 
 pub(super) fn validate_profile_link(
-    connection: &rusqlite::Connection,
+    client: &mut impl GenericClient,
     request: &HomeHandoffTakeRequest,
     profile: &AgentProfile,
     held_session_revision: AgentSessionRevision,
@@ -287,7 +265,7 @@ pub(super) fn validate_profile_link(
     if profile.lifecycle_state() != AgentProfileLifecycleState::Active {
         return Err(HomeAcceptanceProfileError::Conflict);
     }
-    let link = logical_session_link_by_session(connection, request.recipient().session_id())?
+    let link = logical_session_link_by_session(client, request.recipient().session_id())?
         .ok_or(HomeAcceptanceProfileError::Conflict)?;
     if link.profile_id() != profile.id()
         || link.session_id() != request.recipient().session_id()

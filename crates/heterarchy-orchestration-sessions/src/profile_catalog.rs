@@ -7,17 +7,14 @@
 //! authoritative until explicit migration proof exists.
 
 use std::collections::BTreeMap;
-use std::fmt::{self, Write as _};
-use std::fs;
-use std::io;
-use std::os::unix::fs::MetadataExt as _;
-use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::fmt;
 
 use forge_domain::TimestampMillis;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use postgres::GenericClient;
 use thiserror::Error;
 use uuid::Uuid;
+
+use crate::pg_worker::{PgWorker, PgWorkerError};
 
 mod configuration;
 mod deletion;
@@ -50,35 +47,30 @@ pub use resolver::{
     AgentProfileResolverCandidates, MAX_AGENT_PROFILE_RESOLVER_CANDIDATES,
 };
 use sql::{
-    AGENT_PROFILE_CAPABILITIES_TABLE_SQL, AGENT_PROFILE_LOGICAL_SESSIONS_TABLE_SQL,
-    AGENT_PROFILE_MUTATION_CAPABILITIES_TABLE_SQL, AGENT_PROFILE_MUTATION_RECEIPTS_TABLE_SQL,
-    AGENT_PROFILE_RUNTIME_SESSIONS_TABLE_SQL, AGENT_PROFILES_TABLE_SQL,
-    COUNT_FORBIDDEN_PROFILE_COLUMNS_SQL, COUNT_LIVE_RUNTIME_SESSIONS_SQL,
-    COUNT_NON_INTERNAL_SCHEMA_OBJECTS_SQL, DELETE_PROFILE_CAPABILITIES_SQL, FOREIGN_KEY_CHECK_SQL,
-    INSERT_LOGICAL_SESSION_LINK_SQL, INSERT_PROFILE_CAPABILITY_SQL,
-    INSERT_PROFILE_MUTATION_CAPABILITY_SQL, INSERT_PROFILE_MUTATION_RECEIPT_SQL,
-    INSERT_PROFILE_SQL, QUICK_CHECK_SQL, SELECT_LOGICAL_SESSION_HISTORY_SQL,
-    SELECT_LOGICAL_SESSION_LINK_BY_REQUEST_SQL, SELECT_LOGICAL_SESSION_LINK_BY_SESSION_SQL,
+    ADVISORY_LOCK_SQL, AGENT_PROFILE_CAPABILITIES_TABLE_SQL,
+    AGENT_PROFILE_LOGICAL_SESSIONS_TABLE_SQL, AGENT_PROFILE_MUTATION_CAPABILITIES_TABLE_SQL,
+    AGENT_PROFILE_MUTATION_RECEIPTS_TABLE_SQL, AGENT_PROFILE_RUNTIME_SESSIONS_TABLE_SQL,
+    AGENT_PROFILES_TABLE_SQL, COUNT_FORBIDDEN_PROFILE_COLUMNS_SQL, COUNT_LIVE_RUNTIME_SESSIONS_SQL,
+    DELETE_PROFILE_CAPABILITIES_SQL, INSERT_LOGICAL_SESSION_LINK_SQL,
+    INSERT_PROFILE_CAPABILITY_SQL, INSERT_PROFILE_MUTATION_CAPABILITY_SQL,
+    INSERT_PROFILE_MUTATION_RECEIPT_SQL, INSERT_PROFILE_SQL, SCHEMA_MIGRATIONS_TABLE_SQL,
+    SELECT_LOGICAL_SESSION_HISTORY_SQL, SELECT_LOGICAL_SESSION_LINK_BY_REQUEST_SQL,
+    SELECT_LOGICAL_SESSION_LINK_BY_SESSION_SQL, SELECT_PROFILE_BY_ID_FOR_UPDATE_SQL,
     SELECT_PROFILE_BY_ID_SQL, SELECT_PROFILE_CAPABILITIES_BY_IDS_SQL,
     SELECT_PROFILE_CAPABILITIES_SQL, SELECT_PROFILE_ID_BY_REQUEST_SQL,
     SELECT_PROFILE_MUTATION_CAPABILITIES_SQL, SELECT_PROFILE_MUTATION_RECEIPT_SQL,
     SELECT_PROFILES_BY_IDS_SQL, SELECT_PROFILES_FOR_LIST_SQL, SELECT_RUNTIME_SESSION_BY_ID_SQL,
     SELECT_RUNTIME_SESSION_HISTORY_SQL, SELECT_RUNTIME_SESSION_ID_BY_REQUEST_SQL,
-    SELECT_RUNTIME_SESSIONS_PAGE_SQL, SELECT_TABLE_SCHEMA_SQL, UPDATE_PROFILE_SQL,
+    SELECT_RUNTIME_SESSIONS_PAGE_SQL, SELECT_SCHEMA_VERSION_SQL, TABLE_EXISTS_SQL,
+    UPDATE_PROFILE_SQL, UPSERT_SCHEMA_VERSION_SQL,
 };
 
-/// Application identifier written into `PRAGMA application_id` for the global
-/// Agent Profile catalog. It is distinct from the logical Session catalog.
+/// Advisory lock / application identifier for the global Agent Profile catalog.
 pub const AGENT_PROFILE_APPLICATION_ID: i64 = 0x4846_4150;
 /// Single canonical schema version for the non-authoritative Agent Profile catalog.
 pub const AGENT_PROFILE_SCHEMA_VERSION: i64 = 1;
-const AGENT_PROFILE_BASE_OBJECT_COUNT: i64 = 20;
-const AGENT_PROFILE_OBJECT_COUNT: i64 =
-    AGENT_PROFILE_BASE_OBJECT_COUNT + execution_preference::OBJECT_COUNT;
-
-const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
-const JOURNAL_MODE_RETRY_LIMIT: usize = 8;
-const JOURNAL_MODE_RETRY_DELAY: Duration = Duration::from_millis(10);
+const SCHEMA_COMPONENT: &str = "agent_profiles";
+const SCHEMA_VERSION_I32: i32 = 1;
 const MAX_PROFILE_NAME_BYTES: usize = 128;
 const MAX_PROVIDER_PREFERENCE_BYTES: usize = 128;
 const MAX_PROVIDER_CONVERSATION_ID_BYTES: usize = 512;
@@ -721,116 +713,31 @@ impl AgentProfileCreateOutcome {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileIdentity {
-    device: u64,
-    inode: u64,
-    links: u64,
-}
-
-impl FileIdentity {
-    fn from_metadata(metadata: &fs::Metadata) -> Self {
-        Self {
-            device: metadata.dev(),
-            inode: metadata.ino(),
-            links: metadata.nlink(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct DirectoryIdentity {
-    device: u64,
-    inode: u64,
-}
-
-impl DirectoryIdentity {
-    fn from_metadata(metadata: &fs::Metadata) -> Self {
-        Self {
-            device: metadata.dev(),
-            inode: metadata.ino(),
-        }
-    }
-}
-
-/// SQLite-backed app-global Profile catalog. This type has no method that can
+/// PostgreSQL-backed app-global Profile catalog. This type has no method that can
 /// create or mutate Workspace participation or Forge effect authority.
 pub struct AgentProfileCatalog {
-    path: PathBuf,
-    database_parent: PathBuf,
-    database_parent_identity: DirectoryIdentity,
-    database_identity: FileIdentity,
-    connection: Connection,
+    worker: PgWorker,
 }
 
 impl fmt::Debug for AgentProfileCatalog {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("AgentProfileCatalog")
-            .field("path", &self.path)
             .finish_non_exhaustive()
     }
 }
 
 impl AgentProfileCatalog {
-    /// Open an existing Profile catalog or create a fresh one at an
-    /// application-owned path.
+    /// Open the global Agent Profile catalog on PostgreSQL, initializing its
+    /// schema if not yet created.
     ///
     /// # Errors
-    /// Returns path-integrity, ownership/schema, or SQLite errors.
-    pub fn open(path: impl AsRef<Path>) -> Result<Self, AgentProfileError> {
-        let path = canonical_catalog_path(path.as_ref())?;
-        let database_parent = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .ok_or_else(|| AgentProfileError::MissingParent(path.clone()))?
-            .to_path_buf();
-        let database_parent_identity = inspect_directory(&database_parent)?;
-        let database_before = inspect_regular_file(&path, true)?;
-        let wal_path = sidecar_path(&path, "-wal");
-        let shm_path = sidecar_path(&path, "-shm");
-        if database_before.is_none()
-            && (inspect_regular_file(&wal_path, true)?.is_some()
-                || inspect_regular_file(&shm_path, true)?.is_some())
-        {
-            return Err(AgentProfileError::DatabaseSidecarWithoutMain(path));
-        }
-        let flags = OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-        let connection = Connection::open_with_flags(&path, flags).map_err(|source| {
-            AgentProfileError::Open {
-                path: path.clone(),
-                source,
-            }
-        })?;
-        let database_after = inspect_regular_file(&path, false)?.ok_or_else(|| {
-            AgentProfileError::DatabasePathInvariant {
-                path: path.clone(),
-                detail: "SQLite open returned without a regular database file",
-            }
-        })?;
-        if let Some(expected) = database_before
-            && expected != database_after
-        {
-            return Err(AgentProfileError::DatabasePathChanged(path));
-        }
-        ensure_directory_identity(&database_parent, database_parent_identity)?;
-        let mut catalog = Self {
-            path,
-            database_parent,
-            database_parent_identity,
-            database_identity: database_after,
-            connection,
-        };
-        catalog.connection.busy_timeout(BUSY_TIMEOUT)?;
-        initialize_or_validate(&mut catalog.connection)?;
-        configure(&catalog.connection)?;
-        catalog.ensure_live_binding()?;
-        Ok(catalog)
-    }
-
-    #[must_use]
-    pub fn path(&self) -> &Path {
-        &self.path
+    /// Rejects invalid connection URLs, connectivity failures, damaged schemas,
+    /// or unsupported schema versions.
+    pub fn open(database_url: &str) -> Result<Self, AgentProfileError> {
+        let worker = PgWorker::connect(database_url, "pg-agent-profiles")?;
+        worker.exec(initialize_or_validate)?;
+        Ok(Self { worker })
     }
 
     /// Create one Profile idempotently by request identity. A replay may
@@ -838,77 +745,83 @@ impl AgentProfileCatalog {
     /// authoritative when semantic Profile content is identical.
     ///
     /// # Errors
-    /// Rejects conflicting replay content, reused profile IDs, path-integrity
-    /// failures, or SQLite transaction failures.
+    /// Rejects conflicting replay content, reused profile IDs, or PostgreSQL
+    /// transaction failures.
     pub fn create_profile(
         &mut self,
         command: &CreateAgentProfile,
     ) -> Result<AgentProfileCreateOutcome, AgentProfileError> {
-        self.ensure_live_binding()?;
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let Some(receipt) = load_profile_mutation_receipt(&transaction, command.request_id)? {
-            if receipt.kind != ProfileMutationKind::OriginalCreate
-                || !receipt.profile.matches_create(command)
+        let command = command.clone();
+        self.worker.exec(move |client| {
+            let mut transaction = client.transaction().map_err(|error| {
+                AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                    "profile catalog query",
+                    &error,
+                ))
+            })?;
+            if let Some(receipt) =
+                load_profile_mutation_receipt(&mut transaction, command.request_id)?
             {
-                return Err(AgentProfileError::ReplayConflict(command.request_id));
+                if receipt.kind != ProfileMutationKind::OriginalCreate
+                    || !receipt.profile.matches_create(&command)
+                {
+                    return Err(AgentProfileError::ReplayConflict(command.request_id));
+                }
+                let existing = load_profile(&mut transaction, receipt.profile.id())?
+                    .ok_or(AgentProfileError::ProfileMissing(receipt.profile.id()))?;
+                commit_profile_transaction(transaction, Some(command.request_id), existing.id())?;
+                return Ok(AgentProfileCreateOutcome {
+                    profile: existing,
+                    created: false,
+                });
             }
-            let existing = load_profile(&transaction, receipt.profile.id())?
-                .ok_or(AgentProfileError::ProfileMissing(receipt.profile.id()))?;
-            commit_profile_transaction(transaction, Some(command.request_id), existing.id())?;
-            self.ensure_live_binding()?;
-            return Ok(AgentProfileCreateOutcome {
-                profile: existing,
-                created: false,
-            });
-        }
-        if profile_id_by_request(&transaction, command.request_id)?.is_some() {
-            return Err(AgentProfileError::Corrupt(
-                "Agent Profile original create receipt missing",
-            ));
-        }
-        if load_profile(&transaction, command.proposed_id)?.is_some() {
-            return Err(AgentProfileError::ProfileIdConflict(command.proposed_id));
-        }
-        let profile = AgentProfile {
-            id: command.proposed_id,
-            request_id: command.request_id,
-            stable_name: command.stable_name.clone(),
-            display_name: command.display_name.clone(),
-            provider_family: command.provider_family,
-            preferred_model: command.preferred_model.clone(),
-            preferred_reasoning: command.preferred_reasoning.clone(),
-            base_capabilities: command.base_capabilities.clone(),
-            execution_preference: command.execution_preference.clone(),
-            lifecycle_state: AgentProfileLifecycleState::Active,
-            creation_origin: command.creation_origin,
-            created_at: command.created_at,
-            updated_at: command.created_at,
-            last_used_at: None,
-            revision: AgentProfileRevision(1),
-        };
-        insert_profile(&transaction, &profile)?;
-        insert_profile_mutation_receipt(
-            &transaction,
-            profile.request_id(),
-            None,
-            ProfileMutationKind::OriginalCreate,
-            &profile,
-        )?;
-        let stored = load_profile_mutation_receipt(&transaction, profile.request_id())?.ok_or(
-            AgentProfileError::Corrupt("Profile create receipt readback"),
-        )?;
-        if stored.kind != ProfileMutationKind::OriginalCreate || stored.profile != profile {
-            return Err(AgentProfileError::Corrupt(
-                "Profile create receipt readback",
-            ));
-        }
-        commit_profile_transaction(transaction, Some(command.request_id), profile.id())?;
-        self.ensure_live_binding()?;
-        Ok(AgentProfileCreateOutcome {
-            profile,
-            created: true,
+            if profile_id_by_request(&mut transaction, command.request_id)?.is_some() {
+                return Err(AgentProfileError::Corrupt(
+                    "Agent Profile original create receipt missing",
+                ));
+            }
+            if load_profile(&mut transaction, command.proposed_id)?.is_some() {
+                return Err(AgentProfileError::ProfileIdConflict(command.proposed_id));
+            }
+            let profile = AgentProfile {
+                id: command.proposed_id,
+                request_id: command.request_id,
+                stable_name: command.stable_name.clone(),
+                display_name: command.display_name.clone(),
+                provider_family: command.provider_family,
+                preferred_model: command.preferred_model.clone(),
+                preferred_reasoning: command.preferred_reasoning.clone(),
+                base_capabilities: command.base_capabilities.clone(),
+                execution_preference: command.execution_preference.clone(),
+                lifecycle_state: AgentProfileLifecycleState::Active,
+                creation_origin: command.creation_origin,
+                created_at: command.created_at,
+                updated_at: command.created_at,
+                last_used_at: None,
+                revision: AgentProfileRevision(1),
+            };
+            insert_profile(&mut transaction, &profile)?;
+            insert_profile_mutation_receipt(
+                &mut transaction,
+                profile.request_id(),
+                None,
+                ProfileMutationKind::OriginalCreate,
+                &profile,
+            )?;
+            let stored = load_profile_mutation_receipt(&mut transaction, profile.request_id())?
+                .ok_or(AgentProfileError::Corrupt(
+                    "Profile create receipt readback",
+                ))?;
+            if stored.kind != ProfileMutationKind::OriginalCreate || stored.profile != profile {
+                return Err(AgentProfileError::Corrupt(
+                    "Profile create receipt readback",
+                ));
+            }
+            commit_profile_transaction(transaction, Some(command.request_id), profile.id())?;
+            Ok(AgentProfileCreateOutcome {
+                profile,
+                created: true,
+            })
         })
     }
 
@@ -925,20 +838,27 @@ impl AgentProfileCatalog {
         expected_revision: AgentProfileRevision,
         observed_at: forge_domain::TimestampMillis,
     ) -> Result<AgentProfile, AgentProfileError> {
-        self.ensure_live_binding()?;
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let profile = load_profile(&transaction, profile_id)?
-            .ok_or(AgentProfileError::ProfileMissing(profile_id))?;
-        let retired =
-            prepare_profile_retirement(&transaction, &profile, expected_revision, observed_at)?;
-        if retired.revision() != profile.revision() {
-            update_profile(&transaction, &retired, profile.revision())?;
-        }
-        commit_profile_transaction(transaction, None, profile_id)?;
-        self.ensure_live_binding()?;
-        Ok(retired)
+        self.worker.exec(move |client| {
+            let mut transaction = client.transaction().map_err(|error| {
+                AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                    "profile catalog query",
+                    &error,
+                ))
+            })?;
+            let profile = load_profile_for_update(&mut transaction, profile_id)?
+                .ok_or(AgentProfileError::ProfileMissing(profile_id))?;
+            let retired = prepare_profile_retirement(
+                &mut transaction,
+                &profile,
+                expected_revision,
+                observed_at,
+            )?;
+            if retired.revision() != profile.revision() {
+                update_profile(&mut transaction, &retired, profile.revision())?;
+            }
+            commit_profile_transaction(transaction, None, profile_id)?;
+            Ok(retired)
+        })
     }
 
     /// Apply one validated Profile configuration or lifecycle mutation and
@@ -951,64 +871,70 @@ impl AgentProfileCatalog {
         &mut self,
         command: &ProfileMutationCommand,
     ) -> Result<ProfileMutationReceipt, AgentProfileError> {
-        self.ensure_live_binding()?;
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let Some(receipt) = load_profile_mutation_receipt(&transaction, command.request_id())? {
-            if receipt.matches_command(command) {
-                let committed = receipt.into_public(true);
-                commit_profile_transaction(
-                    transaction,
-                    Some(command.request_id()),
-                    command.profile_id(),
-                )?;
-                self.ensure_live_binding()?;
-                return Ok(committed);
+        let command = command.clone();
+        self.worker.exec(move |client| {
+            let mut transaction = client.transaction().map_err(|error| {
+                AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                    "profile catalog query",
+                    &error,
+                ))
+            })?;
+            if let Some(receipt) =
+                load_profile_mutation_receipt(&mut transaction, command.request_id())?
+            {
+                if receipt.matches_command(&command) {
+                    let committed = receipt.into_public(true);
+                    commit_profile_transaction(
+                        transaction,
+                        Some(command.request_id()),
+                        command.profile_id(),
+                    )?;
+                    return Ok(committed);
+                }
+                return Err(AgentProfileError::ProfileMutationReplayConflict(
+                    command.request_id(),
+                ));
             }
-            return Err(AgentProfileError::ProfileMutationReplayConflict(
+            let current = load_profile_for_update(&mut transaction, command.profile_id())?
+                .ok_or(AgentProfileError::ProfileMissing(command.profile_id()))?;
+            let updated = apply_profile_mutation(&mut transaction, &current, &command)?;
+            update_profile(&mut transaction, &updated, current.revision())?;
+            insert_profile_mutation_receipt(
+                &mut transaction,
                 command.request_id(),
-            ));
-        }
-        let current = load_profile(&transaction, command.profile_id())?
-            .ok_or(AgentProfileError::ProfileMissing(command.profile_id()))?;
-        let updated = apply_profile_mutation(&transaction, &current, command)?;
-        update_profile(&transaction, &updated, current.revision())?;
-        insert_profile_mutation_receipt(
-            &transaction,
-            command.request_id(),
-            Some(command.expected_revision()),
-            command.kind(),
-            &updated,
-        )?;
-        let stored = load_profile_mutation_receipt(&transaction, command.request_id())?.ok_or(
-            AgentProfileError::Corrupt("Profile mutation insert readback"),
-        )?;
-        if !stored.matches_command(command) || stored.profile != updated {
-            return Err(AgentProfileError::Corrupt(
-                "Profile mutation insert readback",
-            ));
-        }
-        let receipt = ProfileMutationReceipt::committed(
-            command.request_id(),
-            updated,
-            Some(command.expected_revision()),
-            command.kind(),
-            false,
-        );
-        commit_profile_transaction(
-            transaction,
-            Some(command.request_id()),
-            command.profile_id(),
-        )?;
-        self.ensure_live_binding()?;
-        Ok(receipt)
+                Some(command.expected_revision()),
+                command.kind(),
+                &updated,
+            )?;
+            let stored = load_profile_mutation_receipt(&mut transaction, command.request_id())?
+                .ok_or(AgentProfileError::Corrupt(
+                    "Profile mutation insert readback",
+                ))?;
+            if !stored.matches_command(&command) || stored.profile != updated {
+                return Err(AgentProfileError::Corrupt(
+                    "Profile mutation insert readback",
+                ));
+            }
+            let receipt = ProfileMutationReceipt::committed(
+                command.request_id(),
+                updated,
+                Some(command.expected_revision()),
+                command.kind(),
+                false,
+            );
+            commit_profile_transaction(
+                transaction,
+                Some(command.request_id()),
+                command.profile_id(),
+            )?;
+            Ok(receipt)
+        })
     }
 
     /// Read an immutable Profile mutation receipt without mutating the catalog.
     ///
     /// # Errors
-    /// Returns path-integrity, corrupt-row, or SQLite errors.
+    /// Returns corrupt-row or PostgreSQL errors.
     pub fn mutation_receipt(
         &self,
         request_id: Uuid,
@@ -1018,9 +944,10 @@ impl AgentProfileCatalog {
                 "profile_mutation_request_id",
             ));
         }
-        self.ensure_live_binding()?;
-        Ok(load_profile_mutation_receipt(&self.connection, request_id)?
-            .map(|receipt| receipt.into_public(false)))
+        self.worker.exec(move |client| {
+            Ok(load_profile_mutation_receipt(client, request_id)?
+                .map(|receipt| receipt.into_public(false)))
+        })
     }
 
     /// Read back an exact historical Runtime Session create request. Fresh
@@ -1032,22 +959,24 @@ impl AgentProfileCatalog {
         &mut self,
         command: &CreateAgentProfileRuntimeSession,
     ) -> Result<AgentProfileRuntimeSessionCreateOutcome, AgentProfileError> {
-        self.ensure_live_binding()?;
-        if let Some(existing) = runtime_session_by_request(&self.connection, command.request_id)? {
-            if existing.profile_id != command.profile_id
-                || existing.provider_family != command.provider_family
-                || existing.opened_at != command.opened_at
-            {
-                return Err(AgentProfileError::RuntimeSessionReplayConflict(
-                    command.request_id,
-                ));
+        let command = *command;
+        self.worker.exec(move |client| {
+            if let Some(existing) = runtime_session_by_request(client, command.request_id)? {
+                if existing.profile_id != command.profile_id
+                    || existing.provider_family != command.provider_family
+                    || existing.opened_at != command.opened_at
+                {
+                    return Err(AgentProfileError::RuntimeSessionReplayConflict(
+                        command.request_id,
+                    ));
+                }
+                return Ok(AgentProfileRuntimeSessionCreateOutcome {
+                    session: existing,
+                    created: false,
+                });
             }
-            return Ok(AgentProfileRuntimeSessionCreateOutcome {
-                session: existing,
-                created: false,
-            });
-        }
-        Err(AgentProfileError::ProviderRetired)
+            Err(AgentProfileError::ProviderRetired)
+        })
     }
 
     /// Read back an exact historical `PROVISIONING -> READY` confirmation.
@@ -1062,16 +991,18 @@ impl AgentProfileCatalog {
         provider_conversation_id: &str,
         observed_at: TimestampMillis,
     ) -> Result<AgentProfileRuntimeSession, AgentProfileError> {
-        self.ensure_live_binding()?;
-        let current = load_runtime_session(&self.connection, id)?
-            .ok_or(AgentProfileError::RuntimeSessionMissing(id))?;
-        if current.state == AgentProfileRuntimeSessionState::Ready
-            && current.provider_conversation_id.as_deref() == Some(provider_conversation_id)
-        {
-            return Ok(current);
-        }
         let _ = (expected_revision, observed_at);
-        Err(AgentProfileError::ProviderRetired)
+        let conversation_id = provider_conversation_id.to_owned();
+        self.worker.exec(move |client| {
+            let current = load_runtime_session(client, id)?
+                .ok_or(AgentProfileError::RuntimeSessionMissing(id))?;
+            if current.state == AgentProfileRuntimeSessionState::Ready
+                && current.provider_conversation_id.as_deref() == Some(conversation_id.as_str())
+            {
+                return Ok(current);
+            }
+            Err(AgentProfileError::ProviderRetired)
+        })
     }
 
     /// Read back an exact already-stored lifecycle state. Fresh provider state
@@ -1087,14 +1018,15 @@ impl AgentProfileCatalog {
         target: AgentProfileRuntimeSessionState,
         observed_at: TimestampMillis,
     ) -> Result<AgentProfileRuntimeSession, AgentProfileError> {
-        self.ensure_live_binding()?;
-        let current = load_runtime_session(&self.connection, id)?
-            .ok_or(AgentProfileError::RuntimeSessionMissing(id))?;
-        if current.state == target && current.revision == expected_revision {
-            return Ok(current);
-        }
-        let _ = (expected_revision, observed_at);
-        Err(AgentProfileError::ProviderRetired)
+        let _ = observed_at;
+        self.worker.exec(move |client| {
+            let current = load_runtime_session(client, id)?
+                .ok_or(AgentProfileError::RuntimeSessionMissing(id))?;
+            if current.state == target && current.revision == expected_revision {
+                return Ok(current);
+            }
+            Err(AgentProfileError::ProviderRetired)
+        })
     }
 
     /// Read back an exact historical ready result for a wake. Fresh provider
@@ -1109,62 +1041,59 @@ impl AgentProfileCatalog {
         exact_provider_conversation_id: &str,
         observed_at: TimestampMillis,
     ) -> Result<AgentProfileRuntimeSession, AgentProfileError> {
-        self.ensure_live_binding()?;
-        let current = load_runtime_session(&self.connection, id)?
-            .ok_or(AgentProfileError::RuntimeSessionMissing(id))?;
-        if current.state == AgentProfileRuntimeSessionState::Ready
-            && current.provider_conversation_id.as_deref() == Some(exact_provider_conversation_id)
-        {
-            return Ok(current);
-        }
         let _ = (expected_revision, observed_at);
-        Err(AgentProfileError::ProviderRetired)
+        let conversation_id = exact_provider_conversation_id.to_owned();
+        self.worker.exec(move |client| {
+            let current = load_runtime_session(client, id)?
+                .ok_or(AgentProfileError::RuntimeSessionMissing(id))?;
+            if current.state == AgentProfileRuntimeSessionState::Ready
+                && current.provider_conversation_id.as_deref() == Some(conversation_id.as_str())
+            {
+                return Ok(current);
+            }
+            Err(AgentProfileError::ProviderRetired)
+        })
     }
 
     /// Resolve one exact provider Runtime Session.
     ///
     /// # Errors
-    /// Returns corrupt-row, path-integrity, or SQLite failures.
+    /// Returns corrupt-row or PostgreSQL failures.
     pub fn runtime_session(
         &self,
         id: AgentProfileRuntimeSessionId,
     ) -> Result<Option<AgentProfileRuntimeSession>, AgentProfileError> {
-        self.ensure_live_binding()?;
-        load_runtime_session(&self.connection, id)
+        self.worker
+            .exec(move |client| load_runtime_session(client, id))
     }
 
     /// Read bounded newest-first provider Runtime Session history.
     ///
     /// # Errors
-    /// Returns missing Profile, corrupt-row, path-integrity, or SQLite errors.
+    /// Returns missing Profile, corrupt-row, or PostgreSQL errors.
     pub fn runtime_session_history(
         &self,
         profile_id: AgentProfileId,
     ) -> Result<AgentProfileRuntimeSessionHistory, AgentProfileError> {
-        self.ensure_live_binding()?;
-        if load_profile(&self.connection, profile_id)?.is_none() {
-            return Err(AgentProfileError::ProfileMissing(profile_id));
-        }
-        runtime_session_history(&self.connection, profile_id)
+        self.worker.exec(move |client| {
+            if load_profile(client, profile_id)?.is_none() {
+                return Err(AgentProfileError::ProfileMissing(profile_id));
+            }
+            runtime_session_history(client, profile_id)
+        })
     }
 
     /// Read one bounded ascending Runtime Session inventory page for a Profile.
-    /// All lifecycle states are included, including terminal rows with retained
-    /// provider conversation identity. Pass `next_runtime_id()` as the cursor
-    /// for the following page; IDs are ordered independently of mutable times.
-    /// A cursor does not freeze the inventory: deletion callers must first stop
-    /// concurrent runtime creation and settle provider-identity changes.
     ///
     /// # Errors
-    /// Returns missing Profile, an invalid page bound, corrupt-row,
-    /// path-integrity, or SQLite errors.
+    /// Returns missing Profile, an invalid page bound, corrupt-row, or
+    /// PostgreSQL errors.
     pub fn runtime_sessions_page(
         &self,
         profile_id: AgentProfileId,
         after_runtime_id: Option<AgentProfileRuntimeSessionId>,
         limit: u32,
     ) -> Result<AgentProfileRuntimeSessionPage, AgentProfileError> {
-        self.ensure_live_binding()?;
         let page_size = match usize::try_from(limit) {
             Ok(page_size) if (1..=MAX_AGENT_PROFILE_RUNTIME_SESSIONS).contains(&page_size) => {
                 page_size
@@ -1176,55 +1105,54 @@ impl AgentProfileCatalog {
                 });
             }
         };
-        if load_profile(&self.connection, profile_id)?.is_none() {
-            return Err(AgentProfileError::ProfileMissing(profile_id));
-        }
-        runtime_sessions_page(&self.connection, profile_id, after_runtime_id, page_size)
+        self.worker.exec(move |client| {
+            if load_profile(client, profile_id)?.is_none() {
+                return Err(AgentProfileError::ProfileMissing(profile_id));
+            }
+            runtime_sessions_page(client, profile_id, after_runtime_id, page_size)
+        })
     }
 
     /// Derive the reusable Agent Pool operational state from administrative
-    /// lifecycle plus provider Runtime Session state. This projection grants no
-    /// Workspace/Team/effect authority.
+    /// lifecycle plus provider Runtime Session state.
     ///
     /// # Errors
-    /// Returns corrupt-row, path-integrity, or SQLite errors.
+    /// Returns corrupt-row or PostgreSQL errors.
     pub fn operational_state(
         &self,
         profile_id: AgentProfileId,
     ) -> Result<Option<AgentProfileOperationalState>, AgentProfileError> {
-        self.ensure_live_binding()?;
-        let Some(profile) = load_profile(&self.connection, profile_id)? else {
-            return Ok(None);
-        };
-        Ok(Some(derive_operational_state(&profile)))
+        self.worker.exec(move |client| {
+            let Some(profile) = load_profile(client, profile_id)? else {
+                return Ok(None);
+            };
+            Ok(Some(derive_operational_state(&profile)))
+        })
     }
 
     /// Resolve one Profile and derive its operational state from the same
     /// decoded Profile row.
     ///
     /// # Errors
-    /// Returns path-integrity, corrupt-row, or SQLite errors. A missing Profile
-    /// is represented as `None`.
+    /// Returns corrupt-row or PostgreSQL errors. A missing Profile is `None`.
     pub fn resolve_with_operational_state(
         &self,
         profile_id: AgentProfileId,
     ) -> Result<Option<(AgentProfile, AgentProfileOperationalState)>, AgentProfileError> {
-        self.ensure_live_binding()?;
-        let Some(profile) = load_profile(&self.connection, profile_id)? else {
-            return Ok(None);
-        };
-        // Preserve the revalidation previously performed by operational_state after resolve.
-        self.ensure_live_binding()?;
-        let state = derive_operational_state(&profile);
-        Ok(Some((profile, state)))
+        self.worker.exec(move |client| {
+            let Some(profile) = load_profile(client, profile_id)? else {
+                return Ok(None);
+            };
+            let state = derive_operational_state(&profile);
+            Ok(Some((profile, state)))
+        })
     }
 
     /// Batch-resolve a slice of Profiles and derive each Profile's operational
     /// state from the same decoded rows (`4` queries total regardless of batch size).
     ///
     /// # Errors
-    /// Returns path-integrity, corrupt-row, or SQLite errors. Missing Profiles
-    /// are omitted from the returned map.
+    /// Returns corrupt-row or PostgreSQL errors. Missing Profiles are omitted.
     pub fn resolve_many_with_operational_state(
         &self,
         profile_ids: &[AgentProfileId],
@@ -1232,36 +1160,32 @@ impl AgentProfileCatalog {
         BTreeMap<AgentProfileId, (AgentProfile, AgentProfileOperationalState)>,
         AgentProfileError,
     > {
-        self.ensure_live_binding()?;
         if profile_ids.is_empty() {
             return Ok(BTreeMap::new());
         }
-        let profiles = load_profiles_by_ids(&self.connection, profile_ids)?;
-        // Preserve the revalidation previously performed after resolve.
-        self.ensure_live_binding()?;
-        Ok(profiles
-            .into_iter()
-            .map(|profile| {
-                let id = profile.id();
-                let state = derive_operational_state(&profile);
-                (id, (profile, state))
-            })
-            .collect())
+        let ids = profile_ids.to_vec();
+        self.worker.exec(move |client| {
+            let profiles = load_profiles_by_ids(client, &ids)?;
+            Ok(profiles
+                .into_iter()
+                .map(|profile| {
+                    let id = profile.id();
+                    let state = derive_operational_state(&profile);
+                    (id, (profile, state))
+                })
+                .collect())
+        })
     }
 
     /// Resolve one Profile by its global stable identity.
     ///
     /// # Errors
-    /// Returns path-integrity, corrupt-row, or SQLite errors.
+    /// Returns corrupt-row or PostgreSQL errors.
     pub fn resolve(&self, id: AgentProfileId) -> Result<Option<AgentProfile>, AgentProfileError> {
-        self.ensure_live_binding()?;
-        load_profile(&self.connection, id)
+        self.worker.exec(move |client| load_profile(client, id))
     }
 
     /// Read a bounded, newest-first page of the app-global Profile catalog.
-    ///
-    /// The page cap keeps the operator observation read bounded (`<= 4` batched
-    /// queries total).
     ///
     /// # Errors
     /// Returns out-of-bounds limits, invalid stored identities, and storage
@@ -1272,19 +1196,16 @@ impl AgentProfileCatalog {
         }
         let sql_limit = i64::try_from(limit)
             .map_err(|_| AgentProfileError::InvalidIdentity("profile list limit"))?;
-        load_profiles_for_list(&self.connection, sql_limit)
+        self.worker
+            .exec(move |client| load_profiles_for_list(client, sql_limit))
     }
 
     /// Persist an immutable Profile-to-logical-Session identity link after the
     /// caller has resolved the Session from the authoritative Session catalog.
-    /// Replays are idempotent; one logical Session can never map to two global
-    /// Profiles.
     ///
     /// # Errors
     /// Rejects missing/inactive Profiles for new links, request replay conflicts,
-    /// cross-Profile Session reuse, path-integrity failures, or SQLite
-    /// transaction failures. Exact stored request/Session replays remain
-    /// readable after Profile retirement.
+    /// cross-Profile Session reuse, or PostgreSQL transaction failures.
     pub(crate) fn link_verified_logical_session(
         &mut self,
         request_id: Uuid,
@@ -1296,79 +1217,106 @@ impl AgentProfileCatalog {
         if request_id.is_nil() {
             return Err(AgentProfileError::InvalidIdentity("link_request_id"));
         }
-        self.ensure_live_binding()?;
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let profile = load_profile(&transaction, profile_id)?
-            .ok_or(AgentProfileError::ProfileMissing(profile_id))?;
-        if let Some(existing) = logical_session_link_by_request(&transaction, request_id)? {
-            if existing.profile_id != profile_id || existing.session_id != session_id {
-                return Err(AgentProfileError::LogicalSessionReplayConflict(request_id));
-            }
-            transaction.commit()?;
-            self.ensure_live_binding()?;
-            return Ok(AgentProfileLogicalSessionLinkOutcome {
-                link: existing,
-                created: false,
-            });
-        }
-        if let Some(existing) = logical_session_link_by_session(&transaction, session_id)? {
-            if existing.profile_id != profile_id {
-                return Err(AgentProfileError::LogicalSessionProfileConflict {
-                    session_id,
-                    existing_profile_id: existing.profile_id,
-                    requested_profile_id: profile_id,
+        self.worker.exec(move |client| {
+            let mut transaction = client.transaction().map_err(|error| {
+                AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                    "profile catalog query",
+                    &error,
+                ))
+            })?;
+            let profile = load_profile_for_update(&mut transaction, profile_id)?
+                .ok_or(AgentProfileError::ProfileMissing(profile_id))?;
+            if let Some(existing) = logical_session_link_by_request(&mut transaction, request_id)? {
+                if existing.profile_id != profile_id || existing.session_id != session_id {
+                    return Err(AgentProfileError::LogicalSessionReplayConflict(request_id));
+                }
+                transaction.commit().map_err(|error| {
+                    AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                        "profile catalog query",
+                        &error,
+                    ))
+                })?;
+                return Ok(AgentProfileLogicalSessionLinkOutcome {
+                    link: existing,
+                    created: false,
                 });
             }
-            transaction.commit()?;
-            self.ensure_live_binding()?;
-            return Ok(AgentProfileLogicalSessionLinkOutcome {
-                link: existing,
-                created: false,
-            });
-        }
-        if profile.lifecycle_state() != AgentProfileLifecycleState::Active {
-            return Err(AgentProfileError::ProfileNotActive {
+            if let Some(existing) = logical_session_link_by_session(&mut transaction, session_id)? {
+                if existing.profile_id != profile_id {
+                    return Err(AgentProfileError::LogicalSessionProfileConflict {
+                        session_id,
+                        existing_profile_id: existing.profile_id,
+                        requested_profile_id: profile_id,
+                    });
+                }
+                transaction.commit().map_err(|error| {
+                    AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                        "profile catalog query",
+                        &error,
+                    ))
+                })?;
+                return Ok(AgentProfileLogicalSessionLinkOutcome {
+                    link: existing,
+                    created: false,
+                });
+            }
+            if profile.lifecycle_state() != AgentProfileLifecycleState::Active {
+                return Err(AgentProfileError::ProfileNotActive {
+                    profile_id,
+                    lifecycle_state: profile.lifecycle_state(),
+                });
+            }
+            let req_bytes = request_id.into_bytes();
+            let prof_bytes = profile_id.into_uuid().into_bytes();
+            let sess_bytes = session_id.into_uuid().into_bytes();
+            let prof_rev = profile.revision().get();
+            let sess_rev = session_revision.get();
+            let linked_at_ms = linked_at.get();
+            transaction
+                .execute(
+                    INSERT_LOGICAL_SESSION_LINK_SQL,
+                    &[
+                        &req_bytes.as_slice(),
+                        &prof_bytes.as_slice(),
+                        &prof_rev,
+                        &sess_bytes.as_slice(),
+                        &sess_rev,
+                        &linked_at_ms,
+                    ],
+                )
+                .map_err(|error| {
+                    AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                        "profile catalog query",
+                        &error,
+                    ))
+                })?;
+            let link = AgentProfileLogicalSessionLink {
+                request_id,
                 profile_id,
-                lifecycle_state: profile.lifecycle_state(),
-            });
-        }
-        transaction.execute(
-            INSERT_LOGICAL_SESSION_LINK_SQL,
-            params![
-                request_id.as_bytes(),
-                profile_id.into_uuid().as_bytes(),
-                profile.revision().get(),
-                session_id.into_uuid().as_bytes(),
-                session_revision.get(),
-                linked_at.get(),
-            ],
-        )?;
-        let link = AgentProfileLogicalSessionLink {
-            request_id,
-            profile_id,
-            profile_revision: profile.revision(),
-            session_id,
-            session_revision,
-            linked_at,
-        };
-        transaction.commit()?;
-        self.ensure_live_binding()?;
-        Ok(AgentProfileLogicalSessionLinkOutcome {
-            link,
-            created: true,
+                profile_revision: profile.revision(),
+                session_id,
+                session_revision,
+                linked_at,
+            };
+            transaction.commit().map_err(|error| {
+                AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                    "profile catalog query",
+                    &error,
+                ))
+            })?;
+            Ok(AgentProfileLogicalSessionLinkOutcome {
+                link,
+                created: true,
+            })
         })
     }
 
     /// Persist an immutable Profile-to-Session link from a Session record that
     /// the caller already resolved through the trusted Session authority.
-    /// This bridge records identity correspondence only; it does not create a
-    /// Workspace participant, role, vote, lease, or Forge effect authority.
     ///
     /// # Errors
     /// Rejects missing Profiles, request replay conflicts, cross-Profile
-    /// Session reuse, path-integrity failures, or SQLite transaction failures.
+    /// Session reuse, or PostgreSQL transaction failures.
     pub fn link_resolved_logical_session(
         &mut self,
         request_id: Uuid,
@@ -1386,75 +1334,66 @@ impl AgentProfileCatalog {
     }
 
     /// Resolve the global Profile link for one logical Session, if linked.
-    /// This read does not infer Workspace participation.
     ///
     /// # Errors
-    /// Returns corrupt-row, path-integrity, or SQLite failures.
+    /// Returns corrupt-row or PostgreSQL failures.
     pub fn logical_session_link(
         &self,
         session_id: forge_domain::AgentSessionId,
     ) -> Result<Option<AgentProfileLogicalSessionLink>, AgentProfileError> {
-        self.ensure_live_binding()?;
-        logical_session_link_by_session(&self.connection, session_id)
+        self.worker
+            .exec(move |client| logical_session_link_by_session(client, session_id))
     }
 
     /// Read a bounded newest-first logical Session history for one Profile.
     ///
-    /// The history contains immutable link receipts only. It does not bypass
-    /// principal-bound Session resolution or infer current runtime state.
-    ///
     /// # Errors
-    /// Returns missing/corrupt Profile state, path-integrity, or SQLite errors.
+    /// Returns missing/corrupt Profile state or PostgreSQL errors.
     pub fn logical_session_history(
         &self,
         profile_id: AgentProfileId,
     ) -> Result<AgentProfileLogicalSessionHistory, AgentProfileError> {
-        self.ensure_live_binding()?;
-        if load_profile(&self.connection, profile_id)?.is_none() {
-            return Err(AgentProfileError::ProfileMissing(profile_id));
-        }
-        let query_limit = i64::try_from(MAX_AGENT_PROFILE_LOGICAL_SESSION_LINKS + 1)
-            .map_err(|_| AgentProfileError::Corrupt("logical Session history limit"))?;
-        let mut statement = self
-            .connection
-            .prepare(SELECT_LOGICAL_SESSION_HISTORY_SQL)?;
-        let mut rows = statement.query(params![profile_id.into_uuid().as_bytes(), query_limit])?;
-        let mut links = Vec::new();
-        while let Some(row) = rows.next()? {
-            if links.len() >= MAX_AGENT_PROFILE_LOGICAL_SESSION_LINKS {
-                return Ok(AgentProfileLogicalSessionHistory {
-                    links,
-                    truncated: true,
-                });
+        self.worker.exec(move |client| {
+            if load_profile(client, profile_id)?.is_none() {
+                return Err(AgentProfileError::ProfileMissing(profile_id));
             }
-            let raw = RawLogicalSessionLink {
-                request_id: row.get(0)?,
-                profile_id: row.get(1)?,
-                profile_revision: row.get(2)?,
-                session_id: row.get(3)?,
-                session_revision: row.get(4)?,
-                linked_at: row.get(5)?,
-            };
-            links.push(decode_logical_session_link(&raw)?);
-        }
-        Ok(AgentProfileLogicalSessionHistory {
-            links,
-            truncated: false,
+            let query_limit = i64::try_from(MAX_AGENT_PROFILE_LOGICAL_SESSION_LINKS + 1)
+                .map_err(|_| AgentProfileError::Corrupt("logical Session history limit"))?;
+            let prof_bytes = profile_id.into_uuid().into_bytes();
+            let rows = client
+                .query(
+                    SELECT_LOGICAL_SESSION_HISTORY_SQL,
+                    &[&prof_bytes.as_slice(), &query_limit],
+                )
+                .map_err(|error| {
+                    AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                        "profile catalog query",
+                        &error,
+                    ))
+                })?;
+            let mut links = Vec::new();
+            for row in rows {
+                if links.len() >= MAX_AGENT_PROFILE_LOGICAL_SESSION_LINKS {
+                    return Ok(AgentProfileLogicalSessionHistory {
+                        links,
+                        truncated: true,
+                    });
+                }
+                let raw = RawLogicalSessionLink {
+                    request_id: row.get(0),
+                    profile_id: row.get(1),
+                    profile_revision: row.get(2),
+                    session_id: row.get(3),
+                    session_revision: row.get(4),
+                    linked_at: row.get(5),
+                };
+                links.push(decode_logical_session_link(&raw)?);
+            }
+            Ok(AgentProfileLogicalSessionHistory {
+                links,
+                truncated: false,
+            })
         })
-    }
-
-    fn ensure_live_binding(&self) -> Result<(), AgentProfileError> {
-        ensure_directory_identity(&self.database_parent, self.database_parent_identity)?;
-        let current = inspect_regular_file(&self.path, false)?.ok_or_else(|| {
-            AgentProfileError::DatabasePathInvariant {
-                path: self.path.clone(),
-                detail: "opened catalog database disappeared",
-            }
-        })?;
-        if current != self.database_identity {
-            return Err(AgentProfileError::DatabasePathChanged(self.path.clone()));
-        }
-        Ok(())
     }
 }
 
@@ -1485,301 +1424,166 @@ fn validate_optional_text(
     Ok(())
 }
 
-fn canonical_catalog_path(requested_path: &Path) -> Result<PathBuf, AgentProfileError> {
-    let parent = requested_path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .ok_or_else(|| AgentProfileError::MissingParent(requested_path.to_path_buf()))?;
-    inspect_directory(parent)?;
-    let canonical_parent =
-        fs::canonicalize(parent).map_err(|source| AgentProfileError::PathIo {
-            path: parent.to_path_buf(),
-            source,
-        })?;
-    let file_name = requested_path
-        .file_name()
-        .ok_or_else(|| AgentProfileError::MissingParent(requested_path.to_path_buf()))?;
-    Ok(canonical_parent.join(file_name))
-}
-
-fn sidecar_path(database: &Path, suffix: &str) -> PathBuf {
-    let mut file_name = database
-        .file_name()
-        .map_or_else(std::ffi::OsString::new, std::ffi::OsStr::to_os_string);
-    file_name.push(suffix);
-    database.with_file_name(file_name)
-}
-
-fn inspect_regular_file(
-    path: &Path,
-    allow_missing: bool,
-) -> Result<Option<FileIdentity>, AgentProfileError> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(source) if allow_missing && source.kind() == io::ErrorKind::NotFound => {
-            return Ok(None);
-        }
-        Err(source) => {
-            return Err(AgentProfileError::PathIo {
-                path: path.to_path_buf(),
-                source,
-            });
-        }
-    };
-    if metadata.file_type().is_symlink() {
-        return Err(AgentProfileError::DatabasePathSymlink(path.to_path_buf()));
-    }
-    if !metadata.is_file() {
-        return Err(AgentProfileError::DatabasePathNotRegular(
-            path.to_path_buf(),
-        ));
-    }
-    let identity = FileIdentity::from_metadata(&metadata);
-    if identity.links != 1 {
-        return Err(AgentProfileError::DatabasePathHardlink {
-            path: path.to_path_buf(),
-            links: identity.links,
-        });
-    }
-    Ok(Some(identity))
-}
-
-fn inspect_directory(path: &Path) -> Result<DirectoryIdentity, AgentProfileError> {
-    let metadata = fs::symlink_metadata(path).map_err(|source| AgentProfileError::PathIo {
-        path: path.to_path_buf(),
-        source,
+fn initialize_or_validate(client: &mut postgres::Client) -> Result<(), AgentProfileError> {
+    let mut transaction = client.transaction().map_err(|error| {
+        AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+            "profile catalog query",
+            &error,
+        ))
     })?;
-    if metadata.file_type().is_symlink() {
-        return Err(AgentProfileError::DatabaseParentSymlink(path.to_path_buf()));
-    }
-    if !metadata.is_dir() {
-        return Err(AgentProfileError::DatabaseParentNotDirectory(
-            path.to_path_buf(),
-        ));
-    }
-    Ok(DirectoryIdentity::from_metadata(&metadata))
-}
+    transaction
+        .execute(ADVISORY_LOCK_SQL, &[&AGENT_PROFILE_APPLICATION_ID])
+        .map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile catalog query",
+                &error,
+            ))
+        })?;
+    transaction
+        .batch_execute(SCHEMA_MIGRATIONS_TABLE_SQL)
+        .map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile catalog query",
+                &error,
+            ))
+        })?;
+    let existing_version = transaction
+        .query_opt(SELECT_SCHEMA_VERSION_SQL, &[&SCHEMA_COMPONENT])
+        .map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile catalog query",
+                &error,
+            ))
+        })?
+        .map(|row| row.get::<_, i32>(0));
 
-fn ensure_directory_identity(
-    path: &Path,
-    expected: DirectoryIdentity,
-) -> Result<(), AgentProfileError> {
-    if inspect_directory(path)? != expected {
-        return Err(AgentProfileError::DatabaseParentChanged(path.to_path_buf()));
-    }
-    Ok(())
-}
-
-fn configure(connection: &Connection) -> Result<(), AgentProfileError> {
-    connection.busy_timeout(BUSY_TIMEOUT)?;
-    connection.pragma_update(None, "foreign_keys", true)?;
-    for attempt in 0..JOURNAL_MODE_RETRY_LIMIT {
-        match connection.pragma_update(None, "journal_mode", "WAL") {
-            Ok(()) => break,
-            Err(error) if is_busy_error(&error) && attempt + 1 < JOURNAL_MODE_RETRY_LIMIT => {
-                std::thread::sleep(JOURNAL_MODE_RETRY_DELAY);
+    match existing_version {
+        None => {
+            if table_exists(&mut transaction, "agent_profiles")? {
+                return Err(AgentProfileError::Schema(
+                    "agent_profiles exists without schema version metadata",
+                ));
             }
-            Err(error) => return Err(error.into()),
+            create_schema(&mut transaction)?;
+            let now_ms = current_unix_millis();
+            transaction
+                .execute(
+                    UPSERT_SCHEMA_VERSION_SQL,
+                    &[&SCHEMA_COMPONENT, &SCHEMA_VERSION_I32, &now_ms],
+                )
+                .map_err(|error| {
+                    AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                        "profile catalog query",
+                        &error,
+                    ))
+                })?;
+            validate_schema(&mut transaction)?;
+        }
+        Some(SCHEMA_VERSION_I32) => {
+            validate_schema(&mut transaction)?;
+        }
+        Some(other) => {
+            return Err(AgentProfileError::UnsupportedSchemaVersion(other));
         }
     }
-    connection.pragma_update(None, "synchronous", "FULL")?;
+
+    transaction.commit().map_err(|error| {
+        AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+            "profile catalog query",
+            &error,
+        ))
+    })?;
     Ok(())
 }
 
-fn is_busy_error(error: &rusqlite::Error) -> bool {
-    matches!(
-        error,
-        rusqlite::Error::SqliteFailure(
-            error,
-            _
-        ) if matches!(
-            error.code,
-            rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
-        )
-    )
-}
-
-fn initialize_or_validate(connection: &mut Connection) -> Result<(), AgentProfileError> {
-    let snapshot = connection.transaction()?;
-    let ownership = catalog_ownership(&snapshot)?;
-    match ownership {
-        (0, 0, 0) => {
-            snapshot.commit()?;
-            create_schema(connection)
-        }
-        (
-            AGENT_PROFILE_APPLICATION_ID,
-            AGENT_PROFILE_SCHEMA_VERSION,
-            AGENT_PROFILE_OBJECT_COUNT,
-        ) => {
-            if execution_preference::needs_cli_engine_check_migration(&snapshot)? {
-                snapshot.commit()?;
-                return migrate_execution_preference_cli_engine(connection);
-            }
-            validate_schema(&snapshot)?;
-            snapshot.commit()?;
-            Ok(())
-        }
-        _ => {
-            snapshot.commit()?;
-            Err(AgentProfileError::Ownership {
-                application_id: ownership.0,
-                user_version: ownership.1,
-                object_count: ownership.2,
-            })
-        }
-    }
-}
-
-fn migrate_execution_preference_cli_engine(
-    connection: &mut Connection,
-) -> Result<(), AgentProfileError> {
-    // SQLite ignores PRAGMA foreign_keys changes inside a transaction; toggle outside
-    // so dropping/renaming the parent preference tables preserves child FK references,
-    // then verify PRAGMA foreign_key_check atomically via validate_schema before commit.
-    connection.pragma_update(None, "foreign_keys", false)?;
-    let migration_result = (|| -> Result<(), AgentProfileError> {
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let ownership = catalog_ownership(&transaction)?;
-        if ownership
-            != (
-                AGENT_PROFILE_APPLICATION_ID,
-                AGENT_PROFILE_SCHEMA_VERSION,
-                AGENT_PROFILE_OBJECT_COUNT,
-            )
-        {
-            return Err(AgentProfileError::Ownership {
-                application_id: ownership.0,
-                user_version: ownership.1,
-                object_count: ownership.2,
-            });
-        }
-        if execution_preference::needs_cli_engine_check_migration(&transaction)? {
-            execution_preference::migrate_cli_engine_check(&transaction)?;
-        }
-        validate_schema(&transaction)?;
-        transaction.commit()?;
-        Ok(())
-    })();
-    let restore_result = connection.pragma_update(None, "foreign_keys", true);
-    migration_result?;
-    restore_result?;
+fn create_schema(client: &mut impl GenericClient) -> Result<(), AgentProfileError> {
+    client
+        .batch_execute(AGENT_PROFILES_TABLE_SQL)
+        .map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile catalog query",
+                &error,
+            ))
+        })?;
+    client
+        .batch_execute(AGENT_PROFILE_CAPABILITIES_TABLE_SQL)
+        .map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile catalog query",
+                &error,
+            ))
+        })?;
+    client
+        .batch_execute(AGENT_PROFILE_LOGICAL_SESSIONS_TABLE_SQL)
+        .map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile catalog query",
+                &error,
+            ))
+        })?;
+    client
+        .batch_execute(AGENT_PROFILE_RUNTIME_SESSIONS_TABLE_SQL)
+        .map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile catalog query",
+                &error,
+            ))
+        })?;
+    resolver::create_schema(client)?;
+    deletion::create_schema(client)?;
+    deletion::create_manifest_schema(client)?;
+    client
+        .batch_execute(AGENT_PROFILE_MUTATION_RECEIPTS_TABLE_SQL)
+        .map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile catalog query",
+                &error,
+            ))
+        })?;
+    client
+        .batch_execute(AGENT_PROFILE_MUTATION_CAPABILITIES_TABLE_SQL)
+        .map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile catalog query",
+                &error,
+            ))
+        })?;
+    home_acceptance::schema::create_schema(client).map_err(AgentProfileError::from)?;
+    execution_preference::create_schema(client)?;
     Ok(())
 }
 
-fn catalog_ownership(connection: &Connection) -> Result<(i64, i64, i64), AgentProfileError> {
-    let application_id: i64 =
-        connection.pragma_query_value(None, "application_id", |row| row.get(0))?;
-    let user_version: i64 =
-        connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    let object_count: i64 =
-        connection.query_row(COUNT_NON_INTERNAL_SCHEMA_OBJECTS_SQL, [], |row| row.get(0))?;
-    Ok((application_id, user_version, object_count))
-}
-
-fn create_schema(connection: &mut Connection) -> Result<(), AgentProfileError> {
-    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let ownership = catalog_ownership(&transaction)?;
-    match ownership {
-        (0, 0, 0) => {
-            transaction.execute_batch(AGENT_PROFILES_TABLE_SQL)?;
-            transaction.execute_batch(AGENT_PROFILE_CAPABILITIES_TABLE_SQL)?;
-            transaction.execute_batch(AGENT_PROFILE_LOGICAL_SESSIONS_TABLE_SQL)?;
-            transaction.execute_batch(AGENT_PROFILE_RUNTIME_SESSIONS_TABLE_SQL)?;
-            resolver::create_schema(&transaction)?;
-            deletion::create_schema(&transaction)?;
-            deletion::create_manifest_schema(&transaction)?;
-            transaction.execute_batch(AGENT_PROFILE_MUTATION_RECEIPTS_TABLE_SQL)?;
-            transaction.execute_batch(AGENT_PROFILE_MUTATION_CAPABILITIES_TABLE_SQL)?;
-            home_acceptance::schema::create_schema(&transaction)
-                .map_err(AgentProfileError::from)?;
-            execution_preference::create_schema(&transaction)?;
-            transaction.pragma_update(None, "application_id", AGENT_PROFILE_APPLICATION_ID)?;
-            transaction.pragma_update(None, "user_version", AGENT_PROFILE_SCHEMA_VERSION)?;
-        }
-        (
-            AGENT_PROFILE_APPLICATION_ID,
-            AGENT_PROFILE_SCHEMA_VERSION,
-            AGENT_PROFILE_OBJECT_COUNT,
-        ) => {
-            validate_schema(&transaction)?;
-            transaction.commit()?;
-            return Ok(());
-        }
-        (application_id, user_version, object_count) => {
-            return Err(AgentProfileError::Ownership {
-                application_id,
-                user_version,
-                object_count,
-            });
-        }
-    }
-    validate_schema(&transaction)?;
-    transaction.commit()?;
-    Ok(())
-}
-
-fn validate_schema(connection: &Connection) -> Result<(), AgentProfileError> {
-    let quick: String = connection.query_row(QUICK_CHECK_SQL, [], |row| row.get(0))?;
-    if quick != "ok" {
-        return Err(AgentProfileError::Integrity);
-    }
-    let ownership = catalog_ownership(connection)?;
-    if ownership
-        != (
-            AGENT_PROFILE_APPLICATION_ID,
-            AGENT_PROFILE_SCHEMA_VERSION,
-            AGENT_PROFILE_OBJECT_COUNT,
-        )
-    {
-        return Err(AgentProfileError::Ownership {
-            application_id: ownership.0,
-            user_version: ownership.1,
-            object_count: ownership.2,
-        });
-    }
-    validate_schema_sql(connection, "agent_profiles", AGENT_PROFILES_TABLE_SQL)?;
-    validate_schema_sql(
-        connection,
+fn validate_schema(client: &mut impl GenericClient) -> Result<(), AgentProfileError> {
+    for table in [
+        "agent_profiles",
         "agent_profile_capabilities",
-        AGENT_PROFILE_CAPABILITIES_TABLE_SQL,
-    )?;
-    validate_schema_sql(
-        connection,
         "agent_profile_logical_sessions",
-        AGENT_PROFILE_LOGICAL_SESSIONS_TABLE_SQL,
-    )?;
-    validate_schema_sql(
-        connection,
         "agent_profile_runtime_sessions",
-        AGENT_PROFILE_RUNTIME_SESSIONS_TABLE_SQL,
-    )?;
-    resolver::validate_schema(connection)?;
-    deletion::validate_schema(connection)?;
-    validate_profile_authority_boundary(connection)?;
-    validate_profile_mutation_schema(connection)?;
-    home_acceptance::schema::validate_schema(connection)?;
-    execution_preference::validate_schema(connection)?;
-    validate_foreign_keys(connection)
-}
-
-fn validate_profile_mutation_schema(connection: &Connection) -> Result<(), AgentProfileError> {
-    validate_schema_sql(
-        connection,
         "agent_profile_mutation_receipts",
-        AGENT_PROFILE_MUTATION_RECEIPTS_TABLE_SQL,
-    )?;
-    validate_schema_sql(
-        connection,
         "agent_profile_mutation_capabilities",
-        AGENT_PROFILE_MUTATION_CAPABILITIES_TABLE_SQL,
-    )?;
+    ] {
+        validate_table_exists(client, table)?;
+    }
+    resolver::validate_schema(client)?;
+    deletion::validate_schema(client)?;
+    validate_profile_authority_boundary(client)?;
+    home_acceptance::schema::validate_schema(client)?;
+    execution_preference::validate_schema(client)?;
     Ok(())
 }
 
-fn validate_profile_authority_boundary(connection: &Connection) -> Result<(), AgentProfileError> {
-    let forbidden_columns: i64 =
-        connection.query_row(COUNT_FORBIDDEN_PROFILE_COLUMNS_SQL, [], |row| row.get(0))?;
+fn validate_profile_authority_boundary(
+    client: &mut impl GenericClient,
+) -> Result<(), AgentProfileError> {
+    let forbidden_columns: i64 = client
+        .query_one(COUNT_FORBIDDEN_PROFILE_COLUMNS_SQL, &[])
+        .map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile catalog query",
+                &error,
+            ))
+        })?
+        .get(0);
     if forbidden_columns != 0 {
         return Err(AgentProfileError::Schema(
             "agent_profiles contains scoped authority columns",
@@ -1788,101 +1592,99 @@ fn validate_profile_authority_boundary(connection: &Connection) -> Result<(), Ag
     Ok(())
 }
 
-fn validate_foreign_keys(connection: &Connection) -> Result<(), AgentProfileError> {
-    if connection
-        .prepare(FOREIGN_KEY_CHECK_SQL)?
-        .query([])?
-        .next()?
-        .is_some()
-    {
-        return Err(AgentProfileError::Integrity);
-    }
-    Ok(())
-}
-
-fn validate_schema_sql(
-    connection: &Connection,
+fn table_exists(
+    client: &mut impl GenericClient,
     name: &'static str,
-    expected: &str,
+) -> Result<bool, AgentProfileError> {
+    Ok(client
+        .query_one(TABLE_EXISTS_SQL, &[&name])
+        .map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile catalog query",
+                &error,
+            ))
+        })?
+        .get(0))
+}
+
+fn validate_table_exists(
+    client: &mut impl GenericClient,
+    name: &'static str,
 ) -> Result<(), AgentProfileError> {
-    let sql: Option<String> = connection
-        .query_row(SELECT_TABLE_SCHEMA_SQL, params![name], |row| row.get(0))
-        .optional()?;
-    let Some(sql) = sql else {
-        return Err(AgentProfileError::Schema(name));
-    };
-    if normalize_sql(&sql) != normalize_sql(expected) {
+    if !table_exists(client, name)? {
         return Err(AgentProfileError::Schema(name));
     }
     Ok(())
 }
 
-fn normalize_sql(value: &str) -> String {
-    value
-        .trim()
-        .trim_end_matches(';')
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .replace("( ", "(")
-        .replace(" )", ")")
-        .replace(" ,", ",")
+fn current_unix_millis() -> i64 {
+    let elapsed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
 }
 
 fn profile_id_by_request(
-    connection: &Connection,
+    client: &mut impl GenericClient,
     request_id: Uuid,
 ) -> Result<Option<AgentProfileId>, AgentProfileError> {
-    let raw: Option<Vec<u8>> = connection
-        .query_row(
-            SELECT_PROFILE_ID_BY_REQUEST_SQL,
-            params![request_id.as_bytes()],
-            |row| row.get(0),
-        )
-        .optional()?;
+    let req_bytes = request_id.into_bytes();
+    let raw: Option<Vec<u8>> = client
+        .query_opt(SELECT_PROFILE_ID_BY_REQUEST_SQL, &[&req_bytes.as_slice()])
+        .map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile catalog query",
+                &error,
+            ))
+        })?
+        .map(|row| row.get(0));
     raw.map(|bytes| decode_profile_id(&bytes, "profile_id"))
         .transpose()
 }
 
 fn logical_session_link_by_request(
-    connection: &Connection,
+    client: &mut impl GenericClient,
     request_id: Uuid,
 ) -> Result<Option<AgentProfileLogicalSessionLink>, AgentProfileError> {
     load_logical_session_link(
-        connection,
+        client,
         SELECT_LOGICAL_SESSION_LINK_BY_REQUEST_SQL,
         request_id.as_bytes(),
     )
 }
 
 fn logical_session_link_by_session(
-    connection: &Connection,
+    client: &mut impl GenericClient,
     session_id: forge_domain::AgentSessionId,
 ) -> Result<Option<AgentProfileLogicalSessionLink>, AgentProfileError> {
     load_logical_session_link(
-        connection,
+        client,
         SELECT_LOGICAL_SESSION_LINK_BY_SESSION_SQL,
         session_id.into_uuid().as_bytes(),
     )
 }
 
 fn load_logical_session_link(
-    connection: &Connection,
+    client: &mut impl GenericClient,
     sql: &str,
     key: &[u8],
 ) -> Result<Option<AgentProfileLogicalSessionLink>, AgentProfileError> {
-    let raw: Option<RawLogicalSessionLink> = connection
-        .query_row(sql, params![key], |row| {
-            Ok(RawLogicalSessionLink {
-                request_id: row.get(0)?,
-                profile_id: row.get(1)?,
-                profile_revision: row.get(2)?,
-                session_id: row.get(3)?,
-                session_revision: row.get(4)?,
-                linked_at: row.get(5)?,
-            })
-        })
-        .optional()?;
+    let raw: Option<RawLogicalSessionLink> = client
+        .query_opt(sql, &[&key])
+        .map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile catalog query",
+                &error,
+            ))
+        })?
+        .map(|row| RawLogicalSessionLink {
+            request_id: row.get(0),
+            profile_id: row.get(1),
+            profile_revision: row.get(2),
+            session_id: row.get(3),
+            session_revision: row.get(4),
+            linked_at: row.get(5),
+        });
     raw.as_ref().map(decode_logical_session_link).transpose()
 }
 
@@ -1915,32 +1717,47 @@ fn decode_logical_session_link(
 
 #[cfg(test)]
 fn insert_historical_runtime_session(
-    connection: &Connection,
+    client: &mut impl GenericClient,
     session: &AgentProfileRuntimeSession,
 ) -> Result<(), AgentProfileError> {
-    let provider_family = match session.provider_family {
+    let provider_family: i64 = match session.provider_family {
         AgentProfileProviderFamily::ChatGpt => 1,
         AgentProfileProviderFamily::Unbound => return Err(AgentProfileError::ProviderRetired),
     };
-    connection.execute(
-        "INSERT INTO agent_profile_runtime_sessions(
-            runtime_session_id,request_id,profile_id,provider_family,
-            provider_conversation_id,state,opened_at_ms,last_seen_at_ms,
-            closed_at_ms,revision
-         ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
-        params![
-            session.id.into_uuid().as_bytes(),
-            session.request_id.as_bytes(),
-            session.profile_id.into_uuid().as_bytes(),
-            provider_family,
-            session.provider_conversation_id,
-            encode_runtime_state(session.state),
-            session.opened_at.get(),
-            session.last_seen_at.get(),
-            session.closed_at.map(TimestampMillis::get),
-            session.revision.get(),
-        ],
-    )?;
+    let id_bytes = session.id.into_uuid().into_bytes();
+    let req_bytes = session.request_id.into_bytes();
+    let prof_bytes = session.profile_id.into_uuid().into_bytes();
+    let state = encode_runtime_state(session.state);
+    let opened_at = session.opened_at.get();
+    let last_seen_at = session.last_seen_at.get();
+    let closed_at = session.closed_at.map(TimestampMillis::get);
+    let revision = session.revision.get();
+    client
+        .execute(
+            "INSERT INTO agent_profile_runtime_sessions(
+                runtime_session_id, request_id, profile_id, provider_family,
+                provider_conversation_id, state, opened_at_ms, last_seen_at_ms,
+                closed_at_ms, revision
+             ) VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+            &[
+                &id_bytes.as_slice(),
+                &req_bytes.as_slice(),
+                &prof_bytes.as_slice(),
+                &provider_family,
+                &session.provider_conversation_id,
+                &state,
+                &opened_at,
+                &last_seen_at,
+                &closed_at,
+                &revision,
+            ],
+        )
+        .map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile catalog query",
+                &error,
+            ))
+        })?;
     Ok(())
 }
 
@@ -1962,53 +1779,68 @@ fn seed_historical_runtime_session(
     catalog: &mut AgentProfileCatalog,
     fixture: HistoricalRuntimeFixture,
 ) -> Result<AgentProfileRuntimeSession, AgentProfileError> {
-    let profile = load_profile(&catalog.connection, fixture.profile_id)?
-        .ok_or(AgentProfileError::ProfileMissing(fixture.profile_id))?;
-    if profile.provider_family() != AgentProfileProviderFamily::ChatGpt {
-        let transaction = catalog
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute(
-            "UPDATE agent_profiles SET provider_family=1 WHERE profile_id=?1",
-            params![fixture.profile_id.into_uuid().as_bytes()],
-        )?;
-        transaction.execute(
-            "UPDATE agent_profile_mutation_receipts SET provider_family=1 WHERE profile_id=?1",
-            params![fixture.profile_id.into_uuid().as_bytes()],
-        )?;
-        transaction.commit()?;
-    }
-    let session = AgentProfileRuntimeSession {
-        id: fixture.runtime_id,
-        request_id: fixture.request_id,
-        profile_id: fixture.profile_id,
-        provider_family: AgentProfileProviderFamily::ChatGpt,
-        provider_conversation_id: fixture.conversation_id,
-        state: fixture.state,
-        opened_at: fixture.opened_at,
-        last_seen_at: fixture.last_seen_at,
-        closed_at: fixture.closed_at,
-        revision: AgentProfileRuntimeSessionRevision::new(fixture.revision)?,
-    };
-    insert_historical_runtime_session(&catalog.connection, &session)?;
-    Ok(session)
+    catalog.worker.exec(move |client| {
+        let profile = load_profile(client, fixture.profile_id)?
+            .ok_or(AgentProfileError::ProfileMissing(fixture.profile_id))?;
+        if profile.provider_family() != AgentProfileProviderFamily::ChatGpt {
+            let mut transaction = client
+                .transaction()
+                .map_err(|error| AgentProfileError::Postgres(crate::pg_worker::redact_pg_error("profile catalog query", &error)))?;
+            let prof_bytes = fixture.profile_id.into_uuid().into_bytes();
+            transaction
+                .execute(
+                    "UPDATE agent_profiles SET provider_family = 1 WHERE profile_id = $1",
+                    &[&prof_bytes.as_slice()],
+                )
+                .map_err(|error| AgentProfileError::Postgres(crate::pg_worker::redact_pg_error("profile catalog query", &error)))?;
+            transaction
+                .execute(
+                    "UPDATE agent_profile_mutation_receipts SET provider_family = 1 WHERE profile_id = $1",
+                    &[&prof_bytes.as_slice()],
+                )
+                .map_err(|error| AgentProfileError::Postgres(crate::pg_worker::redact_pg_error("profile catalog query", &error)))?;
+            transaction
+                .commit()
+                .map_err(|error| AgentProfileError::Postgres(crate::pg_worker::redact_pg_error("profile catalog query", &error)))?;
+        }
+        let session = AgentProfileRuntimeSession {
+            id: fixture.runtime_id,
+            request_id: fixture.request_id,
+            profile_id: fixture.profile_id,
+            provider_family: AgentProfileProviderFamily::ChatGpt,
+            provider_conversation_id: fixture.conversation_id,
+            state: fixture.state,
+            opened_at: fixture.opened_at,
+            last_seen_at: fixture.last_seen_at,
+            closed_at: fixture.closed_at,
+            revision: AgentProfileRuntimeSessionRevision::new(fixture.revision)?,
+        };
+        insert_historical_runtime_session(client, &session)?;
+        Ok(session)
+    })
 }
 
 fn runtime_session_by_request(
-    connection: &Connection,
+    client: &mut impl GenericClient,
     request_id: Uuid,
 ) -> Result<Option<AgentProfileRuntimeSession>, AgentProfileError> {
-    let id: Option<Vec<u8>> = connection
-        .query_row(
+    let req_bytes = request_id.into_bytes();
+    let id: Option<Vec<u8>> = client
+        .query_opt(
             SELECT_RUNTIME_SESSION_ID_BY_REQUEST_SQL,
-            params![request_id.as_bytes()],
-            |row| row.get(0),
+            &[&req_bytes.as_slice()],
         )
-        .optional()?;
+        .map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile catalog query",
+                &error,
+            ))
+        })?
+        .map(|row| row.get(0));
     id.map(|raw| {
         AgentProfileRuntimeSessionId::from_uuid(decode_uuid("runtime_session_id", &raw)?).and_then(
             |id| {
-                load_runtime_session(connection, id)?
+                load_runtime_session(client, id)?
                     .ok_or(AgentProfileError::RuntimeSessionMissing(id))
             },
         )
@@ -2030,32 +1862,36 @@ struct RawRuntimeSession {
     revision: i64,
 }
 
-fn raw_runtime_session_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawRuntimeSession> {
-    Ok(RawRuntimeSession {
-        id: row.get(0)?,
-        request_id: row.get(1)?,
-        profile_id: row.get(2)?,
-        provider_family: row.get(3)?,
-        provider_conversation_id: row.get(4)?,
-        state: row.get(5)?,
-        opened_at: row.get(6)?,
-        last_seen_at: row.get(7)?,
-        closed_at: row.get(8)?,
-        revision: row.get(9)?,
-    })
+fn raw_runtime_session_from_row(row: &postgres::Row) -> RawRuntimeSession {
+    RawRuntimeSession {
+        id: row.get(0),
+        request_id: row.get(1),
+        profile_id: row.get(2),
+        provider_family: row.get(3),
+        provider_conversation_id: row.get(4),
+        state: row.get(5),
+        opened_at: row.get(6),
+        last_seen_at: row.get(7),
+        closed_at: row.get(8),
+        revision: row.get(9),
+    }
 }
 
 fn load_runtime_session(
-    connection: &Connection,
+    client: &mut impl GenericClient,
     id: AgentProfileRuntimeSessionId,
 ) -> Result<Option<AgentProfileRuntimeSession>, AgentProfileError> {
-    let raw = connection
-        .query_row(
-            SELECT_RUNTIME_SESSION_BY_ID_SQL,
-            params![id.into_uuid().as_bytes()],
-            raw_runtime_session_from_row,
-        )
-        .optional()?;
+    let id_bytes = id.into_uuid().into_bytes();
+    let raw = client
+        .query_opt(SELECT_RUNTIME_SESSION_BY_ID_SQL, &[&id_bytes.as_slice()])
+        .map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile catalog query",
+                &error,
+            ))
+        })?
+        .as_ref()
+        .map(raw_runtime_session_from_row);
     raw.as_ref().map(decode_runtime_session).transpose()
 }
 
@@ -2092,18 +1928,25 @@ fn decode_runtime_session(
 }
 
 fn runtime_session_history(
-    connection: &Connection,
+    client: &mut impl GenericClient,
     profile_id: AgentProfileId,
 ) -> Result<AgentProfileRuntimeSessionHistory, AgentProfileError> {
     let limit = i64::try_from(MAX_AGENT_PROFILE_RUNTIME_SESSIONS + 1)
         .map_err(|_| AgentProfileError::Corrupt("runtime Session history bound"))?;
-    let mut statement = connection.prepare(SELECT_RUNTIME_SESSION_HISTORY_SQL)?;
-    let raw_sessions = statement
-        .query_map(
-            params![profile_id.into_uuid().as_bytes(), limit],
-            raw_runtime_session_from_row,
-        )?
-        .collect::<Result<Vec<_>, _>>()?;
+    let prof_bytes = profile_id.into_uuid().into_bytes();
+    let rows = client
+        .query(
+            SELECT_RUNTIME_SESSION_HISTORY_SQL,
+            &[&prof_bytes.as_slice(), &limit],
+        )
+        .map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile catalog query",
+                &error,
+            ))
+        })?;
+    let raw_sessions: Vec<RawRuntimeSession> =
+        rows.iter().map(raw_runtime_session_from_row).collect();
     let truncated = raw_sessions.len() > MAX_AGENT_PROFILE_RUNTIME_SESSIONS;
     let mut sessions =
         Vec::with_capacity(raw_sessions.len().min(MAX_AGENT_PROFILE_RUNTIME_SESSIONS));
@@ -2123,38 +1966,33 @@ fn runtime_session_history(
 }
 
 fn runtime_sessions_page(
-    connection: &Connection,
+    client: &mut impl GenericClient,
     profile_id: AgentProfileId,
     after_runtime_id: Option<AgentProfileRuntimeSessionId>,
     page_size: usize,
 ) -> Result<AgentProfileRuntimeSessionPage, AgentProfileError> {
     let lookahead_limit = i64::try_from(page_size + 1)
         .map_err(|_| AgentProfileError::Corrupt("runtime Session page bound"))?;
+    let prof_bytes = profile_id.into_uuid().into_bytes();
     let after_runtime_id = after_runtime_id.map(|id| id.into_uuid().as_bytes().to_vec());
-    let mut statement = connection.prepare(SELECT_RUNTIME_SESSIONS_PAGE_SQL)?;
-    let mut rows = statement
-        .query_map(
-            params![
-                profile_id.into_uuid().as_bytes(),
-                after_runtime_id,
-                lookahead_limit,
+    let mut rows: Vec<RawRuntimeSession> = client
+        .query(
+            SELECT_RUNTIME_SESSIONS_PAGE_SQL,
+            &[
+                &prof_bytes.as_slice(),
+                &after_runtime_id.as_deref(),
+                &lookahead_limit,
             ],
-            |row| {
-                Ok(RawRuntimeSession {
-                    id: row.get(0)?,
-                    request_id: row.get(1)?,
-                    profile_id: row.get(2)?,
-                    provider_family: row.get(3)?,
-                    provider_conversation_id: row.get(4)?,
-                    state: row.get(5)?,
-                    opened_at: row.get(6)?,
-                    last_seen_at: row.get(7)?,
-                    closed_at: row.get(8)?,
-                    revision: row.get(9)?,
-                })
-            },
-        )?
-        .collect::<Result<Vec<_>, _>>()?;
+        )
+        .map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile catalog query",
+                &error,
+            ))
+        })?
+        .iter()
+        .map(raw_runtime_session_from_row)
+        .collect();
     let has_more = rows.len() > page_size;
     let next_runtime_id = if has_more {
         Some(AgentProfileRuntimeSessionId::from_uuid(decode_uuid(
@@ -2254,50 +2092,53 @@ struct RawProfileMutationReceipt {
 }
 
 fn load_profile_mutation_receipt(
-    connection: &Connection,
+    client: &mut impl GenericClient,
     request_id: Uuid,
 ) -> Result<Option<StoredProfileMutationReceipt>, AgentProfileError> {
-    let Some(raw) = load_raw_profile_mutation_receipt(connection, request_id)? else {
+    let Some(raw) = load_raw_profile_mutation_receipt(client, request_id)? else {
         return Ok(None);
     };
-    decode_profile_mutation_receipt(connection, request_id, raw).map(Some)
+    decode_profile_mutation_receipt(client, request_id, raw).map(Some)
 }
 
 fn load_raw_profile_mutation_receipt(
-    connection: &Connection,
+    client: &mut impl GenericClient,
     request_id: Uuid,
 ) -> Result<Option<RawProfileMutationReceipt>, AgentProfileError> {
-    connection
-        .query_row(
+    let req_bytes = request_id.into_bytes();
+    Ok(client
+        .query_opt(
             SELECT_PROFILE_MUTATION_RECEIPT_SQL,
-            params![request_id.as_bytes()],
-            |row| {
-                Ok(RawProfileMutationReceipt {
-                    request_id: row.get(0)?,
-                    profile_id: row.get(1)?,
-                    operation_kind: row.get(2)?,
-                    expected_revision: row.get(3)?,
-                    creation_request_id: row.get(4)?,
-                    stable_name: row.get(5)?,
-                    display_name: row.get(6)?,
-                    provider_family: row.get(7)?,
-                    preferred_model: row.get(8)?,
-                    preferred_reasoning: row.get(9)?,
-                    lifecycle_state: row.get(10)?,
-                    creation_origin: row.get(11)?,
-                    created_at: row.get(12)?,
-                    updated_at: row.get(13)?,
-                    last_used_at: row.get(14)?,
-                    revision: row.get(15)?,
-                })
-            },
+            &[&req_bytes.as_slice()],
         )
-        .optional()
-        .map_err(Into::into)
+        .map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile catalog query",
+                &error,
+            ))
+        })?
+        .map(|row| RawProfileMutationReceipt {
+            request_id: row.get(0),
+            profile_id: row.get(1),
+            operation_kind: row.get(2),
+            expected_revision: row.get(3),
+            creation_request_id: row.get(4),
+            stable_name: row.get(5),
+            display_name: row.get(6),
+            provider_family: row.get(7),
+            preferred_model: row.get(8),
+            preferred_reasoning: row.get(9),
+            lifecycle_state: row.get(10),
+            creation_origin: row.get(11),
+            created_at: row.get(12),
+            updated_at: row.get(13),
+            last_used_at: row.get(14),
+            revision: row.get(15),
+        }))
 }
 
 fn decode_profile_mutation_receipt(
-    connection: &Connection,
+    client: &mut impl GenericClient,
     request_id: Uuid,
     raw: RawProfileMutationReceipt,
 ) -> Result<StoredProfileMutationReceipt, AgentProfileError> {
@@ -2335,15 +2176,25 @@ fn decode_profile_mutation_receipt(
         MAX_PROVIDER_PREFERENCE_BYTES,
     )?;
     let mut capabilities = Vec::new();
-    let mut statement = connection.prepare(SELECT_PROFILE_MUTATION_CAPABILITIES_SQL)?;
-    let mut rows = statement.query(params![request_id.as_bytes()])?;
-    while let Some(row) = rows.next()? {
+    let req_bytes = request_id.into_bytes();
+    let rows = client
+        .query(
+            SELECT_PROFILE_MUTATION_CAPABILITIES_SQL,
+            &[&req_bytes.as_slice()],
+        )
+        .map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile catalog query",
+                &error,
+            ))
+        })?;
+    for row in rows {
         if capabilities.len() >= MAX_CAPABILITIES {
             return Err(AgentProfileError::Corrupt(
                 "Profile mutation capability count exceeded bound",
             ));
         }
-        let capability: String = row.get(0)?;
+        let capability: String = row.get(0);
         validate_text("capability", &capability, MAX_CAPABILITY_BYTES)?;
         if capabilities.last() == Some(&capability) {
             return Err(AgentProfileError::Corrupt(
@@ -2352,8 +2203,7 @@ fn decode_profile_mutation_receipt(
         }
         capabilities.push(capability);
     }
-    let execution_preference =
-        execution_preference::load_for_mutation_receipt(connection, request_id)?;
+    let execution_preference = execution_preference::load_for_mutation_receipt(client, request_id)?;
     let profile = AgentProfile {
         id: profile_id,
         request_id: creation_request_id,
@@ -2389,27 +2239,21 @@ fn decode_profile_mutation_receipt(
 }
 
 fn insert_profile_mutation_receipt(
-    transaction: &rusqlite::Transaction<'_>,
+    client: &mut impl GenericClient,
     request_id: Uuid,
     expected_revision: Option<AgentProfileRevision>,
     kind: ProfileMutationKind,
     profile: &AgentProfile,
 ) -> Result<(), AgentProfileError> {
-    insert_profile_mutation_receipt_base(
-        transaction,
-        request_id,
-        expected_revision,
-        kind,
-        profile,
-    )?;
+    insert_profile_mutation_receipt_base(client, request_id, expected_revision, kind, profile)?;
     if let Some(preference) = profile.execution_preference() {
-        execution_preference::insert_for_mutation_receipt(transaction, request_id, preference)?;
+        execution_preference::insert_for_mutation_receipt(client, request_id, preference)?;
     }
     Ok(())
 }
 
 fn insert_profile_mutation_receipt_base(
-    transaction: &rusqlite::Transaction<'_>,
+    client: &mut impl GenericClient,
     request_id: Uuid,
     expected_revision: Option<AgentProfileRevision>,
     kind: ProfileMutationKind,
@@ -2425,46 +2269,77 @@ fn insert_profile_mutation_receipt_base(
             "Profile mutation receipt insert revision shape",
         ));
     }
-    transaction.execute(
-        INSERT_PROFILE_MUTATION_RECEIPT_SQL,
-        params![
-            request_id.as_bytes(),
-            profile.id().into_uuid().as_bytes(),
-            kind.encode(),
-            expected_revision.map(AgentProfileRevision::get),
-            profile.request_id().as_bytes(),
-            profile.stable_name(),
-            profile.display_name(),
-            encode_profile_provider(profile.provider_family()),
-            profile.preferred_model(),
-            profile.preferred_reasoning(),
-            encode_lifecycle(profile.lifecycle_state()),
-            encode_origin(profile.creation_origin()),
-            profile.created_at().get(),
-            profile.updated_at().get(),
-            profile.last_used_at().map(TimestampMillis::get),
-            profile.revision().get(),
-        ],
-    )?;
-    insert_profile_mutation_capabilities(transaction, request_id, profile.base_capabilities())
+    let req_bytes = request_id.into_bytes();
+    let prof_bytes = profile.id().into_uuid().into_bytes();
+    let creation_req_bytes = profile.request_id().into_bytes();
+    let kind_encoded = kind.encode();
+    let expected_rev = expected_revision.map(AgentProfileRevision::get);
+    let stable_name = profile.stable_name();
+    let display_name = profile.display_name();
+    let provider_family = encode_profile_provider(profile.provider_family());
+    let preferred_model = profile.preferred_model();
+    let preferred_reasoning = profile.preferred_reasoning();
+    let lifecycle_state = encode_lifecycle(profile.lifecycle_state());
+    let creation_origin = encode_origin(profile.creation_origin());
+    let created_at = profile.created_at().get();
+    let updated_at = profile.updated_at().get();
+    let last_used_at = profile.last_used_at().map(TimestampMillis::get);
+    let revision = profile.revision().get();
+    client
+        .execute(
+            INSERT_PROFILE_MUTATION_RECEIPT_SQL,
+            &[
+                &req_bytes.as_slice(),
+                &prof_bytes.as_slice(),
+                &kind_encoded,
+                &expected_rev,
+                &creation_req_bytes.as_slice(),
+                &stable_name,
+                &display_name,
+                &provider_family,
+                &preferred_model,
+                &preferred_reasoning,
+                &lifecycle_state,
+                &creation_origin,
+                &created_at,
+                &updated_at,
+                &last_used_at,
+                &revision,
+            ],
+        )
+        .map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile catalog query",
+                &error,
+            ))
+        })?;
+    insert_profile_mutation_capabilities(client, request_id, profile.base_capabilities())
 }
 
 fn insert_profile_mutation_capabilities(
-    transaction: &rusqlite::Transaction<'_>,
+    client: &mut impl GenericClient,
     request_id: Uuid,
     capabilities: &[String],
 ) -> Result<(), AgentProfileError> {
+    let req_bytes = request_id.into_bytes();
     for capability in capabilities {
-        transaction.execute(
-            INSERT_PROFILE_MUTATION_CAPABILITY_SQL,
-            params![request_id.as_bytes(), capability],
-        )?;
+        client
+            .execute(
+                INSERT_PROFILE_MUTATION_CAPABILITY_SQL,
+                &[&req_bytes.as_slice(), capability],
+            )
+            .map_err(|error| {
+                AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                    "profile catalog query",
+                    &error,
+                ))
+            })?;
     }
     Ok(())
 }
 
 fn commit_profile_transaction(
-    transaction: rusqlite::Transaction<'_>,
+    transaction: postgres::Transaction<'_>,
     request_id: Option<Uuid>,
     profile_id: AgentProfileId,
 ) -> Result<(), AgentProfileError> {
@@ -2472,14 +2347,17 @@ fn commit_profile_transaction(
         Some(request_id) => AgentProfileError::ProfileMutationCommitUnconfirmed {
             request_id,
             profile_id,
-            source,
+            detail: crate::pg_worker::redact_pg_error("transaction commit", &source),
         },
-        None => AgentProfileError::Sql(source),
+        None => AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+            "transaction commit",
+            &source,
+        )),
     })
 }
 
 fn apply_profile_mutation(
-    transaction: &rusqlite::Transaction<'_>,
+    client: &mut impl GenericClient,
     current: &AgentProfile,
     command: &ProfileMutationCommand,
 ) -> Result<AgentProfile, AgentProfileError> {
@@ -2529,7 +2407,7 @@ fn apply_profile_mutation(
             })
         }
         ProfileMutation::Retire => prepare_profile_retirement(
-            transaction,
+            client,
             current,
             command.expected_revision(),
             command.observed_at(),
@@ -2562,7 +2440,7 @@ fn next_profile_revision(
 }
 
 fn prepare_profile_retirement(
-    transaction: &rusqlite::Transaction<'_>,
+    client: &mut impl GenericClient,
     profile: &AgentProfile,
     expected_revision: AgentProfileRevision,
     observed_at: TimestampMillis,
@@ -2578,11 +2456,16 @@ fn prepare_profile_retirement(
         });
     }
     ensure_profile_observation(profile, observed_at)?;
-    let live_runtimes: i64 = transaction.query_row(
-        COUNT_LIVE_RUNTIME_SESSIONS_SQL,
-        params![profile.id().into_uuid().as_bytes()],
-        |row| row.get(0),
-    )?;
+    let prof_bytes = profile.id().into_uuid().into_bytes();
+    let live_runtimes: i64 = client
+        .query_one(COUNT_LIVE_RUNTIME_SESSIONS_SQL, &[&prof_bytes.as_slice()])
+        .map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile catalog query",
+                &error,
+            ))
+        })?
+        .get(0);
     if live_runtimes > 0 {
         return Err(AgentProfileError::LiveRuntimeSessions(profile.id()));
     }
@@ -2596,45 +2479,71 @@ fn prepare_profile_retirement(
 }
 
 fn update_profile(
-    transaction: &rusqlite::Transaction<'_>,
+    client: &mut impl GenericClient,
     profile: &AgentProfile,
     expected_revision: AgentProfileRevision,
 ) -> Result<(), AgentProfileError> {
-    home_acceptance::ensure_unpinned(transaction, profile.id())?;
-    let changed = transaction.execute(
-        UPDATE_PROFILE_SQL,
-        params![
-            profile.display_name(),
-            profile.preferred_model(),
-            profile.preferred_reasoning(),
-            encode_lifecycle(profile.lifecycle_state()),
-            profile.updated_at().get(),
-            profile.revision().get(),
-            profile.id().into_uuid().as_bytes(),
-            expected_revision.get(),
-        ],
-    )?;
+    home_acceptance::ensure_unpinned(client, profile.id())?;
+    let display_name = profile.display_name();
+    let preferred_model = profile.preferred_model();
+    let preferred_reasoning = profile.preferred_reasoning();
+    let lifecycle_state = encode_lifecycle(profile.lifecycle_state());
+    let updated_at = profile.updated_at().get();
+    let revision = profile.revision().get();
+    let prof_bytes = profile.id().into_uuid().into_bytes();
+    let expected_rev = expected_revision.get();
+    let changed = client
+        .execute(
+            UPDATE_PROFILE_SQL,
+            &[
+                &display_name,
+                &preferred_model,
+                &preferred_reasoning,
+                &lifecycle_state,
+                &updated_at,
+                &revision,
+                &prof_bytes.as_slice(),
+                &expected_rev,
+            ],
+        )
+        .map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile catalog query",
+                &error,
+            ))
+        })?;
     if changed != 1 {
         return Err(AgentProfileError::Corrupt(
             "Profile mutation update readback",
         ));
     }
-    transaction.execute(
-        DELETE_PROFILE_CAPABILITIES_SQL,
-        params![profile.id().into_uuid().as_bytes()],
-    )?;
+    client
+        .execute(DELETE_PROFILE_CAPABILITIES_SQL, &[&prof_bytes.as_slice()])
+        .map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile catalog query",
+                &error,
+            ))
+        })?;
     for capability in profile.base_capabilities() {
-        transaction.execute(
-            INSERT_PROFILE_CAPABILITY_SQL,
-            params![profile.id().into_uuid().as_bytes(), capability],
-        )?;
+        client
+            .execute(
+                INSERT_PROFILE_CAPABILITY_SQL,
+                &[&prof_bytes.as_slice(), capability],
+            )
+            .map_err(|error| {
+                AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                    "profile catalog query",
+                    &error,
+                ))
+            })?;
     }
     execution_preference::replace_for_profile(
-        transaction,
+        client,
         profile.id(),
         profile.execution_preference(),
     )?;
-    let readback = load_profile(transaction, profile.id())?
+    let readback = load_profile(client, profile.id())?
         .ok_or(AgentProfileError::ProfileMissing(profile.id()))?;
     if readback != *profile {
         return Err(AgentProfileError::Corrupt(
@@ -2645,35 +2554,58 @@ fn update_profile(
 }
 
 fn insert_profile(
-    transaction: &rusqlite::Transaction<'_>,
+    client: &mut impl GenericClient,
     profile: &AgentProfile,
 ) -> Result<(), AgentProfileError> {
-    transaction.execute(
-        INSERT_PROFILE_SQL,
-        params![
-            profile.id.into_uuid().as_bytes(),
-            profile.request_id.as_bytes(),
-            profile.stable_name,
-            profile.display_name,
-            encode_profile_provider(profile.provider_family),
-            profile.preferred_model,
-            profile.preferred_reasoning,
-            encode_lifecycle(profile.lifecycle_state),
-            encode_origin(profile.creation_origin),
-            profile.created_at.get(),
-            profile.updated_at.get(),
-            profile.last_used_at.map(TimestampMillis::get),
-            profile.revision.get(),
-        ],
-    )?;
+    let prof_bytes = profile.id.into_uuid().into_bytes();
+    let req_bytes = profile.request_id.into_bytes();
+    let provider_family = encode_profile_provider(profile.provider_family);
+    let lifecycle_state = encode_lifecycle(profile.lifecycle_state);
+    let creation_origin = encode_origin(profile.creation_origin);
+    let created_at = profile.created_at.get();
+    let updated_at = profile.updated_at.get();
+    let last_used_at = profile.last_used_at.map(TimestampMillis::get);
+    let revision = profile.revision.get();
+    client
+        .execute(
+            INSERT_PROFILE_SQL,
+            &[
+                &prof_bytes.as_slice(),
+                &req_bytes.as_slice(),
+                &profile.stable_name,
+                &profile.display_name,
+                &provider_family,
+                &profile.preferred_model,
+                &profile.preferred_reasoning,
+                &lifecycle_state,
+                &creation_origin,
+                &created_at,
+                &updated_at,
+                &last_used_at,
+                &revision,
+            ],
+        )
+        .map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile catalog query",
+                &error,
+            ))
+        })?;
     for capability in &profile.base_capabilities {
-        transaction.execute(
-            INSERT_PROFILE_CAPABILITY_SQL,
-            params![profile.id.into_uuid().as_bytes(), capability],
-        )?;
+        client
+            .execute(
+                INSERT_PROFILE_CAPABILITY_SQL,
+                &[&prof_bytes.as_slice(), capability],
+            )
+            .map_err(|error| {
+                AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                    "profile catalog query",
+                    &error,
+                ))
+            })?;
     }
     if let Some(preference) = profile.execution_preference() {
-        execution_preference::insert_for_profile(transaction, profile.id, preference)?;
+        execution_preference::insert_for_profile(client, profile.id, preference)?;
     }
     Ok(())
 }
@@ -2694,22 +2626,22 @@ struct RawProfileRow {
     revision: i64,
 }
 
-fn raw_profile_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawProfileRow> {
-    Ok(RawProfileRow {
-        profile_id: row.get(0)?,
-        request_id: row.get(1)?,
-        stable_name: row.get(2)?,
-        display_name: row.get(3)?,
-        provider_family: row.get(4)?,
-        preferred_model: row.get(5)?,
-        preferred_reasoning: row.get(6)?,
-        lifecycle_state: row.get(7)?,
-        creation_origin: row.get(8)?,
-        created_at_ms: row.get(9)?,
-        updated_at_ms: row.get(10)?,
-        last_used_at_ms: row.get(11)?,
-        revision: row.get(12)?,
-    })
+fn raw_profile_from_row(row: &postgres::Row) -> RawProfileRow {
+    RawProfileRow {
+        profile_id: row.get(0),
+        request_id: row.get(1),
+        stable_name: row.get(2),
+        display_name: row.get(3),
+        provider_family: row.get(4),
+        preferred_model: row.get(5),
+        preferred_reasoning: row.get(6),
+        lifecycle_state: row.get(7),
+        creation_origin: row.get(8),
+        created_at_ms: row.get(9),
+        updated_at_ms: row.get(10),
+        last_used_at_ms: row.get(11),
+        revision: row.get(12),
+    }
 }
 
 fn push_base_capability(
@@ -2764,30 +2696,30 @@ fn decode_raw_profile_row(
     })
 }
 
-fn encode_profile_ids_json(profile_ids: &[AgentProfileId]) -> String {
-    let mut json = String::with_capacity(2 + profile_ids.len() * 35);
-    json.push('[');
-    for (index, profile_id) in profile_ids.iter().enumerate() {
-        if index > 0 {
-            json.push(',');
-        }
-        let _ = write!(json, "\"{:x}\"", profile_id.into_uuid().as_simple());
-    }
-    json.push(']');
-    json
+fn encode_profile_id_bytes(profile_ids: &[AgentProfileId]) -> Vec<Vec<u8>> {
+    profile_ids
+        .iter()
+        .map(|profile_id| profile_id.into_uuid().into_bytes().to_vec())
+        .collect()
 }
 
 fn load_base_capabilities_by_ids(
-    connection: &Connection,
-    profile_ids_json: &str,
+    client: &mut impl GenericClient,
+    profile_id_bytes: &[Vec<u8>],
 ) -> Result<BTreeMap<AgentProfileId, Vec<String>>, AgentProfileError> {
     let mut capabilities_by_profile: BTreeMap<AgentProfileId, Vec<String>> = BTreeMap::new();
-    let mut statement = connection.prepare(SELECT_PROFILE_CAPABILITIES_BY_IDS_SQL)?;
-    let mut rows = statement.query(params![profile_ids_json])?;
-    while let Some(row) = rows.next()? {
-        let raw_id: Vec<u8> = row.get(0)?;
+    let rows = client
+        .query(SELECT_PROFILE_CAPABILITIES_BY_IDS_SQL, &[&profile_id_bytes])
+        .map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile catalog query",
+                &error,
+            ))
+        })?;
+    for row in rows {
+        let raw_id: Vec<u8> = row.get(0);
         let profile_id = decode_profile_id(&raw_id, "profile_id")?;
-        let capability: String = row.get(1)?;
+        let capability: String = row.get(1);
         push_base_capability(
             capabilities_by_profile.entry(profile_id).or_default(),
             capability,
@@ -2797,7 +2729,7 @@ fn load_base_capabilities_by_ids(
 }
 
 fn assemble_profiles_batch(
-    connection: &Connection,
+    client: &mut impl GenericClient,
     raw_rows: Vec<RawProfileRow>,
 ) -> Result<Vec<AgentProfile>, AgentProfileError> {
     if raw_rows.is_empty() {
@@ -2810,10 +2742,9 @@ fn assemble_profiles_batch(
         profile_ids.push(profile_id);
         ordered.push((profile_id, raw));
     }
-    let profile_ids_json = encode_profile_ids_json(&profile_ids);
-    let mut capabilities_by_profile = load_base_capabilities_by_ids(connection, &profile_ids_json)?;
-    let mut preferences_by_profile =
-        execution_preference::load_for_profiles(connection, &profile_ids_json)?;
+    let id_bytes = encode_profile_id_bytes(&profile_ids);
+    let mut capabilities_by_profile = load_base_capabilities_by_ids(client, &id_bytes)?;
+    let mut preferences_by_profile = execution_preference::load_for_profiles(client, &id_bytes)?;
     let mut profiles = Vec::with_capacity(ordered.len());
     for (profile_id, raw) in ordered {
         let base_capabilities = capabilities_by_profile
@@ -2830,53 +2761,92 @@ fn assemble_profiles_batch(
 }
 
 fn load_profiles_for_list(
-    connection: &Connection,
+    client: &mut impl GenericClient,
     sql_limit: i64,
 ) -> Result<Vec<AgentProfile>, AgentProfileError> {
-    let mut statement = connection.prepare(SELECT_PROFILES_FOR_LIST_SQL)?;
-    let raw_rows = statement
-        .query_map(params![sql_limit], raw_profile_from_row)?
-        .collect::<Result<Vec<_>, _>>()?;
-    assemble_profiles_batch(connection, raw_rows)
+    let raw_rows: Vec<RawProfileRow> = client
+        .query(SELECT_PROFILES_FOR_LIST_SQL, &[&sql_limit])
+        .map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile catalog query",
+                &error,
+            ))
+        })?
+        .iter()
+        .map(raw_profile_from_row)
+        .collect();
+    assemble_profiles_batch(client, raw_rows)
 }
 
 fn load_profiles_by_ids(
-    connection: &Connection,
+    client: &mut impl GenericClient,
     profile_ids: &[AgentProfileId],
 ) -> Result<Vec<AgentProfile>, AgentProfileError> {
     if profile_ids.is_empty() {
         return Ok(Vec::new());
     }
-    let profile_ids_json = encode_profile_ids_json(profile_ids);
-    let mut statement = connection.prepare(SELECT_PROFILES_BY_IDS_SQL)?;
-    let raw_rows = statement
-        .query_map(params![profile_ids_json], raw_profile_from_row)?
-        .collect::<Result<Vec<_>, _>>()?;
-    assemble_profiles_batch(connection, raw_rows)
+    let id_bytes = encode_profile_id_bytes(profile_ids);
+    let raw_rows: Vec<RawProfileRow> = client
+        .query(SELECT_PROFILES_BY_IDS_SQL, &[&id_bytes])
+        .map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile catalog query",
+                &error,
+            ))
+        })?
+        .iter()
+        .map(raw_profile_from_row)
+        .collect();
+    assemble_profiles_batch(client, raw_rows)
 }
 
 fn load_profile(
-    connection: &Connection,
+    client: &mut impl GenericClient,
     id: AgentProfileId,
 ) -> Result<Option<AgentProfile>, AgentProfileError> {
-    let raw = connection
-        .query_row(
-            SELECT_PROFILE_BY_ID_SQL,
-            params![id.into_uuid().as_bytes()],
-            raw_profile_from_row,
-        )
-        .optional()?;
+    load_profile_with_sql(client, SELECT_PROFILE_BY_ID_SQL, id)
+}
+
+fn load_profile_for_update(
+    client: &mut impl GenericClient,
+    id: AgentProfileId,
+) -> Result<Option<AgentProfile>, AgentProfileError> {
+    load_profile_with_sql(client, SELECT_PROFILE_BY_ID_FOR_UPDATE_SQL, id)
+}
+
+fn load_profile_with_sql(
+    client: &mut impl GenericClient,
+    sql: &str,
+    id: AgentProfileId,
+) -> Result<Option<AgentProfile>, AgentProfileError> {
+    let id_bytes = id.into_uuid().into_bytes();
+    let raw = client
+        .query_opt(sql, &[&id_bytes.as_slice()])
+        .map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile catalog query",
+                &error,
+            ))
+        })?
+        .as_ref()
+        .map(raw_profile_from_row);
     let Some(raw) = raw else {
         return Ok(None);
     };
     let mut capabilities = Vec::new();
-    let mut statement = connection.prepare(SELECT_PROFILE_CAPABILITIES_SQL)?;
-    let mut rows = statement.query(params![id.into_uuid().as_bytes()])?;
-    while let Some(row) = rows.next()? {
-        let capability: String = row.get(0)?;
+    let rows = client
+        .query(SELECT_PROFILE_CAPABILITIES_SQL, &[&id_bytes.as_slice()])
+        .map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile catalog query",
+                &error,
+            ))
+        })?;
+    for row in rows {
+        let capability: String = row.get(0);
         push_base_capability(&mut capabilities, capability)?;
     }
-    let execution_preference = execution_preference::load_for_profile(connection, id)?;
+    let execution_preference = execution_preference::load_for_profile(client, id)?;
     decode_raw_profile_row(raw, capabilities, execution_preference).map(Some)
 }
 
@@ -2997,8 +2967,12 @@ fn decode_origin(value: i64) -> Result<AgentProfileCreationOrigin, AgentProfileE
 /// Fail-closed Agent Profile validation and persistence errors.
 #[derive(Debug, Error)]
 pub enum AgentProfileError {
-    #[error(transparent)]
-    Sql(#[from] rusqlite::Error),
+    #[error("PostgreSQL profile store error: {0}")]
+    Postgres(String),
+    #[error("PostgreSQL profile store URL is invalid")]
+    InvalidDatabaseUrl,
+    #[error("Agent Profile catalog schema version {0} is unsupported")]
+    UnsupportedSchemaVersion(i32),
     #[error("provider RuntimeSession support is retired")]
     ProviderRetired,
     #[error(transparent)]
@@ -3033,12 +3007,8 @@ pub enum AgentProfileError {
     HomeAcceptanceProfileConflict,
     #[error("Home Profile acceptance pending-page bound is invalid")]
     HomeAcceptanceProfilePageLimit,
-    #[error("Home Profile acceptance {acceptance_id} commit is unconfirmed")]
-    HomeAcceptanceProfileCommitUnconfirmed {
-        acceptance_id: Uuid,
-        #[source]
-        source: rusqlite::Error,
-    },
+    #[error("Home Profile acceptance {acceptance_id} commit is unconfirmed: {detail}")]
+    HomeAcceptanceProfileCommitUnconfirmed { acceptance_id: Uuid, detail: String },
     #[error("Home Profile acceptance {acceptance_id} committed but catalog readback is required")]
     HomeAcceptanceProfileReadbackRequired {
         acceptance_id: Uuid,
@@ -3125,46 +3095,6 @@ pub enum AgentProfileError {
     ResolutionClaimBatchBound(usize),
     #[error("Agent Profile resolution claim batch contains a duplicate slot or Profile")]
     ResolutionClaimBatchConflict,
-    #[error("failed to open Agent Profile catalog at {path}")]
-    Open {
-        path: PathBuf,
-        #[source]
-        source: rusqlite::Error,
-    },
-    #[error("Agent Profile catalog path has no usable parent: {0}")]
-    MissingParent(PathBuf),
-    #[error("failed to inspect Agent Profile catalog path {path}")]
-    PathIo {
-        path: PathBuf,
-        #[source]
-        source: io::Error,
-    },
-    #[error("Agent Profile catalog database path is a symbolic link: {0}")]
-    DatabasePathSymlink(PathBuf),
-    #[error("Agent Profile catalog database path is not a regular file: {0}")]
-    DatabasePathNotRegular(PathBuf),
-    #[error("Agent Profile catalog database path has {links} hard links: {path}")]
-    DatabasePathHardlink { path: PathBuf, links: u64 },
-    #[error("Agent Profile catalog database sidecar exists without its main database: {0}")]
-    DatabaseSidecarWithoutMain(PathBuf),
-    #[error("Agent Profile catalog database path identity changed: {0}")]
-    DatabasePathChanged(PathBuf),
-    #[error("Agent Profile catalog database invariant failed for {path}: {detail}")]
-    DatabasePathInvariant { path: PathBuf, detail: &'static str },
-    #[error("Agent Profile catalog parent is a symbolic link: {0}")]
-    DatabaseParentSymlink(PathBuf),
-    #[error("Agent Profile catalog parent is not a directory: {0}")]
-    DatabaseParentNotDirectory(PathBuf),
-    #[error("Agent Profile catalog parent identity changed: {0}")]
-    DatabaseParentChanged(PathBuf),
-    #[error(
-        "Agent Profile catalog ownership is invalid: application_id={application_id}, user_version={user_version}, object_count={object_count}"
-    )]
-    Ownership {
-        application_id: i64,
-        user_version: i64,
-        object_count: i64,
-    },
     #[error("Agent Profile catalog is missing or has invalid schema object {0}")]
     Schema(&'static str),
     #[error("Agent Profile catalog integrity check failed")]
@@ -3178,13 +3108,12 @@ pub enum AgentProfileError {
     #[error("Agent Profile mutation request {0} conflicts with the committed replay binding")]
     ProfileMutationReplayConflict(Uuid),
     #[error(
-        "Agent Profile mutation {request_id} for {profile_id} commit is unconfirmed; read back the same request identity: {source}"
+        "Agent Profile mutation {request_id} for {profile_id} commit is unconfirmed; read back the same request identity: {detail}"
     )]
     ProfileMutationCommitUnconfirmed {
         request_id: Uuid,
         profile_id: AgentProfileId,
-        #[source]
-        source: rusqlite::Error,
+        detail: String,
     },
     #[error("Agent Profile logical Session link request {0} conflicts with its committed binding")]
     LogicalSessionReplayConflict(Uuid),
@@ -3212,38 +3141,28 @@ pub enum AgentProfileError {
     Corrupt(&'static str),
 }
 
+impl From<PgWorkerError> for AgentProfileError {
+    fn from(error: PgWorkerError) -> Self {
+        match error {
+            PgWorkerError::InvalidDatabaseUrl => Self::InvalidDatabaseUrl,
+            other => Self::Postgres(other.to_string()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_postgres::TestPostgresSchema;
     use std::error::Error;
 
-    fn database(name: &str) -> Result<(PathBuf, PathBuf), Box<dyn Error>> {
-        let root = std::env::temp_dir().join(format!(
-            "orchestration-agent-profile-{name}-{}",
-            Uuid::now_v7()
-        ));
-        fs::create_dir(&root)?;
-        Ok((root.join("agent-profiles.sqlite3"), root))
+    fn database(_name: &str) -> Result<(String, TestPostgresSchema), Box<dyn Error>> {
+        let schema = TestPostgresSchema::create()?;
+        Ok((schema.database_url().to_owned(), schema))
     }
 
-    struct TestDatabaseDirectory(PathBuf);
-
-    impl Drop for TestDatabaseDirectory {
-        fn drop(&mut self) {
-            if let Err(error) = fs::remove_dir_all(&self.0) {
-                eprintln!(
-                    "failed to remove test database root {}: {error}",
-                    self.0.display()
-                );
-            }
-        }
-    }
-
-    fn database_with_cleanup(
-        name: &str,
-    ) -> Result<(PathBuf, TestDatabaseDirectory), Box<dyn Error>> {
-        let (path, root) = database(name)?;
-        Ok((path, TestDatabaseDirectory(root)))
+    fn database_with_cleanup(name: &str) -> Result<(String, TestPostgresSchema), Box<dyn Error>> {
+        database(name)
     }
 
     fn command(
@@ -3339,16 +3258,15 @@ mod tests {
             []
         );
         drop(catalog);
-        fs::remove_dir_all(root)?;
+        drop(root);
         Ok(())
     }
 
     #[test]
     fn legacy_provider_deletion_intent_and_manifest_writes_are_retired()
     -> Result<(), Box<dyn Error>> {
-        let (path, root) = database("legacy-provider-deletion-writes")?;
-        let mut connection = Connection::open(&path)?;
-        create_schema(&mut connection)?;
+        let (url, _schema) = database("legacy-provider-deletion-writes")?;
+        let mut catalog = AgentProfileCatalog::open(&url)?;
         let active = historical_chatgpt_profile(
             AgentProfileId::from_uuid(Uuid::from_u128(0xF731))?,
             Uuid::from_u128(0xF732),
@@ -3360,36 +3278,48 @@ mod tests {
             "legacy-disabled-profile",
         )?;
         let existing_intent_id = Uuid::from_u128(0xF735);
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        for profile in [&active, &disabled] {
-            insert_profile(&transaction, profile)?;
-            insert_profile_mutation_receipt(
-                &transaction,
-                profile.request_id(),
-                None,
-                ProfileMutationKind::OriginalCreate,
-                profile,
-            )?;
-        }
-        transaction.execute(
-            "UPDATE agent_profiles SET lifecycle_state=2,updated_at_ms=20,revision=2
-             WHERE profile_id=?1",
-            params![disabled.id().into_uuid().as_bytes()],
-        )?;
-        transaction.execute(
-            "INSERT INTO agent_profile_deletion_requests(
-                request_id,profile_id,expected_profile_revision,
-                barrier_profile_revision,requested_at_ms
-             ) VALUES(?1,?2,1,2,20)",
-            params![
-                existing_intent_id.as_bytes(),
-                disabled.id().into_uuid().as_bytes()
-            ],
-        )?;
-        transaction.commit()?;
-        drop(connection);
+        let active_seed = active.clone();
+        let disabled_seed = disabled.clone();
+        catalog
+            .worker
+            .exec(move |client| -> Result<(), AgentProfileError> {
+                let mut transaction = client
+                    .transaction()
+                    .map_err(|error| AgentProfileError::Postgres(crate::pg_worker::redact_pg_error("profile catalog query", &error)))?;
+                for profile in [&active_seed, &disabled_seed] {
+                    insert_profile(&mut transaction, profile)?;
+                    insert_profile_mutation_receipt(
+                        &mut transaction,
+                        profile.request_id(),
+                        None,
+                        ProfileMutationKind::OriginalCreate,
+                        profile,
+                    )?;
+                }
+                let disabled_bytes = disabled_seed.id().into_uuid().into_bytes();
+                let intent_bytes = existing_intent_id.into_bytes();
+                transaction
+                .execute(
+                    "UPDATE agent_profiles SET lifecycle_state = 2, updated_at_ms = 20, revision = 2
+                     WHERE profile_id = $1",
+                    &[&disabled_bytes.as_slice()],
+                )
+                .map_err(|error| AgentProfileError::Postgres(crate::pg_worker::redact_pg_error("profile catalog query", &error)))?;
+                transaction
+                    .execute(
+                        "INSERT INTO agent_profile_deletion_requests(
+                        request_id, profile_id, expected_profile_revision,
+                        barrier_profile_revision, requested_at_ms
+                     ) VALUES($1, $2, 1, 2, 20)",
+                        &[&intent_bytes.as_slice(), &disabled_bytes.as_slice()],
+                    )
+                    .map_err(|error| AgentProfileError::Postgres(crate::pg_worker::redact_pg_error("profile catalog query", &error)))?;
+                transaction
+                    .commit()
+                    .map_err(|error| AgentProfileError::Postgres(crate::pg_worker::redact_pg_error("profile catalog query", &error)))?;
+                Ok(())
+            })?;
 
-        let mut catalog = AgentProfileCatalog::open(&path)?;
         let fresh_request_id = Uuid::from_u128(0xF736);
         assert!(matches!(
             catalog.begin_profile_deletion(&AgentProfileDeletionCommand::new(
@@ -3410,8 +3340,6 @@ mod tests {
             Err(AgentProfileError::ProviderRetired)
         ));
         assert_eq!(catalog.profile_deletion_manifest(existing_intent_id)?, None);
-        drop(catalog);
-        fs::remove_dir_all(root)?;
         Ok(())
     }
 
@@ -3450,7 +3378,7 @@ mod tests {
             Some(AgentProfileProviderFamily::Unbound)
         );
         drop(reopened);
-        fs::remove_dir_all(root)?;
+        drop(root);
         Ok(())
     }
 
@@ -3616,7 +3544,7 @@ mod tests {
     #[test]
     fn retired_profile_state_short_circuits_runtime_session_storage() -> Result<(), Box<dyn Error>>
     {
-        let (path, _root) = database_with_cleanup("retired-profile-state-short-circuit")?;
+        let (path, schema) = database_with_cleanup("retired-profile-state-short-circuit")?;
         let mut catalog = AgentProfileCatalog::open(&path)?;
         let created = catalog.create_profile(&command(0xA111, 0xA112, "retired-state")?)?;
         let profile_id = created.profile().id();
@@ -3625,9 +3553,7 @@ mod tests {
             created.profile().revision(),
             TimestampMillis::new(11)?,
         )?;
-        let storage = Connection::open(&path)?;
-        storage.execute("DROP TABLE agent_profile_runtime_sessions", [])?;
-        drop(storage);
+        schema.exec_sql("DROP TABLE agent_profile_runtime_sessions CASCADE")?;
 
         assert_combined_profile_state(&catalog, profile_id, AgentProfileOperationalState::Retired)?;
         drop(catalog);
@@ -3637,17 +3563,25 @@ mod tests {
     #[test]
     fn profile_state_projection_preserves_corrupt_profile_decode_failure()
     -> Result<(), Box<dyn Error>> {
-        let (path, _root) = database_with_cleanup("corrupt-profile-state-projection")?;
+        let (path, _schema) = database_with_cleanup("corrupt-profile-state-projection")?;
         let mut catalog = AgentProfileCatalog::open(&path)?;
         let created = catalog.create_profile(&command(0xA121, 0xA122, "corrupt-state")?)?;
         let profile_id = created.profile().id();
-        let storage = Connection::open(&path)?;
-        storage.pragma_update(None, "ignore_check_constraints", true)?;
-        storage.execute(
-            "UPDATE agent_profiles SET lifecycle_state=99 WHERE profile_id=?1",
-            params![profile_id.into_uuid().as_bytes()],
-        )?;
-        drop(storage);
+        let profile_bytes = profile_id.into_uuid().into_bytes();
+        catalog.worker.exec(move |client| -> Result<(), AgentProfileError> {
+            client
+                .batch_execute(
+                    "ALTER TABLE agent_profiles DROP CONSTRAINT agent_profiles_lifecycle_state_check",
+                )
+                .map_err(|error| AgentProfileError::Postgres(crate::pg_worker::redact_pg_error("profile catalog query", &error)))?;
+            client
+                .execute(
+                    "UPDATE agent_profiles SET lifecycle_state = 99 WHERE profile_id = $1",
+                    &[&profile_bytes.as_slice()],
+                )
+                .map_err(|error| AgentProfileError::Postgres(crate::pg_worker::redact_pg_error("profile catalog query", &error)))?;
+            Ok(())
+        })?;
 
         assert!(matches!(
             resolved_profile_and_state(&catalog, profile_id),
@@ -3806,7 +3740,7 @@ mod tests {
         assert_eq!(history.sessions(), [ready]);
         assert!(!history.truncated());
         drop(catalog);
-        fs::remove_dir_all(root)?;
+        drop(root);
         Ok(())
     }
 
@@ -3968,7 +3902,7 @@ mod tests {
         assert_runtime_inventory_page_contract(&catalog, profile_id)?;
 
         drop(catalog);
-        fs::remove_dir_all(root)?;
+        drop(root);
         Ok(())
     }
 
@@ -4115,7 +4049,7 @@ mod tests {
             Some(intent)
         );
         drop(reopened);
-        fs::remove_dir_all(root)?;
+        drop(root);
         Ok(())
     }
 
@@ -4169,7 +4103,7 @@ mod tests {
         ));
         assert_eq!(catalog.runtime_session(ready.id())?, Some(ready));
         drop(catalog);
-        fs::remove_dir_all(root)?;
+        drop(root);
         Ok(())
     }
 
@@ -4264,7 +4198,7 @@ mod tests {
             completed
         );
         drop(reopened);
-        fs::remove_dir_all(root)?;
+        drop(root);
         Ok(())
     }
 
@@ -4302,7 +4236,7 @@ mod tests {
             Some(manifest_before)
         );
         drop(catalog);
-        fs::remove_dir_all(root)?;
+        drop(root);
         Ok(())
     }
 
@@ -4395,7 +4329,7 @@ mod tests {
             ))
         ));
         drop(reopened);
-        fs::remove_dir_all(root)?;
+        drop(root);
         Ok(())
     }
 
@@ -4424,7 +4358,7 @@ mod tests {
             .ok_or("profile missing after reopen")?;
         assert_eq!(&readback, first.profile());
         drop(reopened);
-        fs::remove_dir_all(root)?;
+        drop(root);
         Ok(())
     }
 
@@ -4467,7 +4401,7 @@ mod tests {
             Err(AgentProfileError::ReplayConflict(id)) if id == Uuid::from_u128(0xF201)
         ));
         drop(reopened);
-        fs::remove_dir_all(root)?;
+        drop(root);
         Ok(())
     }
 
@@ -4553,7 +4487,7 @@ mod tests {
                 if id == Uuid::from_u128(0xF402)
         ));
         drop(catalog);
-        fs::remove_dir_all(root)?;
+        drop(root);
         Ok(())
     }
 
@@ -4580,7 +4514,7 @@ mod tests {
             Some(first.profile().clone())
         );
         drop(catalog);
-        fs::remove_dir_all(root)?;
+        drop(root);
         Ok(())
     }
 
@@ -4653,7 +4587,7 @@ mod tests {
         ));
         assert_eq!(catalog.mutation_receipt(Uuid::from_u128(0xF607))?, None);
         drop(catalog);
-        fs::remove_dir_all(root)?;
+        drop(root);
         Ok(())
     }
 
@@ -4669,19 +4603,32 @@ mod tests {
             Err(AgentProfileError::ReplayConflict(_))
         ));
         drop(catalog);
-        fs::remove_dir_all(root)?;
+        drop(root);
         Ok(())
     }
 
     #[test]
     fn profile_catalog_has_no_scoped_authority_columns() -> Result<(), Box<dyn Error>> {
-        let (path, root) = database("authority-boundary")?;
+        let (path, _schema) = database("authority-boundary")?;
         let catalog = AgentProfileCatalog::open(&path)?;
-        let connection = Connection::open(catalog.path())?;
-        let columns = connection
-            .prepare("PRAGMA table_info(agent_profiles)")?
-            .query_map([], |row| row.get::<_, String>(1))?
-            .collect::<Result<Vec<_>, _>>()?;
+        let columns: Vec<String> =
+            catalog
+                .worker
+                .exec(|client| -> Result<Vec<String>, AgentProfileError> {
+                    let rows = client
+                        .query(
+                            "SELECT column_name FROM information_schema.columns
+                     WHERE table_schema = current_schema() AND table_name = 'agent_profiles'",
+                            &[],
+                        )
+                        .map_err(|error| {
+                            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                                "profile catalog query",
+                                &error,
+                            ))
+                        })?;
+                    Ok(rows.into_iter().map(|row| row.get(0)).collect())
+                })?;
         for forbidden in [
             "workspace_id",
             "team_id",
@@ -4695,9 +4642,6 @@ mod tests {
         ] {
             assert!(!columns.iter().any(|column| column == forbidden));
         }
-        drop(connection);
-        drop(catalog);
-        fs::remove_dir_all(root)?;
         Ok(())
     }
 
@@ -4815,21 +4759,34 @@ mod tests {
         let history_after_retirement = catalog.logical_session_history(profile_id)?;
         assert_eq!(history_after_retirement.links(), history.links());
         drop(catalog);
-        fs::remove_dir_all(root)?;
+        drop(root);
         Ok(())
     }
 
     #[test]
-    fn foreign_database_is_rejected_without_reconfiguration() -> Result<(), Box<dyn Error>> {
-        let (path, root) = database("foreign")?;
-        let connection = Connection::open(&path)?;
-        connection.execute_batch("CREATE TABLE foreign_table(id INTEGER PRIMARY KEY);")?;
-        drop(connection);
-        let before = fs::read(&path)?;
-        let opened = AgentProfileCatalog::open(&path);
-        assert!(matches!(opened, Err(AgentProfileError::Ownership { .. })));
-        assert_eq!(fs::read(&path)?, before);
-        fs::remove_dir_all(root)?;
+    fn invalid_url_and_unsupported_schema_version_are_rejected_fail_closed()
+    -> Result<(), Box<dyn Error>> {
+        assert!(matches!(
+            AgentProfileCatalog::open("sqlite:///tmp/nope.sqlite3"),
+            Err(AgentProfileError::InvalidDatabaseUrl)
+        ));
+        let (url, schema) = database("foreign")?;
+        schema.exec_sql("CREATE TABLE agent_profiles(profile_id BYTEA PRIMARY KEY);")?;
+        assert!(matches!(
+            AgentProfileCatalog::open(&url),
+            Err(AgentProfileError::Schema(_))
+        ));
+
+        let (url_v2, schema_v2) = database("unsupported-version")?;
+        let catalog = AgentProfileCatalog::open(&url_v2)?;
+        drop(catalog);
+        schema_v2.exec_sql(
+            "UPDATE orchestration_schema_migrations SET schema_version = 2 WHERE component = 'agent_profiles'",
+        )?;
+        assert!(matches!(
+            AgentProfileCatalog::open(&url_v2),
+            Err(AgentProfileError::UnsupportedSchemaVersion(2))
+        ));
         Ok(())
     }
 
@@ -4927,7 +4884,7 @@ mod tests {
         let cleared = catalog.mutate_profile(&clear_cmd)?;
         assert_eq!(cleared.profile().execution_preference(), None);
         drop(catalog);
-        fs::remove_dir_all(root)?;
+        drop(root);
         Ok(())
     }
 
@@ -5027,7 +4984,7 @@ mod tests {
         );
 
         drop(catalog);
-        fs::remove_dir_all(root)?;
+        drop(root);
         Ok(())
     }
 
@@ -5080,7 +5037,7 @@ mod tests {
     }
 
     #[test]
-    fn retired_models_rejected_on_write_while_historical_sqlite_rows_read_losslessly()
+    fn retired_models_rejected_on_write_while_historical_rows_read_losslessly()
     -> Result<(), Box<dyn Error>> {
         assert_retired_models_rejected_on_write()?;
 
@@ -5089,14 +5046,15 @@ mod tests {
             (CliEngine::Codex, "gpt-6.1-sol"),
             (CliEngine::Codex, "gpt-6.2-sol"),
             (CliEngine::Agy, "gemini-4-argon"),
+            (CliEngine::Claude, "claude-fable-5-2"),
         ] {
             let pref = ExecutionPreference::new(engine, active.to_owned(), None, Vec::new(), None)?;
             assert_eq!(pref.preferred_model(), active);
         }
 
-        // Historical SQLite rows with retired models still deserialize losslessly.
-        let (db_path, root) = database("retired-historical-read")?;
-        let mut catalog = AgentProfileCatalog::open(&db_path)?;
+        // Historical rows with retired models still deserialize losslessly.
+        let (db_url, _schema) = database("retired-historical-read")?;
+        let mut catalog = AgentProfileCatalog::open(&db_url)?;
         let profile_id = AgentProfileId::from_uuid(Uuid::from_u128(0xEC10))?;
         let active_pref = ExecutionPreference::new(
             CliEngine::Codex,
@@ -5118,20 +5076,25 @@ mod tests {
         )?
         .with_execution_preference(Some(active_pref));
         catalog.create_profile(&create)?;
+        let profile_bytes = profile_id.into_uuid().into_bytes();
+        catalog.worker.exec(move |client| -> Result<(), AgentProfileError> {
+            client
+                .execute(
+                    "UPDATE agent_profiles SET preferred_model = 'gpt-6-sol' WHERE profile_id = $1",
+                    &[&profile_bytes.as_slice()],
+                )
+                .map_err(|error| AgentProfileError::Postgres(crate::pg_worker::redact_pg_error("profile catalog query", &error)))?;
+            client
+                .execute(
+                    "UPDATE agent_profile_execution_preferences SET preferred_model = 'gpt-6-sol' WHERE profile_id = $1",
+                    &[&profile_bytes.as_slice()],
+                )
+                .map_err(|error| AgentProfileError::Postgres(crate::pg_worker::redact_pg_error("profile catalog query", &error)))?;
+            Ok(())
+        })?;
         drop(catalog);
 
-        let raw_conn = Connection::open(&db_path)?;
-        raw_conn.execute(
-            "UPDATE agent_profiles SET preferred_model = 'gpt-6-sol' WHERE profile_id = ?1",
-            params![profile_id.into_uuid().as_bytes().as_slice()],
-        )?;
-        raw_conn.execute(
-            "UPDATE agent_profile_execution_preferences SET preferred_model = 'gpt-6-sol' WHERE profile_id = ?1",
-            params![profile_id.into_uuid().as_bytes().as_slice()],
-        )?;
-        drop(raw_conn);
-
-        let reopened = AgentProfileCatalog::open(&db_path)?;
+        let reopened = AgentProfileCatalog::open(&db_url)?;
         let loaded = reopened
             .list_profiles(10)?
             .into_iter()
@@ -5144,156 +5107,6 @@ mod tests {
                 .map(ExecutionPreference::preferred_model),
             Some("gpt-6-sol")
         );
-
-        drop(reopened);
-        fs::remove_dir_all(root)?;
-        Ok(())
-    }
-
-    fn downgrade_profile_catalog_cli_engine_check(db_path: &Path) -> Result<(), Box<dyn Error>> {
-        let raw = Connection::open(db_path)?;
-        let pref_ddl: String = raw.query_row(
-            "SELECT sql FROM sqlite_schema WHERE type='table' AND name='agent_profile_execution_preferences'",
-            [],
-            |row| row.get(0),
-        )?;
-        let mut_ddl: String = raw.query_row(
-            "SELECT sql FROM sqlite_schema WHERE type='table' AND name='agent_profile_mutation_execution_preferences'",
-            [],
-            |row| row.get(0),
-        )?;
-        let legacy_pref_ddl = pref_ddl.replacen("IN (1, 2, 3)", "IN (1, 2)", 1).replacen(
-            "agent_profile_execution_preferences",
-            "agent_profile_execution_preferences__legacy",
-            1,
-        );
-        let legacy_mut_ddl = mut_ddl.replacen("IN (1, 2, 3)", "IN (1, 2)", 1).replacen(
-            "agent_profile_mutation_execution_preferences",
-            "agent_profile_mutation_execution_preferences__legacy",
-            1,
-        );
-        raw.pragma_update(None, "foreign_keys", false)?;
-        raw.execute_batch(&legacy_pref_ddl)?;
-        raw.execute_batch(
-            "INSERT INTO agent_profile_execution_preferences__legacy
-                 SELECT * FROM agent_profile_execution_preferences;
-             DROP TABLE agent_profile_execution_preferences;
-             ALTER TABLE agent_profile_execution_preferences__legacy
-                 RENAME TO agent_profile_execution_preferences;",
-        )?;
-        raw.execute_batch(&legacy_mut_ddl)?;
-        raw.execute_batch(
-            "INSERT INTO agent_profile_mutation_execution_preferences__legacy
-                 SELECT * FROM agent_profile_mutation_execution_preferences;
-             DROP TABLE agent_profile_mutation_execution_preferences;
-             ALTER TABLE agent_profile_mutation_execution_preferences__legacy
-                 RENAME TO agent_profile_mutation_execution_preferences;",
-        )?;
-        raw.execute_batch(
-            "CREATE TRIGGER agent_profile_execution_preferences_home_acceptance_insert_guard
-             BEFORE INSERT ON agent_profile_execution_preferences
-             WHEN EXISTS(SELECT 1 FROM agent_profile_home_acceptance_pins h
-                          WHERE h.profile_id=NEW.profile_id AND h.state=1)
-             BEGIN SELECT RAISE(ABORT,'Profile execution preference is pinned by a Home acceptance'); END;
-             CREATE TRIGGER agent_profile_execution_preferences_home_acceptance_update_guard
-             BEFORE UPDATE ON agent_profile_execution_preferences
-             WHEN (NEW.profile_id IS NOT OLD.profile_id
-                OR NEW.cli_engine IS NOT OLD.cli_engine
-                OR NEW.preferred_model IS NOT OLD.preferred_model
-                OR NEW.preferred_reasoning IS NOT OLD.preferred_reasoning
-                OR NEW.role_prompt_digest IS NOT OLD.role_prompt_digest)
-              AND (EXISTS(SELECT 1 FROM agent_profile_home_acceptance_pins h
-                           WHERE h.profile_id=OLD.profile_id AND h.state=1)
-                OR EXISTS(SELECT 1 FROM agent_profile_home_acceptance_pins h
-                           WHERE h.profile_id=NEW.profile_id AND h.state=1))
-             BEGIN SELECT RAISE(ABORT,'Profile execution preference is pinned by a Home acceptance'); END;
-             CREATE TRIGGER agent_profile_execution_preferences_home_acceptance_delete_guard
-             BEFORE DELETE ON agent_profile_execution_preferences
-             WHEN EXISTS(SELECT 1 FROM agent_profile_home_acceptance_pins h
-                          WHERE h.profile_id=OLD.profile_id AND h.state=1)
-             BEGIN SELECT RAISE(ABORT,'Profile execution preference is pinned by a Home acceptance'); END;",
-        )?;
-        Ok(())
-    }
-
-    #[test]
-    fn open_migrates_legacy_cli_engine_check_constraint_losslessly_and_accepts_claude()
-    -> Result<(), Box<dyn Error>> {
-        let (db_path, root) = database("legacy-cli-engine-migration")?;
-        let mut catalog = AgentProfileCatalog::open(&db_path)?;
-        let existing_id = AgentProfileId::from_uuid(Uuid::from_u128(0xC101))?;
-        let existing_pref = ExecutionPreference::new(
-            CliEngine::Agy,
-            "agy/claude-opus-5-5".to_owned(),
-            Some("high".to_owned()),
-            vec!["review".to_owned(), "rust".to_owned()],
-            None,
-        )?;
-        let create_existing = CreateAgentProfile::new(
-            existing_id,
-            Uuid::from_u128(0xC102),
-            "legacy-agy-profile".to_owned(),
-            "Legacy Agy Profile".to_owned(),
-            Some("agy/claude-opus-5-5".to_owned()),
-            Some("high".to_owned()),
-            vec!["rust".to_owned()],
-            AgentProfileCreationOrigin::UserManual,
-            TimestampMillis::new(100)?,
-        )?
-        .with_execution_preference(Some(existing_pref.clone()));
-        catalog.create_profile(&create_existing)?;
-        drop(catalog);
-
-        downgrade_profile_catalog_cli_engine_check(&db_path)?;
-
-        let mut migrated = AgentProfileCatalog::open(&db_path)?;
-        let loaded_existing = migrated
-            .list_profiles(10)?
-            .into_iter()
-            .find(|p| p.id() == existing_id)
-            .ok_or("existing profile lost after migration")?;
-        assert_eq!(loaded_existing.execution_preference(), Some(&existing_pref));
-
-        let claude_id = AgentProfileId::from_uuid(Uuid::from_u128(0xC103))?;
-        let claude_pref = ExecutionPreference::new(
-            CliEngine::Claude,
-            "claude-fable-5-2".to_owned(),
-            Some("xhigh".to_owned()),
-            vec!["analysis".to_owned()],
-            None,
-        )?;
-        let create_claude = CreateAgentProfile::new(
-            claude_id,
-            Uuid::from_u128(0xC104),
-            "claude-native".to_owned(),
-            "Claude Native".to_owned(),
-            Some("claude-fable-5-2".to_owned()),
-            Some("xhigh".to_owned()),
-            vec!["analysis".to_owned()],
-            AgentProfileCreationOrigin::UserManual,
-            TimestampMillis::new(200)?,
-        )?
-        .with_execution_preference(Some(claude_pref.clone()));
-        migrated.create_profile(&create_claude)?;
-        let loaded_claude = migrated
-            .list_profiles(10)?
-            .into_iter()
-            .find(|p| p.id() == claude_id)
-            .ok_or("claude profile missing after insert")?;
-        assert_eq!(loaded_claude.execution_preference(), Some(&claude_pref));
-
-        drop(migrated);
-        let reopened = AgentProfileCatalog::open(&db_path)?;
-        assert_eq!(
-            reopened
-                .list_profiles(10)?
-                .into_iter()
-                .find(|p| p.id() == claude_id)
-                .and_then(|p| p.execution_preference().cloned()),
-            Some(claude_pref)
-        );
-        drop(reopened);
-        fs::remove_dir_all(root)?;
         Ok(())
     }
 }

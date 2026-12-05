@@ -1,201 +1,369 @@
-//! App-global `SQLite` authority for local MCP bearer-token metadata.
+//! PostgreSQL authority for local MCP bearer-token metadata.
 //!
 //! Raw bearer values and the keyed-hash pepper are intentionally absent from
-//! this schema and API.
+//! this schema and API. The synchronous `postgres::Client` lives exclusively
+//! on a dedicated non-Tokio OS thread so callers can safely invoke this catalog
+//! from both synchronous CLIs and Tokio async/blocking runtimes without nested
+//! runtime panics.
 
-use std::path::{Path, PathBuf};
-use std::time::Duration;
-use std::{fs, io};
+use std::env;
+use std::fmt;
+use std::sync::mpsc::{self, SyncSender};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use std::os::unix::fs::MetadataExt as _;
+use forge_domain::{TimestampMillis, TimestampMillisError};
+use postgres::{Client, Config, NoTls};
+use thiserror::Error;
+use uuid::Uuid;
 
 use crate::{
     McpTokenDigest, McpTokenId, McpTokenLabel, McpTokenLabelError, McpTokenRecordParts,
     McpTokenRevision, McpTokenRevisionError, McpTokenState, McpTokenTransitionError,
     RegisteredMcpToken,
 };
-use forge_domain::{TimestampMillis, TimestampMillisError};
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
-use thiserror::Error;
-use uuid::Uuid;
 
 mod sql;
 
 use self::sql::{
-    COUNT_SCHEMA_OBJECTS_SQL, DELETE_TOKEN_SQL, FIND_ACTIVE_BY_DIGEST_SQL, INSERT_TOKEN_SQL,
-    LIST_TOKEN_IDS_SQL, LOAD_TOKEN_SQL, PRAGMA_FOREIGN_KEY_CHECK_SQL, PRAGMA_QUICK_CHECK_SQL,
-    SELECT_SCHEMA_SQL, TOKENS_INDEX_SQL, TOKENS_TABLE_SQL, UPDATE_TERMINAL_TOKEN_SQL,
+    COUNT_TOKENS_SQL, DELETE_TOKEN_SQL, FIND_ACTIVE_BY_DIGEST_SQL, INSERT_MIGRATION_VERSION_SQL,
+    INSERT_TOKEN_SQL, LIST_TOKEN_IDS_SQL, LOAD_TOKEN_SQL, SCHEMA_MIGRATIONS_TABLE_SQL,
+    SELECT_MIGRATION_VERSION_SQL, TABLE_EXISTS_SQL, TOKENS_INDEX_SQL, TOKENS_TABLE_SQL,
+    UPDATE_TERMINAL_TOKEN_SQL,
 };
 
-const APPLICATION_ID: i64 = 0x4846_544b;
-const SCHEMA_VERSION: i64 = 1;
-const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
+/// Maximum number of token metadata records returned by a single bounded list query.
 pub const MAX_MCP_TOKEN_CATALOG_RESULTS: usize = 256;
 
-#[derive(Debug)]
+/// Primary environment variable selecting the authoritative PostgreSQL database URL.
+pub const DATABASE_URL_ENV: &str = "HETERARCHY_ORCHESTRATION_DATABASE_URL";
+
+/// Secondary alias environment variable selecting the authoritative PostgreSQL database URL.
+pub const POSTGRES_URL_ENV: &str = "HETERARCHY_ORCHESTRATION_POSTGRES_URL";
+
+const PG_COMPONENT_NAME: &str = "auth_tokens";
+const PG_APPLICATION_ID: i64 = 0x4846_544b;
+const PG_SCHEMA_VERSION: i32 = 1;
+const PG_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const PG_WORKER_QUEUE_CAPACITY: usize = 16;
+const MAX_DATABASE_URL_BYTES: usize = 2048;
+const WORKER_THREAD_NAME: &str = "heterarchy-auth-pg";
+
+/// Validated PostgreSQL connection URL with redacted `Debug` output.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PostgresDatabaseUrl(String);
+
+impl PostgresDatabaseUrl {
+    /// Parse and validate a `postgres://` or `postgresql://` connection URL.
+    ///
+    /// # Errors
+    /// Returns [`McpTokenCatalogError::InvalidDatabaseUrl`] for empty, oversized,
+    /// control-character, non-PostgreSQL, or unparseable connection strings.
+    pub fn parse(raw: impl AsRef<str>) -> Result<Self, McpTokenCatalogError> {
+        let raw = raw.as_ref();
+        if raw.chars().any(char::is_control) {
+            return Err(McpTokenCatalogError::InvalidDatabaseUrl);
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > MAX_DATABASE_URL_BYTES
+            || !(trimmed.starts_with("postgresql://") || trimmed.starts_with("postgres://"))
+        {
+            return Err(McpTokenCatalogError::InvalidDatabaseUrl);
+        }
+        let parsed = trimmed
+            .parse::<Config>()
+            .map_err(|_| McpTokenCatalogError::InvalidDatabaseUrl)?;
+        if parsed.get_hosts().is_empty() {
+            return Err(McpTokenCatalogError::InvalidDatabaseUrl);
+        }
+        Ok(Self(trimmed.to_owned()))
+    }
+
+    /// Resolve `HETERARCHY_ORCHESTRATION_DATABASE_URL` (or alias
+    /// `HETERARCHY_ORCHESTRATION_POSTGRES_URL`) from the process environment.
+    ///
+    /// Returns `Ok(None)` when neither variable is set, and fails closed if a
+    /// configured variable is non-UTF-8, empty, or malformed.
+    ///
+    /// # Errors
+    /// Returns [`McpTokenCatalogError::InvalidDatabaseUrl`] for invalid values.
+    pub fn from_env() -> Result<Option<Self>, McpTokenCatalogError> {
+        let raw = match env::var_os(DATABASE_URL_ENV) {
+            Some(value) => Some(value),
+            None => env::var_os(POSTGRES_URL_ENV),
+        };
+        let Some(raw) = raw else {
+            return Ok(None);
+        };
+        let text = raw
+            .into_string()
+            .map_err(|_| McpTokenCatalogError::InvalidDatabaseUrl)?;
+        Self::parse(text).map(Some)
+    }
+
+    /// Resolve the required PostgreSQL URL from the process environment.
+    ///
+    /// # Errors
+    /// Returns [`McpTokenCatalogError::InvalidDatabaseUrl`] when absent or malformed.
+    pub fn require_from_env() -> Result<Self, McpTokenCatalogError> {
+        Self::from_env()?.ok_or(McpTokenCatalogError::InvalidDatabaseUrl)
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for PostgresDatabaseUrl {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("PostgresDatabaseUrl(<redacted>)")
+    }
+}
+
+#[derive(Clone, Copy)]
+enum OpenMode {
+    CreateOrValidate,
+    ExistingOnly,
+}
+
+enum PgTokenCommand {
+    Issue {
+        token: Box<RegisteredMcpToken>,
+        reply: SyncSender<Result<(), McpTokenCatalogError>>,
+    },
+    Get {
+        id: McpTokenId,
+        reply: SyncSender<Result<Option<RegisteredMcpToken>, McpTokenCatalogError>>,
+    },
+    FindActiveByDigest {
+        digest: McpTokenDigest,
+        reply: SyncSender<Result<Option<RegisteredMcpToken>, McpTokenCatalogError>>,
+    },
+    List {
+        limit: usize,
+        reply: SyncSender<Result<Vec<RegisteredMcpToken>, McpTokenCatalogError>>,
+    },
+    Count {
+        reply: SyncSender<Result<usize, McpTokenCatalogError>>,
+    },
+    Delete {
+        id: McpTokenId,
+        expected_revision: McpTokenRevision,
+        reply: SyncSender<Result<(), McpTokenCatalogError>>,
+    },
+    Revoke {
+        id: McpTokenId,
+        expected_revision: McpTokenRevision,
+        disabled_at: TimestampMillis,
+        reply: SyncSender<Result<RegisteredMcpToken, McpTokenCatalogError>>,
+    },
+    Rotate {
+        id: McpTokenId,
+        expected_revision: McpTokenRevision,
+        replacement: Box<RegisteredMcpToken>,
+        disabled_at: TimestampMillis,
+        reply: SyncSender<Result<(RegisteredMcpToken, RegisteredMcpToken), McpTokenCatalogError>>,
+    },
+}
+
+/// Authoritative PostgreSQL-backed catalog for MCP bearer-token metadata.
 pub struct McpTokenCatalog {
-    path: PathBuf,
-    connection: Connection,
+    sender: Option<SyncSender<PgTokenCommand>>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl fmt::Debug for McpTokenCatalog {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("McpTokenCatalog")
+            .field("connected", &self.sender.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for McpTokenCatalog {
+    fn drop(&mut self) {
+        self.sender.take();
+        if let Some(join) = self.join.take() {
+            let _ignored = join.join();
+        }
+    }
 }
 
 impl McpTokenCatalog {
+    /// Open or initialize the PostgreSQL token catalog at `database_url`.
     ///
     /// # Errors
-    /// Rejects invalid database paths, foreign or malformed schemas, and SQLite initialization failures.
-    pub fn open(path: impl AsRef<Path>) -> Result<Self, McpTokenCatalogError> {
-        let path = path.as_ref().to_path_buf();
-        validate_catalog_path(&path)?;
-        let mut connection = Connection::open(&path)?;
-        validate_catalog_path(&path)?;
-        configure(&connection)?;
-        initialize_or_validate(&mut connection)?;
-        Ok(Self { path, connection })
+    /// Rejects invalid connection URLs, connectivity failures, foreign schema
+    /// versions, or worker thread spawn failures.
+    pub fn open(database_url: &PostgresDatabaseUrl) -> Result<Self, McpTokenCatalogError> {
+        Self::open_with_mode(database_url, OpenMode::CreateOrValidate)?
+            .ok_or_else(|| McpTokenCatalogError::Postgres("token schema unavailable".to_owned()))
     }
 
-    pub(crate) fn path_exists(path: &Path) -> Result<bool, McpTokenCatalogError> {
-        let parent = path
-            .parent()
-            .ok_or_else(|| McpTokenCatalogError::InvalidPath(path.to_path_buf()))?;
-        match fs::symlink_metadata(parent) {
-            Ok(_) => validate_catalog_path(path)?,
-            Err(source) if source.kind() == io::ErrorKind::NotFound => return Ok(false),
-            Err(source) => {
-                return Err(McpTokenCatalogError::PathIo {
-                    path: parent.to_path_buf(),
-                    source,
-                });
+    /// Open an already-initialized PostgreSQL token catalog without creating
+    /// tables. Returns `Ok(None)` when `mcp_tokens` has not been created yet.
+    ///
+    /// # Errors
+    /// Rejects connectivity failures, incompatible schema versions, or worker
+    /// thread spawn failures.
+    pub fn open_existing(
+        database_url: &PostgresDatabaseUrl,
+    ) -> Result<Option<Self>, McpTokenCatalogError> {
+        Self::open_with_mode(database_url, OpenMode::ExistingOnly)
+    }
+
+    fn open_with_mode(
+        database_url: &PostgresDatabaseUrl,
+        mode: OpenMode,
+    ) -> Result<Option<Self>, McpTokenCatalogError> {
+        let mut config = database_url
+            .as_str()
+            .parse::<Config>()
+            .map_err(|_| McpTokenCatalogError::InvalidDatabaseUrl)?;
+        config.connect_timeout(PG_CONNECT_TIMEOUT);
+
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<PgTokenCommand>(PG_WORKER_QUEUE_CAPACITY);
+        let (init_tx, init_rx) = mpsc::sync_channel::<Result<bool, McpTokenCatalogError>>(1);
+
+        let join = thread::Builder::new()
+            .name(WORKER_THREAD_NAME.to_owned())
+            .spawn(move || run_worker(&config, mode, &init_tx, &cmd_rx))
+            .map_err(|error| {
+                McpTokenCatalogError::Postgres(format!("worker spawn failed: {error}"))
+            })?;
+
+        match init_rx.recv() {
+            Ok(Ok(true)) => Ok(Some(Self {
+                sender: Some(cmd_tx),
+                join: Some(join),
+            })),
+            Ok(Ok(false)) => {
+                drop(cmd_tx);
+                let _ignored = join.join();
+                Ok(None)
+            }
+            Ok(Err(error)) => {
+                drop(cmd_tx);
+                let _ignored = join.join();
+                Err(error)
+            }
+            Err(_) => {
+                drop(cmd_tx);
+                let _ignored = join.join();
+                Err(McpTokenCatalogError::Postgres(
+                    "PostgreSQL token worker terminated during startup".to_owned(),
+                ))
             }
         }
-        match fs::symlink_metadata(path) {
-            Ok(_) => Ok(true),
-            Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(source) => Err(McpTokenCatalogError::PathIo {
-                path: path.to_path_buf(),
-                source,
-            }),
-        }
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
+    fn call<T>(
+        &self,
+        build: impl FnOnce(SyncSender<Result<T, McpTokenCatalogError>>) -> PgTokenCommand,
+    ) -> Result<T, McpTokenCatalogError> {
+        let sender = self.sender.as_ref().ok_or_else(|| {
+            McpTokenCatalogError::Postgres("PostgreSQL token worker is closed".to_owned())
+        })?;
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        sender.send(build(reply_tx)).map_err(|_| {
+            McpTokenCatalogError::Postgres("PostgreSQL token worker channel closed".to_owned())
+        })?;
+        reply_rx.recv().map_err(|_| {
+            McpTokenCatalogError::Postgres("PostgreSQL token worker dropped reply".to_owned())
+        })?
     }
 
+    /// Persist a new active revision-1 token.
     ///
     /// # Errors
-    /// Returns catalog storage, record validation, missing-reference, or exact-revision transition errors for this operation.
+    /// Returns validation or PostgreSQL transaction errors.
     pub fn issue(&mut self, token: &RegisteredMcpToken) -> Result<(), McpTokenCatalogError> {
         if token.state() != McpTokenState::Active || token.revision() != McpTokenRevision::INITIAL {
             return Err(McpTokenCatalogError::InvalidIssueState);
         }
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        insert_token(&transaction, token)?;
-        transaction.commit()?;
-        Ok(())
+        let token = Box::new(token.clone());
+        self.call(|reply| PgTokenCommand::Issue { token, reply })
     }
 
+    /// Load one durable token record by identity.
     ///
     /// # Errors
-    /// Returns catalog access or stored-record validation errors; an absent record is represented by `None` where applicable.
+    /// Returns PostgreSQL query or stored-record validation errors.
     pub fn get(&self, id: McpTokenId) -> Result<Option<RegisteredMcpToken>, McpTokenCatalogError> {
-        load_token(&self.connection, id)
+        self.call(|reply| PgTokenCommand::Get { id, reply })
     }
 
+    /// Look up one active token by keyed digest.
     ///
     /// # Errors
-    /// Returns catalog access or stored-record validation errors; an absent record is represented by `None` where applicable.
+    /// Returns PostgreSQL query or stored-record validation errors.
     pub fn find_active_by_digest(
         &self,
         digest: McpTokenDigest,
     ) -> Result<Option<RegisteredMcpToken>, McpTokenCatalogError> {
-        let id = self
-            .connection
-            .query_row(
-                FIND_ACTIVE_BY_DIGEST_SQL,
-                params![digest.into_bytes().as_slice()],
-                |row| row.get::<_, Vec<u8>>(0),
-            )
-            .optional()?
-            .map(|bytes| decode_token_id(&bytes))
-            .transpose()?;
-        id.map(|id| load_token(&self.connection, id))
-            .transpose()
-            .map(Option::flatten)
+        self.call(|reply| PgTokenCommand::FindActiveByDigest { digest, reply })
     }
 
+    /// Read a bounded metadata listing ordered newest-first.
     ///
     /// # Errors
-    /// Returns catalog access or stored-record validation errors; an absent record is represented by `None` where applicable.
+    /// Rejects invalid limits and returns PostgreSQL query or decoding errors.
     pub fn list(&self, limit: usize) -> Result<Vec<RegisteredMcpToken>, McpTokenCatalogError> {
         if limit == 0 || limit > MAX_MCP_TOKEN_CATALOG_RESULTS {
             return Err(McpTokenCatalogError::InvalidLimit(limit));
         }
-        let limit = i64::try_from(limit).map_err(|_| McpTokenCatalogError::InvalidLimit(limit))?;
-        let mut statement = self.connection.prepare(LIST_TOKEN_IDS_SQL)?;
-        let ids = statement
-            .query_map(params![limit], |row| row.get::<_, Vec<u8>>(0))?
-            .collect::<Result<Vec<_>, _>>()?;
-        ids.into_iter()
-            .map(|bytes| {
-                let id = decode_token_id(&bytes)?;
-                load_token(&self.connection, id)?.ok_or(McpTokenCatalogError::TokenMissing(id))
-            })
-            .collect()
+        self.call(|reply| PgTokenCommand::List { limit, reply })
     }
 
-    /// Permanently delete one credential. The expected revision fences stale UI
-    /// actions; no tombstone is retained.
+    /// Count durable token rows currently stored in PostgreSQL.
     ///
     /// # Errors
-    /// Returns catalog storage, record validation, missing-reference, or exact-revision transition errors for this operation.
+    /// Returns PostgreSQL query errors.
+    pub fn count(&self) -> Result<usize, McpTokenCatalogError> {
+        self.call(|reply| PgTokenCommand::Count { reply })
+    }
+
+    /// Permanently delete one token under its exact expected revision.
+    ///
+    /// # Errors
+    /// Returns missing-token, revision-conflict, or PostgreSQL errors.
     pub fn delete(
         &mut self,
         id: McpTokenId,
         expected_revision: McpTokenRevision,
     ) -> Result<(), McpTokenCatalogError> {
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let changed = transaction.execute(
-            DELETE_TOKEN_SQL,
-            params![id.into_uuid().as_bytes(), expected_revision.get()],
-        )?;
-        if changed != 1 {
-            let exists = load_token(&transaction, id)?.is_some();
-            return Err(if exists {
-                McpTokenCatalogError::RevisionConflict
-            } else {
-                McpTokenCatalogError::TokenMissing(id)
-            });
-        }
-        transaction.commit()?;
-        Ok(())
+        self.call(|reply| PgTokenCommand::Delete {
+            id,
+            expected_revision,
+            reply,
+        })
     }
 
+    /// Transition an active token to terminal revoked state under exact revision fencing.
     ///
     /// # Errors
-    /// Returns catalog storage, record validation, missing-reference, or exact-revision transition errors for this operation.
+    /// Returns missing-token, transition, revision-conflict, or PostgreSQL errors.
     pub fn revoke(
         &mut self,
         id: McpTokenId,
         expected_revision: McpTokenRevision,
         disabled_at: TimestampMillis,
     ) -> Result<RegisteredMcpToken, McpTokenCatalogError> {
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let current =
-            load_token(&transaction, id)?.ok_or(McpTokenCatalogError::TokenMissing(id))?;
-        let updated = current.revoke(expected_revision, disabled_at)?;
-        update_terminal(&transaction, &updated, expected_revision)?;
-        transaction.commit()?;
-        Ok(updated)
+        self.call(|reply| PgTokenCommand::Revoke {
+            id,
+            expected_revision,
+            disabled_at,
+            reply,
+        })
     }
 
+    /// Atomically insert a replacement token and transition its predecessor to rotated state.
     ///
     /// # Errors
-    /// Returns catalog storage, record validation, missing-reference, or exact-revision transition errors for this operation.
+    /// Returns validation, missing-token, transition, revision-conflict, or PostgreSQL errors.
     pub fn rotate(
         &mut self,
         id: McpTokenId,
@@ -208,206 +376,401 @@ impl McpTokenCatalog {
         {
             return Err(McpTokenCatalogError::InvalidIssueState);
         }
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let current =
-            load_token(&transaction, id)?.ok_or(McpTokenCatalogError::TokenMissing(id))?;
-        let rotated = current.rotate(replacement.id(), expected_revision, disabled_at)?;
-        insert_token(&transaction, replacement)?;
-        update_terminal(&transaction, &rotated, expected_revision)?;
-        transaction.commit()?;
-        Ok((rotated, replacement.clone()))
+        let replacement = Box::new(replacement.clone());
+        self.call(|reply| PgTokenCommand::Rotate {
+            id,
+            expected_revision,
+            replacement,
+            disabled_at,
+            reply,
+        })
     }
 }
 
-fn validate_catalog_path(path: &Path) -> Result<(), McpTokenCatalogError> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| McpTokenCatalogError::InvalidPath(path.to_path_buf()))?;
-    let parent_metadata =
-        fs::symlink_metadata(parent).map_err(|source| McpTokenCatalogError::PathIo {
-            path: parent.to_path_buf(),
-            source,
-        })?;
-    if parent_metadata.file_type().is_symlink() || !parent_metadata.file_type().is_dir() {
-        return Err(McpTokenCatalogError::InvalidPath(parent.to_path_buf()));
-    }
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => {
-            if metadata.file_type().is_symlink()
-                || !metadata.file_type().is_file()
-                || metadata.nlink() != 1
-            {
-                return Err(McpTokenCatalogError::InvalidPath(path.to_path_buf()));
+fn run_worker(
+    config: &Config,
+    mode: OpenMode,
+    init_tx: &SyncSender<Result<bool, McpTokenCatalogError>>,
+    cmd_rx: &mpsc::Receiver<PgTokenCommand>,
+) {
+    let mut client = match config.connect(NoTls) {
+        Ok(client) => client,
+        Err(error) => {
+            let _ = init_tx.send(Err(pg_error("connect", &error)));
+            return;
+        }
+    };
+
+    match initialize_or_validate(&mut client, mode) {
+        Ok(true) => {
+            if init_tx.send(Ok(true)).is_err() {
+                return;
             }
         }
-        Err(source) if source.kind() == io::ErrorKind::NotFound => {}
-        Err(source) => {
-            return Err(McpTokenCatalogError::PathIo {
-                path: path.to_path_buf(),
-                source,
-            });
+        Ok(false) => {
+            let _ = init_tx.send(Ok(false));
+            return;
+        }
+        Err(error) => {
+            let _ = init_tx.send(Err(error));
+            return;
         }
     }
-    Ok(())
-}
 
-fn configure(connection: &Connection) -> Result<(), McpTokenCatalogError> {
-    connection.busy_timeout(BUSY_TIMEOUT)?;
-    connection.pragma_update(None, "foreign_keys", true)?;
-    connection.pragma_update(None, "journal_mode", "WAL")?;
-    connection.pragma_update(None, "synchronous", "FULL")?;
-    Ok(())
-}
-
-fn initialize_or_validate(connection: &mut Connection) -> Result<(), McpTokenCatalogError> {
-    let application_id: i64 =
-        connection.pragma_query_value(None, "application_id", |row| row.get(0))?;
-    let user_version: i64 =
-        connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    let object_count: i64 = connection.query_row(COUNT_SCHEMA_OBJECTS_SQL, [], |row| row.get(0))?;
-    match (application_id, user_version, object_count) {
-        (0, 0, 0) => create_schema(connection),
-        (APPLICATION_ID, SCHEMA_VERSION, _) => validate_schema(connection),
-        _ => Err(McpTokenCatalogError::Ownership {
-            application_id,
-            user_version,
-        }),
+    while let Ok(command) = cmd_rx.recv() {
+        handle_command(&mut client, command);
     }
 }
 
-fn create_schema(connection: &mut Connection) -> Result<(), McpTokenCatalogError> {
-    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    transaction.execute_batch(TOKENS_TABLE_SQL)?;
-    transaction.execute_batch(TOKENS_INDEX_SQL)?;
-    transaction.pragma_update(None, "application_id", APPLICATION_ID)?;
-    transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-    transaction.commit()?;
-    validate_schema(connection)
+fn initialize_or_validate(
+    client: &mut Client,
+    mode: OpenMode,
+) -> Result<bool, McpTokenCatalogError> {
+    match mode {
+        OpenMode::ExistingOnly => {
+            let row = client
+                .query_one(TABLE_EXISTS_SQL, &[])
+                .map_err(|error| pg_error("schema_exists", &error))?;
+            let exists: bool = row.get(0);
+            if !exists {
+                return Ok(false);
+            }
+            let version = client
+                .query_opt(SELECT_MIGRATION_VERSION_SQL, &[&PG_COMPONENT_NAME])
+                .map_err(|error| pg_error("schema_version", &error))?
+                .map(|row| row.get::<_, i32>(0));
+            match version {
+                None => Ok(false),
+                Some(PG_SCHEMA_VERSION) => Ok(true),
+                Some(other) => Err(McpTokenCatalogError::Ownership {
+                    application_id: PG_APPLICATION_ID,
+                    user_version: i64::from(other),
+                }),
+            }
+        }
+        OpenMode::CreateOrValidate => {
+            let mut tx = client
+                .transaction()
+                .map_err(|error| pg_error("begin_schema", &error))?;
+            tx.batch_execute(SCHEMA_MIGRATIONS_TABLE_SQL)
+                .map_err(|error| pg_error("create_migrations", &error))?;
+            let existing = tx
+                .query_opt(SELECT_MIGRATION_VERSION_SQL, &[&PG_COMPONENT_NAME])
+                .map_err(|error| pg_error("select_migration", &error))?
+                .map(|row| row.get::<_, i32>(0));
+            match existing {
+                None => {
+                    tx.batch_execute(TOKENS_TABLE_SQL)
+                        .map_err(|error| pg_error("create_tokens_table", &error))?;
+                    tx.batch_execute(TOKENS_INDEX_SQL)
+                        .map_err(|error| pg_error("create_tokens_index", &error))?;
+                    let applied_at_ms = now_millis();
+                    tx.execute(
+                        INSERT_MIGRATION_VERSION_SQL,
+                        &[&PG_COMPONENT_NAME, &PG_SCHEMA_VERSION, &applied_at_ms],
+                    )
+                    .map_err(|error| pg_error("record_migration", &error))?;
+                }
+                Some(PG_SCHEMA_VERSION) => {
+                    let row = tx
+                        .query_one(TABLE_EXISTS_SQL, &[])
+                        .map_err(|error| pg_error("validate_tokens_table", &error))?;
+                    let exists: bool = row.get(0);
+                    if !exists {
+                        return Err(McpTokenCatalogError::Schema("mcp_tokens"));
+                    }
+                }
+                Some(other) => {
+                    return Err(McpTokenCatalogError::Ownership {
+                        application_id: PG_APPLICATION_ID,
+                        user_version: i64::from(other),
+                    });
+                }
+            }
+            tx.commit()
+                .map_err(|error| pg_error("commit_schema", &error))?;
+            Ok(true)
+        }
+    }
 }
 
-fn validate_schema(connection: &Connection) -> Result<(), McpTokenCatalogError> {
-    let quick: String = connection.query_row(PRAGMA_QUICK_CHECK_SQL, [], |row| row.get(0))?;
-    if quick != "ok" {
-        return Err(McpTokenCatalogError::Integrity);
+fn handle_command(client: &mut Client, command: PgTokenCommand) {
+    match command {
+        PgTokenCommand::Issue { token, reply } => {
+            let _ = reply.send(exec_issue(client, &token));
+        }
+        PgTokenCommand::Get { id, reply } => {
+            let _ = reply.send(exec_get(client, id));
+        }
+        PgTokenCommand::FindActiveByDigest { digest, reply } => {
+            let _ = reply.send(exec_find_active_by_digest(client, digest));
+        }
+        PgTokenCommand::List { limit, reply } => {
+            let _ = reply.send(exec_list(client, limit));
+        }
+        PgTokenCommand::Count { reply } => {
+            let _ = reply.send(exec_count(client));
+        }
+        PgTokenCommand::Delete {
+            id,
+            expected_revision,
+            reply,
+        } => {
+            let _ = reply.send(exec_delete(client, id, expected_revision));
+        }
+        PgTokenCommand::Revoke {
+            id,
+            expected_revision,
+            disabled_at,
+            reply,
+        } => {
+            let _ = reply.send(exec_revoke(client, id, expected_revision, disabled_at));
+        }
+        PgTokenCommand::Rotate {
+            id,
+            expected_revision,
+            replacement,
+            disabled_at,
+            reply,
+        } => {
+            let _ = reply.send(exec_rotate(
+                client,
+                id,
+                expected_revision,
+                &replacement,
+                disabled_at,
+            ));
+        }
     }
-    validate_schema_sql(connection, "table", "mcp_tokens", TOKENS_TABLE_SQL)?;
-    validate_schema_sql(
-        connection,
-        "index",
-        "mcp_tokens_state_created_idx",
-        TOKENS_INDEX_SQL,
-    )?;
-    let foreign_key_violation = connection
-        .prepare(PRAGMA_FOREIGN_KEY_CHECK_SQL)?
-        .query([])?
-        .next()?
-        .is_some();
-    if foreign_key_violation {
-        return Err(McpTokenCatalogError::Integrity);
-    }
+}
+
+fn exec_issue(client: &mut Client, token: &RegisteredMcpToken) -> Result<(), McpTokenCatalogError> {
+    let mut tx = client
+        .transaction()
+        .map_err(|error| pg_error("begin_issue", &error))?;
+    insert_token(&mut tx, token)?;
+    tx.commit()
+        .map_err(|error| pg_error("commit_issue", &error))?;
     Ok(())
 }
 
-fn validate_schema_sql(
-    connection: &Connection,
-    object_type: &'static str,
-    name: &'static str,
-    expected: &str,
-) -> Result<(), McpTokenCatalogError> {
-    let actual = connection
-        .query_row(SELECT_SCHEMA_SQL, params![object_type, name], |row| {
-            row.get::<_, String>(0)
+fn exec_get(
+    client: &mut Client,
+    id: McpTokenId,
+) -> Result<Option<RegisteredMcpToken>, McpTokenCatalogError> {
+    let id_bytes = id.into_uuid().into_bytes();
+    let row = client
+        .query_opt(LOAD_TOKEN_SQL, &[&id_bytes.as_slice()])
+        .map_err(|error| pg_error("load_token", &error))?;
+    row.map(|row| decode_pg_row(id, &row)).transpose()
+}
+
+fn exec_find_active_by_digest(
+    client: &mut Client,
+    digest: McpTokenDigest,
+) -> Result<Option<RegisteredMcpToken>, McpTokenCatalogError> {
+    let digest_bytes = digest.into_bytes();
+    let id = client
+        .query_opt(FIND_ACTIVE_BY_DIGEST_SQL, &[&digest_bytes.as_slice()])
+        .map_err(|error| pg_error("find_active_by_digest", &error))?
+        .map(|row| {
+            let bytes: Vec<u8> = row.get(0);
+            decode_token_id(&bytes)
         })
-        .optional()?;
-    if actual.as_deref().map(normalize_sql) == Some(normalize_sql(expected)) {
-        Ok(())
-    } else {
-        Err(McpTokenCatalogError::Schema(name))
-    }
+        .transpose()?;
+    id.map(|token_id| exec_get(client, token_id))
+        .transpose()
+        .map(Option::flatten)
 }
 
-fn normalize_sql(value: &str) -> String {
-    value
-        .trim()
-        .trim_end_matches(';')
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .replace("( ", "(")
-        .replace(" )", ")")
-        .replace(" ,", ",")
+fn exec_list(
+    client: &mut Client,
+    limit: usize,
+) -> Result<Vec<RegisteredMcpToken>, McpTokenCatalogError> {
+    let limit = i64::try_from(limit).map_err(|_| McpTokenCatalogError::InvalidLimit(limit))?;
+    let rows = client
+        .query(LIST_TOKEN_IDS_SQL, &[&limit])
+        .map_err(|error| pg_error("list_token_ids", &error))?;
+    let mut records = Vec::with_capacity(rows.len());
+    for row in rows {
+        let id_bytes: Vec<u8> = row.get(0);
+        let id = decode_token_id(&id_bytes)?;
+        let record = exec_get(client, id)?.ok_or(McpTokenCatalogError::TokenMissing(id))?;
+        records.push(record);
+    }
+    Ok(records)
+}
+
+fn exec_count(client: &mut Client) -> Result<usize, McpTokenCatalogError> {
+    let row = client
+        .query_one(COUNT_TOKENS_SQL, &[])
+        .map_err(|error| pg_error("count_tokens", &error))?;
+    let count: i64 = row.get(0);
+    usize::try_from(count).map_err(|_| McpTokenCatalogError::Integrity)
+}
+
+fn exec_delete(
+    client: &mut Client,
+    id: McpTokenId,
+    expected_revision: McpTokenRevision,
+) -> Result<(), McpTokenCatalogError> {
+    let mut tx = client
+        .transaction()
+        .map_err(|error| pg_error("begin_delete", &error))?;
+    let id_bytes = id.into_uuid().into_bytes();
+    let expected = expected_revision.get();
+    let changed = tx
+        .execute(DELETE_TOKEN_SQL, &[&id_bytes.as_slice(), &expected])
+        .map_err(|error| pg_error("delete_token", &error))?;
+    if changed != 1 {
+        let exists = load_token_in_tx(&mut tx, id)?.is_some();
+        return Err(if exists {
+            McpTokenCatalogError::RevisionConflict
+        } else {
+            McpTokenCatalogError::TokenMissing(id)
+        });
+    }
+    tx.commit()
+        .map_err(|error| pg_error("commit_delete", &error))?;
+    Ok(())
+}
+
+fn exec_revoke(
+    client: &mut Client,
+    id: McpTokenId,
+    expected_revision: McpTokenRevision,
+    disabled_at: TimestampMillis,
+) -> Result<RegisteredMcpToken, McpTokenCatalogError> {
+    let mut tx = client
+        .transaction()
+        .map_err(|error| pg_error("begin_revoke", &error))?;
+    let current = load_token_in_tx(&mut tx, id)?.ok_or(McpTokenCatalogError::TokenMissing(id))?;
+    let updated = current.revoke(expected_revision, disabled_at)?;
+    update_terminal(&mut tx, &updated, expected_revision)?;
+    tx.commit()
+        .map_err(|error| pg_error("commit_revoke", &error))?;
+    Ok(updated)
+}
+
+fn exec_rotate(
+    client: &mut Client,
+    id: McpTokenId,
+    expected_revision: McpTokenRevision,
+    replacement: &RegisteredMcpToken,
+    disabled_at: TimestampMillis,
+) -> Result<(RegisteredMcpToken, RegisteredMcpToken), McpTokenCatalogError> {
+    let mut tx = client
+        .transaction()
+        .map_err(|error| pg_error("begin_rotate", &error))?;
+    let current = load_token_in_tx(&mut tx, id)?.ok_or(McpTokenCatalogError::TokenMissing(id))?;
+    let rotated = current.rotate(replacement.id(), expected_revision, disabled_at)?;
+    insert_token(&mut tx, replacement)?;
+    update_terminal(&mut tx, &rotated, expected_revision)?;
+    tx.commit()
+        .map_err(|error| pg_error("commit_rotate", &error))?;
+    Ok((rotated, replacement.clone()))
+}
+
+fn load_token_in_tx(
+    tx: &mut postgres::Transaction<'_>,
+    id: McpTokenId,
+) -> Result<Option<RegisteredMcpToken>, McpTokenCatalogError> {
+    let id_bytes = id.into_uuid().into_bytes();
+    let row = tx
+        .query_opt(LOAD_TOKEN_SQL, &[&id_bytes.as_slice()])
+        .map_err(|error| pg_error("load_token", &error))?;
+    row.map(|row| decode_pg_row(id, &row)).transpose()
 }
 
 fn insert_token(
-    transaction: &Transaction<'_>,
+    tx: &mut postgres::Transaction<'_>,
     token: &RegisteredMcpToken,
 ) -> Result<(), McpTokenCatalogError> {
-    transaction.execute(
+    let id_bytes = token.id().into_uuid().into_bytes();
+    let digest_bytes = token.digest().into_bytes();
+    let state = encode_state(token.state());
+    let label = token.label().as_str();
+    let created_at_ms = token.created_at().get();
+    let disabled_at_ms = token.disabled_at().map(TimestampMillis::get);
+    let replacement = token
+        .replacement_token_id()
+        .map(|id| id.into_uuid().into_bytes().to_vec());
+    let revision = token.revision().get();
+    tx.execute(
         INSERT_TOKEN_SQL,
-        params![
-            token.id().into_uuid().as_bytes(),
-            token.digest().into_bytes().as_slice(),
-            encode_state(token.state()),
-            token.label().as_str(),
-            token.created_at().get(),
-            token.disabled_at().map(TimestampMillis::get),
-            token
-                .replacement_token_id()
-                .map(|id| id.into_uuid().as_bytes().to_vec()),
-            token.revision().get(),
+        &[
+            &id_bytes.as_slice(),
+            &digest_bytes.as_slice(),
+            &state,
+            &label,
+            &created_at_ms,
+            &disabled_at_ms,
+            &replacement.as_deref(),
+            &revision,
         ],
-    )?;
+    )
+    .map_err(|error| pg_error("insert_token", &error))?;
     Ok(())
 }
 
 fn update_terminal(
-    transaction: &Transaction<'_>,
+    tx: &mut postgres::Transaction<'_>,
     token: &RegisteredMcpToken,
     expected_revision: McpTokenRevision,
 ) -> Result<(), McpTokenCatalogError> {
-    let changed = transaction.execute(
-        UPDATE_TERMINAL_TOKEN_SQL,
-        params![
-            encode_state(token.state()),
-            token.disabled_at().map(TimestampMillis::get),
-            token
-                .replacement_token_id()
-                .map(|id| id.into_uuid().as_bytes().to_vec()),
-            token.revision().get(),
-            token.id().into_uuid().as_bytes(),
-            expected_revision.get(),
-        ],
-    )?;
+    let state = encode_state(token.state());
+    let disabled_at_ms = token.disabled_at().map(TimestampMillis::get);
+    let replacement = token
+        .replacement_token_id()
+        .map(|id| id.into_uuid().into_bytes().to_vec());
+    let revision = token.revision().get();
+    let id_bytes = token.id().into_uuid().into_bytes();
+    let expected = expected_revision.get();
+    let changed = tx
+        .execute(
+            UPDATE_TERMINAL_TOKEN_SQL,
+            &[
+                &state,
+                &disabled_at_ms,
+                &replacement.as_deref(),
+                &revision,
+                &id_bytes.as_slice(),
+                &expected,
+            ],
+        )
+        .map_err(|error| pg_error("update_terminal_token", &error))?;
     if changed != 1 {
         return Err(McpTokenCatalogError::RevisionConflict);
     }
     Ok(())
 }
 
-fn load_token(
-    connection: &Connection,
+fn decode_pg_row(
     id: McpTokenId,
-) -> Result<Option<RegisteredMcpToken>, McpTokenCatalogError> {
-    let raw = connection
-        .query_row(LOAD_TOKEN_SQL, params![id.into_uuid().as_bytes()], |row| {
-            Ok(RawToken {
-                digest: row.get(0)?,
-                state: row.get(1)?,
-                label: row.get(2)?,
-                created_at: row.get(3)?,
-                disabled_at: row.get(4)?,
-                replacement_token_id: row.get(5)?,
-                revision: row.get(6)?,
-            })
-        })
-        .optional()?;
-    raw.map(|raw| decode_token(id, raw)).transpose()
+    row: &postgres::Row,
+) -> Result<RegisteredMcpToken, McpTokenCatalogError> {
+    let digest: Vec<u8> = row.get(0);
+    let state: i64 = row.get(1);
+    let label: String = row.get(2);
+    let created_at: i64 = row.get(3);
+    let disabled_at: Option<i64> = row.get(4);
+    let replacement_token_id: Option<Vec<u8>> = row.get(5);
+    let revision: i64 = row.get(6);
+    decode_token_parts(
+        id,
+        digest,
+        state,
+        label,
+        created_at,
+        disabled_at,
+        replacement_token_id,
+        revision,
+    )
 }
 
-#[derive(Debug)]
-struct RawToken {
+#[allow(clippy::too_many_arguments)]
+fn decode_token_parts(
+    id: McpTokenId,
     digest: Vec<u8>,
     state: i64,
     label: String,
@@ -415,36 +778,33 @@ struct RawToken {
     disabled_at: Option<i64>,
     replacement_token_id: Option<Vec<u8>>,
     revision: i64,
-}
-
-fn decode_token(id: McpTokenId, raw: RawToken) -> Result<RegisteredMcpToken, McpTokenCatalogError> {
-    let digest_length = raw.digest.len();
-    let digest = raw
-        .digest
+) -> Result<RegisteredMcpToken, McpTokenCatalogError> {
+    let digest_length = digest.len();
+    let digest = digest
         .try_into()
         .map_err(|_| McpTokenCatalogError::InvalidDigestLength(digest_length))?;
     RegisteredMcpToken::from_parts(McpTokenRecordParts {
         id,
-        label: McpTokenLabel::new(raw.label)?,
+        label: McpTokenLabel::new(label)?,
         digest: McpTokenDigest::new(digest),
-        state: decode_state(raw.state)?,
-        created_at: TimestampMillis::new(raw.created_at)?,
-        disabled_at: raw.disabled_at.map(TimestampMillis::new).transpose()?,
-        replacement_token_id: raw
-            .replacement_token_id
+        state: decode_state(state)?,
+        created_at: TimestampMillis::new(created_at)?,
+        disabled_at: disabled_at.map(TimestampMillis::new).transpose()?,
+        replacement_token_id: replacement_token_id
             .map(|bytes| decode_token_id(&bytes))
             .transpose()?,
-        revision: McpTokenRevision::new(raw.revision)?,
+        revision: McpTokenRevision::new(revision)?,
     })
     .map_err(McpTokenCatalogError::Transition)
 }
 
 fn decode_token_id(bytes: &[u8]) -> Result<McpTokenId, McpTokenCatalogError> {
-    Ok(McpTokenId::from_uuid(decode_uuid("token_id", bytes)?))
-}
-
-fn decode_uuid(field: &'static str, bytes: &[u8]) -> Result<Uuid, McpTokenCatalogError> {
-    Uuid::from_slice(bytes).map_err(|source| McpTokenCatalogError::Uuid { field, source })
+    Uuid::from_slice(bytes)
+        .map(McpTokenId::from_uuid)
+        .map_err(|source| McpTokenCatalogError::Uuid {
+            field: "token_id",
+            source,
+        })
 }
 
 const fn encode_state(state: McpTokenState) -> i64 {
@@ -455,7 +815,7 @@ const fn encode_state(state: McpTokenState) -> i64 {
     }
 }
 
-fn decode_state(value: i64) -> Result<McpTokenState, McpTokenCatalogError> {
+const fn decode_state(value: i64) -> Result<McpTokenState, McpTokenCatalogError> {
     match value {
         1 => Ok(McpTokenState::Active),
         2 => Ok(McpTokenState::Revoked),
@@ -464,18 +824,29 @@ fn decode_state(value: i64) -> Result<McpTokenState, McpTokenCatalogError> {
     }
 }
 
+fn pg_error(operation: &'static str, error: &postgres::Error) -> McpTokenCatalogError {
+    let code = error.code().map(|sqlstate| sqlstate.code().to_owned());
+    let detail = match code {
+        Some(sqlstate) => format!("{operation} failed (SQLSTATE {sqlstate})"),
+        None => format!("{operation} failed"),
+    };
+    McpTokenCatalogError::Postgres(detail)
+}
+
+fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or_default()
+}
+
+/// Typed failures from the PostgreSQL MCP token catalog.
 #[derive(Debug, Error)]
 pub enum McpTokenCatalogError {
-    #[error(transparent)]
-    Sql(#[from] rusqlite::Error),
-    #[error("MCP token catalog path is unsafe: {0}")]
-    InvalidPath(PathBuf),
-    #[error("failed to inspect MCP token catalog path {path}")]
-    PathIo {
-        path: PathBuf,
-        #[source]
-        source: io::Error,
-    },
+    #[error("PostgreSQL token catalog error: {0}")]
+    Postgres(String),
+    #[error("PostgreSQL token catalog URL is invalid")]
+    InvalidDatabaseUrl,
     #[error(
         "MCP token catalog ownership is invalid: application_id={application_id}, user_version={user_version}"
     )]
@@ -517,162 +888,112 @@ pub enum McpTokenCatalogError {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-    use std::os::unix::fs::symlink;
-
     use super::*;
+    use crate::test_postgres::TestPostgresSchema;
 
-    fn path(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!(
-            "heterarchy-forge-{name}-{}-{}.sqlite3",
-            std::process::id(),
-            Uuid::now_v7()
-        ))
-    }
-
-    fn token(value: u128) -> Result<RegisteredMcpToken, Box<dyn std::error::Error>> {
-        Ok(RegisteredMcpToken::issue(
-            McpTokenId::from_uuid(Uuid::from_u128(value)),
-            McpTokenLabel::new(format!("Token {value}"))?,
-            McpTokenDigest::new([u8::try_from(value)?; crate::MCP_TOKEN_DIGEST_BYTES]),
-            TimestampMillis::new(i64::try_from(value)?)?,
-        )?)
+    #[test]
+    fn postgres_database_url_validates_scheme_and_redacts_debug() {
+        assert!(matches!(
+            PostgresDatabaseUrl::parse("sqlite:///tmp/tokens.sqlite3"),
+            Err(McpTokenCatalogError::InvalidDatabaseUrl)
+        ));
+        assert!(matches!(
+            PostgresDatabaseUrl::parse("postgresql://user:pass@127.0.0.1:5433/db\n"),
+            Err(McpTokenCatalogError::InvalidDatabaseUrl)
+        ));
+        let url = PostgresDatabaseUrl::parse(
+            "postgresql://heterarchy:secret-pw@127.0.0.1:5433/heterarchy_orchestration_test",
+        );
+        assert!(url.is_ok());
+        if let Ok(url) = url {
+            let rendered = format!("{url:?}");
+            assert!(!rendered.contains("secret-pw"));
+            assert!(rendered.contains("redacted"));
+        }
     }
 
     #[test]
-    fn issue_lookup_list_and_reopen_are_durable() -> Result<(), Box<dyn std::error::Error>> {
-        let database = path("mcp-token-reopen");
-        let first = token(10)?;
-        let mut catalog = McpTokenCatalog::open(&database)?;
-        catalog.issue(&first)?;
-        assert_eq!(catalog.get(first.id())?, Some(first.clone()));
+    fn postgres_token_lifecycle_revision_fencing_and_reopen_are_durable()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let schema = TestPostgresSchema::create()?;
+        assert!(McpTokenCatalog::open_existing(schema.url())?.is_none());
+
+        let mut pg = McpTokenCatalog::open(schema.url())?;
+        let first_id = Uuid::now_v7();
+        let second_id = Uuid::now_v7();
+        let first = RegisteredMcpToken::issue(
+            McpTokenId::from_uuid(first_id),
+            McpTokenLabel::new("pg-first".to_owned())?,
+            McpTokenDigest::new(*blake3::hash(first_id.as_bytes()).as_bytes()),
+            TimestampMillis::new(1000)?,
+        )?;
+        let replacement = RegisteredMcpToken::issue(
+            McpTokenId::from_uuid(second_id),
+            McpTokenLabel::new("pg-second".to_owned())?,
+            McpTokenDigest::new(*blake3::hash(second_id.as_bytes()).as_bytes()),
+            TimestampMillis::new(1001)?,
+        )?;
+
+        pg.issue(&first)?;
+        assert_eq!(pg.get(first.id())?, Some(first.clone()));
         assert_eq!(
-            catalog.find_active_by_digest(first.digest())?,
+            pg.find_active_by_digest(first.digest())?,
             Some(first.clone())
         );
-        assert_eq!(catalog.list(10)?, vec![first.clone()]);
-        drop(catalog);
-        let reopened = McpTokenCatalog::open(&database)?;
-        assert_eq!(reopened.get(first.id())?, Some(first));
-        drop(reopened);
-        fs::remove_file(database)?;
-        Ok(())
-    }
+        assert_eq!(pg.count()?, 1);
 
-    #[test]
-    fn revoke_and_rotate_are_revision_bound_and_atomic() -> Result<(), Box<dyn std::error::Error>> {
-        let database = path("mcp-token-lifecycle");
-        let first = token(20)?;
-        let replacement = token(30)?;
-        let mut catalog = McpTokenCatalog::open(&database)?;
-        catalog.issue(&first)?;
-        let (rotated, inserted) = catalog.rotate(
+        let (rotated, inserted) = pg.rotate(
             first.id(),
             first.revision(),
             &replacement,
-            TimestampMillis::new(40)?,
+            TimestampMillis::new(1005)?,
         )?;
         assert_eq!(rotated.state(), McpTokenState::Rotated);
         assert_eq!(inserted, replacement);
-        assert!(catalog.find_active_by_digest(first.digest())?.is_none());
-        let revoked = catalog.revoke(
+        assert!(pg.find_active_by_digest(first.digest())?.is_none());
+        assert!(matches!(
+            pg.delete(rotated.id(), first.revision()),
+            Err(McpTokenCatalogError::RevisionConflict)
+        ));
+
+        let revoked = pg.revoke(
             inserted.id(),
             inserted.revision(),
-            TimestampMillis::new(50)?,
+            TimestampMillis::new(1010)?,
         )?;
         assert_eq!(revoked.state(), McpTokenState::Revoked);
-        assert!(
-            catalog
-                .revoke(revoked.id(), revoked.revision(), TimestampMillis::new(51)?)
-                .is_err()
-        );
-        drop(catalog);
-        fs::remove_file(database)?;
+        drop(pg);
+
+        let mut reopened = McpTokenCatalog::open_existing(schema.url())?
+            .ok_or("reopened catalog was unexpectedly absent")?;
+        assert_eq!(reopened.list(10)?.len(), 2);
+        reopened.delete(rotated.id(), rotated.revision())?;
+        reopened.delete(revoked.id(), revoked.revision())?;
+        assert_eq!(reopened.count()?, 0);
         Ok(())
     }
 
     #[test]
-    fn hard_delete_removes_token_without_tombstone() -> Result<(), Box<dyn std::error::Error>> {
-        let database = path("mcp-token-hard-delete");
-        let first = token(55)?;
-        let mut catalog = McpTokenCatalog::open(&database)?;
-        catalog.issue(&first)?;
-        assert_eq!(catalog.get(first.id())?, Some(first.clone()));
-
-        catalog.delete(first.id(), first.revision())?;
-        assert!(catalog.get(first.id())?.is_none());
-        assert!(catalog.find_active_by_digest(first.digest())?.is_none());
-
-        drop(catalog);
-        fs::remove_file(database)?;
-        Ok(())
-    }
-
-    #[test]
-    fn non_v1_schema_version_is_rejected_without_compatibility_migration()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let database = path("mcp-token-schema-v2");
-        let catalog = McpTokenCatalog::open(&database)?;
-        catalog
-            .connection
-            .pragma_update(None, "user_version", 2_i64)?;
-        drop(catalog);
+    fn postgres_non_v1_schema_version_fails_closed() -> Result<(), Box<dyn std::error::Error>> {
+        let schema = TestPostgresSchema::create()?;
+        drop(McpTokenCatalog::open(schema.url())?);
+        schema.exec_sql(
+            "UPDATE orchestration_schema_migrations SET schema_version = 99 WHERE component = 'auth_tokens'",
+        )?;
         assert!(matches!(
-            McpTokenCatalog::open(&database),
+            McpTokenCatalog::open(schema.url()),
             Err(McpTokenCatalogError::Ownership {
-                user_version: 2,
+                user_version: 99,
                 ..
             })
         ));
-        fs::remove_file(database)?;
-        Ok(())
-    }
-
-    #[test]
-    fn corrupt_digest_and_foreign_schema_fail_closed() -> Result<(), Box<dyn std::error::Error>> {
-        let database = path("mcp-token-corrupt");
-        let token = token(60)?;
-        let mut catalog = McpTokenCatalog::open(&database)?;
-        catalog.issue(&token)?;
-        catalog
-            .connection
-            .pragma_update(None, "ignore_check_constraints", true)?;
-        catalog.connection.execute(
-            "UPDATE mcp_tokens SET token_digest = x'01' WHERE token_id = ?1",
-            params![token.id().into_uuid().as_bytes()],
-        )?;
         assert!(matches!(
-            catalog.get(token.id()),
-            Err(McpTokenCatalogError::InvalidDigestLength(1))
+            McpTokenCatalog::open_existing(schema.url()),
+            Err(McpTokenCatalogError::Ownership {
+                user_version: 99,
+                ..
+            })
         ));
-        drop(catalog);
-        fs::remove_file(&database)?;
-
-        let foreign = path("mcp-token-foreign");
-        let connection = Connection::open(&foreign)?;
-        connection.execute_batch("CREATE TABLE unrelated(value TEXT);")?;
-        drop(connection);
-        assert!(matches!(
-            McpTokenCatalog::open(&foreign),
-            Err(McpTokenCatalogError::Ownership { .. })
-        ));
-        fs::remove_file(foreign)?;
-        Ok(())
-    }
-
-    #[test]
-    fn catalog_rejects_symlink_database_path() -> Result<(), Box<dyn std::error::Error>> {
-        let real = path("mcp-token-real");
-        let linked = path("mcp-token-link");
-        let catalog = McpTokenCatalog::open(&real)?;
-        drop(catalog);
-        symlink(&real, &linked)?;
-        assert!(matches!(
-            McpTokenCatalog::open(&linked),
-            Err(McpTokenCatalogError::InvalidPath(_))
-        ));
-        fs::remove_file(linked)?;
-        fs::remove_file(real)?;
         Ok(())
     }
 }

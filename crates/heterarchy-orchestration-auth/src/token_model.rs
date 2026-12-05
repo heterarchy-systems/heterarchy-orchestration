@@ -5,6 +5,7 @@
 //! keyed-hash pepper never enter this model.
 
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::str::FromStr;
 
 use forge_domain::TimestampMillis;
@@ -93,8 +94,9 @@ pub enum McpTokenLabelError {
 }
 
 /// Keyed digest persisted for bearer-token lookup. Debug output is redacted.
+/// Equality runs in constant time over all digest bytes.
 #[must_use]
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Eq)]
 pub struct McpTokenDigest([u8; MCP_TOKEN_DIGEST_BYTES]);
 
 impl McpTokenDigest {
@@ -105,6 +107,22 @@ impl McpTokenDigest {
     #[must_use]
     pub const fn into_bytes(self) -> [u8; MCP_TOKEN_DIGEST_BYTES] {
         self.0
+    }
+}
+
+impl PartialEq for McpTokenDigest {
+    fn eq(&self, other: &Self) -> bool {
+        let mut diff = 0_u8;
+        for (&left, &right) in self.0.iter().zip(other.0.iter()) {
+            diff |= left ^ right;
+        }
+        std::hint::black_box(diff) == 0
+    }
+}
+
+impl Hash for McpTokenDigest {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
     }
 }
 

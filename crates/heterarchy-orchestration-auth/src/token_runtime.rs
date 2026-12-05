@@ -20,9 +20,8 @@ use crate::{
     MCP_TOKEN_DIGEST_BYTES, McpTokenCatalog, McpTokenCatalogError, McpTokenClient,
     McpTokenClientError, McpTokenId, McpTokenIssueRequest, McpTokenIssued, McpTokenMetadata,
     McpTokenRevision, McpTokenRotation, McpTokenService, McpTokenWorker, McpTokenWorkerError,
+    PostgresDatabaseUrl,
 };
-
-const TOKEN_CATALOG_FILE_NAME: &str = "mcp-tokens.sqlite3";
 
 /// Persistence bootstrap policy for the app-global token authority.
 ///
@@ -44,12 +43,12 @@ impl McpTokenBootstrapMode {
     }
 }
 
-/// Public owner of the app-global token worker.
+/// Public owner of the PostgreSQL-backed token worker.
 ///
-/// The worker owns the `SQLite` catalog and the control service owns the
-/// in-memory pepper.  Callers retain only a bounded cloneable client and must
-/// call [`Self::shutdown`] when their component lifecycle ends.  `Drop` on
-/// the underlying worker is a synchronous safety net for error paths.
+/// The worker owns the durable PostgreSQL token catalog and the control service
+/// owns the in-memory pepper. Callers retain only a bounded cloneable client
+/// and must call [`Self::shutdown`] when their component lifecycle ends. `Drop`
+/// on the underlying worker is a synchronous safety net for error paths.
 #[must_use]
 #[derive(Debug)]
 pub struct McpTokenRuntime {
@@ -58,24 +57,23 @@ pub struct McpTokenRuntime {
 }
 
 impl McpTokenRuntime {
-    /// Start the app-global token worker using the canonical bootstrap policy.
+    /// Start the PostgreSQL-backed token worker using the canonical pepper
+    /// discovery and bootstrap policy.
     ///
-    /// A missing catalog is allowed only for explicit authority
-    /// initialization.  A missing pepper with existing records is always a
-    /// recovery error; the runtime never fabricates a replacement authority
-    /// in that case. File-backed authorities also reject a missing pepper for
-    /// a pre-existing empty catalog.
+    /// A missing catalog schema is allowed only for explicit authority
+    /// initialization. A missing pepper with an existing catalog is always a
+    /// recovery error; the runtime never fabricates a replacement authority.
     ///
     /// # Errors
     ///
-    /// Returns an error when catalog, pepper storage, randomness, or worker
-    /// bootstrap fails.
+    /// Returns an error when PostgreSQL connectivity/schema bootstrap, pepper
+    /// storage, randomness, or worker startup fails.
     pub fn start(
+        database_url: &PostgresDatabaseUrl,
         paths: &TokenAuthorityPaths,
         mode: McpTokenBootstrapMode,
     ) -> Result<Self, McpTokenRuntimeError> {
-        let catalog_path = paths.application_support().join(TOKEN_CATALOG_FILE_NAME);
-        let (catalog, pepper) = start_authority(paths, &catalog_path, mode)?;
+        let (catalog, pepper) = start_authority(database_url, paths, mode)?;
         let (client, worker) =
             McpTokenWorker::start(McpTokenService::new(pepper.into_bytes(), catalog))
                 .map_err(McpTokenRuntimeError::Worker)?;
@@ -88,9 +86,8 @@ impl McpTokenRuntime {
     /// Assemble an owner from an already-started worker.
     ///
     /// For composition owners that already hold a started worker and client
-    /// (test harnesses, desktop composition); production binaries should use
-    /// [`Self::start`] so the pepper/catalog bootstrap policy stays
-    /// centralized.
+    /// (test harnesses, embedded composition); production binaries should use
+    /// [`Self::start`] so the pepper/catalog bootstrap policy stays centralized.
     pub fn from_parts(client: McpTokenClient, worker: McpTokenWorker<McpTokenCatalog>) -> Self {
         Self {
             client,
@@ -181,71 +178,62 @@ impl McpTokenRuntime {
 }
 
 fn start_authority(
+    database_url: &PostgresDatabaseUrl,
     paths: &TokenAuthorityPaths,
-    catalog_path: &Path,
     mode: McpTokenBootstrapMode,
 ) -> Result<(McpTokenCatalog, McpTokenPepper), McpTokenRuntimeError> {
     #[cfg(unix)]
     {
         if let Some(explicit_pepper_file) = paths.pepper_file() {
-            return start_file_authority(catalog_path, explicit_pepper_file, mode);
+            return start_file_authority(database_url, explicit_pepper_file, mode);
         }
         let default_pepper_file = paths.application_support().join(DEFAULT_PEPPER_FILE_NAME);
         #[cfg(target_os = "linux")]
         {
-            start_file_authority(catalog_path, &default_pepper_file, mode)
+            start_file_authority(database_url, &default_pepper_file, mode)
         }
         #[cfg(not(target_os = "linux"))]
         {
-            start_macos_default_authority(catalog_path, &default_pepper_file, mode)
+            match std::fs::symlink_metadata(&default_pepper_file) {
+                Ok(_) => start_file_authority(database_url, &default_pepper_file, mode),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    let existing = McpTokenCatalog::open_existing(database_url)
+                        .map_err(McpTokenRuntimeError::Catalog)?;
+                    if let Some(catalog) = existing {
+                        let pepper = MacOsMcpTokenPepperStore
+                            .load()
+                            .map_err(McpTokenRuntimeError::Pepper)?
+                            .ok_or(McpTokenRuntimeError::PepperRecoveryRequired)?;
+                        Ok((catalog, pepper))
+                    } else {
+                        if !mode.permits_initialization() {
+                            return Err(McpTokenRuntimeError::NotConfigured);
+                        }
+                        start_file_authority(database_url, &default_pepper_file, mode)
+                    }
+                }
+                Err(error) => Err(McpTokenRuntimeError::Pepper(McpTokenPepperError::Io(error))),
+            }
         }
     }
     #[cfg(not(unix))]
     {
-        let _ = (paths, catalog_path, mode);
+        let _ = (database_url, paths, mode);
         Err(McpTokenRuntimeError::Pepper(
             McpTokenPepperError::UnsupportedPlatform,
         ))
     }
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
-fn start_macos_default_authority(
-    catalog_path: &Path,
-    default_pepper_file: &Path,
-    mode: McpTokenBootstrapMode,
-) -> Result<(McpTokenCatalog, McpTokenPepper), McpTokenRuntimeError> {
-    match std::fs::symlink_metadata(default_pepper_file) {
-        Ok(_) => return start_file_authority(catalog_path, default_pepper_file, mode),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(McpTokenRuntimeError::Pepper(McpTokenPepperError::Io(error))),
-    }
-    let catalog_exists =
-        McpTokenCatalog::path_exists(catalog_path).map_err(McpTokenRuntimeError::Catalog)?;
-    if !catalog_exists {
-        if !mode.permits_initialization() {
-            return Err(McpTokenRuntimeError::NotConfigured);
-        }
-        return start_file_authority(catalog_path, default_pepper_file, mode);
-    }
-    // Preserve read compatibility for pre-cutover macOS Keychain-backed catalogs
-    // until operators migrate to a private file-backed pepper.
-    let catalog = open_token_catalog(catalog_path, mode)?;
-    let pepper = MacOsMcpTokenPepperStore
-        .load()
-        .map_err(McpTokenRuntimeError::Pepper)?
-        .ok_or(McpTokenRuntimeError::PepperRecoveryRequired)?;
-    Ok((catalog, pepper))
-}
-
 #[cfg(unix)]
 fn start_file_authority(
-    catalog_path: &Path,
+    database_url: &PostgresDatabaseUrl,
     pepper_file: &Path,
     mode: McpTokenBootstrapMode,
 ) -> Result<(McpTokenCatalog, McpTokenPepper), McpTokenRuntimeError> {
-    let catalog_exists =
-        McpTokenCatalog::path_exists(catalog_path).map_err(McpTokenRuntimeError::Catalog)?;
+    let existing_catalog =
+        McpTokenCatalog::open_existing(database_url).map_err(McpTokenRuntimeError::Catalog)?;
+    let catalog_exists = existing_catalog.is_some();
     if !catalog_exists && !mode.permits_initialization() {
         return Err(McpTokenRuntimeError::NotConfigured);
     }
@@ -278,9 +266,11 @@ fn start_file_authority(
         None => return Err(McpTokenRuntimeError::PepperRecoveryRequired),
     };
 
-    let catalog = open_token_catalog(catalog_path, mode)?;
-    let result = (catalog, pepper);
-    Ok(result)
+    let catalog = match existing_catalog {
+        Some(catalog) => catalog,
+        None => McpTokenCatalog::open(database_url).map_err(McpTokenRuntimeError::Catalog)?,
+    };
+    Ok((catalog, pepper))
 }
 
 impl Drop for McpTokenRuntime {
@@ -292,25 +282,9 @@ impl Drop for McpTokenRuntime {
     }
 }
 
-fn open_token_catalog(
-    path: &Path,
-    mode: McpTokenBootstrapMode,
-) -> Result<McpTokenCatalog, McpTokenRuntimeError> {
-    if mode.permits_initialization() {
-        let parent = path.parent().ok_or(McpTokenRuntimeError::NotConfigured)?;
-        std::fs::create_dir_all(parent).map_err(McpTokenRuntimeError::CatalogDirectory)?;
-    } else if !path.is_file() {
-        return Err(McpTokenRuntimeError::NotConfigured);
-    }
-    // The existing catalog owner rejects symlink parents/files and hardlinks.
-    McpTokenCatalog::open(path).map_err(McpTokenRuntimeError::Catalog)
-}
-
 /// Failure while bootstrapping the shared token worker.
 #[derive(Debug, Error)]
 pub enum McpTokenRuntimeError {
-    #[error("token catalog directory could not be initialized")]
-    CatalogDirectory(#[source] std::io::Error),
     #[error("MCP token connection is not configured")]
     NotConfigured,
     #[error("MCP token catalog failed")]
@@ -336,6 +310,7 @@ const _: fn() = || {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_postgres::TestPostgresSchema;
 
     #[cfg(unix)]
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
@@ -346,29 +321,6 @@ mod tests {
         let root = base.join(format!("{prefix}-{}", uuid::Uuid::now_v7()));
         std::fs::create_dir(&root)?;
         Ok(root)
-    }
-
-    #[test]
-    fn explicit_bootstrap_creates_missing_parent_but_existing_mode_does_not()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let root =
-            std::env::temp_dir().join(format!("token-first-install-{}", uuid::Uuid::now_v7()));
-        let path = root
-            .join("application-support")
-            .join(TOKEN_CATALOG_FILE_NAME);
-        assert!(matches!(
-            open_token_catalog(&path, McpTokenBootstrapMode::ExistingAuthority),
-            Err(McpTokenRuntimeError::NotConfigured)
-        ));
-        assert!(!root.exists());
-        let catalog = open_token_catalog(&path, McpTokenBootstrapMode::InitializeAuthority)?;
-        assert!(catalog.list(1)?.is_empty());
-        drop(catalog);
-        let existing = open_token_catalog(&path, McpTokenBootstrapMode::ExistingAuthority)?;
-        assert!(existing.list(1)?.is_empty());
-        drop(existing);
-        std::fs::remove_dir_all(root)?;
-        Ok(())
     }
 
     #[test]
@@ -396,18 +348,21 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn explicit_initialization_publishes_private_key_before_catalog_and_reopens()
+    fn postgres_explicit_initialization_publishes_private_key_before_catalog_and_reopens()
     -> Result<(), Box<dyn std::error::Error>> {
+        let schema = TestPostgresSchema::create()?;
         let root = temp_dir("unix-token-init")?;
         let application_support = root.join("Heterarchy Forge");
         let paths = TokenAuthorityPaths::for_application_support(application_support.clone());
         let key_path = application_support.join(DEFAULT_PEPPER_FILE_NAME);
-        let catalog_path = application_support.join(TOKEN_CATALOG_FILE_NAME);
 
-        let mut first = McpTokenRuntime::start(&paths, McpTokenBootstrapMode::InitializeAuthority)?;
+        let mut first = McpTokenRuntime::start(
+            schema.url(),
+            &paths,
+            McpTokenBootstrapMode::InitializeAuthority,
+        )?;
         let key_before_restart = std::fs::read(&key_path)?;
         assert_eq!(key_before_restart.len(), 32);
-        assert!(catalog_path.is_file());
         assert_eq!(
             std::fs::metadata(&application_support)?.mode() & 0o7777,
             0o700
@@ -420,8 +375,11 @@ mod tests {
         assert_eq!(std::fs::metadata(&key_path)?.nlink(), 1);
         first.shutdown()?;
 
-        let mut reopened =
-            McpTokenRuntime::start(&paths, McpTokenBootstrapMode::ExistingAuthority)?;
+        let mut reopened = McpTokenRuntime::start(
+            schema.url(),
+            &paths,
+            McpTokenBootstrapMode::ExistingAuthority,
+        )?;
         assert_eq!(std::fs::read(&key_path)?, key_before_restart);
         assert!(reopened.list(1)?.is_empty());
         reopened.shutdown()?;
@@ -431,8 +389,9 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn explicit_pepper_file_initializes_and_reopens_independently_of_catalog_dir()
+    fn postgres_explicit_pepper_file_initializes_and_reopens_independently_of_catalog_dir()
     -> Result<(), Box<dyn std::error::Error>> {
+        let schema = TestPostgresSchema::create()?;
         let root = temp_dir("unix-explicit-pepper")?;
         let application_support = root.join("Heterarchy Forge");
         let custom_pepper = root
@@ -443,13 +402,20 @@ mod tests {
             .with_pepper_file(custom_pepper.clone())?;
 
         assert!(matches!(
-            McpTokenRuntime::start(&paths, McpTokenBootstrapMode::ExistingAuthority),
+            McpTokenRuntime::start(
+                schema.url(),
+                &paths,
+                McpTokenBootstrapMode::ExistingAuthority
+            ),
             Err(McpTokenRuntimeError::NotConfigured)
         ));
         assert!(!custom_pepper.exists());
 
-        let mut initialized =
-            McpTokenRuntime::start(&paths, McpTokenBootstrapMode::InitializeAuthority)?;
+        let mut initialized = McpTokenRuntime::start(
+            schema.url(),
+            &paths,
+            McpTokenBootstrapMode::InitializeAuthority,
+        )?;
         let issued = initialized.issue(McpTokenIssueRequest::new(
             crate::McpTokenLabel::new("explicit-pepper-op".to_owned())?,
             TimestampMillis::new(10)?,
@@ -462,8 +428,11 @@ mod tests {
         assert!(!application_support.join(DEFAULT_PEPPER_FILE_NAME).exists());
         std::fs::set_permissions(&custom_pepper, std::fs::Permissions::from_mode(0o400))?;
 
-        let mut reopened =
-            McpTokenRuntime::start(&paths, McpTokenBootstrapMode::ExistingAuthority)?;
+        let mut reopened = McpTokenRuntime::start(
+            schema.url(),
+            &paths,
+            McpTokenBootstrapMode::ExistingAuthority,
+        )?;
         let authenticated = reopened
             .client()
             .authenticate(bearer)?
@@ -478,14 +447,14 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn explicit_pepper_file_rejects_existing_catalog_without_pepper_or_symlink_pepper()
+    fn postgres_explicit_pepper_file_rejects_existing_catalog_without_pepper_or_symlink_pepper()
     -> Result<(), Box<dyn std::error::Error>> {
+        let schema = TestPostgresSchema::create()?;
         let root = temp_dir("unix-explicit-pepper-recovery")?;
         let application_support = root.join("Heterarchy Forge");
         std::fs::create_dir(&application_support)?;
         std::fs::set_permissions(&application_support, std::fs::Permissions::from_mode(0o700))?;
-        let catalog_path = application_support.join(TOKEN_CATALOG_FILE_NAME);
-        drop(McpTokenCatalog::open(&catalog_path)?);
+        drop(McpTokenCatalog::open(schema.url())?);
 
         let auth_dir = root.join("auth");
         std::fs::create_dir(&auth_dir)?;
@@ -498,7 +467,7 @@ mod tests {
             McpTokenBootstrapMode::InitializeAuthority,
         ] {
             assert!(matches!(
-                McpTokenRuntime::start(&paths, mode),
+                McpTokenRuntime::start(schema.url(), &paths, mode),
                 Err(McpTokenRuntimeError::PepperRecoveryRequired)
             ));
             assert!(!missing_pepper.exists());
@@ -509,12 +478,21 @@ mod tests {
         std::fs::set_permissions(&real_pepper, std::fs::Permissions::from_mode(0o600))?;
         symlink(&real_pepper, &missing_pepper)?;
         assert!(matches!(
-            McpTokenRuntime::start(&paths, McpTokenBootstrapMode::ExistingAuthority),
+            McpTokenRuntime::start(
+                schema.url(),
+                &paths,
+                McpTokenBootstrapMode::ExistingAuthority
+            ),
             Err(McpTokenRuntimeError::PepperRecoveryRequired)
         ));
-        std::fs::remove_file(&catalog_path)?;
+
+        let empty_schema = TestPostgresSchema::create()?;
         assert!(matches!(
-            McpTokenRuntime::start(&paths, McpTokenBootstrapMode::InitializeAuthority),
+            McpTokenRuntime::start(
+                empty_schema.url(),
+                &paths,
+                McpTokenBootstrapMode::InitializeAuthority,
+            ),
             Err(McpTokenRuntimeError::Pepper(
                 McpTokenPepperError::FileSecurity
             ))
@@ -525,44 +503,16 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn existing_empty_catalog_without_key_requires_recovery_when_explicit_pepper_is_set()
+    fn postgres_corrupt_key_for_any_existing_catalog_requires_recovery_without_replacement()
     -> Result<(), Box<dyn std::error::Error>> {
-        let root = temp_dir("unix-token-recovery")?;
-        let application_support = root.join("Heterarchy Forge");
-        std::fs::create_dir(&application_support)?;
-        std::fs::set_permissions(&application_support, std::fs::Permissions::from_mode(0o700))?;
-        let key_path = application_support.join(DEFAULT_PEPPER_FILE_NAME);
-        let paths = TokenAuthorityPaths::for_application_support(application_support.clone())
-            .with_pepper_file(key_path.clone())?;
-        let catalog_path = application_support.join(TOKEN_CATALOG_FILE_NAME);
-        drop(McpTokenCatalog::open(&catalog_path)?);
-
-        for mode in [
-            McpTokenBootstrapMode::ExistingAuthority,
-            McpTokenBootstrapMode::InitializeAuthority,
-        ] {
-            assert!(matches!(
-                McpTokenRuntime::start(&paths, mode),
-                Err(McpTokenRuntimeError::PepperRecoveryRequired)
-            ));
-            assert!(!key_path.exists());
-        }
-        std::fs::remove_dir_all(root)?;
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn corrupt_key_for_any_existing_catalog_requires_recovery_without_replacement()
-    -> Result<(), Box<dyn std::error::Error>> {
+        let schema = TestPostgresSchema::create()?;
         let root = temp_dir("unix-token-corrupt-key")?;
         let application_support = root.join("Heterarchy Forge");
         std::fs::create_dir(&application_support)?;
         std::fs::set_permissions(&application_support, std::fs::Permissions::from_mode(0o700))?;
         let paths = TokenAuthorityPaths::for_application_support(application_support.clone());
-        let catalog_path = application_support.join(TOKEN_CATALOG_FILE_NAME);
         let key_path = application_support.join(DEFAULT_PEPPER_FILE_NAME);
-        drop(McpTokenCatalog::open(&catalog_path)?);
+        drop(McpTokenCatalog::open(schema.url())?);
         std::fs::write(&key_path, [0x7c; 17])?;
         std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))?;
         let corrupt_key = std::fs::read(&key_path)?;
@@ -572,7 +522,7 @@ mod tests {
             McpTokenBootstrapMode::InitializeAuthority,
         ] {
             assert!(matches!(
-                McpTokenRuntime::start(&paths, mode),
+                McpTokenRuntime::start(schema.url(), &paths, mode),
                 Err(McpTokenRuntimeError::PepperRecoveryRequired)
             ));
             assert_eq!(std::fs::read(&key_path)?, corrupt_key);
@@ -583,8 +533,9 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn persisted_key_without_catalog_resumes_only_explicit_initialization()
+    fn postgres_persisted_key_without_catalog_resumes_only_explicit_initialization()
     -> Result<(), Box<dyn std::error::Error>> {
+        let schema = TestPostgresSchema::create()?;
         let root = temp_dir("unix-token-resume")?;
         let application_support = root.join("Heterarchy Forge");
         let paths = TokenAuthorityPaths::for_application_support(application_support.clone());
@@ -594,15 +545,21 @@ mod tests {
         store.store_if_absent(&pepper)?;
 
         assert!(matches!(
-            McpTokenRuntime::start(&paths, McpTokenBootstrapMode::ExistingAuthority),
+            McpTokenRuntime::start(
+                schema.url(),
+                &paths,
+                McpTokenBootstrapMode::ExistingAuthority
+            ),
             Err(McpTokenRuntimeError::NotConfigured)
         ));
-        assert!(!application_support.join(TOKEN_CATALOG_FILE_NAME).exists());
 
-        let mut resumed =
-            McpTokenRuntime::start(&paths, McpTokenBootstrapMode::InitializeAuthority)?;
+        let mut resumed = McpTokenRuntime::start(
+            schema.url(),
+            &paths,
+            McpTokenBootstrapMode::InitializeAuthority,
+        )?;
         assert_eq!(std::fs::read(&key_path)?, vec![0x6d; 32]);
-        assert!(application_support.join(TOKEN_CATALOG_FILE_NAME).is_file());
+        assert!(McpTokenCatalog::open_existing(schema.url())?.is_some());
         resumed.shutdown()?;
         std::fs::remove_dir_all(root)?;
         Ok(())

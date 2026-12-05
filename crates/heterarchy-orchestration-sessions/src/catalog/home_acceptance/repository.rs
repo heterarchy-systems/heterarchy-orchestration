@@ -1,10 +1,10 @@
-//! Bounded SQLite reads and compare-and-set writes for Session acceptance pins.
+//! Bounded PostgreSQL reads and compare-and-set writes for Session acceptance pins.
 
 use forge_domain::{
     AgentSessionState, AuthenticatedPrincipal, OrchestrationIssuerId, TimestampMillis,
 };
 use forge_persistence::{HomeHandoffAcceptanceOutcomeKind, HomeHandoffAcceptanceOutcomeRecord};
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use postgres::GenericClient;
 use uuid::Uuid;
 
 use super::model::{
@@ -83,74 +83,89 @@ where
     if intent.issuer() != configured_issuer || intent.principal() != authenticated_principal {
         return Err(Error::Conflict);
     }
-    validate_current(&owner.connection)?;
-    let transaction = owner
-        .connection
-        .transaction_with_behavior(TransactionBehavior::Immediate)?;
-    require_current(&transaction)?;
+    let intent = *intent;
+    owner
+        .worker
+        .exec_with_clock(sample_clock, move |client, sample_clock| {
+            validate_current(client)?;
+            let mut transaction = client.transaction().map_err(|error| {
+                Error::Postgres(crate::pg_worker::redact_pg_error(
+                    "session home acceptance query",
+                    &error,
+                ))
+            })?;
+            validate_current(&mut transaction)?;
 
-    if let Some(existing) = load_record(&transaction, intent.acceptance_id())? {
-        ensure_same_intent(&existing.intent(), intent)?;
-        let outcome = match existing.state() {
-            HomeAcceptanceSessionState::Held { .. } => HomeAcceptanceSessionAcquireOutcome::Held {
-                record: existing,
-                created: false,
-            },
-            HomeAcceptanceSessionState::Resolved { .. } => {
-                HomeAcceptanceSessionAcquireOutcome::Resolved(existing)
+            if let Some(existing) = load_record(&mut transaction, intent.acceptance_id())? {
+                ensure_same_intent(&existing.intent(), &intent)?;
+                let outcome = match existing.state() {
+                    HomeAcceptanceSessionState::Held { .. } => {
+                        HomeAcceptanceSessionAcquireOutcome::Held {
+                            record: existing,
+                            created: false,
+                        }
+                    }
+                    HomeAcceptanceSessionState::Resolved { .. } => {
+                        HomeAcceptanceSessionAcquireOutcome::Resolved(existing)
+                    }
+                };
+                transaction.commit().map_err(|error| {
+                    Error::Postgres(crate::pg_worker::redact_pg_error(
+                        "session home acceptance query",
+                        &error,
+                    ))
+                })?;
+                return Ok(outcome);
             }
-        };
-        transaction.commit()?;
-        return Ok(outcome);
-    }
 
-    let session = catalog::load_session(&transaction, intent.session_id())
-        .map_err(super::catalog_error)?
-        .ok_or_else(|| {
-            session_error(AgentSessionCatalogError::SessionMissing(
-                intent.session_id(),
-            ))
-        })?;
-    if session.principal() != authenticated_principal {
-        return Err(session_error(AgentSessionCatalogError::ForeignPrincipal(
-            intent.session_id(),
-        )));
-    }
-    if session.state() != AgentSessionState::Open {
-        return Err(session_error(AgentSessionCatalogError::Transition(
-            forge_domain::AgentSessionTransitionError::AlreadyClosed,
-        )));
-    }
-    if session.revision() != intent.expected_session_revision() {
-        return Err(session_error(AgentSessionCatalogError::RevisionConflict(
-            intent.session_id(),
-        )));
-    }
+            let session = catalog::load_session_for_update(&mut transaction, intent.session_id())
+                .map_err(super::catalog_error)?
+                .ok_or_else(|| {
+                    session_error(AgentSessionCatalogError::SessionMissing(
+                        intent.session_id(),
+                    ))
+                })?;
+            if session.principal() != authenticated_principal {
+                return Err(session_error(AgentSessionCatalogError::ForeignPrincipal(
+                    intent.session_id(),
+                )));
+            }
+            if session.state() != AgentSessionState::Open {
+                return Err(session_error(AgentSessionCatalogError::Transition(
+                    forge_domain::AgentSessionTransitionError::AlreadyClosed,
+                )));
+            }
+            if session.revision() != intent.expected_session_revision() {
+                return Err(session_error(AgentSessionCatalogError::RevisionConflict(
+                    intent.session_id(),
+                )));
+            }
 
-    let acquired_at = sample_clock()?;
-    if acquired_at < session.updated_at() {
-        return Err(Error::Clock);
-    }
-    let record = HomeAcceptanceSessionRecord::held(intent, acquired_at);
-    insert_held(&transaction, &record)?;
-    let readback = load_record(&transaction, intent.acceptance_id())?.ok_or(Error::Corrupt(
-        "new Session hold disappeared inside transaction",
-    ))?;
-    if readback != record {
-        return Err(Error::Corrupt(
-            "new Session hold differs from same-transaction readback",
-        ));
-    }
-    transaction
-        .commit()
-        .map_err(|source| Error::CommitUnconfirmed {
-            acceptance_id: intent.acceptance_id(),
-            source: Box::new(source),
-        })?;
-    Ok(HomeAcceptanceSessionAcquireOutcome::Held {
-        record: readback,
-        created: true,
-    })
+            let acquired_at = sample_clock()?;
+            if acquired_at < session.updated_at() {
+                return Err(Error::Clock);
+            }
+            let record = HomeAcceptanceSessionRecord::held(&intent, acquired_at);
+            insert_held(&mut transaction, &record)?;
+            let readback = load_record(&mut transaction, intent.acceptance_id())?.ok_or(
+                Error::Corrupt("new Session hold disappeared inside transaction"),
+            )?;
+            if readback != record {
+                return Err(Error::Corrupt(
+                    "new Session hold differs from same-transaction readback",
+                ));
+            }
+            transaction
+                .commit()
+                .map_err(|source| Error::CommitUnconfirmed {
+                    acceptance_id: intent.acceptance_id(),
+                    detail: crate::pg_worker::redact_pg_error("transaction commit", &source),
+                })?;
+            Ok(HomeAcceptanceSessionAcquireOutcome::Held {
+                record: readback,
+                created: true,
+            })
+        })
 }
 
 pub(super) fn resolve<C>(
@@ -163,94 +178,108 @@ pub(super) fn resolve<C>(
 where
     C: FnOnce() -> Result<TimestampMillis, Error>,
 {
-    validate_current(&owner.connection)?;
-    let transaction = owner
-        .connection
-        .transaction_with_behavior(TransactionBehavior::Immediate)?;
-    require_current(&transaction)?;
-    if let Some(record) = load_record(&transaction, intent.acceptance_id())? {
-        ensure_same_intent(&record.intent(), intent)?;
-        if let HomeAcceptanceSessionState::Resolved {
-            resolution: stored, ..
-        } = record.state()
-        {
-            let expected = HomeAcceptanceSessionResolution::from_receipts(
-                intent,
-                source,
-                operations,
-                record_held_at(&record),
-                stored.resolved_at(),
-            )?;
-            if stored != expected {
+    let intent = *intent;
+    let source = source.clone();
+    owner
+        .worker
+        .exec_with_clock(sample_clock, move |client, sample_clock| {
+            validate_current(client)?;
+            let mut transaction = client.transaction().map_err(|error| {
+                Error::Postgres(crate::pg_worker::redact_pg_error(
+                    "session home acceptance query",
+                    &error,
+                ))
+            })?;
+            validate_current(&mut transaction)?;
+            if let Some(record) = load_record(&mut transaction, intent.acceptance_id())? {
+                ensure_same_intent(&record.intent(), &intent)?;
+                if let HomeAcceptanceSessionState::Resolved {
+                    resolution: stored, ..
+                } = record.state()
+                {
+                    let expected = HomeAcceptanceSessionResolution::from_receipts(
+                        &intent,
+                        &source,
+                        operations,
+                        record_held_at(&record),
+                        stored.resolved_at(),
+                    )?;
+                    if stored != expected {
+                        return Err(Error::Conflict);
+                    }
+                    transaction.commit().map_err(|error| {
+                        Error::Postgres(crate::pg_worker::redact_pg_error(
+                            "session home acceptance query",
+                            &error,
+                        ))
+                    })?;
+                    return Ok(record);
+                }
+
+                let held_at = record_held_at(&record);
+                let resolved_at = sample_clock()?;
+                let resolution = HomeAcceptanceSessionResolution::from_receipts(
+                    &intent,
+                    &source,
+                    operations,
+                    held_at,
+                    resolved_at,
+                )?;
+                let terminal = HomeAcceptanceSessionRecord::resolved(&intent, &resolution, held_at);
+                update_resolution(&mut transaction, &terminal, held_at)?;
+                let readback = load_record(&mut transaction, intent.acceptance_id())?
+                    .ok_or(Error::Corrupt("resolved Session hold disappeared"))?;
+                if readback != terminal {
+                    return Err(Error::Corrupt(
+                        "resolved Session hold differs from readback",
+                    ));
+                }
+                transaction
+                    .commit()
+                    .map_err(|error| Error::CommitUnconfirmed {
+                        acceptance_id: intent.acceptance_id(),
+                        detail: crate::pg_worker::redact_pg_error("transaction commit", &error),
+                    })?;
+                return Ok(readback);
+            }
+
+            // An absent row is a genuine abort only after Source and Operations have
+            // written their absorbing terminal records for this exact intent.
+            if source.outcome_kind() != HomeHandoffAcceptanceOutcomeKind::Aborted
+                || source.acceptance_id() != intent.acceptance_id()
+                || source.request() != intent.request()
+                || source.issuer() != intent.issuer()
+                || operations.outcome() != HomeHandoffAcceptanceOutcomeKind::Aborted
+                || operations.acceptance_id() != intent.acceptance_id()
+                || operations.admission().is_some()
+            {
                 return Err(Error::Conflict);
             }
-            transaction.commit()?;
-            return Ok(record);
-        }
-
-        let held_at = record_held_at(&record);
-        let resolved_at = sample_clock()?;
-        let resolution = HomeAcceptanceSessionResolution::from_receipts(
-            intent,
-            source,
-            operations,
-            held_at,
-            resolved_at,
-        )?;
-        let terminal = HomeAcceptanceSessionRecord::resolved(intent, &resolution, held_at);
-        update_resolution(&transaction, &terminal, held_at)?;
-        let readback = load_record(&transaction, intent.acceptance_id())?
-            .ok_or(Error::Corrupt("resolved Session hold disappeared"))?;
-        if readback != terminal {
-            return Err(Error::Corrupt(
-                "resolved Session hold differs from readback",
-            ));
-        }
-        transaction
-            .commit()
-            .map_err(|source| Error::CommitUnconfirmed {
-                acceptance_id: intent.acceptance_id(),
-                source: Box::new(source),
-            })?;
-        return Ok(readback);
-    }
-
-    // An absent row is a genuine abort only after Source and Operations have
-    // written their absorbing terminal records for this exact intent.
-    if source.outcome_kind() != HomeHandoffAcceptanceOutcomeKind::Aborted
-        || source.acceptance_id() != intent.acceptance_id()
-        || source.request() != intent.request()
-        || source.issuer() != intent.issuer()
-        || operations.outcome() != HomeHandoffAcceptanceOutcomeKind::Aborted
-        || operations.acceptance_id() != intent.acceptance_id()
-        || operations.admission().is_some()
-    {
-        return Err(Error::Conflict);
-    }
-    let resolved_at = sample_clock()?;
-    let resolution = HomeAcceptanceSessionResolution::from_receipts(
-        intent,
-        source,
-        operations,
-        None,
-        resolved_at,
-    )?;
-    let terminal = HomeAcceptanceSessionRecord::resolved(intent, &resolution, None);
-    insert_resolved_absent(&transaction, &terminal)?;
-    let readback = load_record(&transaction, intent.acceptance_id())?
-        .ok_or(Error::Corrupt("Aborted absent Session fence disappeared"))?;
-    if readback != terminal {
-        return Err(Error::Corrupt(
-            "Aborted absent Session differs from readback",
-        ));
-    }
-    transaction
-        .commit()
-        .map_err(|source| Error::CommitUnconfirmed {
-            acceptance_id: intent.acceptance_id(),
-            source: Box::new(source),
-        })?;
-    Ok(readback)
+            let resolved_at = sample_clock()?;
+            let resolution = HomeAcceptanceSessionResolution::from_receipts(
+                &intent,
+                &source,
+                operations,
+                None,
+                resolved_at,
+            )?;
+            let terminal = HomeAcceptanceSessionRecord::resolved(&intent, &resolution, None);
+            insert_resolved_absent(&mut transaction, &terminal)?;
+            let readback = load_record(&mut transaction, intent.acceptance_id())?
+                .ok_or(Error::Corrupt("Aborted absent Session fence disappeared"))?;
+            if readback != terminal {
+                return Err(Error::Corrupt(
+                    "Aborted absent Session differs from readback",
+                ));
+            }
+            transaction
+                .commit()
+                .map_err(|error| Error::CommitUnconfirmed {
+                    acceptance_id: intent.acceptance_id(),
+                    detail: crate::pg_worker::redact_pg_error("transaction commit", &error),
+                })?;
+            Ok(readback)
+        })
 }
 
 pub(super) fn get(
@@ -262,23 +291,40 @@ pub(super) fn get(
     if acceptance_id.is_nil() || configured_issuer.into_uuid().is_nil() {
         return Err(Error::InvalidIntent("acceptance selector"));
     }
-    let transaction = owner.connection.unchecked_transaction()?;
-    validate_current(&transaction)?;
-    let record = load_record(&transaction, acceptance_id)?;
-    if let Some(record) = record {
-        if record.intent().issuer() != configured_issuer {
-            return Err(Error::Conflict);
+    owner.worker.exec(move |client| {
+        let mut transaction = client.transaction().map_err(|error| {
+            Error::Postgres(crate::pg_worker::redact_pg_error(
+                "session home acceptance query",
+                &error,
+            ))
+        })?;
+        validate_current(&mut transaction)?;
+        let record = load_record(&mut transaction, acceptance_id)?;
+        if let Some(record) = record {
+            if record.intent().issuer() != configured_issuer {
+                return Err(Error::Conflict);
+            }
+            if principal.is_some_and(|value| value != record.intent().principal()) {
+                return Err(session_error(AgentSessionCatalogError::ForeignPrincipal(
+                    record.intent().session_id(),
+                )));
+            }
+            transaction.commit().map_err(|error| {
+                Error::Postgres(crate::pg_worker::redact_pg_error(
+                    "session home acceptance query",
+                    &error,
+                ))
+            })?;
+            return Ok(Some(record));
         }
-        if principal.is_some_and(|value| value != record.intent().principal()) {
-            return Err(session_error(AgentSessionCatalogError::ForeignPrincipal(
-                record.intent().session_id(),
-            )));
-        }
-        transaction.commit()?;
-        return Ok(Some(record));
-    }
-    transaction.commit()?;
-    Ok(None)
+        transaction.commit().map_err(|error| {
+            Error::Postgres(crate::pg_worker::redact_pg_error(
+                "session home acceptance query",
+                &error,
+            ))
+        })?;
+        Ok(None)
+    })
 }
 
 pub(super) fn pending(
@@ -296,99 +342,104 @@ pub(super) fn pending(
     if after.is_some_and(|value| value.is_nil()) {
         return Err(Error::InvalidIntent("pending page cursor"));
     }
-    let transaction = owner.connection.unchecked_transaction()?;
-    validate_current(&transaction)?;
-    let mut statement = transaction.prepare(PENDING_IDS_SQL)?;
-    let ids = statement
-        .query_map(
-            params![
-                configured_issuer.into_uuid().as_bytes(),
-                after.map(Uuid::into_bytes),
-                i64::from(limit) + 1,
-            ],
-            |row| row.get::<_, Vec<u8>>(0),
-        )?
-        .collect::<Result<Vec<_>, _>>()?;
-    drop(statement);
-    let has_more = ids.len() > usize::from(limit);
-    let mut records = Vec::with_capacity(usize::from(limit).min(ids.len()));
-    for raw_id in ids.iter().take(usize::from(limit)) {
-        let id = decode_uuid(raw_id, "pending acceptance ID")?;
-        let record = load_record(&transaction, id)?
-            .ok_or(Error::Corrupt("pending acceptance disappeared"))?;
-        if record.intent().issuer() != configured_issuer
-            || !matches!(record.state(), HomeAcceptanceSessionState::Held { .. })
-        {
-            return Err(Error::Corrupt("pending Session hold selection"));
+    owner.worker.exec(move |client| {
+        let mut transaction = client.transaction().map_err(|error| {
+            Error::Postgres(crate::pg_worker::redact_pg_error(
+                "session home acceptance query",
+                &error,
+            ))
+        })?;
+        validate_current(&mut transaction)?;
+        let issuer_bytes = configured_issuer.into_uuid().into_bytes();
+        let after_bytes = after.map(|id| id.into_bytes().to_vec());
+        let sql_limit = i64::from(limit) + 1;
+        let rows = transaction
+            .query(
+                PENDING_IDS_SQL,
+                &[
+                    &issuer_bytes.as_slice(),
+                    &after_bytes.as_deref(),
+                    &sql_limit,
+                ],
+            )
+            .map_err(|error| {
+                Error::Postgres(crate::pg_worker::redact_pg_error(
+                    "session home acceptance query",
+                    &error,
+                ))
+            })?;
+        let ids: Vec<Vec<u8>> = rows.into_iter().map(|row| row.get(0)).collect();
+        let has_more = ids.len() > usize::from(limit);
+        let mut records = Vec::with_capacity(usize::from(limit).min(ids.len()));
+        for raw_id in ids.iter().take(usize::from(limit)) {
+            let id = decode_uuid(raw_id, "pending acceptance ID")?;
+            let record = load_record(&mut transaction, id)?
+                .ok_or(Error::Corrupt("pending acceptance disappeared"))?;
+            if record.intent().issuer() != configured_issuer
+                || !matches!(record.state(), HomeAcceptanceSessionState::Held { .. })
+            {
+                return Err(Error::Corrupt("pending Session hold selection"));
+            }
+            records.push(record);
         }
-        records.push(record);
-    }
-    let next_after = if has_more {
-        records.last().map(|record| record.intent().acceptance_id())
-    } else {
-        None
-    };
-    transaction.commit()?;
-    Ok(HomeAcceptanceSessionPendingPage {
-        records,
-        next_after,
+        let next_after = if has_more {
+            records.last().map(|record| record.intent().acceptance_id())
+        } else {
+            None
+        };
+        transaction.commit().map_err(|error| {
+            Error::Postgres(crate::pg_worker::redact_pg_error(
+                "session home acceptance query",
+                &error,
+            ))
+        })?;
+        Ok(HomeAcceptanceSessionPendingPage {
+            records,
+            next_after,
+        })
     })
 }
 
 pub(super) fn ensure_unpinned(
-    transaction: &Transaction<'_>,
+    client: &mut impl GenericClient,
     session_id: forge_domain::AgentSessionId,
 ) -> Result<(), AgentSessionCatalogError> {
-    schema::validate_schema(transaction)
+    schema::validate_schema(client)
         .map_err(|error| AgentSessionCatalogError::HomeAcceptance(Box::new(error)))?;
-    let active_id: Option<Vec<u8>> = transaction
-        .query_row(
-            ACTIVE_ID_FOR_SESSION_SQL,
-            params![session_id.into_uuid().as_bytes()],
-            |row| row.get(0),
-        )
-        .optional()?;
+    let id_bytes = session_id.into_uuid().into_bytes();
+    let active_id: Option<Vec<u8>> = client
+        .query_opt(ACTIVE_ID_FOR_SESSION_SQL, &[&id_bytes.as_slice()])
+        .map_err(|error| {
+            AgentSessionCatalogError::Postgres(crate::pg_worker::redact_pg_error(
+                "session catalog query",
+                &error,
+            ))
+        })?
+        .map(|row| row.get(0));
     if active_id.is_some() {
         return Err(AgentSessionCatalogError::HomeAcceptancePending(session_id));
     }
     Ok(())
 }
 
-fn validate_current(connection: &Connection) -> Result<(), Error> {
-    let (application_id, user_version, object_count) =
-        catalog::catalog_ownership(connection).map_err(catalog_error)?;
-    if application_id != super::super::AGENT_SESSION_APPLICATION_ID
-        || user_version != super::super::AGENT_SESSION_SCHEMA_VERSION
-    {
-        return Err(Error::Catalog(Box::new(
-            AgentSessionCatalogError::Ownership {
-                application_id,
-                user_version,
-                object_count,
-            },
-        )));
-    }
-    catalog::validate_schema(connection).map_err(catalog_error)
-}
-
-fn require_current(connection: &Connection) -> Result<(), Error> {
-    validate_current(connection)
+fn validate_current(client: &mut impl GenericClient) -> Result<(), Error> {
+    catalog::validate_schema(client).map_err(catalog_error)
 }
 
 fn load_record(
-    connection: &Connection,
+    client: &mut impl GenericClient,
     acceptance_id: Uuid,
 ) -> Result<Option<HomeAcceptanceSessionRecord>, Error> {
     if acceptance_id.is_nil() {
         return Err(Error::InvalidIntent("acceptance identity"));
     }
-    load_pin_row(connection, acceptance_id)?
-        .map(|raw| decode_record(connection, &raw))
+    load_pin_row(client, acceptance_id)?
+        .map(|raw| decode_record(client, &raw))
         .transpose()
 }
 
 fn decode_record(
-    connection: &Connection,
+    client: &mut impl GenericClient,
     raw: &RawPin,
 ) -> Result<HomeAcceptanceSessionRecord, Error> {
     let acceptance_id = decode_uuid(&raw.acceptance_id, "acceptance_id")?;
@@ -434,14 +485,14 @@ fn decode_record(
     let created_at = timestamp(raw.created_at_ms, "created_at_ms")?;
 
     match raw.state {
-        0 => decode_held_record(connection, &intent, created_at, raw),
+        0 => decode_held_record(client, &intent, created_at, raw),
         1 | 2 => decode_resolved_record(&intent, created_at, raw),
         _ => Err(Error::Corrupt("Session pin state")),
     }
 }
 
 fn decode_held_record(
-    connection: &Connection,
+    client: &mut impl GenericClient,
     intent: &HomeAcceptanceSessionIntent,
     created_at: TimestampMillis,
     raw: &RawPin,
@@ -460,7 +511,7 @@ fn decode_held_record(
     {
         return Err(Error::Corrupt("Held Session pin fields"));
     }
-    let session = catalog::load_session(connection, intent.session_id())?
+    let session = catalog::load_session(client, intent.session_id())?
         .ok_or(Error::Corrupt("Held Session row is missing"))?;
     if session.state() != AgentSessionState::Open
         || session.revision() != intent.expected_session_revision()
@@ -557,7 +608,7 @@ fn decode_resolved_record(
 }
 
 fn insert_held(
-    transaction: &Transaction<'_>,
+    client: &mut impl GenericClient,
     record: &HomeAcceptanceSessionRecord,
 ) -> Result<(), Error> {
     let intent = record.intent();
@@ -570,20 +621,29 @@ fn insert_held(
     let session_id = intent.session_id().into_uuid().into_bytes();
     let request_digest = intent.request_digest();
     let snapshot = intent.canonical_request_snapshot();
-    let changed = transaction.execute(
-        INSERT_HELD_SQL,
-        params![
-            acceptance_id.as_slice(),
-            issuer_id.as_slice(),
-            session_id.as_slice(),
-            principal_kind,
-            principal_id.as_slice(),
-            intent.expected_session_revision().get(),
-            request_digest.as_slice(),
-            snapshot.as_slice(),
-            acquired_at.get(),
-        ],
-    )?;
+    let expected_revision = intent.expected_session_revision().get();
+    let acquired_at_ms = acquired_at.get();
+    let changed = client
+        .execute(
+            INSERT_HELD_SQL,
+            &[
+                &acceptance_id.as_slice(),
+                &issuer_id.as_slice(),
+                &session_id.as_slice(),
+                &principal_kind,
+                &principal_id.as_slice(),
+                &expected_revision,
+                &request_digest.as_slice(),
+                &snapshot.as_slice(),
+                &acquired_at_ms,
+            ],
+        )
+        .map_err(|error| {
+            Error::Postgres(crate::pg_worker::redact_pg_error(
+                "session home acceptance query",
+                &error,
+            ))
+        })?;
     if changed != 1 {
         return Err(Error::Corrupt("Session hold insert count"));
     }
@@ -591,7 +651,7 @@ fn insert_held(
 }
 
 fn insert_resolved_absent(
-    transaction: &Transaction<'_>,
+    client: &mut impl GenericClient,
     record: &HomeAcceptanceSessionRecord,
 ) -> Result<(), Error> {
     let intent = record.intent();
@@ -612,27 +672,39 @@ fn insert_resolved_absent(
     let request_digest = intent.request_digest();
     let snapshot = intent.canonical_request_snapshot();
     let operations_digest = operations.resolution_digest();
-    let changed = transaction.execute(
-        INSERT_RESOLVED_ABSENT_SQL,
-        params![
-            acceptance_id.as_slice(),
-            issuer_id.as_slice(),
-            session_id.as_slice(),
-            principal_kind,
-            principal_id.as_slice(),
-            intent.expected_session_revision().get(),
-            request_digest.as_slice(),
-            snapshot.as_slice(),
-            resolution.resolved_at().get(),
-            source_digest.as_slice(),
-            source_at.get(),
-            operations_digest.as_slice(),
-            Option::<&[u8]>::None,
-            Option::<&[u8]>::None,
-            Option::<i64>::None,
-            resolution.resolved_at().get(),
-        ],
-    )?;
+    let expected_revision = intent.expected_session_revision().get();
+    let resolved_at_ms = resolution.resolved_at().get();
+    let source_at_ms = source_at.get();
+    let none_bytes: Option<&[u8]> = None;
+    let none_i64: Option<i64> = None;
+    let changed = client
+        .execute(
+            INSERT_RESOLVED_ABSENT_SQL,
+            &[
+                &acceptance_id.as_slice(),
+                &issuer_id.as_slice(),
+                &session_id.as_slice(),
+                &principal_kind,
+                &principal_id.as_slice(),
+                &expected_revision,
+                &request_digest.as_slice(),
+                &snapshot.as_slice(),
+                &resolved_at_ms,
+                &source_digest.as_slice(),
+                &source_at_ms,
+                &operations_digest.as_slice(),
+                &none_bytes,
+                &none_bytes,
+                &none_i64,
+                &resolved_at_ms,
+            ],
+        )
+        .map_err(|error| {
+            Error::Postgres(crate::pg_worker::redact_pg_error(
+                "session home acceptance query",
+                &error,
+            ))
+        })?;
     if changed != 1 {
         return Err(Error::Corrupt("absent Session resolution insert count"));
     }
@@ -640,7 +712,7 @@ fn insert_resolved_absent(
 }
 
 fn update_resolution(
-    transaction: &Transaction<'_>,
+    client: &mut impl GenericClient,
     record: &HomeAcceptanceSessionRecord,
     held_at: Option<TimestampMillis>,
 ) -> Result<(), Error> {
@@ -663,24 +735,37 @@ fn update_resolution(
     if admission.is_some_and(|value| value.session_hold().acquired_at() != held_at) {
         return Err(Error::Conflict);
     }
-    let changed = transaction.execute(
-        UPDATE_RESOLUTION_SQL,
-        params![
-            state,
-            source_outcome,
-            source_digest.as_slice(),
-            source_at.get(),
-            ops_digest.as_slice(),
-            admission_id.as_ref().map(<[u8; 16]>::as_slice),
-            admission_digest
-                .as_ref()
-                .map(<[u8; DIGEST_BYTES]>::as_slice),
-            operations_held_at,
-            resolution.resolved_at().get(),
-            intent.acceptance_id().as_bytes(),
-            intent.request_digest().as_slice(),
-        ],
-    )?;
+    let acceptance_id = intent.acceptance_id().into_bytes();
+    let request_digest = intent.request_digest();
+    let source_at_ms = source_at.get();
+    let resolved_at_ms = resolution.resolved_at().get();
+    let admission_id_slice = admission_id.as_ref().map(<[u8; 16]>::as_slice);
+    let admission_digest_slice = admission_digest
+        .as_ref()
+        .map(<[u8; DIGEST_BYTES]>::as_slice);
+    let changed = client
+        .execute(
+            UPDATE_RESOLUTION_SQL,
+            &[
+                &state,
+                &source_outcome,
+                &source_digest.as_slice(),
+                &source_at_ms,
+                &ops_digest.as_slice(),
+                &admission_id_slice,
+                &admission_digest_slice,
+                &operations_held_at,
+                &resolved_at_ms,
+                &acceptance_id.as_slice(),
+                &request_digest.as_slice(),
+            ],
+        )
+        .map_err(|error| {
+            Error::Postgres(crate::pg_worker::redact_pg_error(
+                "session home acceptance query",
+                &error,
+            ))
+        })?;
     if changed != 1 {
         return Err(Error::Conflict);
     }
@@ -790,44 +875,52 @@ fn decode_uuid(bytes: &[u8], field: &'static str) -> Result<Uuid, Error> {
     Uuid::from_slice(bytes).map_err(|_| Error::Corrupt(field))
 }
 
-fn load_pin_row(connection: &Connection, acceptance_id: Uuid) -> Result<Option<RawPin>, Error> {
-    let raw = connection
-        .query_row(LOAD_PIN_ROW_SQL, params![acceptance_id.as_bytes()], |row| {
-            Ok(RawPin {
-                acceptance_id: row.get(0)?,
-                acceptance_id_length: row.get(1)?,
-                issuer_id: row.get(2)?,
-                issuer_id_length: row.get(3)?,
-                session_id: row.get(4)?,
-                session_id_length: row.get(5)?,
-                held_session_id: row.get(6)?,
-                held_session_id_length: row.get(7)?,
-                principal_kind: row.get(8)?,
-                principal_id: row.get(9)?,
-                principal_id_length: row.get(10)?,
-                session_revision: row.get(11)?,
-                request_digest: row.get(12)?,
-                request_digest_length: row.get(13)?,
-                request_snapshot: row.get(14)?,
-                request_snapshot_length: row.get(15)?,
-                state: row.get(16)?,
-                created_at_ms: row.get(17)?,
-                held_at_ms: row.get(18)?,
-                source_outcome_kind: row.get(19)?,
-                source_payload_digest: row.get(20)?,
-                source_payload_digest_length: row.get(21)?,
-                source_observed_at_ms: row.get(22)?,
-                operations_resolution_digest: row.get(23)?,
-                operations_resolution_digest_length: row.get(24)?,
-                operations_admission_id: row.get(25)?,
-                operations_admission_id_length: row.get(26)?,
-                operations_admission_digest: row.get(27)?,
-                operations_admission_digest_length: row.get(28)?,
-                operations_held_at_ms: row.get(29)?,
-                resolved_at_ms: row.get(30)?,
-            })
-        })
-        .optional()?;
+fn load_pin_row(
+    client: &mut impl GenericClient,
+    acceptance_id: Uuid,
+) -> Result<Option<RawPin>, Error> {
+    let acceptance_bytes = acceptance_id.into_bytes();
+    let raw = client
+        .query_opt(LOAD_PIN_ROW_SQL, &[&acceptance_bytes.as_slice()])
+        .map_err(|error| {
+            Error::Postgres(crate::pg_worker::redact_pg_error(
+                "session home acceptance query",
+                &error,
+            ))
+        })?
+        .map(|row| RawPin {
+            acceptance_id: row.get(0),
+            acceptance_id_length: row.get(1),
+            issuer_id: row.get(2),
+            issuer_id_length: row.get(3),
+            session_id: row.get(4),
+            session_id_length: row.get(5),
+            held_session_id: row.get(6),
+            held_session_id_length: row.get(7),
+            principal_kind: row.get(8),
+            principal_id: row.get(9),
+            principal_id_length: row.get(10),
+            session_revision: row.get(11),
+            request_digest: row.get(12),
+            request_digest_length: row.get(13),
+            request_snapshot: row.get(14),
+            request_snapshot_length: row.get(15),
+            state: row.get(16),
+            created_at_ms: row.get(17),
+            held_at_ms: row.get(18),
+            source_outcome_kind: row.get(19),
+            source_payload_digest: row.get(20),
+            source_payload_digest_length: row.get(21),
+            source_observed_at_ms: row.get(22),
+            operations_resolution_digest: row.get(23),
+            operations_resolution_digest_length: row.get(24),
+            operations_admission_id: row.get(25),
+            operations_admission_id_length: row.get(26),
+            operations_admission_digest: row.get(27),
+            operations_admission_digest_length: row.get(28),
+            operations_held_at_ms: row.get(29),
+            resolved_at_ms: row.get(30),
+        });
     Ok(raw)
 }
 

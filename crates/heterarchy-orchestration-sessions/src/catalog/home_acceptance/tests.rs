@@ -1,6 +1,4 @@
 use std::error::Error;
-use std::fs;
-use std::path::PathBuf;
 use std::sync::{Arc, Barrier};
 use std::thread;
 
@@ -14,33 +12,19 @@ use forge_domain::{
 use uuid::Uuid;
 
 use super::*;
-use crate::catalog::AGENT_SESSION_SCHEMA_VERSION;
-
-struct TestFiles {
-    root: PathBuf,
-}
-
-impl Drop for TestFiles {
-    fn drop(&mut self) {
-        let _ignored = fs::remove_dir_all(&self.root);
-    }
-}
+use crate::test_postgres::TestPostgresSchema;
 
 struct Fixture {
-    files: TestFiles,
-    path: PathBuf,
+    schema: TestPostgresSchema,
     catalog: AgentSessionCatalog,
     session_id: AgentSessionId,
     principal: AuthenticatedPrincipal,
     issuer: OrchestrationIssuerId,
 }
 
-fn fixture(label: &str, principal: AuthenticatedPrincipal) -> Result<Fixture, Box<dyn Error>> {
-    let root = std::env::temp_dir().join(format!("home-session-{label}-{}", Uuid::now_v7()));
-    fs::create_dir(&root)?;
-    let files = TestFiles { root: root.clone() };
-    let path = root.join("agent-sessions.sqlite3");
-    let mut catalog = AgentSessionCatalog::open(&path)?;
+fn fixture(principal: AuthenticatedPrincipal) -> Result<Fixture, Box<dyn Error>> {
+    let schema = TestPostgresSchema::create()?;
+    let mut catalog = AgentSessionCatalog::open(schema.database_url())?;
     let session_id = AgentSessionId::from_uuid(Uuid::now_v7());
     let request_id = AgentSessionOpenRequestId::from_uuid(Uuid::now_v7());
     let session = catalog.open_session(&OpenAgentSession::new(
@@ -53,8 +37,7 @@ fn fixture(label: &str, principal: AuthenticatedPrincipal) -> Result<Fixture, Bo
         return Err("new fixture Session unexpectedly replayed".into());
     }
     Ok(Fixture {
-        files,
-        path,
+        schema,
         catalog,
         session_id,
         principal,
@@ -186,19 +169,13 @@ fn assert_clock_failures_leave_no_hold(
 #[test]
 fn fresh_schema_replays_one_hold_and_conflicts_on_changed_intent() -> Result<(), Box<dyn Error>> {
     let Fixture {
-        files: _files,
-        path: _path,
+        schema: _schema,
         mut catalog,
         session_id,
         principal,
         issuer,
-    } = fixture("replay", AuthenticatedPrincipal::TrustedStdio)?;
+    } = fixture(AuthenticatedPrincipal::TrustedStdio)?;
     let held = intent(session_id, principal, 0xA100, issuer)?;
-    let schema_version: i64 =
-        catalog
-            .connection
-            .pragma_query_value(None, "user_version", |row| row.get(0))?;
-    assert_eq!(schema_version, AGENT_SESSION_SCHEMA_VERSION);
 
     assert_clock_failures_leave_no_hold(&mut catalog, &held, principal, issuer)?;
 
@@ -272,21 +249,28 @@ fn assert_sql_guards_preserve_hold(
     catalog: &AgentSessionCatalog,
     held: &HomeAcceptanceSessionIntent,
 ) {
+    let acceptance_bytes = held.acceptance_id().into_bytes();
+    let session_bytes = held.session_id().into_uuid().into_bytes();
     for sql in [
-        "UPDATE home_acceptance_session_pins SET session_revision=2 WHERE acceptance_id=?1",
-        "DELETE FROM home_acceptance_session_pins WHERE acceptance_id=?1",
+        "UPDATE home_acceptance_session_pins SET session_revision = 2 WHERE acceptance_id = $1",
+        "DELETE FROM home_acceptance_session_pins WHERE acceptance_id = $1",
     ] {
-        assert!(
-            catalog
-                .connection
-                .execute(sql, [held.acceptance_id().as_bytes()])
-                .is_err()
-        );
+        let result: Result<u64, HomeAcceptanceSessionError> = catalog.worker.exec(move |client| {
+            client
+                .execute(sql, &[&acceptance_bytes.as_slice()])
+                .map_err(|error| HomeAcceptanceSessionError::Postgres(error.to_string()))
+        });
+        assert!(result.is_err());
     }
-    let direct_close = catalog.connection.execute(
-        "UPDATE agent_sessions SET state=2,updated_at_ms=22,revision=2 WHERE session_id=?1",
-        [held.session_id().into_uuid().as_bytes()],
-    );
+    let direct_close: Result<u64, HomeAcceptanceSessionError> =
+        catalog.worker.exec(move |client| {
+            client
+                .execute(
+                    "UPDATE agent_sessions SET state = 2, updated_at_ms = 22, revision = 2 WHERE session_id = $1",
+                    &[&session_bytes.as_slice()],
+                )
+                .map_err(|error| HomeAcceptanceSessionError::Postgres(error.to_string()))
+        });
     assert!(
         direct_close.is_err(),
         "SQL owner guard must fence direct close writers"
@@ -297,13 +281,12 @@ fn assert_sql_guards_preserve_hold(
 fn separate_acceptances_hold_one_session_and_recovery_pages_are_bounded()
 -> Result<(), Box<dyn Error>> {
     let Fixture {
-        files: _files,
-        path: _path,
+        schema: _schema,
         mut catalog,
         session_id,
         principal,
         issuer,
-    } = fixture("multiple", AuthenticatedPrincipal::TrustedStdio)?;
+    } = fixture(AuthenticatedPrincipal::TrustedStdio)?;
     let first = intent(session_id, principal, 0xA300, issuer)?;
     let second = intent(session_id, principal, 0xA400, issuer)?;
     assert!(matches!(
@@ -341,13 +324,12 @@ fn separate_acceptances_hold_one_session_and_recovery_pages_are_bounded()
 fn acquisition_conflicts_when_session_is_closed_or_revision_is_stale() -> Result<(), Box<dyn Error>>
 {
     let Fixture {
-        files: _files,
-        path: _path,
+        schema: _schema,
         mut catalog,
         session_id,
         principal,
         issuer,
-    } = fixture("stale", AuthenticatedPrincipal::TrustedStdio)?;
+    } = fixture(AuthenticatedPrincipal::TrustedStdio)?;
     let value = intent(session_id, principal, 0xA500, issuer)?;
     let closed = catalog.close(
         session_id,
@@ -381,13 +363,12 @@ fn acquisition_conflicts_when_session_is_closed_or_revision_is_stale() -> Result
 fn stale_expected_revision_on_an_open_session_is_a_revision_conflict() -> Result<(), Box<dyn Error>>
 {
     let Fixture {
-        files: _files,
-        path: _path,
+        schema: _schema,
         mut catalog,
         session_id,
         principal,
         issuer,
-    } = fixture("stale-open-revision", AuthenticatedPrincipal::TrustedStdio)?;
+    } = fixture(AuthenticatedPrincipal::TrustedStdio)?;
     let stale = intent_with_session_revision(
         session_id,
         principal,
@@ -420,15 +401,14 @@ fn stale_expected_revision_on_an_open_session_is_a_revision_conflict() -> Result
 fn two_catalog_connections_serialize_close_against_hold_acquisition() -> Result<(), Box<dyn Error>>
 {
     let Fixture {
-        files: _files,
-        path,
+        schema,
         catalog: observer,
         session_id,
         principal,
         issuer,
-    } = fixture("close-acquire-race", AuthenticatedPrincipal::TrustedStdio)?;
-    let mut acquire_catalog = AgentSessionCatalog::open(&path)?;
-    let mut close_catalog = AgentSessionCatalog::open(&path)?;
+    } = fixture(AuthenticatedPrincipal::TrustedStdio)?;
+    let mut acquire_catalog = AgentSessionCatalog::open(schema.database_url())?;
+    let mut close_catalog = AgentSessionCatalog::open(schema.database_url())?;
     let value = intent(session_id, principal, 0xA600, issuer)?;
     let barrier = Arc::new(Barrier::new(3));
 
@@ -488,30 +468,30 @@ fn two_catalog_connections_serialize_close_against_hold_acquisition() -> Result<
                 None
             );
         }
-        _ => return Err("close and acquire did not serialize as one winner".into()),
+        other => {
+            return Err(
+                format!("close and acquire did not serialize as one winner: {other:?}").into(),
+            );
+        }
     }
     Ok(())
 }
 
 #[test]
-fn damaged_current_schema_does_not_fall_back_to_legacy_resolution() -> Result<(), Box<dyn Error>> {
+fn missing_pins_table_is_rejected_fail_closed() -> Result<(), Box<dyn Error>> {
     let Fixture {
-        files: _files,
-        path,
+        schema,
         catalog,
         session_id: _,
         principal: _,
         issuer: _,
-    } = fixture("damaged-current", AuthenticatedPrincipal::TrustedStdio)?;
-    catalog
-        .connection
-        .execute_batch("CREATE TABLE rogue_home_schema(value INTEGER)")?;
+    } = fixture(AuthenticatedPrincipal::TrustedStdio)?;
     drop(catalog);
-    let database_before = fs::read(&path)?;
+    schema.exec_sql("DROP TABLE home_acceptance_session_pins")?;
     assert!(matches!(
-        AgentSessionCatalog::open_existing_read_only(&path),
-        Err(AgentSessionCatalogError::Schema(_))
+        AgentSessionCatalog::open_existing_read_only(schema.database_url()),
+        Err(AgentSessionCatalogError::HomeAcceptance(error))
+            if matches!(error.as_ref(), HomeAcceptanceSessionError::Schema(_))
     ));
-    assert_eq!(fs::read(&path)?, database_before);
     Ok(())
 }

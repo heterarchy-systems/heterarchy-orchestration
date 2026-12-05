@@ -4,7 +4,7 @@
 //! deletion evidence belongs to the orchestrator/Operations saga.
 
 use forge_domain::TimestampMillis;
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use postgres::GenericClient;
 use uuid::Uuid;
 
 use super::{
@@ -12,8 +12,8 @@ use super::{
     AgentProfileProviderFamily, AgentProfileRevision, AgentProfileRuntimeSessionId,
     AgentProfileRuntimeSessionRevision, AgentProfileRuntimeSessionState,
     MAX_PROVIDER_CONVERSATION_ID_BYTES, decode_provider, decode_runtime_state, decode_uuid,
-    encode_lifecycle, encode_runtime_state, load_profile, validate_optional_text,
-    validate_schema_sql,
+    encode_lifecycle, encode_runtime_state, load_profile_for_update, validate_optional_text,
+    validate_table_exists,
 };
 
 mod sql;
@@ -263,35 +263,44 @@ impl AgentProfileDeletionIntentPage {
     }
 }
 
-pub(super) fn create_schema(transaction: &Transaction<'_>) -> Result<(), AgentProfileError> {
-    transaction.execute_batch(PROFILE_DELETION_REQUESTS_TABLE_SQL)?;
+pub(super) fn create_schema(client: &mut impl GenericClient) -> Result<(), AgentProfileError> {
+    client
+        .batch_execute(PROFILE_DELETION_REQUESTS_TABLE_SQL)
+        .map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile deletion query",
+                &error,
+            ))
+        })?;
     Ok(())
 }
 
 pub(super) fn create_manifest_schema(
-    transaction: &Transaction<'_>,
+    client: &mut impl GenericClient,
 ) -> Result<(), AgentProfileError> {
-    transaction.execute_batch(PROFILE_DELETION_MANIFESTS_TABLE_SQL)?;
-    transaction.execute_batch(PROFILE_DELETION_RUNTIME_ENTRIES_TABLE_SQL)?;
+    client
+        .batch_execute(PROFILE_DELETION_MANIFESTS_TABLE_SQL)
+        .map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile deletion query",
+                &error,
+            ))
+        })?;
+    client
+        .batch_execute(PROFILE_DELETION_RUNTIME_ENTRIES_TABLE_SQL)
+        .map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile deletion query",
+                &error,
+            ))
+        })?;
     Ok(())
 }
 
-pub(super) fn validate_schema(connection: &Connection) -> Result<(), AgentProfileError> {
-    validate_schema_sql(
-        connection,
-        "agent_profile_deletion_requests",
-        PROFILE_DELETION_REQUESTS_TABLE_SQL,
-    )?;
-    validate_schema_sql(
-        connection,
-        "agent_profile_deletion_manifests",
-        PROFILE_DELETION_MANIFESTS_TABLE_SQL,
-    )?;
-    validate_schema_sql(
-        connection,
-        "agent_profile_deletion_runtime_entries",
-        PROFILE_DELETION_RUNTIME_ENTRIES_TABLE_SQL,
-    )
+pub(super) fn validate_schema(client: &mut impl GenericClient) -> Result<(), AgentProfileError> {
+    validate_table_exists(client, "agent_profile_deletion_requests")?;
+    validate_table_exists(client, "agent_profile_deletion_manifests")?;
+    validate_table_exists(client, "agent_profile_deletion_runtime_entries")
 }
 
 impl AgentProfileCatalog {
@@ -304,135 +313,106 @@ impl AgentProfileCatalog {
     /// committed timestamp is retained and returned when a retry supplies a
     /// later observation time. Already Disabled or Retired Profiles are valid
     /// targets and keep their existing lifecycle revision.
-    /// If commit or the post-commit path check has an uncertain result, read
-    /// back by request ID or retry this exact command before creating another
-    /// request.
     ///
     /// # Errors
     /// Rejects missing Profiles, stale revisions, a regressed timestamp,
     /// conflicting request replay, an existing deletion request under another
-    /// identity, retired provider metadata/runtime targets, path-integrity
-    /// failures, or SQLite errors.
+    /// identity, retired provider metadata/runtime targets, or PostgreSQL errors.
     pub fn begin_profile_deletion(
         &mut self,
         command: &AgentProfileDeletionCommand,
     ) -> Result<AgentProfileDeletionIntent, AgentProfileError> {
-        self.ensure_live_binding()?;
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let Some(existing) = load_intent_by_request(&transaction, command.request_id)? {
-            if existing.profile_id != command.profile_id
-                || existing.expected_profile_revision != command.expected_profile_revision
-            {
-                return Err(AgentProfileError::ProfileDeletionRequestReplayConflict(
-                    command.request_id,
-                ));
-            }
-            transaction.commit()?;
-            self.ensure_live_binding()?;
-            return Ok(existing);
-        }
-        if let Some(existing) = load_intent_by_profile(&transaction, command.profile_id)? {
-            return Err(AgentProfileError::ProfileDeletionAlreadyRequested {
-                profile_id: command.profile_id,
-                request_id: existing.request_id,
-            });
-        }
-        let profile = load_profile(&transaction, command.profile_id)?
-            .ok_or(AgentProfileError::ProfileMissing(command.profile_id))?;
-        ensure_local_providerless_deletion_target(&transaction, &profile)?;
-        super::home_acceptance::ensure_unpinned(&transaction, profile.id())?;
-        if profile.revision() != command.expected_profile_revision {
-            return Err(AgentProfileError::ProfileRevisionConflict {
-                profile_id: command.profile_id,
-                expected: command.expected_profile_revision.get(),
-                actual: profile.revision().get(),
-            });
-        }
-        if command.requested_at < profile.updated_at() {
-            return Err(AgentProfileError::ProfileClockRegression {
-                profile_id: command.profile_id,
-                expected_at_least: profile.updated_at().get(),
-                observed: command.requested_at.get(),
-            });
-        }
-
-        let barrier_profile_revision = match profile.lifecycle_state() {
-            AgentProfileLifecycleState::Active => {
-                let next = AgentProfileRevision::new(
-                    profile
-                        .revision()
-                        .get()
-                        .checked_add(1)
-                        .ok_or(AgentProfileError::InvalidRevision(i64::MAX))?,
-                )?;
-                let changed = transaction.execute(
-                    UPDATE_PROFILE_LIFECYCLE_CAS_SQL,
-                    params![
-                        super::encode_lifecycle(AgentProfileLifecycleState::Disabled),
-                        command.requested_at.get(),
-                        next.get(),
-                        command.profile_id.into_uuid().as_bytes(),
-                        profile.revision().get(),
-                        super::encode_lifecycle(AgentProfileLifecycleState::Active),
-                    ],
-                )?;
-                if changed != 1 {
-                    return Err(AgentProfileError::Corrupt(
-                        "Profile deletion barrier compare-and-set",
+        let command = *command;
+        self.worker.exec(move |client| {
+            let mut transaction = client.transaction().map_err(|error| {
+                AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                    "profile deletion query",
+                    &error,
+                ))
+            })?;
+            if let Some(existing) = load_intent_by_request(&mut transaction, command.request_id)? {
+                if existing.profile_id != command.profile_id
+                    || existing.expected_profile_revision != command.expected_profile_revision
+                {
+                    return Err(AgentProfileError::ProfileDeletionRequestReplayConflict(
+                        command.request_id,
                     ));
                 }
-                next
+                transaction.commit().map_err(|error| {
+                    AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                        "profile deletion query",
+                        &error,
+                    ))
+                })?;
+                return Ok(existing);
             }
-            AgentProfileLifecycleState::Disabled | AgentProfileLifecycleState::Retired => {
-                profile.revision()
+            if let Some(existing) = load_intent_by_profile(&mut transaction, command.profile_id)? {
+                return Err(AgentProfileError::ProfileDeletionAlreadyRequested {
+                    profile_id: command.profile_id,
+                    request_id: existing.request_id,
+                });
             }
-        };
-        let intent = AgentProfileDeletionIntent {
-            request_id: command.request_id,
-            profile_id: command.profile_id,
-            expected_profile_revision: command.expected_profile_revision,
-            barrier_profile_revision,
-            requested_at: command.requested_at,
-        };
-        transaction.execute(
-            INSERT_DELETION_REQUEST_SQL,
-            params![
-                intent.request_id.as_bytes(),
-                intent.profile_id.into_uuid().as_bytes(),
-                intent.expected_profile_revision.get(),
-                intent.barrier_profile_revision.get(),
-                intent.requested_at.get(),
-            ],
-        )?;
-        transaction.commit()?;
-        self.ensure_live_binding()?;
-        Ok(intent)
+            let profile = load_profile_for_update(&mut transaction, command.profile_id)?
+                .ok_or(AgentProfileError::ProfileMissing(command.profile_id))?;
+            ensure_local_providerless_deletion_target(&mut transaction, &profile)?;
+            super::home_acceptance::ensure_unpinned(&mut transaction, profile.id())?;
+            if profile.revision() != command.expected_profile_revision {
+                return Err(AgentProfileError::ProfileRevisionConflict {
+                    profile_id: command.profile_id,
+                    expected: command.expected_profile_revision.get(),
+                    actual: profile.revision().get(),
+                });
+            }
+            if command.requested_at < profile.updated_at() {
+                return Err(AgentProfileError::ProfileClockRegression {
+                    profile_id: command.profile_id,
+                    expected_at_least: profile.updated_at().get(),
+                    observed: command.requested_at.get(),
+                });
+            }
+
+            let barrier_profile_revision =
+                apply_deletion_barrier(&mut transaction, &profile, command.requested_at)?;
+            let intent = AgentProfileDeletionIntent {
+                request_id: command.request_id,
+                profile_id: command.profile_id,
+                expected_profile_revision: command.expected_profile_revision,
+                barrier_profile_revision,
+                requested_at: command.requested_at,
+            };
+            insert_deletion_intent(&mut transaction, intent)?;
+            transaction.commit().map_err(|error| {
+                AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                    "profile deletion query",
+                    &error,
+                ))
+            })?;
+            Ok(intent)
+        })
     }
 
     /// Read one durable deletion intent by its exact request identity.
     ///
     /// # Errors
-    /// Returns corrupt-row, path-integrity, or SQLite errors.
+    /// Returns corrupt-row or PostgreSQL errors.
     pub fn profile_deletion_intent(
         &self,
         request_id: Uuid,
     ) -> Result<Option<AgentProfileDeletionIntent>, AgentProfileError> {
-        self.ensure_live_binding()?;
-        load_intent_by_request(&self.connection, request_id)
+        self.worker
+            .exec(move |client| load_intent_by_request(client, request_id))
     }
 
     /// Read the single durable deletion intent for one Profile, if requested.
     ///
     /// # Errors
-    /// Returns corrupt-row, path-integrity, or SQLite errors.
+    /// Returns corrupt-row or PostgreSQL errors.
     pub fn profile_deletion_intent_for_profile(
         &self,
         profile_id: AgentProfileId,
     ) -> Result<Option<AgentProfileDeletionIntent>, AgentProfileError> {
-        self.ensure_live_binding()?;
-        load_intent_by_profile(&self.connection, profile_id)
+        self.worker
+            .exec(move |client| load_intent_by_profile(client, profile_id))
     }
 
     /// Read all immutable deletion intents in bounded ascending request-ID
@@ -441,14 +421,13 @@ impl AgentProfileCatalog {
     /// restarted with `None`.
     ///
     /// # Errors
-    /// Rejects a nil cursor or limit outside 1..=32, and returns corrupt-row,
-    /// path-integrity, or SQLite errors.
+    /// Rejects a nil cursor or limit outside 1..=32, and returns corrupt-row
+    /// or PostgreSQL errors.
     pub fn profile_deletion_intents_page(
         &self,
         after_request_id: Option<Uuid>,
         limit: u32,
     ) -> Result<AgentProfileDeletionIntentPage, AgentProfileError> {
-        self.ensure_live_binding()?;
         if after_request_id.is_some_and(|id| id.is_nil()) {
             return Err(AgentProfileError::InvalidIdentity(
                 "profile_deletion_request_cursor",
@@ -465,17 +444,14 @@ impl AgentProfileCatalog {
                 });
             }
         };
-        profile_deletion_intents_page(&self.connection, after_request_id, page_size)
+        self.worker
+            .exec(move |client| profile_deletion_intents_page(client, after_request_id, page_size))
     }
 
     /// Freeze the complete Runtime Session inventory for one already persisted
     /// deletion intent. The host must first establish the Operations-side
     /// quiescence barrier. This operation copies every local Runtime row in one
-    /// Immediate transaction and does not accept a caller-provided target list.
-    ///
-    /// Exact request/revision replay returns the original freeze timestamp and
-    /// counts. Commit or post-commit uncertainty must be recovered by reading
-    /// the manifest or retrying with the same request/revision.
+    /// transaction and does not accept a caller-provided target list.
     ///
     /// # Errors
     /// Rejects missing intent/Profile, an Active Profile, stale revisions,
@@ -492,45 +468,56 @@ impl AgentProfileCatalog {
                 "profile_deletion_request_id",
             ));
         }
-        self.ensure_live_binding()?;
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let Some(existing) = load_manifest_by_request(&transaction, request_id)? {
-            if existing.profile_revision_at_freeze != expected_profile_revision {
-                return Err(AgentProfileError::ProfileDeletionManifestReplayConflict(
-                    request_id,
-                ));
+        self.worker.exec(move |client| {
+            let mut transaction = client.transaction().map_err(|error| {
+                AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                    "profile deletion query",
+                    &error,
+                ))
+            })?;
+            if let Some(existing) = load_manifest_by_request(&mut transaction, request_id)? {
+                if existing.profile_revision_at_freeze != expected_profile_revision {
+                    return Err(AgentProfileError::ProfileDeletionManifestReplayConflict(
+                        request_id,
+                    ));
+                }
+                transaction.commit().map_err(|error| {
+                    AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                        "profile deletion query",
+                        &error,
+                    ))
+                })?;
+                return Ok(existing);
             }
-            transaction.commit()?;
-            self.ensure_live_binding()?;
-            return Ok(existing);
-        }
-        let manifest = freeze_manifest_in_transaction(
-            &transaction,
-            request_id,
-            expected_profile_revision,
-            frozen_at,
-        )?;
-        transaction.commit()?;
-        self.ensure_live_binding()?;
-        Ok(manifest)
+            let manifest = freeze_manifest_in_transaction(
+                &mut transaction,
+                request_id,
+                expected_profile_revision,
+                frozen_at,
+            )?;
+            transaction.commit().map_err(|error| {
+                AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                    "profile deletion query",
+                    &error,
+                ))
+            })?;
+            Ok(manifest)
+        })
     }
 
     /// Read one immutable frozen manifest by its deletion request identity.
     ///
     /// # Errors
-    /// Returns corrupt-row, path-integrity, or SQLite errors.
+    /// Returns corrupt-row or PostgreSQL errors.
     pub fn profile_deletion_manifest(
         &self,
         request_id: Uuid,
     ) -> Result<Option<AgentProfileDeletionManifest>, AgentProfileError> {
-        self.ensure_live_binding()?;
-        load_manifest_by_request(&self.connection, request_id)
+        self.worker
+            .exec(move |client| load_manifest_by_request(client, request_id))
     }
 
-    /// Validate the complete frozen inventory in one read snapshot, streaming
-    /// rows without retaining an unbounded collection.
+    /// Validate the complete frozen inventory in one read snapshot.
     ///
     /// # Errors
     /// Rejects missing rows, changed target identities, malformed entries or counts.
@@ -538,71 +525,79 @@ impl AgentProfileCatalog {
         &self,
         request_id: Uuid,
     ) -> Result<(), AgentProfileError> {
-        self.ensure_live_binding()?;
-        let tx = self.connection.unchecked_transaction()?;
-        let manifest = load_manifest_by_request(&tx, request_id)?.ok_or(
-            AgentProfileError::ProfileDeletionManifestMissing(request_id),
-        )?;
-        validate_manifest_inventory(&tx, manifest)?;
-        tx.commit()?;
-        self.ensure_live_binding()
+        self.worker.exec(move |client| {
+            let mut transaction = client.transaction().map_err(|error| {
+                AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                    "profile deletion query",
+                    &error,
+                ))
+            })?;
+            let manifest = load_manifest_by_request(&mut transaction, request_id)?.ok_or(
+                AgentProfileError::ProfileDeletionManifestMissing(request_id),
+            )?;
+            validate_manifest_inventory(&mut transaction, manifest)?;
+            transaction.commit().map_err(|error| {
+                AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                    "profile deletion query",
+                    &error,
+                ))
+            })?;
+            Ok(())
+        })
     }
 
     /// Read one exact frozen Runtime entry without scanning preceding pages.
     ///
     /// # Errors
-    /// Rejects a missing manifest and returns corrupt-row, path-integrity, or
-    /// SQLite errors. A missing entry within an existing manifest returns None.
+    /// Rejects a missing manifest and returns corrupt-row or PostgreSQL errors.
+    /// A missing entry within an existing manifest returns None.
     pub fn profile_deletion_runtime_entry(
         &self,
         request_id: Uuid,
         runtime_session_id: AgentProfileRuntimeSessionId,
     ) -> Result<Option<AgentProfileDeletionRuntimeEntry>, AgentProfileError> {
-        self.ensure_live_binding()?;
-        let manifest = load_manifest_by_request(&self.connection, request_id)?.ok_or(
-            AgentProfileError::ProfileDeletionManifestMissing(request_id),
-        )?;
-        let raw = self
-            .connection
-            .query_row(
-                SELECT_RUNTIME_ENTRY_SQL,
-                params![
-                    request_id.as_bytes(),
-                    runtime_session_id.into_uuid().as_bytes()
-                ],
-                |row| {
-                    Ok(RawDeletionRuntimeEntry {
-                        runtime_session_id: row.get(0)?,
-                        provider_family: row.get(1)?,
-                        provider_conversation_id: row.get(2)?,
-                        original_state: row.get(3)?,
-                        original_revision: row.get(4)?,
-                    })
-                },
-            )
-            .optional()?;
-        raw.as_ref()
-            .map(|row| decode_runtime_entry(manifest, row))
-            .transpose()
+        self.worker.exec(move |client| {
+            let manifest = load_manifest_by_request(client, request_id)?.ok_or(
+                AgentProfileError::ProfileDeletionManifestMissing(request_id),
+            )?;
+            let req_bytes = request_id.into_bytes();
+            let runtime_bytes = runtime_session_id.into_uuid().into_bytes();
+            let raw = client
+                .query_opt(
+                    SELECT_RUNTIME_ENTRY_SQL,
+                    &[&req_bytes.as_slice(), &runtime_bytes.as_slice()],
+                )
+                .map_err(|error| {
+                    AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                        "profile deletion query",
+                        &error,
+                    ))
+                })?
+                .map(|row| RawDeletionRuntimeEntry {
+                    runtime_session_id: row.get(0),
+                    provider_family: row.get(1),
+                    provider_conversation_id: row.get(2),
+                    original_state: row.get(3),
+                    original_revision: row.get(4),
+                });
+            raw.as_ref()
+                .map(|row| decode_runtime_entry(manifest, row))
+                .transpose()
+        })
     }
 
     /// Read the complete frozen Runtime Session inventory in bounded UUID-keyset
-    /// pages. A `NoLinkedTarget` entry means Sessions recorded a null
-    /// conversation ID; it is not evidence that no remote operation exists.
+    /// pages.
     ///
     /// # Errors
     /// Rejects a missing manifest or a limit outside 1..=32, and returns
-    /// corrupt-row, path-integrity, or SQLite errors.
+    /// corrupt-row or PostgreSQL errors.
     pub fn profile_deletion_runtime_entries_page(
         &self,
         request_id: Uuid,
         after_runtime_id: Option<AgentProfileRuntimeSessionId>,
         limit: u32,
     ) -> Result<AgentProfileDeletionRuntimeEntryPage, AgentProfileError> {
-        self.ensure_live_binding()?;
-        let manifest = load_manifest_by_request(&self.connection, request_id)?.ok_or(
-            AgentProfileError::ProfileDeletionManifestMissing(request_id),
-        )?;
         let page_size = match usize::try_from(limit) {
             Ok(page_size)
                 if (1..=MAX_PROFILE_DELETION_RUNTIME_ENTRIES_PER_PAGE).contains(&page_size) =>
@@ -616,16 +611,16 @@ impl AgentProfileCatalog {
                 });
             }
         };
-        deletion_runtime_entries_page(&self.connection, manifest, after_runtime_id, page_size)
+        self.worker.exec(move |client| {
+            let manifest = load_manifest_by_request(client, request_id)?.ok_or(
+                AgentProfileError::ProfileDeletionManifestMissing(request_id),
+            )?;
+            deletion_runtime_entries_page(client, manifest, after_runtime_id, page_size)
+        })
     }
 
     /// Finalize local deletion for an Unbound Profile with an empty Runtime
-    /// inventory. Historical provider entries require positive external deletion
-    /// evidence that this catalog does not own, so they cannot be finalized here.
-    ///
-    /// Exact replay returns the first completed timestamp. After uncertain
-    /// commit/post-commit outcomes, read back by request ID or retry this
-    /// request before changing identity.
+    /// inventory.
     ///
     /// # Errors
     /// Rejects missing manifests/Profiles, an Active Profile, a regressed
@@ -641,38 +636,51 @@ impl AgentProfileCatalog {
                 "profile_deletion_request_id",
             ));
         }
-        self.ensure_live_binding()?;
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let manifest = load_manifest_by_request(&transaction, request_id)?.ok_or(
-            AgentProfileError::ProfileDeletionManifestMissing(request_id),
-        )?;
-        validate_manifest_inventory(&transaction, manifest)?;
-        if manifest.completed_at.is_some() {
-            transaction.commit()?;
-            self.ensure_live_binding()?;
-            return Ok(manifest);
-        }
-        let profile = load_profile(&transaction, manifest.profile_id)?
-            .ok_or(AgentProfileError::ProfileMissing(manifest.profile_id))?;
-        if profile.provider_family() != AgentProfileProviderFamily::Unbound
-            || manifest.runtime_entry_count() != 0
-        {
-            return Err(AgentProfileError::ProviderRetired);
-        }
-        let completed = finish_manifest_in_transaction(&transaction, manifest, completed_at)?;
-        transaction.commit()?;
-        self.ensure_live_binding()?;
-        Ok(completed)
+        self.worker.exec(move |client| {
+            let mut transaction = client.transaction().map_err(|error| {
+                AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                    "profile deletion query",
+                    &error,
+                ))
+            })?;
+            let manifest = load_manifest_by_request(&mut transaction, request_id)?.ok_or(
+                AgentProfileError::ProfileDeletionManifestMissing(request_id),
+            )?;
+            validate_manifest_inventory(&mut transaction, manifest)?;
+            if manifest.completed_at.is_some() {
+                transaction.commit().map_err(|error| {
+                    AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                        "profile deletion query",
+                        &error,
+                    ))
+                })?;
+                return Ok(manifest);
+            }
+            let profile = load_profile_for_update(&mut transaction, manifest.profile_id)?
+                .ok_or(AgentProfileError::ProfileMissing(manifest.profile_id))?;
+            if profile.provider_family() != AgentProfileProviderFamily::Unbound
+                || manifest.runtime_entry_count() != 0
+            {
+                return Err(AgentProfileError::ProviderRetired);
+            }
+            let completed =
+                finish_manifest_in_transaction(&mut transaction, manifest, completed_at)?;
+            transaction.commit().map_err(|error| {
+                AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                    "profile deletion query",
+                    &error,
+                ))
+            })?;
+            Ok(completed)
+        })
     }
 }
 
 fn validate_manifest_inventory(
-    connection: &Connection,
+    client: &mut impl GenericClient,
     manifest: AgentProfileDeletionManifest,
 ) -> Result<(), AgentProfileError> {
-    let intent = load_intent_by_request(connection, manifest.request_id)?
+    let intent = load_intent_by_request(client, manifest.request_id)?
         .ok_or(AgentProfileError::Corrupt("frozen deletion intent missing"))?;
     if manifest.profile_id != intent.profile_id
         || manifest.profile_revision_at_freeze < intent.barrier_profile_revision
@@ -682,22 +690,29 @@ fn validate_manifest_inventory(
             "frozen deletion intent fence changed",
         ));
     }
-    let mut statement = connection.prepare(VALIDATE_MANIFEST_INVENTORY_SQL)?;
-    let mut rows = statement.query(params![manifest.request_id.as_bytes()])?;
+    let req_bytes = manifest.request_id.into_bytes();
+    let rows = client
+        .query(VALIDATE_MANIFEST_INVENTORY_SQL, &[&req_bytes.as_slice()])
+        .map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile deletion query",
+                &error,
+            ))
+        })?;
     let mut counts = [0_u64; 3];
-    while let Some(row) = rows.next()? {
+    for row in rows {
         let raw = RawDeletionRuntimeEntry {
-            runtime_session_id: row.get(0)?,
-            provider_family: row.get(1)?,
-            provider_conversation_id: row.get(2)?,
-            original_state: row.get(3)?,
-            original_revision: row.get(4)?,
+            runtime_session_id: row.get(0),
+            provider_family: row.get(1),
+            provider_conversation_id: row.get(2),
+            original_state: row.get(3),
+            original_revision: row.get(4),
         };
         let entry = decode_runtime_entry(manifest, &raw)?;
-        let current_profile: Option<Vec<u8>> = row.get(5)?;
-        let current_family: Option<i64> = row.get(6)?;
-        let current_conversation: Option<String> = row.get(7)?;
-        let current_revision: Option<i64> = row.get(8)?;
+        let current_profile: Option<Vec<u8>> = row.get(5);
+        let current_family: Option<i64> = row.get(6);
+        let current_conversation: Option<String> = row.get(7);
+        let current_revision: Option<i64> = row.get(8);
         if current_profile.as_deref() != Some(manifest.profile_id.into_uuid().as_bytes())
             || current_family != Some(raw.provider_family)
             || current_conversation != raw.provider_conversation_id
@@ -737,17 +752,22 @@ fn validate_manifest_inventory(
 }
 
 fn ensure_local_providerless_deletion_target(
-    connection: &Connection,
+    client: &mut impl GenericClient,
     profile: &super::AgentProfile,
 ) -> Result<(), AgentProfileError> {
     if profile.provider_family() != AgentProfileProviderFamily::Unbound {
         return Err(AgentProfileError::ProviderRetired);
     }
-    let has_runtime_targets: bool = connection.query_row(
-        HAS_RUNTIME_TARGETS_SQL,
-        params![profile.id().into_uuid().as_bytes()],
-        |row| row.get(0),
-    )?;
+    let profile_bytes = profile.id().into_uuid().into_bytes();
+    let has_runtime_targets: bool = client
+        .query_one(HAS_RUNTIME_TARGETS_SQL, &[&profile_bytes.as_slice()])
+        .map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile deletion query",
+                &error,
+            ))
+        })?
+        .get(0);
     if has_runtime_targets {
         return Err(AgentProfileError::ProviderRetired);
     }
@@ -764,21 +784,21 @@ struct RawProfileDeletionIntent {
 }
 
 fn load_intent_by_request(
-    connection: &Connection,
+    client: &mut impl GenericClient,
     request_id: Uuid,
 ) -> Result<Option<AgentProfileDeletionIntent>, AgentProfileError> {
-    load_intent(connection, "request_id", request_id.as_bytes())
+    load_intent(client, "request_id", request_id.as_bytes())
 }
 
 fn load_intent_by_profile(
-    connection: &Connection,
+    client: &mut impl GenericClient,
     profile_id: AgentProfileId,
 ) -> Result<Option<AgentProfileDeletionIntent>, AgentProfileError> {
-    load_intent(connection, "profile_id", profile_id.into_uuid().as_bytes())
+    load_intent(client, "profile_id", profile_id.into_uuid().as_bytes())
 }
 
 fn load_intent(
-    connection: &Connection,
+    client: &mut impl GenericClient,
     key_column: &'static str,
     key: &[u8],
 ) -> Result<Option<AgentProfileDeletionIntent>, AgentProfileError> {
@@ -787,40 +807,52 @@ fn load_intent(
         "profile_id" => SELECT_INTENT_BY_PROFILE_SQL,
         _ => return Err(AgentProfileError::Corrupt("deletion intent lookup key")),
     };
-    let raw = connection
-        .query_row(sql, params![key], |row| {
-            Ok(RawProfileDeletionIntent {
-                request_id: row.get(0)?,
-                profile_id: row.get(1)?,
-                expected_profile_revision: row.get(2)?,
-                barrier_profile_revision: row.get(3)?,
-                requested_at: row.get(4)?,
-            })
-        })
-        .optional()?;
+    let raw = client
+        .query_opt(sql, &[&key])
+        .map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile deletion query",
+                &error,
+            ))
+        })?
+        .map(|row| RawProfileDeletionIntent {
+            request_id: row.get(0),
+            profile_id: row.get(1),
+            expected_profile_revision: row.get(2),
+            barrier_profile_revision: row.get(3),
+            requested_at: row.get(4),
+        });
     raw.as_ref().map(decode_intent).transpose()
 }
 
 fn profile_deletion_intents_page(
-    connection: &Connection,
+    client: &mut impl GenericClient,
     after_request_id: Option<Uuid>,
     page_size: usize,
 ) -> Result<AgentProfileDeletionIntentPage, AgentProfileError> {
     let lookahead_limit = i64::try_from(page_size + 1)
         .map_err(|_| AgentProfileError::Corrupt("Profile deletion intent page bound"))?;
     let after_request_id = after_request_id.map(|id| id.as_bytes().to_vec());
-    let mut statement = connection.prepare(SELECT_INTENTS_PAGE_SQL)?;
-    let mut rows = statement
-        .query_map(params![after_request_id, lookahead_limit], |row| {
-            Ok(RawProfileDeletionIntent {
-                request_id: row.get(0)?,
-                profile_id: row.get(1)?,
-                expected_profile_revision: row.get(2)?,
-                barrier_profile_revision: row.get(3)?,
-                requested_at: row.get(4)?,
-            })
+    let mut rows: Vec<RawProfileDeletionIntent> = client
+        .query(
+            SELECT_INTENTS_PAGE_SQL,
+            &[&after_request_id.as_deref(), &lookahead_limit],
+        )
+        .map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile deletion query",
+                &error,
+            ))
         })?
-        .collect::<Result<Vec<_>, _>>()?;
+        .into_iter()
+        .map(|row| RawProfileDeletionIntent {
+            request_id: row.get(0),
+            profile_id: row.get(1),
+            expected_profile_revision: row.get(2),
+            barrier_profile_revision: row.get(3),
+            requested_at: row.get(4),
+        })
+        .collect();
     let has_more = rows.len() > page_size;
     let next_request_id = if has_more {
         let id = decode_uuid(
@@ -881,27 +913,28 @@ struct RawDeletionManifest {
 }
 
 fn load_manifest_by_request(
-    connection: &Connection,
+    client: &mut impl GenericClient,
     request_id: Uuid,
 ) -> Result<Option<AgentProfileDeletionManifest>, AgentProfileError> {
-    let raw = connection
-        .query_row(
-            SELECT_MANIFEST_BY_REQUEST_SQL,
-            params![request_id.as_bytes()],
-            |row| {
-                Ok(RawDeletionManifest {
-                    request_id: row.get(0)?,
-                    profile_id: row.get(1)?,
-                    profile_revision_at_freeze: row.get(2)?,
-                    frozen_at: row.get(3)?,
-                    completed_at: row.get(4)?,
-                    runtime_entry_count: row.get(5)?,
-                    linked_target_count: row.get(6)?,
-                    no_linked_target_count: row.get(7)?,
-                })
-            },
-        )
-        .optional()?;
+    let req_bytes = request_id.into_bytes();
+    let raw = client
+        .query_opt(SELECT_MANIFEST_BY_REQUEST_SQL, &[&req_bytes.as_slice()])
+        .map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile deletion query",
+                &error,
+            ))
+        })?
+        .map(|row| RawDeletionManifest {
+            request_id: row.get(0),
+            profile_id: row.get(1),
+            profile_revision_at_freeze: row.get(2),
+            frozen_at: row.get(3),
+            completed_at: row.get(4),
+            runtime_entry_count: row.get(5),
+            linked_target_count: row.get(6),
+            no_linked_target_count: row.get(7),
+        });
     raw.as_ref().map(decode_manifest).transpose()
 }
 
@@ -954,21 +987,24 @@ struct RuntimeEntryStats {
 }
 
 fn runtime_entry_stats(
-    connection: &Connection,
+    client: &mut impl GenericClient,
     profile_id: AgentProfileId,
 ) -> Result<RuntimeEntryStats, AgentProfileError> {
-    let stats = connection.query_row(
-        RUNTIME_ENTRY_STATS_SQL,
-        params![profile_id.into_uuid().as_bytes()],
-        |row| {
-            Ok(RuntimeEntryStats {
-                total: row.get(0)?,
-                linked: row.get(1)?,
-                unlinked: row.get(2)?,
-                max_last_seen: row.get(3)?,
-            })
-        },
-    )?;
+    let profile_bytes = profile_id.into_uuid().into_bytes();
+    let row = client
+        .query_one(RUNTIME_ENTRY_STATS_SQL, &[&profile_bytes.as_slice()])
+        .map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile deletion query",
+                &error,
+            ))
+        })?;
+    let stats = RuntimeEntryStats {
+        total: row.get(0),
+        linked: row.get(1),
+        unlinked: row.get(2),
+        max_last_seen: row.get(3),
+    };
     if stats.total < 0
         || stats.linked < 0
         || stats.unlinked < 0
@@ -982,16 +1018,16 @@ fn runtime_entry_stats(
 }
 
 fn freeze_manifest_in_transaction(
-    transaction: &Transaction<'_>,
+    client: &mut impl GenericClient,
     request_id: Uuid,
     expected_profile_revision: AgentProfileRevision,
     frozen_at: TimestampMillis,
 ) -> Result<AgentProfileDeletionManifest, AgentProfileError> {
-    let intent = load_intent_by_request(transaction, request_id)?
+    let intent = load_intent_by_request(client, request_id)?
         .ok_or(AgentProfileError::ProfileDeletionIntentMissing(request_id))?;
-    let profile = load_profile(transaction, intent.profile_id)?
+    let profile = load_profile_for_update(client, intent.profile_id)?
         .ok_or(AgentProfileError::ProfileMissing(intent.profile_id))?;
-    ensure_local_providerless_deletion_target(transaction, &profile)?;
+    ensure_local_providerless_deletion_target(client, &profile)?;
     if profile.revision() != expected_profile_revision {
         return Err(AgentProfileError::ProfileRevisionConflict {
             profile_id: intent.profile_id,
@@ -1004,7 +1040,7 @@ fn freeze_manifest_in_transaction(
             "deletion manifest requires inactive Profile",
         ));
     }
-    let stats = runtime_entry_stats(transaction, intent.profile_id)?;
+    let stats = runtime_entry_stats(client, intent.profile_id)?;
     let latest_required_time = profile
         .updated_at()
         .get()
@@ -1027,25 +1063,40 @@ fn freeze_manifest_in_transaction(
         linked_target_count: decode_entry_count(stats.linked)?,
         no_linked_target_count: decode_entry_count(stats.unlinked)?,
     };
-    transaction.execute(
-        INSERT_MANIFEST_SQL,
-        params![
-            manifest.request_id.as_bytes(),
-            manifest.profile_id.into_uuid().as_bytes(),
-            manifest.profile_revision_at_freeze.get(),
-            manifest.frozen_at.get(),
-            stats.total,
-            stats.linked,
-            stats.unlinked,
-        ],
-    )?;
-    let inserted = transaction.execute(
-        FREEZE_RUNTIME_ENTRIES_SQL,
-        params![
-            manifest.request_id.as_bytes(),
-            manifest.profile_id.into_uuid().as_bytes(),
-        ],
-    )?;
+    let req_bytes = manifest.request_id.into_bytes();
+    let prof_bytes = manifest.profile_id.into_uuid().into_bytes();
+    let freeze_rev = manifest.profile_revision_at_freeze.get();
+    let frozen_at_ms = manifest.frozen_at.get();
+    client
+        .execute(
+            INSERT_MANIFEST_SQL,
+            &[
+                &req_bytes.as_slice(),
+                &prof_bytes.as_slice(),
+                &freeze_rev,
+                &frozen_at_ms,
+                &stats.total,
+                &stats.linked,
+                &stats.unlinked,
+            ],
+        )
+        .map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile deletion query",
+                &error,
+            ))
+        })?;
+    let inserted = client
+        .execute(
+            FREEZE_RUNTIME_ENTRIES_SQL,
+            &[&req_bytes.as_slice(), &prof_bytes.as_slice()],
+        )
+        .map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile deletion query",
+                &error,
+            ))
+        })?;
     if i64::try_from(inserted).ok() != Some(stats.total) {
         return Err(AgentProfileError::Corrupt(
             "Profile deletion Runtime Session freeze count changed",
@@ -1093,29 +1144,35 @@ fn decode_runtime_entry(
 }
 
 fn deletion_runtime_entries_page(
-    connection: &Connection,
+    client: &mut impl GenericClient,
     manifest: AgentProfileDeletionManifest,
     after_runtime_id: Option<AgentProfileRuntimeSessionId>,
     page_size: usize,
 ) -> Result<AgentProfileDeletionRuntimeEntryPage, AgentProfileError> {
     let limit = i64::try_from(page_size + 1)
         .map_err(|_| AgentProfileError::Corrupt("deletion Runtime entry page bound"))?;
+    let req_bytes = manifest.request_id.into_bytes();
     let after = after_runtime_id.map(|id| id.into_uuid().as_bytes().to_vec());
-    let mut statement = connection.prepare(SELECT_RUNTIME_ENTRIES_PAGE_SQL)?;
-    let mut rows = statement
-        .query_map(
-            params![manifest.request_id.as_bytes(), after, limit],
-            |row| {
-                Ok(RawDeletionRuntimeEntry {
-                    runtime_session_id: row.get(0)?,
-                    provider_family: row.get(1)?,
-                    provider_conversation_id: row.get(2)?,
-                    original_state: row.get(3)?,
-                    original_revision: row.get(4)?,
-                })
-            },
-        )?
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut rows: Vec<RawDeletionRuntimeEntry> = client
+        .query(
+            SELECT_RUNTIME_ENTRIES_PAGE_SQL,
+            &[&req_bytes.as_slice(), &after.as_deref(), &limit],
+        )
+        .map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile deletion query",
+                &error,
+            ))
+        })?
+        .into_iter()
+        .map(|row| RawDeletionRuntimeEntry {
+            runtime_session_id: row.get(0),
+            provider_family: row.get(1),
+            provider_conversation_id: row.get(2),
+            original_state: row.get(3),
+            original_revision: row.get(4),
+        })
+        .collect();
     let has_more = rows.len() > page_size;
     let next_runtime_id = if has_more {
         Some(AgentProfileRuntimeSessionId::from_uuid(decode_uuid(
@@ -1144,25 +1201,28 @@ struct FrozenRuntimeStats {
 }
 
 fn frozen_runtime_stats(
-    transaction: &Transaction<'_>,
+    client: &mut impl GenericClient,
     manifest: AgentProfileDeletionManifest,
 ) -> Result<FrozenRuntimeStats, AgentProfileError> {
     let closed_state = encode_runtime_state(AgentProfileRuntimeSessionState::Closed);
-    let stats = transaction.query_row(
-        FROZEN_RUNTIME_STATS_SQL,
-        params![
-            manifest.request_id.as_bytes(),
-            closed_state,
-            manifest.profile_id.into_uuid().as_bytes(),
-        ],
-        |row| {
-            Ok(FrozenRuntimeStats {
-                total: row.get(0)?,
-                max_last_seen: row.get(1)?,
-                non_closed: row.get(2)?,
-            })
-        },
-    )?;
+    let req_bytes = manifest.request_id.into_bytes();
+    let prof_bytes = manifest.profile_id.into_uuid().into_bytes();
+    let row = client
+        .query_one(
+            FROZEN_RUNTIME_STATS_SQL,
+            &[&req_bytes.as_slice(), &closed_state, &prof_bytes.as_slice()],
+        )
+        .map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile deletion query",
+                &error,
+            ))
+        })?;
+    let stats = FrozenRuntimeStats {
+        total: row.get(0),
+        max_last_seen: row.get(1),
+        non_closed: row.get(2),
+    };
     if stats.total < 0 || stats.non_closed < 0 {
         return Err(AgentProfileError::Corrupt(
             "negative frozen Runtime Session count",
@@ -1172,11 +1232,11 @@ fn frozen_runtime_stats(
 }
 
 fn finish_manifest_in_transaction(
-    transaction: &Transaction<'_>,
+    client: &mut impl GenericClient,
     manifest: AgentProfileDeletionManifest,
     completed_at: TimestampMillis,
 ) -> Result<AgentProfileDeletionManifest, AgentProfileError> {
-    let intent = load_intent_by_request(transaction, manifest.request_id)?.ok_or(
+    let intent = load_intent_by_request(client, manifest.request_id)?.ok_or(
         AgentProfileError::ProfileDeletionIntentMissing(manifest.request_id),
     )?;
     if intent.profile_id() != manifest.profile_id {
@@ -1184,15 +1244,15 @@ fn finish_manifest_in_transaction(
             "Profile deletion manifest intent scope",
         ));
     }
-    let profile = load_profile(transaction, manifest.profile_id)?
+    let profile = load_profile_for_update(client, manifest.profile_id)?
         .ok_or(AgentProfileError::ProfileMissing(manifest.profile_id))?;
-    ensure_local_providerless_deletion_target(transaction, &profile)?;
+    ensure_local_providerless_deletion_target(client, &profile)?;
     if profile.lifecycle_state() == AgentProfileLifecycleState::Active {
         return Err(AgentProfileError::Corrupt(
             "deletion completion requires inactive Profile",
         ));
     }
-    let stats = frozen_runtime_stats(transaction, manifest)?;
+    let stats = frozen_runtime_stats(client, manifest)?;
     if i64::try_from(manifest.runtime_entry_count).ok() != Some(stats.total) {
         return Err(AgentProfileError::Corrupt(
             "frozen Runtime Session inventory changed",
@@ -1211,10 +1271,10 @@ fn finish_manifest_in_transaction(
             observed: completed_at.get(),
         });
     }
-    ensure_frozen_runtime_revision_capacity(transaction, manifest)?;
-    close_frozen_runtime_entries(transaction, manifest, completed_at, stats.non_closed)?;
-    retire_manifest_profile(transaction, &profile, completed_at)?;
-    mark_manifest_completed(transaction, manifest.request_id, completed_at)?;
+    ensure_frozen_runtime_revision_capacity(client, manifest)?;
+    close_frozen_runtime_entries(client, manifest, completed_at, stats.non_closed)?;
+    retire_manifest_profile(client, &profile, completed_at)?;
+    mark_manifest_completed(client, manifest.request_id, completed_at)?;
     Ok(AgentProfileDeletionManifest {
         completed_at: Some(completed_at),
         ..manifest
@@ -1222,20 +1282,30 @@ fn finish_manifest_in_transaction(
 }
 
 fn ensure_frozen_runtime_revision_capacity(
-    transaction: &Transaction<'_>,
+    client: &mut impl GenericClient,
     manifest: AgentProfileDeletionManifest,
 ) -> Result<(), AgentProfileError> {
     let closed_state = encode_runtime_state(AgentProfileRuntimeSessionState::Closed);
-    let revision_maxed: bool = transaction.query_row(
-        HAS_MAX_REVISION_RUNTIME_ENTRY_SQL,
-        params![
-            manifest.request_id.as_bytes(),
-            manifest.profile_id.into_uuid().as_bytes(),
-            closed_state,
-            i64::MAX,
-        ],
-        |row| row.get(0),
-    )?;
+    let req_bytes = manifest.request_id.into_bytes();
+    let prof_bytes = manifest.profile_id.into_uuid().into_bytes();
+    let max_rev = i64::MAX;
+    let revision_maxed: bool = client
+        .query_one(
+            HAS_MAX_REVISION_RUNTIME_ENTRY_SQL,
+            &[
+                &req_bytes.as_slice(),
+                &prof_bytes.as_slice(),
+                &closed_state,
+                &max_rev,
+            ],
+        )
+        .map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile deletion query",
+                &error,
+            ))
+        })?
+        .get(0);
     if revision_maxed {
         return Err(AgentProfileError::RuntimeSessionRevisionOverflow);
     }
@@ -1243,21 +1313,31 @@ fn ensure_frozen_runtime_revision_capacity(
 }
 
 fn close_frozen_runtime_entries(
-    transaction: &Transaction<'_>,
+    client: &mut impl GenericClient,
     manifest: AgentProfileDeletionManifest,
     completed_at: TimestampMillis,
     expected_changed: i64,
 ) -> Result<(), AgentProfileError> {
     let closed_state = encode_runtime_state(AgentProfileRuntimeSessionState::Closed);
-    let changed = transaction.execute(
-        CLOSE_FROZEN_RUNTIME_ENTRIES_SQL,
-        params![
-            closed_state,
-            completed_at.get(),
-            manifest.request_id.as_bytes(),
-            manifest.profile_id.into_uuid().as_bytes(),
-        ],
-    )?;
+    let completed_at_ms = completed_at.get();
+    let req_bytes = manifest.request_id.into_bytes();
+    let prof_bytes = manifest.profile_id.into_uuid().into_bytes();
+    let changed = client
+        .execute(
+            CLOSE_FROZEN_RUNTIME_ENTRIES_SQL,
+            &[
+                &closed_state,
+                &completed_at_ms,
+                &req_bytes.as_slice(),
+                &prof_bytes.as_slice(),
+            ],
+        )
+        .map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile deletion query",
+                &error,
+            ))
+        })?;
     if i64::try_from(changed).ok() != Some(expected_changed) {
         return Err(AgentProfileError::Corrupt(
             "frozen Runtime Session close count changed",
@@ -1267,7 +1347,7 @@ fn close_frozen_runtime_entries(
 }
 
 fn retire_manifest_profile(
-    transaction: &Transaction<'_>,
+    client: &mut impl GenericClient,
     profile: &super::AgentProfile,
     completed_at: TimestampMillis,
 ) -> Result<(), AgentProfileError> {
@@ -1281,17 +1361,30 @@ fn retire_manifest_profile(
             .checked_add(1)
             .ok_or(AgentProfileError::InvalidRevision(i64::MAX))?,
     )?;
-    let changed = transaction.execute(
-        UPDATE_PROFILE_LIFECYCLE_CAS_SQL,
-        params![
-            encode_lifecycle(AgentProfileLifecycleState::Retired),
-            completed_at.get(),
-            next_revision.get(),
-            profile.id().into_uuid().as_bytes(),
-            profile.revision().get(),
-            encode_lifecycle(AgentProfileLifecycleState::Disabled),
-        ],
-    )?;
+    let retired = encode_lifecycle(AgentProfileLifecycleState::Retired);
+    let disabled = encode_lifecycle(AgentProfileLifecycleState::Disabled);
+    let completed_at_ms = completed_at.get();
+    let next_rev = next_revision.get();
+    let expected_rev = profile.revision().get();
+    let prof_bytes = profile.id().into_uuid().into_bytes();
+    let changed = client
+        .execute(
+            UPDATE_PROFILE_LIFECYCLE_CAS_SQL,
+            &[
+                &retired,
+                &completed_at_ms,
+                &next_rev,
+                &prof_bytes.as_slice(),
+                &expected_rev,
+                &disabled,
+            ],
+        )
+        .map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile deletion query",
+                &error,
+            ))
+        })?;
     if changed != 1 {
         return Err(AgentProfileError::Corrupt(
             "Profile deletion retirement compare-and-set",
@@ -1300,15 +1393,104 @@ fn retire_manifest_profile(
     Ok(())
 }
 
+fn apply_deletion_barrier(
+    client: &mut impl GenericClient,
+    profile: &super::AgentProfile,
+    requested_at: TimestampMillis,
+) -> Result<AgentProfileRevision, AgentProfileError> {
+    match profile.lifecycle_state() {
+        AgentProfileLifecycleState::Active => {
+            let next = AgentProfileRevision::new(
+                profile
+                    .revision()
+                    .get()
+                    .checked_add(1)
+                    .ok_or(AgentProfileError::InvalidRevision(i64::MAX))?,
+            )?;
+            let profile_bytes = profile.id().into_uuid().into_bytes();
+            let disabled = encode_lifecycle(AgentProfileLifecycleState::Disabled);
+            let active = encode_lifecycle(AgentProfileLifecycleState::Active);
+            let requested_at_ms = requested_at.get();
+            let next_rev = next.get();
+            let expected_rev = profile.revision().get();
+            let changed = client
+                .execute(
+                    UPDATE_PROFILE_LIFECYCLE_CAS_SQL,
+                    &[
+                        &disabled,
+                        &requested_at_ms,
+                        &next_rev,
+                        &profile_bytes.as_slice(),
+                        &expected_rev,
+                        &active,
+                    ],
+                )
+                .map_err(|error| {
+                    AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                        "profile deletion query",
+                        &error,
+                    ))
+                })?;
+            if changed != 1 {
+                return Err(AgentProfileError::Corrupt(
+                    "Profile deletion barrier compare-and-set",
+                ));
+            }
+            Ok(next)
+        }
+        AgentProfileLifecycleState::Disabled | AgentProfileLifecycleState::Retired => {
+            Ok(profile.revision())
+        }
+    }
+}
+
+fn insert_deletion_intent(
+    client: &mut impl GenericClient,
+    intent: AgentProfileDeletionIntent,
+) -> Result<(), AgentProfileError> {
+    let req_bytes = intent.request_id.into_bytes();
+    let prof_bytes = intent.profile_id.into_uuid().into_bytes();
+    let expected_rev = intent.expected_profile_revision.get();
+    let barrier_rev = intent.barrier_profile_revision.get();
+    let requested_at = intent.requested_at.get();
+    client
+        .execute(
+            INSERT_DELETION_REQUEST_SQL,
+            &[
+                &req_bytes.as_slice(),
+                &prof_bytes.as_slice(),
+                &expected_rev,
+                &barrier_rev,
+                &requested_at,
+            ],
+        )
+        .map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile deletion query",
+                &error,
+            ))
+        })?;
+    Ok(())
+}
+
 fn mark_manifest_completed(
-    transaction: &Transaction<'_>,
+    client: &mut impl GenericClient,
     request_id: Uuid,
     completed_at: TimestampMillis,
 ) -> Result<(), AgentProfileError> {
-    let changed = transaction.execute(
-        MARK_MANIFEST_COMPLETED_SQL,
-        params![completed_at.get(), request_id.as_bytes()],
-    )?;
+    let completed_at_ms = completed_at.get();
+    let req_bytes = request_id.into_bytes();
+    let changed = client
+        .execute(
+            MARK_MANIFEST_COMPLETED_SQL,
+            &[&completed_at_ms, &req_bytes.as_slice()],
+        )
+        .map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile deletion query",
+                &error,
+            ))
+        })?;
     if changed != 1 {
         return Err(AgentProfileError::Corrupt(
             "Profile deletion manifest completion compare-and-set",

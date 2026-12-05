@@ -4,40 +4,21 @@ use super::super::{
 };
 use super::*;
 use crate::catalog::{AgentSessionCatalog, HomeAcceptanceSessionAcquireOutcome};
+use crate::test_postgres::TestPostgresSchema;
 use forge_domain::{
     AgentSessionId, AgentSessionOpenRequestId, AuthenticatedPrincipal, DirectTokenId,
     OpenAgentSession,
 };
 use std::error::Error;
-use std::fs;
-use std::path::PathBuf;
 use uuid::Uuid;
 
-struct Root(PathBuf);
-
-impl Drop for Root {
-    fn drop(&mut self) {
-        if let Err(error) = fs::remove_dir_all(&self.0)
-            && self.0.exists()
-        {
-            eprintln!("failed to remove Profile Home test root: {error}");
-        }
-    }
-}
-
 struct ProfileFixture {
-    root: Root,
+    schema: TestPostgresSchema,
     profiles: AgentProfileCatalog,
     sessions: AgentSessionCatalog,
     profile: AgentProfile,
     session: forge_domain::RegisteredAgentSession,
     issuer: OrchestrationIssuerId,
-}
-
-fn root(label: &str) -> Result<Root, Box<dyn Error>> {
-    let path = std::env::temp_dir().join(format!("profile-home-{label}-{}", Uuid::now_v7()));
-    fs::create_dir(&path)?;
-    Ok(Root(path))
 }
 
 fn created_profile(
@@ -86,14 +67,14 @@ fn create_linked_session(
     Ok(opened.session().clone())
 }
 
-fn profile_fixture(label: &str) -> Result<ProfileFixture, Box<dyn Error>> {
-    let root = root(label)?;
-    let mut profiles = AgentProfileCatalog::open(root.0.join("profiles.sqlite"))?;
-    let mut sessions = AgentSessionCatalog::open(root.0.join("sessions.sqlite"))?;
+fn profile_fixture() -> Result<ProfileFixture, Box<dyn Error>> {
+    let schema = TestPostgresSchema::create()?;
+    let mut profiles = AgentProfileCatalog::open(schema.database_url())?;
+    let mut sessions = AgentSessionCatalog::open(schema.database_url())?;
     let profile = created_profile(&mut profiles, "home-recipient", 0xA100, 1)?;
     let session = create_linked_session(&mut profiles, &mut sessions, &profile, 0xA200, 2)?;
     Ok(ProfileFixture {
-        root,
+        schema,
         profiles,
         sessions,
         profile,
@@ -172,7 +153,7 @@ fn acquire_profile_pin(
 
 #[test]
 fn multiple_profile_pins_block_mutations_without_changing_profile() -> Result<(), Box<dyn Error>> {
-    let mut fixture = profile_fixture("multiple-pins")?;
+    let mut fixture = profile_fixture()?;
     let session_b = create_linked_session(
         &mut fixture.profiles,
         &mut fixture.sessions,
@@ -202,19 +183,16 @@ fn multiple_profile_pins_block_mutations_without_changing_profile() -> Result<()
     )?;
     assert_eq!(pin_a.state(), HomeAcceptanceProfileState::Held);
     assert_eq!(pin_b.state(), HomeAcceptanceProfileState::Held);
-    assert_eq!(
-        pin_a.profile_pin().ok_or("missing first pin")?.profile_id(),
-        pin_b
-            .profile_pin()
-            .ok_or("missing second pin")?
-            .profile_id()
-    );
+    let first_pin_profile = pin_a.profile_pin().ok_or("missing first pin")?.profile_id();
+    let second_pin_profile = pin_b
+        .profile_pin()
+        .ok_or("missing second pin")?
+        .profile_id();
+    assert_eq!(first_pin_profile, second_pin_profile);
 
     let original = fixture
         .profiles
-        .list_profiles(4)?
-        .into_iter()
-        .find(|item| item.id() == fixture.profile.id())
+        .resolve(fixture.profile.id())?
         .ok_or("Pinned Profile disappeared")?;
     let command = ProfileMutationCommand::new(
         Uuid::from_u128(0xA700),
@@ -246,13 +224,17 @@ fn multiple_profile_pins_block_mutations_without_changing_profile() -> Result<()
             )?),
         Err(AgentProfileError::HomeAcceptanceProfilePinned)
     ));
-    assert!(fixture.profiles
-        .connection
-        .execute(
-            "UPDATE agent_profile_capabilities SET capability='manual-override' WHERE profile_id=?1",
-            [fixture.profile.id().into_uuid().as_bytes()],
-        )
-        .is_err());
+    let profile_bytes = fixture.profile.id().into_uuid().into_bytes();
+    let direct_cap_update: Result<u64, AgentProfileError> =
+        fixture.profiles.worker.exec(move |client| {
+            client
+                .execute(
+                    "UPDATE agent_profile_capabilities SET capability = 'manual-override' WHERE profile_id = $1",
+                    &[&profile_bytes.as_slice()],
+                )
+                .map_err(|error| AgentProfileError::Postgres(error.to_string()))
+        });
+    assert!(direct_cap_update.is_err());
     let actual = fixture
         .profiles
         .list_profiles(4)?
@@ -277,28 +259,14 @@ fn multiple_profile_pins_block_mutations_without_changing_profile() -> Result<()
 #[test]
 fn current_profile_reopen_preserves_logical_link_history_without_fabricating_pins()
 -> Result<(), Box<dyn Error>> {
-    let fixture = profile_fixture("canonical-profile-reopen")?;
+    let fixture = profile_fixture()?;
     let history_before = fixture
         .profiles
         .logical_session_history(fixture.profile.id())?;
     assert_eq!(history_before.links().len(), 1);
-    assert_eq!(
-        fixture
-            .profiles
-            .connection
-            .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
-        super::super::AGENT_PROFILE_SCHEMA_VERSION,
-    );
     drop(fixture.profiles);
-    let profile_path = fixture.root.0.join("profiles.sqlite");
 
-    let reopened = AgentProfileCatalog::open(profile_path)?;
-    assert_eq!(
-        reopened
-            .connection
-            .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
-        super::super::AGENT_PROFILE_SCHEMA_VERSION,
-    );
+    let reopened = AgentProfileCatalog::open(fixture.schema.database_url())?;
     assert_eq!(
         reopened.resolve(fixture.profile.id())?.as_ref(),
         Some(&fixture.profile)
@@ -311,11 +279,17 @@ fn current_profile_reopen_preserves_logical_link_history_without_fabricating_pin
         reopened.logical_session_history(fixture.profile.id())?,
         history_before
     );
-    let pin_count: i64 = reopened.connection.query_row(
-        "SELECT COUNT(*) FROM agent_profile_home_acceptance_pins",
-        [],
-        |row| row.get(0),
-    )?;
+    let pin_count: i64 = reopened
+        .worker
+        .exec(|client| -> Result<i64, AgentProfileError> {
+            let row = client
+                .query_one(
+                    "SELECT COUNT(*) FROM agent_profile_home_acceptance_pins",
+                    &[],
+                )
+                .map_err(|error| AgentProfileError::Postgres(error.to_string()))?;
+            Ok(row.get(0))
+        })?;
     assert_eq!(pin_count, 0, "canonical reopen fabricates no Home pin");
     Ok(())
 }

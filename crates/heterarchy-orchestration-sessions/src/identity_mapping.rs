@@ -61,13 +61,13 @@ pub enum AgentIdentityMappingError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_postgres::TestPostgresSchema;
     use crate::{AgentProfileCreationOrigin, CreateAgentProfile};
     use forge_domain::{AgentSessionOpenRequestId, OpenAgentSession};
     use std::error::Error;
-    use std::fs;
 
     struct Fixture {
-        root: std::path::PathBuf,
+        _schema: TestPostgresSchema,
         profiles: AgentProfileCatalog,
         sessions: AgentSessionCatalog,
         principal: AuthenticatedPrincipal,
@@ -75,14 +75,10 @@ mod tests {
         session_id: AgentSessionId,
     }
 
-    fn fixture(name: &str) -> Result<Fixture, Box<dyn Error>> {
-        let root = std::env::temp_dir().join(format!(
-            "orchestration-agent-identity-mapping-{name}-{}",
-            Uuid::now_v7()
-        ));
-        fs::create_dir(&root)?;
-        let mut profiles = AgentProfileCatalog::open(root.join("agent-profiles.sqlite3"))?;
-        let mut sessions = AgentSessionCatalog::open(root.join("agent-sessions.sqlite3"))?;
+    fn fixture() -> Result<Fixture, Box<dyn Error>> {
+        let schema = TestPostgresSchema::create()?;
+        let mut profiles = AgentProfileCatalog::open(schema.database_url())?;
+        let mut sessions = AgentSessionCatalog::open(schema.database_url())?;
         let profile_id = AgentProfileId::from_uuid(Uuid::from_u128(0xD101))?;
         let profile = CreateAgentProfile::new(
             profile_id,
@@ -105,7 +101,7 @@ mod tests {
             TimestampMillis::new(11)?,
         ))?;
         Ok(Fixture {
-            root,
+            _schema: schema,
             profiles,
             sessions,
             principal,
@@ -117,7 +113,7 @@ mod tests {
     #[test]
     fn verified_session_link_is_idempotent_and_preserves_session_authority()
     -> Result<(), Box<dyn Error>> {
-        let mut fixture = fixture("verified")?;
+        let mut fixture = fixture()?;
         let before = fixture
             .sessions
             .resolve(fixture.session_id, fixture.principal)?
@@ -150,15 +146,12 @@ mod tests {
             .resolve(fixture.session_id, fixture.principal)?
             .ok_or("session missing after link")?;
         assert_eq!(before, after);
-        drop(fixture.profiles);
-        drop(fixture.sessions);
-        fs::remove_dir_all(fixture.root)?;
         Ok(())
     }
 
     #[test]
     fn missing_session_is_rejected_before_profile_mapping_mutation() -> Result<(), Box<dyn Error>> {
-        let mut fixture = fixture("missing")?;
+        let mut fixture = fixture()?;
         let missing = AgentSessionId::from_uuid(Uuid::from_u128(0xD106));
         let result = link_existing_logical_session(
             &mut fixture.profiles,
@@ -174,15 +167,12 @@ mod tests {
             Err(AgentIdentityMappingError::SessionNotFound)
         ));
         assert_eq!(fixture.profiles.logical_session_link(missing)?, None);
-        drop(fixture.profiles);
-        drop(fixture.sessions);
-        fs::remove_dir_all(fixture.root)?;
         Ok(())
     }
 
     #[test]
     fn one_logical_session_cannot_map_to_two_profiles() -> Result<(), Box<dyn Error>> {
-        let mut fixture = fixture("profile-conflict")?;
+        let mut fixture = fixture()?;
         let _first = link_existing_logical_session(
             &mut fixture.profiles,
             &fixture.sessions,
@@ -219,9 +209,6 @@ mod tests {
                 AgentProfileError::LogicalSessionProfileConflict { .. }
             ))
         ));
-        drop(fixture.profiles);
-        drop(fixture.sessions);
-        fs::remove_dir_all(fixture.root)?;
         Ok(())
     }
 }

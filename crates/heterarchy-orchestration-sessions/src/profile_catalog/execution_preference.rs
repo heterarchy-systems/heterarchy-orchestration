@@ -9,12 +9,12 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use postgres::GenericClient;
 use uuid::Uuid;
 
 use super::{
     AgentProfileError, AgentProfileId, MAX_CAPABILITIES, MAX_CAPABILITY_BYTES,
-    MAX_PROVIDER_PREFERENCE_BYTES, normalize_sql, validate_optional_text, validate_text,
+    MAX_PROVIDER_PREFERENCE_BYTES, validate_optional_text, validate_table_exists, validate_text,
 };
 
 const ROLE_PROMPT_DIGEST_BYTES: usize = 32;
@@ -300,232 +300,183 @@ impl ExecutionPreference {
 mod sql;
 
 use sql::{
-    DELETE_PROFILE_CAPABILITIES_SQL, DELETE_PROFILE_PREFERENCE_SQL, INSERT_MUTATION_CAPABILITY_SQL,
-    INSERT_MUTATION_PREFERENCE_SQL, INSERT_PROFILE_CAPABILITY_SQL, INSERT_PROFILE_PREFERENCE_SQL,
-    LEGACY_MUTATION_PREFERENCES_TABLE_SQL, LEGACY_PREFERENCES_TABLE_SQL,
-    MUTATION_PREFERENCES_TABLE_SQL, OBJECTS, PREFERENCES_DELETE_GUARD_SQL,
-    PREFERENCES_INSERT_GUARD_SQL, PREFERENCES_TABLE_SQL, PREFERENCES_UPDATE_GUARD_SQL,
-    SELECT_MUTATION_CAPABILITIES_SQL, SELECT_MUTATION_PREFERENCE_SQL,
-    SELECT_PROFILE_CAPABILITIES_SQL, SELECT_PROFILE_EXECUTION_CAPABILITIES_BY_IDS_SQL,
-    SELECT_PROFILE_PREFERENCE_SQL, SELECT_PROFILE_PREFERENCES_BY_IDS_SQL, SELECT_SCHEMA_SQL,
+    DDL_STATEMENTS, DELETE_PROFILE_CAPABILITIES_SQL, DELETE_PROFILE_PREFERENCE_SQL,
+    INSERT_MUTATION_CAPABILITY_SQL, INSERT_MUTATION_PREFERENCE_SQL, INSERT_PROFILE_CAPABILITY_SQL,
+    INSERT_PROFILE_PREFERENCE_SQL, SELECT_MUTATION_CAPABILITIES_SQL,
+    SELECT_MUTATION_PREFERENCE_SQL, SELECT_PROFILE_CAPABILITIES_SQL,
+    SELECT_PROFILE_EXECUTION_CAPABILITIES_BY_IDS_SQL, SELECT_PROFILE_PREFERENCE_SQL,
+    SELECT_PROFILE_PREFERENCES_BY_IDS_SQL, TABLE_NAMES,
 };
 
-pub(in crate::profile_catalog) const OBJECT_COUNT: i64 = 10;
-
 pub(in crate::profile_catalog) fn create_schema(
-    transaction: &Transaction<'_>,
+    client: &mut impl GenericClient,
 ) -> Result<(), AgentProfileError> {
-    for (_, _, sql) in OBJECTS {
-        transaction.execute_batch(sql)?;
-    }
-    Ok(())
-}
-
-fn normalize_schema_object_sql(kind: &str, name: &str, sql: &str) -> String {
-    let normalized = normalize_sql(sql);
-    if kind == "table" {
-        let quoted_spaced = format!("CREATE TABLE \"{name}\" (");
-        if let Some(body) = normalized.strip_prefix(&quoted_spaced) {
-            return format!("CREATE TABLE {name} ({body}");
-        }
-        let quoted_tight = format!("CREATE TABLE \"{name}\"(");
-        if let Some(body) = normalized.strip_prefix(&quoted_tight) {
-            return format!("CREATE TABLE {name}({body}");
-        }
-    }
-    normalized
-}
-
-fn load_normalized_table_sql(
-    connection: &Connection,
-    name: &'static str,
-) -> Result<Option<String>, AgentProfileError> {
-    let found: Option<String> = connection
-        .query_row(SELECT_SCHEMA_SQL, params!["table", name], |row| row.get(0))
-        .optional()?;
-    Ok(found
-        .filter(|sql| sql.len() <= 16 * 1024)
-        .map(|sql| normalize_schema_object_sql("table", name, &sql)))
-}
-
-pub(in crate::profile_catalog) fn needs_cli_engine_check_migration(
-    connection: &Connection,
-) -> Result<bool, AgentProfileError> {
-    let pref_sql = load_normalized_table_sql(connection, "agent_profile_execution_preferences")?;
-    let mut_sql =
-        load_normalized_table_sql(connection, "agent_profile_mutation_execution_preferences")?;
-    let pref_legacy =
-        pref_sql.as_deref() == Some(normalize_sql(LEGACY_PREFERENCES_TABLE_SQL).as_str());
-    let pref_current = pref_sql.as_deref() == Some(normalize_sql(PREFERENCES_TABLE_SQL).as_str());
-    let mut_legacy =
-        mut_sql.as_deref() == Some(normalize_sql(LEGACY_MUTATION_PREFERENCES_TABLE_SQL).as_str());
-    let mut_current =
-        mut_sql.as_deref() == Some(normalize_sql(MUTATION_PREFERENCES_TABLE_SQL).as_str());
-    Ok((pref_legacy && (mut_legacy || mut_current)) || (mut_legacy && pref_current))
-}
-
-pub(in crate::profile_catalog) fn migrate_cli_engine_check(
-    transaction: &Transaction<'_>,
-) -> Result<(), AgentProfileError> {
-    let pref_sql = load_normalized_table_sql(transaction, "agent_profile_execution_preferences")?;
-    if pref_sql.as_deref() == Some(normalize_sql(LEGACY_PREFERENCES_TABLE_SQL).as_str()) {
-        let create_staging = PREFERENCES_TABLE_SQL.replacen(
-            "CREATE TABLE agent_profile_execution_preferences",
-            "CREATE TABLE agent_profile_execution_preferences__v2",
-            1,
-        );
-        transaction.execute_batch(&create_staging)?;
-        transaction.execute_batch(
-            "INSERT INTO agent_profile_execution_preferences__v2(
-                 profile_id, cli_engine, preferred_model, preferred_reasoning, role_prompt_digest
-             )
-             SELECT profile_id, cli_engine, preferred_model, preferred_reasoning, role_prompt_digest
-             FROM agent_profile_execution_preferences;
-             DROP TABLE agent_profile_execution_preferences;
-             ALTER TABLE agent_profile_execution_preferences__v2
-                 RENAME TO agent_profile_execution_preferences;",
-        )?;
-        transaction.execute_batch(PREFERENCES_INSERT_GUARD_SQL)?;
-        transaction.execute_batch(PREFERENCES_UPDATE_GUARD_SQL)?;
-        transaction.execute_batch(PREFERENCES_DELETE_GUARD_SQL)?;
-    }
-
-    let mut_sql =
-        load_normalized_table_sql(transaction, "agent_profile_mutation_execution_preferences")?;
-    if mut_sql.as_deref() == Some(normalize_sql(LEGACY_MUTATION_PREFERENCES_TABLE_SQL).as_str()) {
-        let create_staging = MUTATION_PREFERENCES_TABLE_SQL.replacen(
-            "CREATE TABLE agent_profile_mutation_execution_preferences",
-            "CREATE TABLE agent_profile_mutation_execution_preferences__v2",
-            1,
-        );
-        transaction.execute_batch(&create_staging)?;
-        transaction.execute_batch(
-            "INSERT INTO agent_profile_mutation_execution_preferences__v2(
-                 request_id, cli_engine, preferred_model, preferred_reasoning, role_prompt_digest
-             )
-             SELECT request_id, cli_engine, preferred_model, preferred_reasoning, role_prompt_digest
-             FROM agent_profile_mutation_execution_preferences;
-             DROP TABLE agent_profile_mutation_execution_preferences;
-             ALTER TABLE agent_profile_mutation_execution_preferences__v2
-                 RENAME TO agent_profile_mutation_execution_preferences;",
-        )?;
+    for sql in DDL_STATEMENTS {
+        client.batch_execute(sql).map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile preference query",
+                &error,
+            ))
+        })?;
     }
     Ok(())
 }
 
 pub(in crate::profile_catalog) fn validate_schema(
-    connection: &Connection,
+    client: &mut impl GenericClient,
 ) -> Result<(), AgentProfileError> {
-    for (kind, name, expected) in OBJECTS {
-        let found: Option<String> = connection
-            .query_row(SELECT_SCHEMA_SQL, params![kind, name], |row| row.get(0))
-            .optional()?;
-        let Some(found) = found else {
-            return Err(AgentProfileError::Schema(name));
-        };
-        if found.len() > 16 * 1024
-            || normalize_schema_object_sql(kind, name, &found) != normalize_sql(expected)
-        {
-            return Err(AgentProfileError::Schema(name));
-        }
+    for table_name in TABLE_NAMES {
+        validate_table_exists(client, table_name)?;
     }
     Ok(())
 }
 
 pub(in crate::profile_catalog) fn insert_for_profile(
-    transaction: &Transaction<'_>,
+    client: &mut impl GenericClient,
     profile_id: AgentProfileId,
     preference: &ExecutionPreference,
 ) -> Result<(), AgentProfileError> {
-    transaction.execute(
-        INSERT_PROFILE_PREFERENCE_SQL,
-        params![
-            profile_id.into_uuid().as_bytes(),
-            preference.cli_engine().encode(),
-            preference.preferred_model(),
-            preference.preferred_reasoning(),
-            preference
-                .role_prompt_ref()
-                .as_ref()
-                .map(|digest| digest.as_bytes().as_slice()),
-        ],
-    )?;
+    let profile_bytes = profile_id.into_uuid().into_bytes();
+    let cli_engine = preference.cli_engine().encode();
+    let preferred_model = preference.preferred_model();
+    let preferred_reasoning = preference.preferred_reasoning();
+    let role_prompt_ref = preference.role_prompt_ref();
+    let digest = role_prompt_ref
+        .as_ref()
+        .map(|digest| digest.as_bytes().as_slice());
+    client
+        .execute(
+            INSERT_PROFILE_PREFERENCE_SQL,
+            &[
+                &profile_bytes.as_slice(),
+                &cli_engine,
+                &preferred_model,
+                &preferred_reasoning,
+                &digest,
+            ],
+        )
+        .map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile preference query",
+                &error,
+            ))
+        })?;
     for capability in preference.capabilities() {
-        transaction.execute(
-            INSERT_PROFILE_CAPABILITY_SQL,
-            params![profile_id.into_uuid().as_bytes(), capability],
-        )?;
+        client
+            .execute(
+                INSERT_PROFILE_CAPABILITY_SQL,
+                &[&profile_bytes.as_slice(), capability],
+            )
+            .map_err(|error| {
+                AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                    "profile preference query",
+                    &error,
+                ))
+            })?;
     }
     Ok(())
 }
 
 pub(in crate::profile_catalog) fn replace_for_profile(
-    transaction: &Transaction<'_>,
+    client: &mut impl GenericClient,
     profile_id: AgentProfileId,
     preference: Option<&ExecutionPreference>,
 ) -> Result<(), AgentProfileError> {
-    transaction.execute(
-        DELETE_PROFILE_CAPABILITIES_SQL,
-        params![profile_id.into_uuid().as_bytes()],
-    )?;
-    transaction.execute(
-        DELETE_PROFILE_PREFERENCE_SQL,
-        params![profile_id.into_uuid().as_bytes()],
-    )?;
+    let profile_bytes = profile_id.into_uuid().into_bytes();
+    client
+        .execute(
+            DELETE_PROFILE_CAPABILITIES_SQL,
+            &[&profile_bytes.as_slice()],
+        )
+        .map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile preference query",
+                &error,
+            ))
+        })?;
+    client
+        .execute(DELETE_PROFILE_PREFERENCE_SQL, &[&profile_bytes.as_slice()])
+        .map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile preference query",
+                &error,
+            ))
+        })?;
     if let Some(preference) = preference {
-        insert_for_profile(transaction, profile_id, preference)?;
+        insert_for_profile(client, profile_id, preference)?;
     }
     Ok(())
 }
 
 pub(in crate::profile_catalog) fn load_for_profile(
-    connection: &Connection,
+    client: &mut impl GenericClient,
     profile_id: AgentProfileId,
 ) -> Result<Option<ExecutionPreference>, AgentProfileError> {
+    let profile_bytes = profile_id.into_uuid().into_bytes();
     load_preference_rows(
-        connection,
+        client,
         SELECT_PROFILE_PREFERENCE_SQL,
         SELECT_PROFILE_CAPABILITIES_SQL,
-        profile_id.into_uuid().as_bytes(),
+        profile_bytes.as_slice(),
     )
 }
 
 pub(in crate::profile_catalog) fn insert_for_mutation_receipt(
-    transaction: &Transaction<'_>,
+    client: &mut impl GenericClient,
     request_id: Uuid,
     preference: &ExecutionPreference,
 ) -> Result<(), AgentProfileError> {
-    transaction.execute(
-        INSERT_MUTATION_PREFERENCE_SQL,
-        params![
-            request_id.as_bytes(),
-            preference.cli_engine().encode(),
-            preference.preferred_model(),
-            preference.preferred_reasoning(),
-            preference
-                .role_prompt_ref()
-                .as_ref()
-                .map(|digest| digest.as_bytes().as_slice()),
-        ],
-    )?;
+    let request_bytes = request_id.into_bytes();
+    let cli_engine = preference.cli_engine().encode();
+    let preferred_model = preference.preferred_model();
+    let preferred_reasoning = preference.preferred_reasoning();
+    let role_prompt_ref = preference.role_prompt_ref();
+    let digest = role_prompt_ref
+        .as_ref()
+        .map(|digest| digest.as_bytes().as_slice());
+    client
+        .execute(
+            INSERT_MUTATION_PREFERENCE_SQL,
+            &[
+                &request_bytes.as_slice(),
+                &cli_engine,
+                &preferred_model,
+                &preferred_reasoning,
+                &digest,
+            ],
+        )
+        .map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile preference query",
+                &error,
+            ))
+        })?;
     for capability in preference.capabilities() {
-        transaction.execute(
-            INSERT_MUTATION_CAPABILITY_SQL,
-            params![request_id.as_bytes(), capability],
-        )?;
+        client
+            .execute(
+                INSERT_MUTATION_CAPABILITY_SQL,
+                &[&request_bytes.as_slice(), capability],
+            )
+            .map_err(|error| {
+                AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                    "profile preference query",
+                    &error,
+                ))
+            })?;
     }
     Ok(())
 }
 
 pub(in crate::profile_catalog) fn load_for_mutation_receipt(
-    connection: &Connection,
+    client: &mut impl GenericClient,
     request_id: Uuid,
 ) -> Result<Option<ExecutionPreference>, AgentProfileError> {
+    let request_bytes = request_id.into_bytes();
     load_preference_rows(
-        connection,
+        client,
         SELECT_MUTATION_PREFERENCE_SQL,
         SELECT_MUTATION_CAPABILITIES_SQL,
-        request_id.as_bytes(),
+        request_bytes.as_slice(),
     )
 }
 
@@ -537,23 +488,29 @@ struct RawExecutionPreferenceRow {
 }
 
 pub(in crate::profile_catalog) fn load_for_profiles(
-    connection: &Connection,
-    profile_ids_json: &str,
+    client: &mut impl GenericClient,
+    profile_id_bytes: &[Vec<u8>],
 ) -> Result<BTreeMap<AgentProfileId, ExecutionPreference>, AgentProfileError> {
-    if profile_ids_json == "[]" {
+    if profile_id_bytes.is_empty() {
         return Ok(BTreeMap::new());
     }
     let mut pending = BTreeMap::new();
-    let mut statement = connection.prepare(SELECT_PROFILE_PREFERENCES_BY_IDS_SQL)?;
-    let mut rows = statement.query(params![profile_ids_json])?;
-    while let Some(row) = rows.next()? {
-        let raw_profile_id: Vec<u8> = row.get(0)?;
+    let rows = client
+        .query(SELECT_PROFILE_PREFERENCES_BY_IDS_SQL, &[&profile_id_bytes])
+        .map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile preference query",
+                &error,
+            ))
+        })?;
+    for row in rows {
+        let raw_profile_id: Vec<u8> = row.get(0);
         let profile_id = super::decode_profile_id(&raw_profile_id, "profile_id")?;
         let raw = RawExecutionPreferenceRow {
-            cli_engine: row.get(1)?,
-            preferred_model: row.get(2)?,
-            preferred_reasoning: row.get(3)?,
-            role_prompt_digest: row.get(4)?,
+            cli_engine: row.get(1),
+            preferred_model: row.get(2),
+            preferred_reasoning: row.get(3),
+            role_prompt_digest: row.get(4),
         };
         if pending.insert(profile_id, (raw, Vec::new())).is_some() {
             return Err(AgentProfileError::Corrupt(
@@ -561,17 +518,24 @@ pub(in crate::profile_catalog) fn load_for_profiles(
             ));
         }
     }
-    drop(rows);
-    drop(statement);
     if pending.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let mut cap_statement = connection.prepare(SELECT_PROFILE_EXECUTION_CAPABILITIES_BY_IDS_SQL)?;
-    let mut cap_rows = cap_statement.query(params![profile_ids_json])?;
-    while let Some(row) = cap_rows.next()? {
-        let raw_profile_id: Vec<u8> = row.get(0)?;
+    let cap_rows = client
+        .query(
+            SELECT_PROFILE_EXECUTION_CAPABILITIES_BY_IDS_SQL,
+            &[&profile_id_bytes],
+        )
+        .map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile preference query",
+                &error,
+            ))
+        })?;
+    for row in cap_rows {
+        let raw_profile_id: Vec<u8> = row.get(0);
         let profile_id = super::decode_profile_id(&raw_profile_id, "profile_id")?;
-        let capability: String = row.get(1)?;
+        let capability: String = row.get(1);
         if let Some((_, capabilities)) = pending.get_mut(&profile_id) {
             push_execution_capability(capabilities, capability)?;
         }
@@ -625,29 +589,37 @@ fn build_execution_preference(
 }
 
 fn load_preference_rows(
-    connection: &Connection,
+    client: &mut impl GenericClient,
     preference_sql: &str,
     capability_sql: &str,
     key: &[u8],
 ) -> Result<Option<ExecutionPreference>, AgentProfileError> {
-    let raw: Option<RawExecutionPreferenceRow> = connection
-        .query_row(preference_sql, params![key], |row| {
-            Ok(RawExecutionPreferenceRow {
-                cli_engine: row.get(0)?,
-                preferred_model: row.get(1)?,
-                preferred_reasoning: row.get(2)?,
-                role_prompt_digest: row.get(3)?,
-            })
-        })
-        .optional()?;
+    let raw: Option<RawExecutionPreferenceRow> = client
+        .query_opt(preference_sql, &[&key])
+        .map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile preference query",
+                &error,
+            ))
+        })?
+        .map(|row| RawExecutionPreferenceRow {
+            cli_engine: row.get(0),
+            preferred_model: row.get(1),
+            preferred_reasoning: row.get(2),
+            role_prompt_digest: row.get(3),
+        });
     let Some(raw) = raw else {
         return Ok(None);
     };
     let mut capabilities = Vec::new();
-    let mut statement = connection.prepare(capability_sql)?;
-    let mut rows = statement.query(params![key])?;
-    while let Some(row) = rows.next()? {
-        let capability: String = row.get(0)?;
+    let rows = client.query(capability_sql, &[&key]).map_err(|error| {
+        AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+            "profile preference query",
+            &error,
+        ))
+    })?;
+    for row in rows {
+        let capability: String = row.get(0);
         push_execution_capability(&mut capabilities, capability)?;
     }
     build_execution_preference(raw, capabilities).map(Some)

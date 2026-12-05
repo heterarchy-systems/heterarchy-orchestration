@@ -2,7 +2,7 @@
 
 use forge_domain::{HomeHandoffTakeRequest, TimestampMillis};
 use forge_persistence::{HomeHandoffAcceptanceOutcomeKind, HomeHandoffAcceptanceOutcomeRecord};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use postgres::GenericClient;
 use uuid::Uuid;
 
 use super::HomeAcceptanceProfileError as Error;
@@ -18,7 +18,7 @@ use super::sql::{INSERT_PIN_SQL, LOAD_PIN_SQL, SELECT_PENDING_IDS_SQL, UPDATE_PI
 use crate::HomeAcceptanceSessionHoldReference;
 use crate::profile_catalog::{
     AgentProfileCatalog, AgentProfileId, AgentProfileLifecycleState, AgentProfileRevision,
-    load_profile, logical_session_link_by_request,
+    load_profile, load_profile_for_update, logical_session_link_by_request,
 };
 
 const DIGEST_BYTES: usize = 32;
@@ -105,80 +105,99 @@ where
     {
         return Err(Error::Conflict);
     }
-    schema::validate_schema(&catalog.connection)?;
-    let transaction = catalog
-        .connection
-        .transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if let Some(existing) = load_pin(&transaction, intent.request().acceptance_id())? {
-        if !same_core_intent(&existing, intent) {
-            return Err(Error::Conflict);
-        }
-        match existing.state() {
-            HomeAcceptanceProfileState::Held => {
-                let (profile_id, profile_revision) =
-                    intent.observed_profile().ok_or(Error::Conflict)?;
-                let Some(pin) = existing.profile_pin() else {
-                    return Err(Error::Conflict);
-                };
-                if pin.profile_id() != profile_id
-                    || pin.profile_revision() != profile_revision
-                    || pin.linked_session_revision() > session_hold.session_revision()
-                {
+    let intent = *intent;
+    catalog
+        .worker
+        .exec_with_clock(sample_clock, move |client, sample_clock| {
+            schema::validate_schema(client)?;
+            let mut transaction = client.transaction().map_err(|error| {
+                Error::Postgres(crate::pg_worker::redact_pg_error(
+                    "profile home acceptance query",
+                    &error,
+                ))
+            })?;
+            if let Some(existing) = load_pin(&mut transaction, intent.request().acceptance_id())? {
+                if !same_core_intent(&existing, &intent) {
                     return Err(Error::Conflict);
                 }
-                validate_record_references(&transaction, &existing)?;
-                transaction.commit()?;
-                return Ok(HomeAcceptanceProfileAcquireOutcome::Held {
-                    record: existing,
-                    created: false,
+                match existing.state() {
+                    HomeAcceptanceProfileState::Held => {
+                        let (profile_id, profile_revision) =
+                            intent.observed_profile().ok_or(Error::Conflict)?;
+                        let Some(pin) = existing.profile_pin() else {
+                            return Err(Error::Conflict);
+                        };
+                        if pin.profile_id() != profile_id
+                            || pin.profile_revision() != profile_revision
+                            || pin.linked_session_revision() > session_hold.session_revision()
+                        {
+                            return Err(Error::Conflict);
+                        }
+                        validate_record_references(&mut transaction, &existing)?;
+                        transaction.commit().map_err(|error| {
+                            Error::Postgres(crate::pg_worker::redact_pg_error(
+                                "profile home acceptance query",
+                                &error,
+                            ))
+                        })?;
+                        return Ok(HomeAcceptanceProfileAcquireOutcome::Held {
+                            record: existing,
+                            created: false,
+                        });
+                    }
+                    HomeAcceptanceProfileState::ResolvedApplied
+                    | HomeAcceptanceProfileState::ResolvedAborted => {
+                        transaction.commit().map_err(|error| {
+                            Error::Postgres(crate::pg_worker::redact_pg_error(
+                                "profile home acceptance query",
+                                &error,
+                            ))
+                        })?;
+                        return Ok(HomeAcceptanceProfileAcquireOutcome::Resolved(existing));
+                    }
+                }
+            }
+
+            let (profile_id, expected_profile_revision) = intent
+                .observed_profile()
+                .ok_or(Error::Invalid("Profile acquisition observation"))?;
+            let profile =
+                load_profile_for_update(&mut transaction, profile_id)?.ok_or(Error::Conflict)?;
+            super::ensure_pinned_profile_revision(&profile, expected_profile_revision)?;
+            let link = super::validate_profile_link(
+                &mut transaction,
+                &intent.request(),
+                &profile,
+                session_hold.session_revision(),
+            )?;
+            let source_now = sample_clock()?;
+            let expected_at_least = profile.updated_at().max(link.linked_at());
+            if source_now < expected_at_least {
+                return Err(Error::Clock {
+                    profile_id: profile.id(),
+                    expected_at_least,
+                    observed: source_now,
                 });
             }
-            HomeAcceptanceProfileState::ResolvedApplied
-            | HomeAcceptanceProfileState::ResolvedAborted => {
-                transaction.commit()?;
-                return Ok(HomeAcceptanceProfileAcquireOutcome::Resolved(existing));
-            }
-        }
-    }
-
-    let (profile_id, expected_profile_revision) = intent
-        .observed_profile()
-        .ok_or(Error::Invalid("Profile acquisition observation"))?;
-    let profile = load_profile(&transaction, profile_id)?.ok_or(Error::Conflict)?;
-    super::ensure_pinned_profile_revision(&profile, expected_profile_revision)?;
-    let link = super::validate_profile_link(
-        &transaction,
-        &intent.request(),
-        &profile,
-        session_hold.session_revision(),
-    )?;
-    let source_now = sample_clock()?;
-    let expected_at_least = profile.updated_at().max(link.linked_at());
-    if source_now < expected_at_least {
-        return Err(Error::Clock {
-            profile_id: profile.id(),
-            expected_at_least,
-            observed: source_now,
-        });
-    }
-    let pin = HomeAcceptanceProfilePin {
-        profile_id: profile.id(),
-        profile_revision: profile.revision(),
-        logical_session_request_id: link.request_id(),
-        linked_profile_revision: link.profile_revision(),
-        linked_session_revision: link.session_revision(),
-        acquired_at: source_now,
-    };
-    let record = held_record(intent, pin)?;
-    insert_pin(&transaction, &record)?;
-    transaction
-        .commit()
-        .map_err(|source| Error::CommitUnconfirmed {
-            acceptance_id: intent.acceptance_id(),
-            source: Box::new(source),
-        })?;
-    let record = readback_after_commit(&catalog.connection, intent)?;
-    Ok(classify_acquire_readback(record))
+            let pin = HomeAcceptanceProfilePin {
+                profile_id: profile.id(),
+                profile_revision: profile.revision(),
+                logical_session_request_id: link.request_id(),
+                linked_profile_revision: link.profile_revision(),
+                linked_session_revision: link.session_revision(),
+                acquired_at: source_now,
+            };
+            let record = held_record(&intent, pin)?;
+            insert_pin(&mut transaction, &record)?;
+            transaction
+                .commit()
+                .map_err(|source| Error::CommitUnconfirmed {
+                    acceptance_id: intent.acceptance_id(),
+                    detail: crate::pg_worker::redact_pg_error("transaction commit", &source),
+                })?;
+            let record = readback_after_commit(client, &intent)?;
+            Ok(classify_acquire_readback(record))
+        })
 }
 
 fn classify_acquire_readback(
@@ -197,24 +216,34 @@ fn classify_acquire_readback(
 }
 
 pub(super) fn get(
-    connection: &Connection,
+    client: &mut postgres::Client,
     intent: &HomeAcceptanceProfileIntent,
 ) -> Result<Option<HomeAcceptanceProfilePinRecord>, Error> {
-    schema::validate_schema(connection)?;
-    let transaction = connection.unchecked_transaction()?;
-    let record = load_pin(&transaction, intent.acceptance_id())?;
+    schema::validate_schema(client)?;
+    let mut transaction = client.transaction().map_err(|error| {
+        Error::Postgres(crate::pg_worker::redact_pg_error(
+            "profile home acceptance query",
+            &error,
+        ))
+    })?;
+    let record = load_pin(&mut transaction, intent.acceptance_id())?;
     if let Some(record) = &record {
         if !same_core_intent(record, intent) {
             return Err(Error::Conflict);
         }
-        validate_record_references(&transaction, record)?;
+        validate_record_references(&mut transaction, record)?;
     }
-    transaction.commit()?;
+    transaction.commit().map_err(|error| {
+        Error::Postgres(crate::pg_worker::redact_pg_error(
+            "profile home acceptance query",
+            &error,
+        ))
+    })?;
     Ok(record)
 }
 
 pub(super) fn pending(
-    connection: &Connection,
+    client: &mut postgres::Client,
     issuer: forge_domain::OrchestrationIssuerId,
     after_acceptance_id: Option<Uuid>,
     limit: u16,
@@ -225,33 +254,46 @@ pub(super) fn pending(
     if after_acceptance_id.is_some_and(|id| id.is_nil()) {
         return Err(Error::Invalid("pending Profile pin cursor"));
     }
-    schema::validate_schema(connection)?;
-    let transaction = connection.unchecked_transaction()?;
+    schema::validate_schema(client)?;
+    let mut transaction = client.transaction().map_err(|error| {
+        Error::Postgres(crate::pg_worker::redact_pg_error(
+            "profile home acceptance query",
+            &error,
+        ))
+    })?;
     let page_limit = usize::from(limit);
     let sql_limit = i64::try_from(page_limit + 1).map_err(|_| Error::PageLimit)?;
-    let raw_ids = {
-        let mut statement = transaction.prepare(SELECT_PENDING_IDS_SQL)?;
-        statement
-            .query_map(
-                params![
-                    issuer.into_uuid().as_bytes(),
-                    after_acceptance_id.map(|id| id.into_bytes().to_vec()),
-                    sql_limit,
-                ],
-                |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?)),
-            )?
-            .collect::<Result<Vec<_>, _>>()?
-    };
+    let issuer_bytes = issuer.into_uuid().into_bytes();
+    let after_bytes = after_acceptance_id.map(|id| id.into_bytes().to_vec());
+    let rows = transaction
+        .query(
+            SELECT_PENDING_IDS_SQL,
+            &[
+                &issuer_bytes.as_slice(),
+                &after_bytes.as_deref(),
+                &sql_limit,
+            ],
+        )
+        .map_err(|error| {
+            Error::Postgres(crate::pg_worker::redact_pg_error(
+                "profile home acceptance query",
+                &error,
+            ))
+        })?;
+    let raw_ids: Vec<(Vec<u8>, i64)> = rows
+        .into_iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
     let has_more = raw_ids.len() > page_limit;
     let mut records = Vec::with_capacity(raw_ids.len().min(MAX_PAGE_SIZE.into()));
     for (id_bytes, id_length) in raw_ids.iter().take(page_limit) {
         let acceptance_id = checked_uuid(id_bytes, *id_length, "pending acceptance ID")?;
-        let record = load_pin(&transaction, acceptance_id)?
+        let record = load_pin(&mut transaction, acceptance_id)?
             .ok_or(Error::Corrupt("Profile pin vanished in recovery snapshot"))?;
         if record.issuer() != issuer || record.state() != HomeAcceptanceProfileState::Held {
             return Err(Error::Corrupt("Profile pin recovery selector"));
         }
-        validate_record_references(&transaction, &record)?;
+        validate_record_references(&mut transaction, &record)?;
         records.push(record);
     }
     let next_after = has_more
@@ -261,7 +303,12 @@ pub(super) fn pending(
                 .map(HomeAcceptanceProfilePinRecord::acceptance_id)
         })
         .flatten();
-    transaction.commit()?;
+    transaction.commit().map_err(|error| {
+        Error::Postgres(crate::pg_worker::redact_pg_error(
+            "profile home acceptance query",
+            &error,
+        ))
+    })?;
     Ok(HomeAcceptanceProfilePendingPage {
         records,
         next_after,
@@ -367,7 +414,7 @@ fn validate_operations_pin_reference(
 }
 
 fn insert_pin(
-    transaction: &rusqlite::Transaction<'_>,
+    client: &mut impl GenericClient,
     record: &HomeAcceptanceProfilePinRecord,
 ) -> Result<(), Error> {
     let snapshot = record.request().canonical_snapshot();
@@ -378,99 +425,115 @@ fn insert_pin(
     let encoded_pin = encode_profile_pin(pin);
     let (source_outcome, source_digest, source_at) = encode_source(record);
     let operations = record.operations_resolution();
-    let resolution_id = operations.map(HomeAcceptanceProfileOperationsResolution::resolution_id);
-    let resolution_digest =
-        operations.map(HomeAcceptanceProfileOperationsResolution::resolution_digest);
+    let resolution_id = operations.map(|op| op.resolution_id().into_bytes().to_vec());
+    let resolution_digest = operations.map(|op| op.resolution_digest().to_vec());
     let admission_id = operations
         .and_then(HomeAcceptanceProfileOperationsResolution::admission)
-        .map(HomeAcceptanceProfileOperationsAdmission::receipt_id);
+        .map(|adm| adm.receipt_id().into_bytes().to_vec());
     let admission_digest = operations
         .and_then(HomeAcceptanceProfileOperationsResolution::admission)
-        .map(HomeAcceptanceProfileOperationsAdmission::receipt_digest);
+        .map(|adm| adm.receipt_digest().to_vec());
     let operations_profile_pin_present = operations
         .map(HomeAcceptanceProfileOperationsResolution::profile_pin)
         .map(|pin| i64::from(pin.is_some()));
     let resolved_at = record.resolved_at().map(TimestampMillis::get);
-    let changed = transaction.execute(
-        INSERT_PIN_SQL,
-        params![
-            record.acceptance_id().as_bytes(),
-            record.issuer().into_uuid().as_bytes(),
-            record.request().request_digest().as_bytes(),
-            snapshot,
-            encode_profile_state(record.state()),
-            encoded_pin.profile_id.as_deref(),
-            encoded_pin.profile_revision,
-            encoded_pin.logical_session_request_id.as_deref(),
-            encoded_pin.linked_profile_revision,
-            encoded_pin.linked_session_revision,
-            encoded_pin.acquired_at,
-            source_outcome,
-            source_digest.as_deref(),
-            source_at,
-            resolution_id.map(|id| id.as_bytes().to_vec()),
-            resolution_digest.map(|digest| digest.to_vec()),
-            admission_id.map(|id| id.as_bytes().to_vec()),
-            admission_digest.map(|digest| digest.to_vec()),
-            operations_profile_pin_present,
-            record.created_at().get(),
-            resolved_at,
-        ],
-    )?;
+    let acceptance_bytes = record.acceptance_id().into_bytes();
+    let issuer_bytes = record.issuer().into_uuid().into_bytes();
+    let request_digest = record.request().request_digest();
+    let state = encode_profile_state(record.state());
+    let created_at = record.created_at().get();
+    let changed = client
+        .execute(
+            INSERT_PIN_SQL,
+            &[
+                &acceptance_bytes.as_slice(),
+                &issuer_bytes.as_slice(),
+                &request_digest.as_bytes().as_slice(),
+                &snapshot.as_slice(),
+                &state,
+                &encoded_pin.profile_id.as_deref(),
+                &encoded_pin.profile_revision,
+                &encoded_pin.logical_session_request_id.as_deref(),
+                &encoded_pin.linked_profile_revision,
+                &encoded_pin.linked_session_revision,
+                &encoded_pin.acquired_at,
+                &source_outcome,
+                &source_digest.as_deref(),
+                &source_at,
+                &resolution_id.as_deref(),
+                &resolution_digest.as_deref(),
+                &admission_id.as_deref(),
+                &admission_digest.as_deref(),
+                &operations_profile_pin_present,
+                &created_at,
+                &resolved_at,
+            ],
+        )
+        .map_err(|error| {
+            Error::Postgres(crate::pg_worker::redact_pg_error(
+                "profile home acceptance query",
+                &error,
+            ))
+        })?;
     if changed != 1 {
         return Err(Error::Corrupt("Profile pin insert row count"));
     }
-    if load_pin(transaction, record.acceptance_id())?.as_ref() != Some(record) {
+    if load_pin(client, record.acceptance_id())?.as_ref() != Some(record) {
         return Err(Error::Corrupt("Profile pin insert canonical readback"));
     }
     Ok(())
 }
 
 fn load_pin(
-    connection: &Connection,
+    client: &mut impl GenericClient,
     acceptance_id: Uuid,
 ) -> Result<Option<HomeAcceptanceProfilePinRecord>, Error> {
     if acceptance_id.is_nil() {
         return Err(Error::Invalid("acceptance identity"));
     }
-    let raw = connection
-        .query_row(LOAD_PIN_SQL, [acceptance_id.as_bytes()], |row| {
-            Ok(RawPin {
-                acceptance_id: row.get(0)?,
-                acceptance_id_len: row.get(1)?,
-                issuer_id: row.get(2)?,
-                issuer_id_len: row.get(3)?,
-                request_digest: row.get(4)?,
-                request_digest_len: row.get(5)?,
-                request_snapshot: row.get(6)?,
-                request_snapshot_len: row.get(7)?,
-                state: row.get(8)?,
-                profile_id: row.get(9)?,
-                profile_id_len: row.get(10)?,
-                profile_revision: row.get(11)?,
-                link_request_id: row.get(12)?,
-                link_request_id_len: row.get(13)?,
-                link_profile_revision: row.get(14)?,
-                link_session_revision: row.get(15)?,
-                acquired_at: row.get(16)?,
-                source_outcome: row.get(17)?,
-                source_payload_digest: row.get(18)?,
-                source_payload_digest_len: row.get(19)?,
-                source_at: row.get(20)?,
-                operations_resolution_id: row.get(21)?,
-                operations_resolution_id_len: row.get(22)?,
-                operations_resolution_digest: row.get(23)?,
-                operations_resolution_digest_len: row.get(24)?,
-                operations_admission_id: row.get(25)?,
-                operations_admission_id_len: row.get(26)?,
-                operations_admission_digest: row.get(27)?,
-                operations_admission_digest_len: row.get(28)?,
-                operations_profile_pin_present: row.get(29)?,
-                created_at: row.get(30)?,
-                resolved_at: row.get(31)?,
-            })
-        })
-        .optional()?;
+    let acceptance_bytes = acceptance_id.into_bytes();
+    let raw = client
+        .query_opt(LOAD_PIN_SQL, &[&acceptance_bytes.as_slice()])
+        .map_err(|error| {
+            Error::Postgres(crate::pg_worker::redact_pg_error(
+                "profile home acceptance query",
+                &error,
+            ))
+        })?
+        .map(|row| RawPin {
+            acceptance_id: row.get(0),
+            acceptance_id_len: row.get(1),
+            issuer_id: row.get(2),
+            issuer_id_len: row.get(3),
+            request_digest: row.get(4),
+            request_digest_len: row.get(5),
+            request_snapshot: row.get(6),
+            request_snapshot_len: row.get(7),
+            state: row.get(8),
+            profile_id: row.get(9),
+            profile_id_len: row.get(10),
+            profile_revision: row.get(11),
+            link_request_id: row.get(12),
+            link_request_id_len: row.get(13),
+            link_profile_revision: row.get(14),
+            link_session_revision: row.get(15),
+            acquired_at: row.get(16),
+            source_outcome: row.get(17),
+            source_payload_digest: row.get(18),
+            source_payload_digest_len: row.get(19),
+            source_at: row.get(20),
+            operations_resolution_id: row.get(21),
+            operations_resolution_id_len: row.get(22),
+            operations_resolution_digest: row.get(23),
+            operations_resolution_digest_len: row.get(24),
+            operations_admission_id: row.get(25),
+            operations_admission_id_len: row.get(26),
+            operations_admission_digest: row.get(27),
+            operations_admission_digest_len: row.get(28),
+            operations_profile_pin_present: row.get(29),
+            created_at: row.get(30),
+            resolved_at: row.get(31),
+        });
     raw.as_ref().map(decode_pin).transpose()
 }
 
@@ -702,7 +765,7 @@ fn decode_profile_pin(raw: &RawPin) -> Result<Option<HomeAcceptanceProfilePinRef
 }
 
 fn validate_record_references(
-    connection: &Connection,
+    client: &mut impl GenericClient,
     record: &HomeAcceptanceProfilePinRecord,
 ) -> Result<(), Error> {
     let Some(pin) = record.profile_pin() else {
@@ -716,12 +779,11 @@ fn validate_record_references(
         }
         return Ok(());
     };
-    let profile = load_profile(connection, pin.profile_id())?
+    let profile = load_profile(client, pin.profile_id())?
         .ok_or(Error::Corrupt("Profile pin Profile row is missing"))?;
-    let link = logical_session_link_by_request(connection, pin.logical_session_request_id())?
-        .ok_or(Error::Corrupt(
-            "Profile pin logical Session link is missing",
-        ))?;
+    let link = logical_session_link_by_request(client, pin.logical_session_request_id())?.ok_or(
+        Error::Corrupt("Profile pin logical Session link is missing"),
+    )?;
     if link.profile_id() != pin.profile_id()
         || link.session_id() != record.request().recipient().session_id()
         || link.profile_revision() != pin.linked_profile_revision()
@@ -800,46 +862,56 @@ fn checked_digest(
 }
 
 fn update_pin(
-    transaction: &rusqlite::Transaction<'_>,
+    client: &mut impl GenericClient,
     acceptance_id: Uuid,
     record: &HomeAcceptanceProfilePinRecord,
     expected_state: HomeAcceptanceProfileState,
 ) -> Result<(), Error> {
     let (source_outcome, source_digest, source_at) = encode_source(record);
     let operations = record.operations_resolution();
-    let resolution_id = operations.map(HomeAcceptanceProfileOperationsResolution::resolution_id);
-    let resolution_digest =
-        operations.map(HomeAcceptanceProfileOperationsResolution::resolution_digest);
+    let resolution_id = operations.map(|op| op.resolution_id().into_bytes().to_vec());
+    let resolution_digest = operations.map(|op| op.resolution_digest().to_vec());
     let admission_id = operations
         .and_then(HomeAcceptanceProfileOperationsResolution::admission)
-        .map(HomeAcceptanceProfileOperationsAdmission::receipt_id);
+        .map(|adm| adm.receipt_id().into_bytes().to_vec());
     let admission_digest = operations
         .and_then(HomeAcceptanceProfileOperationsResolution::admission)
-        .map(HomeAcceptanceProfileOperationsAdmission::receipt_digest);
+        .map(|adm| adm.receipt_digest().to_vec());
     let operations_profile_pin_present = operations
         .map(HomeAcceptanceProfileOperationsResolution::profile_pin)
         .map(|pin| i64::from(pin.is_some()));
-    let changed = transaction.execute(
-        UPDATE_PIN_SQL,
-        params![
-            encode_profile_state(record.state()),
-            source_outcome,
-            source_digest.as_deref(),
-            source_at,
-            resolution_id.map(|id| id.as_bytes().to_vec()),
-            resolution_digest.map(|digest| digest.to_vec()),
-            admission_id.map(|id| id.as_bytes().to_vec()),
-            admission_digest.map(|digest| digest.to_vec()),
-            operations_profile_pin_present,
-            record.resolved_at().map(TimestampMillis::get),
-            acceptance_id.as_bytes(),
-            encode_profile_state(expected_state),
-        ],
-    )?;
+    let state = encode_profile_state(record.state());
+    let expected = encode_profile_state(expected_state);
+    let resolved_at = record.resolved_at().map(TimestampMillis::get);
+    let acceptance_bytes = acceptance_id.into_bytes();
+    let changed = client
+        .execute(
+            UPDATE_PIN_SQL,
+            &[
+                &state,
+                &source_outcome,
+                &source_digest.as_deref(),
+                &source_at,
+                &resolution_id.as_deref(),
+                &resolution_digest.as_deref(),
+                &admission_id.as_deref(),
+                &admission_digest.as_deref(),
+                &operations_profile_pin_present,
+                &resolved_at,
+                &acceptance_bytes.as_slice(),
+                &expected,
+            ],
+        )
+        .map_err(|error| {
+            Error::Postgres(crate::pg_worker::redact_pg_error(
+                "profile home acceptance query",
+                &error,
+            ))
+        })?;
     if changed != 1 {
         return Err(Error::Conflict);
     }
-    if load_pin(transaction, acceptance_id)?.as_ref() != Some(record) {
+    if load_pin(client, acceptance_id)?.as_ref() != Some(record) {
         return Err(Error::Corrupt("Profile pin resolution canonical readback"));
     }
     Ok(())
@@ -924,60 +996,81 @@ where
     {
         return Err(Error::Conflict);
     }
-    let transaction = catalog
-        .connection
-        .transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let existing = load_pin(&transaction, intent.acceptance_id())?;
-    if let Some(record) = &existing {
-        if !same_core_intent(record, intent) {
-            return Err(Error::Conflict);
-        }
-        if record.state() != HomeAcceptanceProfileState::Held {
-            return if settlement_matches(record, source, operations) {
-                transaction.commit()?;
-                Ok(record.clone())
-            } else {
-                Err(Error::Conflict)
-            };
-        }
-        validate_record_references(&transaction, record)?;
-        validate_operations_pin_reference(record, operations)?;
-    } else if source.outcome_kind() == HomeHandoffAcceptanceOutcomeKind::Applied {
-        return Err(Error::Corrupt(
-            "Applied Source acceptance has no Profile hold",
-        ));
-    } else if operations.profile_pin().is_some() {
-        return Err(Error::Corrupt(
-            "Operations references a missing Profile hold",
-        ));
-    }
+    let intent = *intent;
+    let source = source.clone();
+    let operations = *operations;
+    catalog
+        .worker
+        .exec_with_clock(sample_clock, move |client, sample_clock| {
+            let mut transaction = client.transaction().map_err(|error| {
+                Error::Postgres(crate::pg_worker::redact_pg_error(
+                    "profile home acceptance query",
+                    &error,
+                ))
+            })?;
+            let existing = load_pin(&mut transaction, intent.acceptance_id())?;
+            if let Some(record) = &existing {
+                if !same_core_intent(record, &intent) {
+                    return Err(Error::Conflict);
+                }
+                if record.state() != HomeAcceptanceProfileState::Held {
+                    return if settlement_matches(record, &source, &operations) {
+                        transaction.commit().map_err(|error| {
+                            Error::Postgres(crate::pg_worker::redact_pg_error(
+                                "profile home acceptance query",
+                                &error,
+                            ))
+                        })?;
+                        Ok(record.clone())
+                    } else {
+                        Err(Error::Conflict)
+                    };
+                }
+                validate_record_references(&mut transaction, record)?;
+                validate_operations_pin_reference(record, &operations)?;
+            } else if source.outcome_kind() == HomeHandoffAcceptanceOutcomeKind::Applied {
+                return Err(Error::Corrupt(
+                    "Applied Source acceptance has no Profile hold",
+                ));
+            } else if operations.profile_pin().is_some() {
+                return Err(Error::Corrupt(
+                    "Operations references a missing Profile hold",
+                ));
+            }
 
-    let resolved_at = sample_clock()?;
-    let record = resolved_record(intent, existing.as_ref(), source, operations, resolved_at)?;
-    if let Some(existing) = existing.as_ref() {
-        update_pin(
-            &transaction,
-            intent.acceptance_id(),
-            &record,
-            existing.state(),
-        )?;
-    } else {
-        insert_pin(&transaction, &record)?;
-    }
-    transaction
-        .commit()
-        .map_err(|source| Error::CommitUnconfirmed {
-            acceptance_id: intent.acceptance_id(),
-            source: Box::new(source),
-        })?;
-    readback_after_commit(&catalog.connection, intent)
+            let resolved_at = sample_clock()?;
+            let record = resolved_record(
+                &intent,
+                existing.as_ref(),
+                &source,
+                &operations,
+                resolved_at,
+            )?;
+            if let Some(existing) = existing.as_ref() {
+                update_pin(
+                    &mut transaction,
+                    intent.acceptance_id(),
+                    &record,
+                    existing.state(),
+                )?;
+            } else {
+                insert_pin(&mut transaction, &record)?;
+            }
+            transaction
+                .commit()
+                .map_err(|error| Error::CommitUnconfirmed {
+                    acceptance_id: intent.acceptance_id(),
+                    detail: crate::pg_worker::redact_pg_error("transaction commit", &error),
+                })?;
+            readback_after_commit(client, &intent)
+        })
 }
 
 fn readback_after_commit(
-    connection: &Connection,
+    client: &mut postgres::Client,
     intent: &HomeAcceptanceProfileIntent,
 ) -> Result<HomeAcceptanceProfilePinRecord, Error> {
-    get_exact(connection, intent)
+    get(client, intent)
         .and_then(|record| record.ok_or(Error::Corrupt("committed Profile pin is missing")))
         .map_err(|source| Error::ReadbackRequired {
             acceptance_id: intent.acceptance_id(),
@@ -985,16 +1078,10 @@ fn readback_after_commit(
         })
 }
 
-fn get_exact(
-    connection: &Connection,
-    intent: &HomeAcceptanceProfileIntent,
-) -> Result<Option<HomeAcceptanceProfilePinRecord>, Error> {
-    get(connection, intent)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_postgres::TestPostgresSchema;
     use forge_domain::{
         AgentAssignmentTarget, AgentInstanceId, AgentInstanceRevision, AgentSessionId,
         AuthenticatedPrincipal, DirectTokenId, ForgeBackendId, HomeHandoffProposalRequestDigest,
@@ -1094,54 +1181,91 @@ mod tests {
     }
 
     fn insert_fixture_owner_rows(
-        connection: &Connection,
+        client: &mut postgres::Client,
         fixture: &AbortedPinFixture,
-    ) -> Result<(), rusqlite::Error> {
-        connection.execute(
-            "INSERT INTO agent_profiles(
-                 profile_id,request_id,stable_name,display_name,provider_family,
-                 lifecycle_state,creation_origin,created_at_ms,updated_at_ms,revision
-             ) VALUES(?1,?2,'recipient','Recipient',1,1,1,1,1,1)",
-            rusqlite::params![
-                fixture.profile_id.into_uuid().as_bytes(),
-                fixture.profile_request_id.as_bytes(),
-            ],
-        )?;
-        connection.execute(
-            "INSERT INTO agent_profile_logical_sessions(
-                 request_id,profile_id,profile_revision,session_id,session_revision,linked_at_ms
-             ) VALUES(?1,?2,1,?3,1,9)",
-            rusqlite::params![
-                fixture.profile_pin.logical_session_request_id().as_bytes(),
-                fixture.profile_id.into_uuid().as_bytes(),
-                fixture.session_id.into_uuid().as_bytes(),
-            ],
-        )?;
+    ) -> Result<(), super::Error> {
+        let profile_bytes = fixture.profile_id.into_uuid().into_bytes();
+        let req_bytes = fixture.profile_request_id.into_bytes();
+        client
+            .execute(
+                "INSERT INTO agent_profiles(
+                     profile_id, request_id, stable_name, display_name, provider_family,
+                     lifecycle_state, creation_origin, created_at_ms, updated_at_ms, revision
+                 ) VALUES($1, $2, 'recipient', 'Recipient', 1, 1, 1, 1, 1, 1)",
+                &[&profile_bytes.as_slice(), &req_bytes.as_slice()],
+            )
+            .map_err(|error| {
+                super::Error::Postgres(crate::pg_worker::redact_pg_error(
+                    "profile home acceptance query",
+                    &error,
+                ))
+            })?;
+        let link_req_bytes = fixture
+            .profile_pin
+            .logical_session_request_id()
+            .into_bytes();
+        let session_bytes = fixture.session_id.into_uuid().into_bytes();
+        client
+            .execute(
+                "INSERT INTO agent_profile_logical_sessions(
+                     request_id, profile_id, profile_revision, session_id, session_revision, linked_at_ms
+                 ) VALUES($1, $2, 1, $3, 1, 9)",
+                &[
+                    &link_req_bytes.as_slice(),
+                    &profile_bytes.as_slice(),
+                    &session_bytes.as_slice(),
+                ],
+            )
+            .map_err(|error| super::Error::Postgres(crate::pg_worker::redact_pg_error("profile home acceptance query", &error)))?;
         Ok(())
     }
 
     #[test]
     fn aborted_resolution_preserves_absent_operations_profile_pin_and_acquire_readback()
     -> Result<(), Box<dyn Error>> {
-        let mut connection = Connection::open_in_memory()?;
-        connection.pragma_update(None, "foreign_keys", true)?;
-        crate::profile_catalog::initialize_or_validate(&mut connection)?;
+        let schema = TestPostgresSchema::create()?;
+        let catalog = AgentProfileCatalog::open(schema.database_url())?;
         let fixture = aborted_pin_fixture()?;
-        insert_fixture_owner_rows(&connection, &fixture)?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        insert_pin(&transaction, &fixture.record)?;
-        transaction.commit()?;
+        let expected_record = fixture.record.clone();
+        let acceptance_id = fixture.request.acceptance_id();
+        let (stored_operations_pin_presence, readback) = catalog.worker.exec(
+            move |client| -> Result<(Option<i64>, HomeAcceptanceProfilePinRecord), super::Error> {
+                insert_fixture_owner_rows(client, &fixture)?;
+                let mut transaction = client.transaction().map_err(|error| {
+                    super::Error::Postgres(crate::pg_worker::redact_pg_error(
+                        "profile home acceptance query",
+                        &error,
+                    ))
+                })?;
+                insert_pin(&mut transaction, &fixture.record)?;
+                transaction.commit().map_err(|error| {
+                    super::Error::Postgres(crate::pg_worker::redact_pg_error(
+                        "profile home acceptance query",
+                        &error,
+                    ))
+                })?;
 
-        let stored_operations_pin_presence: Option<i64> = connection.query_row(
-            "SELECT operations_profile_pin_present
-             FROM agent_profile_home_acceptance_pins WHERE acceptance_id=?1",
-            [fixture.request.acceptance_id().as_bytes()],
-            |row| row.get(0),
+                let id_bytes = acceptance_id.into_bytes();
+                let stored: Option<i64> = client
+                    .query_one(
+                        "SELECT operations_profile_pin_present
+                         FROM agent_profile_home_acceptance_pins WHERE acceptance_id = $1",
+                        &[&id_bytes.as_slice()],
+                    )
+                    .map_err(|error| {
+                        super::Error::Postgres(crate::pg_worker::redact_pg_error(
+                            "profile home acceptance query",
+                            &error,
+                        ))
+                    })?
+                    .get(0);
+                let readback = load_pin(client, acceptance_id)?
+                    .ok_or(super::Error::Corrupt("pin disappeared"))?;
+                Ok((stored, readback))
+            },
         )?;
         assert_eq!(stored_operations_pin_presence, Some(0));
-        let readback =
-            load_pin(&connection, fixture.request.acceptance_id())?.ok_or("pin disappeared")?;
-        assert_eq!(readback, fixture.record);
+        assert_eq!(readback, expected_record);
         assert_eq!(
             readback
                 .operations_resolution()
@@ -1160,19 +1284,51 @@ mod tests {
     fn postcommit_readback_failure_retains_the_acceptance_identity() -> Result<(), Box<dyn Error>> {
         // Synthetic resolution data exercises the local postcommit error
         // boundary, not external Source/Operations receipt authenticity.
-        let mut connection = Connection::open_in_memory()?;
-        crate::profile_catalog::initialize_or_validate(&mut connection)?;
+        let schema = TestPostgresSchema::create()?;
+        let catalog = AgentProfileCatalog::open(schema.database_url())?;
         let fixture = aborted_pin_fixture()?;
-        insert_fixture_owner_rows(&connection, &fixture)?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        insert_pin(&transaction, &fixture.record)?;
-        transaction.commit()?;
+        let expected_record = fixture.record.clone();
         let intent =
             HomeAcceptanceProfileIntent::new(fixture.request, fixture.record.issuer(), None)?;
-        assert_eq!(readback_after_commit(&connection, &intent)?, fixture.record);
-        connection.execute_batch("DROP TABLE agent_profile_home_acceptance_pins")?;
+        let intent_for_worker = intent;
+        let (first_readback, failed_readback) = catalog.worker.exec(
+            move |client| -> Result<
+                (
+                    HomeAcceptanceProfilePinRecord,
+                    Result<HomeAcceptanceProfilePinRecord, super::Error>,
+                ),
+                super::Error,
+            > {
+                insert_fixture_owner_rows(client, &fixture)?;
+                let mut transaction = client.transaction().map_err(|error| {
+                    super::Error::Postgres(crate::pg_worker::redact_pg_error(
+                        "profile home acceptance query",
+                        &error,
+                    ))
+                })?;
+                insert_pin(&mut transaction, &fixture.record)?;
+                transaction.commit().map_err(|error| {
+                    super::Error::Postgres(crate::pg_worker::redact_pg_error(
+                        "profile home acceptance query",
+                        &error,
+                    ))
+                })?;
+                let first = readback_after_commit(client, &intent_for_worker)?;
+                client
+                    .batch_execute("DROP TABLE agent_profile_home_acceptance_pins")
+                    .map_err(|error| {
+                        super::Error::Postgres(crate::pg_worker::redact_pg_error(
+                            "profile home acceptance query",
+                            &error,
+                        ))
+                    })?;
+                let failed = readback_after_commit(client, &intent_for_worker);
+                Ok((first, failed))
+            },
+        )?;
+        assert_eq!(first_readback, expected_record);
         assert!(matches!(
-            readback_after_commit(&connection, &intent),
+            failed_readback,
             Err(super::Error::ReadbackRequired { acceptance_id, .. })
                 if acceptance_id == intent.acceptance_id()
         ));

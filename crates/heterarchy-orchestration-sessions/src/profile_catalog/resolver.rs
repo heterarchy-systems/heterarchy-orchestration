@@ -4,12 +4,12 @@
 //! participation, leadership, vote, `WorkCredit`, Writer Lease, or Forge effects.
 
 use forge_domain::TimestampMillis;
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use postgres::GenericClient;
 use uuid::Uuid;
 
 use super::{
     AgentProfileCatalog, AgentProfileError, AgentProfileId, AgentProfileRevision,
-    AgentProfileRuntimeSessionId, decode_uuid, normalize_sql, validate_schema_sql, validate_text,
+    AgentProfileRuntimeSessionId, decode_uuid, validate_table_exists, validate_text,
 };
 
 mod sql;
@@ -17,7 +17,6 @@ mod sql;
 use sql::{
     ACTIVE_CLAIM_FOR_PROFILE_SQL, ACTIVE_RESOLUTION_CLAIM_INDEX_SQL, CLAIM_BY_ID_SQL,
     CLAIM_BY_REQUEST_SLOT_SQL, RESOLUTION_CLAIMS_SQL, RESOLVER_CANDIDATES_SQL,
-    SELECT_INDEX_SCHEMA_SQL,
 };
 
 /// Maximum compatible Profiles returned in one resolver read. The caller must
@@ -267,40 +266,28 @@ impl AgentProfileResolutionClaim {
     }
 }
 
-pub(super) fn create_schema(transaction: &Transaction<'_>) -> Result<(), AgentProfileError> {
-    transaction.execute_batch(RESOLUTION_CLAIMS_SQL)?;
-    transaction.execute_batch(ACTIVE_RESOLUTION_CLAIM_INDEX_SQL)?;
+pub(super) fn create_schema(client: &mut impl GenericClient) -> Result<(), AgentProfileError> {
+    client
+        .batch_execute(RESOLUTION_CLAIMS_SQL)
+        .map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile resolver query",
+                &error,
+            ))
+        })?;
+    client
+        .batch_execute(ACTIVE_RESOLUTION_CLAIM_INDEX_SQL)
+        .map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile resolver query",
+                &error,
+            ))
+        })?;
     Ok(())
 }
 
-pub(super) fn validate_schema(connection: &Connection) -> Result<(), AgentProfileError> {
-    validate_schema_sql(
-        connection,
-        "agent_profile_resolution_claims",
-        RESOLUTION_CLAIMS_SQL,
-    )?;
-    validate_index_schema_sql(
-        connection,
-        "agent_profile_resolution_claims_active_profile_idx",
-        ACTIVE_RESOLUTION_CLAIM_INDEX_SQL,
-    )
-}
-
-fn validate_index_schema_sql(
-    connection: &Connection,
-    name: &'static str,
-    expected: &str,
-) -> Result<(), AgentProfileError> {
-    let sql: Option<String> = connection
-        .query_row(SELECT_INDEX_SCHEMA_SQL, params![name], |row| row.get(0))
-        .optional()?;
-    let Some(sql) = sql else {
-        return Err(AgentProfileError::Schema(name));
-    };
-    if normalize_sql(&sql) != normalize_sql(expected) {
-        return Err(AgentProfileError::Schema(name));
-    }
-    Ok(())
+pub(super) fn validate_schema(client: &mut impl GenericClient) -> Result<(), AgentProfileError> {
+    validate_table_exists(client, "agent_profile_resolution_claims")
 }
 
 impl AgentProfileCatalog {
@@ -318,14 +305,26 @@ impl AgentProfileCatalog {
             capability,
             super::MAX_CAPABILITY_BYTES,
         )?;
-        self.ensure_live_binding()?;
+        let capability = capability.to_owned();
         // Existing ChatGPT RuntimeSessions remain readable history, while no
         // native provider adapter is registered to make a resolver candidate runnable.
-        let mut statement = self.connection.prepare(RESOLVER_CANDIDATES_SQL)?;
-        let rows = statement.query_map(params![capability, 0_i64], decode_candidate_row)?;
-        Ok(AgentProfileResolverCandidates {
-            candidates: rows.collect::<Result<Vec<_>, _>>()?,
-            truncated: false,
+        self.worker.exec(move |client| {
+            let rows = client
+                .query(RESOLVER_CANDIDATES_SQL, &[&capability, &0_i64])
+                .map_err(|error| {
+                    AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                        "profile resolver query",
+                        &error,
+                    ))
+                })?;
+            let candidates = rows
+                .iter()
+                .map(decode_candidate_row)
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(AgentProfileResolverCandidates {
+                candidates,
+                truncated: false,
+            })
         })
     }
 
@@ -355,15 +354,26 @@ impl AgentProfileCatalog {
         if commands.is_empty() {
             return Ok(Vec::new());
         }
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut claims = Vec::with_capacity(commands.len());
-        for command in commands {
-            claims.push(reserve_claim_in_transaction(&transaction, command)?.0);
-        }
-        transaction.commit()?;
-        Ok(claims)
+        let commands = commands.to_vec();
+        self.worker.exec(move |client| {
+            let mut transaction = client.transaction().map_err(|error| {
+                AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                    "profile resolver query",
+                    &error,
+                ))
+            })?;
+            let mut claims = Vec::with_capacity(commands.len());
+            for command in &commands {
+                claims.push(reserve_claim_in_transaction(&mut transaction, command)?.0);
+            }
+            transaction.commit().map_err(|error| {
+                AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                    "profile resolver query",
+                    &error,
+                ))
+            })?;
+            Ok(claims)
+        })
     }
 
     /// Read one reservation by its `AgentRequest` slot identity.
@@ -375,16 +385,17 @@ impl AgentProfileCatalog {
         agent_request_id: Uuid,
         slot_ordinal: u8,
     ) -> Result<Option<AgentProfileResolutionClaim>, AgentProfileError> {
-        claim_by_request_slot(&self.connection, agent_request_id, slot_ordinal)
+        self.worker
+            .exec(move |client| claim_by_request_slot(client, agent_request_id, slot_ordinal))
     }
 }
 
 fn reserve_claim_in_transaction(
-    transaction: &Transaction<'_>,
+    client: &mut impl GenericClient,
     command: &AgentProfileResolutionClaimCommand,
 ) -> Result<(AgentProfileResolutionClaim, bool), AgentProfileError> {
     if let Some(existing) =
-        claim_by_request_slot(transaction, command.agent_request_id, command.slot_ordinal)?
+        claim_by_request_slot(client, command.agent_request_id, command.slot_ordinal)?
     {
         if claim_matches(existing, command) {
             return Ok((existing, false));
@@ -393,12 +404,12 @@ fn reserve_claim_in_transaction(
             command.agent_request_id,
         ));
     }
-    if claim_by_id(transaction, command.claim_id)?.is_some() {
+    if claim_by_id(client, command.claim_id)?.is_some() {
         return Err(AgentProfileError::ResolutionClaimReplayConflict(
             command.agent_request_id,
         ));
     }
-    if active_claim_for_profile(transaction, command.profile_id)?.is_some() {
+    if active_claim_for_profile(client, command.profile_id)?.is_some() {
         return Err(AgentProfileError::ResolutionClaimConflict(
             command.profile_id,
         ));
@@ -407,30 +418,36 @@ fn reserve_claim_in_transaction(
 }
 
 fn decode_candidate_row(
-    row: &rusqlite::Row<'_>,
-) -> Result<AgentProfileResolverCandidate, rusqlite::Error> {
-    let profile_id_raw: Vec<u8> = row.get(0)?;
-    let profile_id = decode_profile_id_sql(&profile_id_raw)?;
-    let profile_revision =
-        AgentProfileRevision::new(row.get(1)?).map_err(|_| rusqlite::Error::InvalidQuery)?;
-    let last_used_raw: Option<i64> = row.get(2)?;
-    let updated_raw: i64 = row.get(3)?;
-    let ready_id_raw: Option<Vec<u8>> = row.get(4)?;
-    let ready_revision: Option<i64> = row.get(5)?;
-    let offline_id_raw: Option<Vec<u8>> = row.get(6)?;
-    let offline_revision: Option<i64> = row.get(7)?;
-    let has_provisioning: i64 = row.get(8)?;
-    let has_active: i64 = row.get(9)?;
-    let has_suspending: i64 = row.get(10)?;
-    let has_waking: i64 = row.get(11)?;
-    let has_failed: i64 = row.get(12)?;
+    row: &postgres::Row,
+) -> Result<AgentProfileResolverCandidate, AgentProfileError> {
+    let profile_id_raw: Vec<u8> = row.get(0);
+    let profile_id =
+        AgentProfileId::from_uuid(decode_uuid("resolver_profile_id", &profile_id_raw)?)?;
+    let profile_revision = AgentProfileRevision::new(row.get(1))?;
+    let last_used_raw: Option<i64> = row.get(2);
+    let updated_raw: i64 = row.get(3);
+    let ready_id_raw: Option<Vec<u8>> = row.get(4);
+    let ready_revision: Option<i64> = row.get(5);
+    let offline_id_raw: Option<Vec<u8>> = row.get(6);
+    let offline_revision: Option<i64> = row.get(7);
+    let has_provisioning: i64 = row.get(8);
+    let has_active: i64 = row.get(9);
+    let has_suspending: i64 = row.get(10);
+    let has_waking: i64 = row.get(11);
+    let has_failed: i64 = row.get(12);
     let ready_id = ready_id_raw
         .as_deref()
-        .map(decode_runtime_id_sql)
+        .map(|bytes| {
+            decode_uuid("resolver_runtime_session_id", bytes)
+                .and_then(AgentProfileRuntimeSessionId::from_uuid)
+        })
         .transpose()?;
     let offline_id = offline_id_raw
         .as_deref()
-        .map(decode_runtime_id_sql)
+        .map(|bytes| {
+            decode_uuid("resolver_runtime_session_id", bytes)
+                .and_then(AgentProfileRuntimeSessionId::from_uuid)
+        })
         .transpose()?;
     let availability = if has_active != 0 {
         AgentProfileResolverAvailability::Busy
@@ -459,85 +476,77 @@ fn decode_candidate_row(
         availability,
         runtime_session_id,
         runtime_session_revision,
-        last_used_at: last_used_raw.map(timestamp_sql).transpose()?,
-        updated_at: timestamp_sql(updated_raw)?,
+        last_used_at: last_used_raw.map(TimestampMillis::new).transpose()?,
+        updated_at: TimestampMillis::new(updated_raw)?,
     })
 }
 
-fn timestamp_sql(value: i64) -> Result<TimestampMillis, rusqlite::Error> {
-    TimestampMillis::new(value).map_err(|_| rusqlite::Error::InvalidQuery)
-}
-
-fn decode_profile_id_sql(value: &[u8]) -> Result<AgentProfileId, rusqlite::Error> {
-    let uuid =
-        decode_uuid("resolver_profile_id", value).map_err(|_| rusqlite::Error::InvalidQuery)?;
-    AgentProfileId::from_uuid(uuid).map_err(|_| rusqlite::Error::InvalidQuery)
-}
-
-fn decode_runtime_id_sql(value: &[u8]) -> Result<AgentProfileRuntimeSessionId, rusqlite::Error> {
-    let uuid = decode_uuid("resolver_runtime_session_id", value)
-        .map_err(|_| rusqlite::Error::InvalidQuery)?;
-    AgentProfileRuntimeSessionId::from_uuid(uuid).map_err(|_| rusqlite::Error::InvalidQuery)
-}
-
 fn claim_by_request_slot(
-    connection: &Connection,
+    client: &mut impl GenericClient,
     agent_request_id: Uuid,
     slot_ordinal: u8,
 ) -> Result<Option<AgentProfileResolutionClaim>, AgentProfileError> {
-    let raw = connection
-        .query_row(
+    let request_bytes = agent_request_id.into_bytes();
+    let slot = i64::from(slot_ordinal);
+    let row = client
+        .query_opt(
             CLAIM_BY_REQUEST_SLOT_SQL,
-            params![agent_request_id.as_bytes(), i64::from(slot_ordinal)],
-            decode_claim_row,
+            &[&request_bytes.as_slice(), &slot],
         )
-        .optional()?;
-    raw.transpose()
+        .map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile resolver query",
+                &error,
+            ))
+        })?;
+    row.as_ref().map(decode_claim_row).transpose()
 }
 
 fn claim_by_id(
-    connection: &Connection,
+    client: &mut impl GenericClient,
     claim_id: Uuid,
 ) -> Result<Option<AgentProfileResolutionClaim>, AgentProfileError> {
-    let raw = connection
-        .query_row(
-            CLAIM_BY_ID_SQL,
-            params![claim_id.as_bytes()],
-            decode_claim_row,
-        )
-        .optional()?;
-    raw.transpose()
+    let claim_bytes = claim_id.into_bytes();
+    let row = client
+        .query_opt(CLAIM_BY_ID_SQL, &[&claim_bytes.as_slice()])
+        .map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile resolver query",
+                &error,
+            ))
+        })?;
+    row.as_ref().map(decode_claim_row).transpose()
 }
 
 fn active_claim_for_profile(
-    connection: &Connection,
+    client: &mut impl GenericClient,
     profile_id: AgentProfileId,
 ) -> Result<Option<AgentProfileResolutionClaim>, AgentProfileError> {
-    let raw = connection
-        .query_row(
-            ACTIVE_CLAIM_FOR_PROFILE_SQL,
-            params![profile_id.into_uuid().as_bytes()],
-            decode_claim_row,
-        )
-        .optional()?;
-    raw.transpose()
+    let profile_bytes = profile_id.into_uuid().into_bytes();
+    let row = client
+        .query_opt(ACTIVE_CLAIM_FOR_PROFILE_SQL, &[&profile_bytes.as_slice()])
+        .map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile resolver query",
+                &error,
+            ))
+        })?;
+    row.as_ref().map(decode_claim_row).transpose()
 }
 
-fn decode_claim_row(
-    row: &rusqlite::Row<'_>,
-) -> Result<Result<AgentProfileResolutionClaim, AgentProfileError>, rusqlite::Error> {
-    Ok(decode_claim(&RawResolutionClaim {
-        claim_id: row.get(0)?,
-        request_id: row.get(1)?,
-        slot: row.get(2)?,
-        kind: row.get(3)?,
-        profile_id: row.get(4)?,
-        profile_revision: row.get(5)?,
-        runtime_id: row.get(6)?,
-        runtime_revision: row.get(7)?,
-        claimed_at: row.get(8)?,
-        revision: row.get(9)?,
-    }))
+fn decode_claim_row(row: &postgres::Row) -> Result<AgentProfileResolutionClaim, AgentProfileError> {
+    decode_claim(&RawResolutionClaim {
+        claim_id: row.get(0),
+        request_id: row.get(1),
+        slot: row.get(2),
+        kind: row.get(3),
+        profile_id: row.get(4),
+        profile_revision: row.get(5),
+        runtime_id: row.get(6),
+        runtime_revision: row.get(7),
+        claimed_at: row.get(8),
+        revision: row.get(9),
+    })
 }
 
 struct RawResolutionClaim {
@@ -622,7 +631,8 @@ mod tests {
         AgentProfileCreationOrigin, AgentProfileRuntimeSession, AgentProfileRuntimeSessionState,
         CreateAgentProfile,
     };
-    use std::{error::Error, fs};
+    use crate::test_postgres::TestPostgresSchema;
+    use std::error::Error;
 
     fn profile_command(
         proposed: u128,
@@ -685,20 +695,31 @@ mod tests {
             target,
             TimestampMillis::new(30)?,
         )?;
-        catalog.connection.execute(
-            "INSERT INTO agent_profile_resolution_claims(
-                claim_id,agent_request_id,slot_ordinal,claim_kind,profile_id,profile_revision,
-                runtime_session_id,runtime_session_revision,claimed_at_ms,released_at_ms,state,revision
-             ) VALUES(?1,?2,0,2,?3,?4,?5,?6,30,NULL,1,1)",
-            params![
-                Uuid::from_u128(0xB301).as_bytes(),
-                Uuid::from_u128(0xB302).as_bytes(),
-                profile.id().into_uuid().as_bytes(),
-                profile.revision().get(),
-                runtime_id.into_uuid().as_bytes(),
-                runtime.revision().get(),
-            ],
-        )?;
+        let profile_bytes = profile.id().into_uuid().into_bytes();
+        let profile_revision = profile.revision().get();
+        let runtime_bytes = runtime_id.into_uuid().into_bytes();
+        let runtime_revision = runtime.revision().get();
+        catalog.worker.exec(move |client| -> Result<(), AgentProfileError> {
+            let claim_bytes = Uuid::from_u128(0xB301).into_bytes();
+            let req_bytes = Uuid::from_u128(0xB302).into_bytes();
+            client
+                .execute(
+                    "INSERT INTO agent_profile_resolution_claims(
+                        claim_id, agent_request_id, slot_ordinal, claim_kind, profile_id, profile_revision,
+                        runtime_session_id, runtime_session_revision, claimed_at_ms, released_at_ms, state, revision
+                     ) VALUES($1, $2, 0, 2, $3, $4, $5, $6, 30, NULL, 1, 1)",
+                    &[
+                        &claim_bytes.as_slice(),
+                        &req_bytes.as_slice(),
+                        &profile_bytes.as_slice(),
+                        &profile_revision,
+                        &runtime_bytes.as_slice(),
+                        &runtime_revision,
+                    ],
+                )
+                .map_err(|error| AgentProfileError::Postgres(crate::pg_worker::redact_pg_error("profile resolver query", &error)))?;
+            Ok(())
+        })?;
         let claims = catalog.reserve_resolution_claims(&[command])?;
         assert_eq!(claims.len(), 1);
         let claim = claims[0];
@@ -729,10 +750,8 @@ mod tests {
     #[test]
     fn retired_provider_candidates_are_empty_and_only_historical_claims_replay()
     -> Result<(), Box<dyn Error>> {
-        let root = std::env::temp_dir().join(format!("profile-resolver-{}", Uuid::now_v7()));
-        fs::create_dir(&root)?;
-        let path = root.join("agent-profiles.sqlite3");
-        let mut catalog = AgentProfileCatalog::open(&path)?;
+        let schema = TestPostgresSchema::create()?;
+        let mut catalog = AgentProfileCatalog::open(schema.database_url())?;
 
         let ready_profile = catalog
             .create_profile(&profile_command(0xB001, 0xB101, "resolver-ready")?)?
@@ -777,9 +796,6 @@ mod tests {
             Err(AgentProfileError::ProviderRetired)
         ));
         assert_eq!(catalog.resolution_claim(Uuid::from_u128(0xB306), 0)?, None);
-
-        drop(catalog);
-        fs::remove_dir_all(root)?;
         Ok(())
     }
 }

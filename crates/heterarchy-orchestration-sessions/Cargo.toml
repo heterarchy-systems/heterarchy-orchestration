@@ -10,7 +10,7 @@ forge-control = { path = "../../../heterarchy-forge/crates/forge-control" }
 forge-domain = { path = "../../../heterarchy-forge/crates/forge-domain" }
 forge-persistence = { path = "../../../heterarchy-forge/crates/forge-persistence" }
 forge-workspace = { path = "../../../heterarchy-forge/crates/forge-workspace" }
-rusqlite.workspace = true
+postgres.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
 

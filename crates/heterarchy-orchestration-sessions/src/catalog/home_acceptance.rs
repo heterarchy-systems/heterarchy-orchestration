@@ -17,14 +17,16 @@ use forge_domain::{
     AgentSessionId, AuthenticatedPrincipal, OrchestrationIssuerId, TimestampMillis,
 };
 use forge_persistence::HomeHandoffAcceptanceOutcomeRecord;
-use rusqlite::Transaction;
+use postgres::GenericClient;
 use thiserror::Error;
 use uuid::Uuid;
 
 use super::{AgentSessionCatalog, AgentSessionCatalogError};
+use crate::pg_worker::PgWorkerError;
 use repository::{acquire, get, pending, resolve};
 
 const MAX_PENDING_PAGE_SIZE: u16 = 64;
+
 /// One native acquire result. Resolved means a prior exact Aborted outcome
 /// fenced this request before its delayed acquisition arrived.
 #[must_use]
@@ -59,8 +61,8 @@ impl HomeAcceptanceSessionPendingPage {
 /// Typed Session-owner persistence and recovery failures.
 #[derive(Debug, Error)]
 pub enum HomeAcceptanceSessionError {
-    #[error(transparent)]
-    Sql(#[from] rusqlite::Error),
+    #[error("PostgreSQL Home Session hold error: {0}")]
+    Postgres(String),
     #[error("Agent Session catalog readback failed")]
     Catalog(#[source] Box<AgentSessionCatalogError>),
     #[error("logical Session does not match the requested Home hold")]
@@ -82,21 +84,21 @@ pub enum HomeAcceptanceSessionError {
     #[error("Home Session hold clock could not establish a valid local transition")]
     Clock,
     #[error(
-        "Home acceptance {acceptance_id} may have committed; exact Session hold readback is required"
+        "Home acceptance {acceptance_id} may have committed; exact Session hold readback is required: {detail}"
     )]
-    CommitUnconfirmed {
-        acceptance_id: Uuid,
-        #[source]
-        source: Box<rusqlite::Error>,
-    },
-    #[error(
-        "Home acceptance {acceptance_id} committed but Session catalog binding/readback failed"
-    )]
+    CommitUnconfirmed { acceptance_id: Uuid, detail: String },
+    #[error("Home acceptance {acceptance_id} committed but Session catalog readback failed")]
     ReadbackRequired {
         acceptance_id: Uuid,
         #[source]
         source: Box<AgentSessionCatalogError>,
     },
+}
+
+impl From<PgWorkerError> for HomeAcceptanceSessionError {
+    fn from(error: PgWorkerError) -> Self {
+        Self::Postgres(error.to_string())
+    }
 }
 
 impl From<AgentSessionCatalogError> for HomeAcceptanceSessionError {
@@ -121,7 +123,7 @@ impl AgentSessionCatalog {
     ///
     /// # Errors
     /// Rejects foreign issuer/principal, changed intent, closed/stale Session,
-    /// schema damage, and uncertain commit or catalog binding.
+    /// schema damage, and uncertain commit or readback.
     pub fn acquire_home_acceptance_session<C>(
         &mut self,
         intent: &HomeAcceptanceSessionIntent,
@@ -135,17 +137,14 @@ impl AgentSessionCatalog {
         if configured_issuer != intent.issuer() || authenticated_principal != intent.principal() {
             return Err(HomeAcceptanceSessionError::Conflict.into_catalog_error());
         }
-        self.ensure_live_binding()?;
-        let outcome = acquire(
+        acquire(
             self,
             intent,
             authenticated_principal,
             configured_issuer,
             sample_clock,
         )
-        .map_err(HomeAcceptanceSessionError::into_catalog_error)?;
-        finish_home_mutation(self, intent.acceptance_id())?;
-        Ok(outcome)
+        .map_err(HomeAcceptanceSessionError::into_catalog_error)
     }
 
     /// Resolve an exact Source terminal after Operations has durably settled
@@ -172,77 +171,65 @@ impl AgentSessionCatalog {
         if configured_issuer != intent.issuer() {
             return Err(HomeAcceptanceSessionError::Conflict.into_catalog_error());
         }
-        self.ensure_live_binding()?;
-        let record = resolve(self, intent, source_terminal, operations, sample_clock)
-            .map_err(HomeAcceptanceSessionError::into_catalog_error)?;
-        finish_home_mutation(self, intent.acceptance_id())?;
-        Ok(record)
+        resolve(self, intent, source_terminal, operations, sample_clock)
+            .map_err(HomeAcceptanceSessionError::into_catalog_error)
     }
 
     /// Read exact acceptance history only for its original issuer and principal.
     /// Missing history remains None; callers cannot turn absence into release.
     ///
     /// # Errors
-    /// Rejects foreign owner identities, corrupt rows and lost catalog binding.
+    /// Rejects foreign owner identities, corrupt rows and persistence errors.
     pub fn home_acceptance_session(
         &self,
         acceptance_id: Uuid,
         configured_issuer: OrchestrationIssuerId,
         authenticated_principal: AuthenticatedPrincipal,
     ) -> Result<Option<HomeAcceptanceSessionRecord>, AgentSessionCatalogError> {
-        self.ensure_live_binding()?;
-        let record = get(
+        get(
             self,
             acceptance_id,
             configured_issuer,
             Some(authenticated_principal),
         )
-        .map_err(HomeAcceptanceSessionError::into_catalog_error)?;
-        self.ensure_live_binding()?;
-        Ok(record)
+        .map_err(HomeAcceptanceSessionError::into_catalog_error)
     }
 
-    /// Enumerate unresolved receipts for one configured issuer in a stable,
-    /// bounded acceptance-ID order for restart recovery.
+    /// Read exact acceptance history for the configured issuer during local
+    /// crash recovery before a caller principal is attached.
     ///
     /// # Errors
-    /// Rejects invalid issuer/page cursor, damaged schema or lost catalog binding.
+    /// Rejects foreign issuer ownership, corrupt rows and persistence errors.
+    pub fn home_acceptance_session_for_recovery(
+        &self,
+        acceptance_id: Uuid,
+        configured_issuer: OrchestrationIssuerId,
+    ) -> Result<Option<HomeAcceptanceSessionRecord>, AgentSessionCatalogError> {
+        get(self, acceptance_id, configured_issuer, None)
+            .map_err(HomeAcceptanceSessionError::into_catalog_error)
+    }
+
+    /// Read one bounded ascending page of unresolved Session holds for one
+    /// configured issuer.
+    ///
+    /// # Errors
+    /// Rejects invalid page bounds, corrupt rows and persistence errors.
     pub fn pending_home_acceptance_sessions(
         &self,
         configured_issuer: OrchestrationIssuerId,
         after: Option<Uuid>,
         limit: u16,
     ) -> Result<HomeAcceptanceSessionPendingPage, AgentSessionCatalogError> {
-        self.ensure_live_binding()?;
-        let page = pending(self, configured_issuer, after, limit)
-            .map_err(HomeAcceptanceSessionError::into_catalog_error)?;
-        self.ensure_live_binding()?;
-        Ok(page)
+        pending(self, configured_issuer, after, limit)
+            .map_err(HomeAcceptanceSessionError::into_catalog_error)
     }
 }
 
-fn finish_home_mutation(
-    catalog: &mut AgentSessionCatalog,
-    acceptance_id: Uuid,
-) -> Result<(), AgentSessionCatalogError> {
-    catalog
-        .ensure_live_binding()
-        .and_then(|()| catalog.capture_sidecar_identities())
-        .and_then(|()| catalog.ensure_live_binding())
-        .map_err(|source| {
-            HomeAcceptanceSessionError::ReadbackRequired {
-                acceptance_id,
-                source: Box::new(source),
-            }
-            .into_catalog_error()
-        })
-}
-
 pub(super) fn ensure_session_unpinned(
-    transaction: &Transaction<'_>,
+    client: &mut impl GenericClient,
     session_id: AgentSessionId,
 ) -> Result<(), AgentSessionCatalogError> {
-    repository::ensure_unpinned(transaction, session_id)
+    repository::ensure_unpinned(client, session_id)
 }
 
 impl HomeAcceptanceSessionError {

@@ -435,7 +435,7 @@ where
         else {
             return Ok(None);
         };
-        if record.state() != McpTokenState::Active {
+        if record.digest() != digest || record.state() != McpTokenState::Active {
             return Ok(None);
         }
         Ok(Some(McpTokenAuthorization::from_record(&record)))
@@ -604,7 +604,7 @@ where
     }
 }
 
-/// Direct adapter from the service port to this crate's durable `SQLite` catalog.
+/// Direct adapter from the service port to this crate's durable PostgreSQL catalog.
 /// The service and catalog share one credential authority without introducing
 /// a metadata or authorization cache.
 impl McpTokenCatalog for crate::token_catalog::McpTokenCatalog {
@@ -1628,6 +1628,86 @@ mod tests {
             service.list(MAX_MCP_TOKEN_LIST_RESULTS + 1),
             Err(McpTokenServiceError::InvalidListLimit { .. })
         ));
+        Ok(())
+    }
+
+    #[derive(Debug)]
+    struct MismatchedDigestCatalog {
+        spoofed: RegisteredMcpToken,
+    }
+
+    impl McpTokenCatalog for MismatchedDigestCatalog {
+        type Error = CatalogTestError;
+
+        fn issue(&mut self, token: RegisteredMcpToken) -> Result<RegisteredMcpToken, Self::Error> {
+            Ok(token)
+        }
+
+        fn authenticate(
+            &mut self,
+            _digest: McpTokenDigest,
+        ) -> Result<Option<RegisteredMcpToken>, Self::Error> {
+            Ok(Some(self.spoofed.clone()))
+        }
+
+        fn rotate(
+            &mut self,
+            predecessor: RegisteredMcpToken,
+            replacement: RegisteredMcpToken,
+        ) -> Result<(RegisteredMcpToken, RegisteredMcpToken), Self::Error> {
+            Ok((predecessor, replacement))
+        }
+
+        fn delete(
+            &mut self,
+            _id: McpTokenId,
+            _expected_revision: McpTokenRevision,
+        ) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn revoke(
+            &mut self,
+            _predecessor: RegisteredMcpToken,
+            revoked: RegisteredMcpToken,
+        ) -> Result<RegisteredMcpToken, Self::Error> {
+            Ok(revoked)
+        }
+
+        fn get(&mut self, _id: McpTokenId) -> Result<Option<RegisteredMcpToken>, Self::Error> {
+            Ok(None)
+        }
+
+        fn list(&mut self, _limit: usize) -> Result<Vec<RegisteredMcpToken>, Self::Error> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn authenticate_rejects_mismatched_digest_returned_by_catalog() -> Result<(), Box<dyn Error>> {
+        let mut real_service = service();
+        let issued = real_service.issue(request()?)?;
+        let authorization = format!("Bearer {}", issued.reveal().as_str());
+
+        let digest_a = McpTokenDigest::new([0x11; MCP_TOKEN_DIGEST_BYTES]);
+        let digest_b = McpTokenDigest::new([0x11; MCP_TOKEN_DIGEST_BYTES]);
+        let mut digest_c_bytes = [0x11; MCP_TOKEN_DIGEST_BYTES];
+        digest_c_bytes[MCP_TOKEN_DIGEST_BYTES - 1] = 0x12;
+        let digest_c = McpTokenDigest::new(digest_c_bytes);
+        assert_eq!(digest_a, digest_b);
+        assert_ne!(digest_a, digest_c);
+
+        let spoofed = RegisteredMcpToken::issue(
+            McpTokenId::from_uuid(Uuid::from_u128(0xDEAD)),
+            McpTokenLabel::new("spoofed".to_owned())?,
+            digest_c,
+            timestamp(1)?,
+        )?;
+        let mut spoofed_service = McpTokenService::new(
+            [0x5a; MCP_TOKEN_DIGEST_BYTES],
+            MismatchedDigestCatalog { spoofed },
+        );
+        assert!(spoofed_service.authenticate(&authorization)?.is_none());
         Ok(())
     }
 }

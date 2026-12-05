@@ -1,4 +1,4 @@
-//! App-global `SQLite` authority for logical Agent session identities.
+//! PostgreSQL authority for logical Agent session identities.
 //!
 //! A session is issued before a Workspace attachment exists. The base
 //! `agent_sessions` table stores the opaque session identity, its idempotency
@@ -9,11 +9,6 @@
 //! transcripts, `ChatGPT` content or bearer secrets.
 
 use std::fmt;
-use std::fs;
-use std::io;
-use std::os::unix::fs::MetadataExt as _;
-use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use forge_domain::{
     AgentSessionId, AgentSessionOpenOutcome, AgentSessionOpenRequestId, AgentSessionRecordParts,
@@ -21,12 +16,11 @@ use forge_domain::{
     AgentSessionTransitionError, AuthenticatedPrincipal, DirectTokenId, OAuthGrantId,
     OpenAgentSession, RegisteredAgentSession, TimestampMillis, TimestampMillisError,
 };
-use rusqlite::{
-    Connection, ErrorCode, OpenFlags, OptionalExtension, Row, Rows, Transaction,
-    TransactionBehavior, params,
-};
+use postgres::GenericClient;
 use thiserror::Error;
 use uuid::Uuid;
+
+use crate::pg_worker::{PgWorker, PgWorkerError, is_unique_violation};
 
 mod home_acceptance;
 mod sql;
@@ -38,276 +32,174 @@ pub use home_acceptance::{
     HomeAcceptanceSessionState,
 };
 use sql::{
-    AGENT_SESSIONS_INDEX_SQL, AGENT_SESSIONS_TABLE_SQL, CLOSE_SESSION_SQL,
-    COUNT_SCHEMA_OBJECTS_SQL, FOREIGN_KEY_CHECK_SQL, INDEX_INFO_STATE_UPDATED_SQL,
-    INDEX_LIST_AGENT_SESSIONS_SQL, INSERT_SESSION_SQL, LIST_SCHEMA_OBJECTS_SQL, LOAD_SESSION_SQL,
-    QUICK_CHECK_SQL, SELECT_SCHEMA_SQL, SELECT_SCHEMA_SQL_LENGTH_SQL,
-    SELECT_SESSION_ID_BY_REQUEST_ANY_PRINCIPAL_SQL, SELECT_SESSION_ID_BY_REQUEST_SQL,
-    TABLE_INFO_AGENT_SESSIONS_SQL,
+    ADVISORY_LOCK_SQL, AGENT_SESSIONS_INDEX_SQL, AGENT_SESSIONS_TABLE_EXISTS_SQL,
+    AGENT_SESSIONS_TABLE_SQL, CLOSE_SESSION_SQL, INSERT_SESSION_SQL, LOAD_SESSION_FOR_UPDATE_SQL,
+    LOAD_SESSION_SQL, SCHEMA_MIGRATIONS_EXISTS_SQL, SCHEMA_MIGRATIONS_TABLE_SQL,
+    SELECT_SCHEMA_VERSION_SQL, SELECT_SESSION_ID_BY_REQUEST_ANY_PRINCIPAL_SQL,
+    SELECT_SESSION_ID_BY_REQUEST_SQL, UPSERT_SCHEMA_VERSION_SQL,
 };
 
-/// Application identifier written into `PRAGMA application_id` for this
-/// catalog.  It is deliberately distinct from the Location, token, OAuth,
-/// and connection-settings catalogs.
+/// Advisory lock / application identifier for the logical Agent session catalog.
 pub const AGENT_SESSION_APPLICATION_ID: i64 = 0x4846_4153;
 /// Canonical schema version for the logical Agent session catalog.
 pub const AGENT_SESSION_SCHEMA_VERSION: i64 = 1;
-const AGENT_SESSION_OBJECT_COUNT: i64 = 9;
-
-const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
-const JOURNAL_MODE_RETRY_LIMIT: usize = 8;
-const JOURNAL_MODE_RETRY_DELAY: Duration = Duration::from_millis(10);
-const MAX_SCHEMA_SQL_BYTES: usize = 16 * 1024;
-const MAX_SCHEMA_METADATA_ROWS: usize = 256;
+const SCHEMA_COMPONENT: &str = "agent_sessions";
+const SCHEMA_VERSION_I32: i32 = 1;
 const UUID_BYTES: usize = 16;
 
-const EXPECTED_COLUMNS: [(&str, &str, i64, i64); 8] = [
-    ("session_id", "BLOB", 1, 1),
-    ("principal_kind", "INTEGER", 1, 0),
-    ("principal_id", "BLOB", 1, 0),
-    ("request_id", "BLOB", 1, 0),
-    ("state", "INTEGER", 1, 0),
-    ("created_at_ms", "INTEGER", 1, 0),
-    ("updated_at_ms", "INTEGER", 1, 0),
-    ("revision", "INTEGER", 1, 0),
-];
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileIdentity {
-    device: u64,
-    inode: u64,
-    links: u64,
-}
-
-impl FileIdentity {
-    fn from_metadata(metadata: &fs::Metadata) -> Self {
-        Self {
-            device: metadata.dev(),
-            inode: metadata.ino(),
-            links: metadata.nlink(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct DirectoryIdentity {
-    device: u64,
-    inode: u64,
-}
-
-impl DirectoryIdentity {
-    fn from_metadata(metadata: &fs::Metadata) -> Self {
-        Self {
-            device: metadata.dev(),
-            inode: metadata.ino(),
-        }
-    }
-}
-
-/// SQLite-backed app-global logical Agent session catalog.
+/// PostgreSQL-backed app-global logical Agent session catalog.
 pub struct AgentSessionCatalog {
-    path: PathBuf,
-    database_parent: PathBuf,
-    database_parent_identity: DirectoryIdentity,
-    database_identity: FileIdentity,
-    wal_identity: Option<FileIdentity>,
-    shm_identity: Option<FileIdentity>,
-    connection: Connection,
+    worker: PgWorker,
 }
 
 impl fmt::Debug for AgentSessionCatalog {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("AgentSessionCatalog")
-            .field("path", &self.path)
             .finish_non_exhaustive()
     }
 }
 
 impl AgentSessionCatalog {
-    /// Open an existing catalog or create a fresh catalog at an
-    /// application-owned path.  The parent and database identities are
-    /// checked before and after opening so a path replacement is reported.
+    /// Open the logical Agent session catalog on PostgreSQL, initializing its
+    /// schema if not yet created.
     ///
     /// # Errors
-    /// Returns path-integrity, schema ownership, or SQLite initialization errors.
-    pub fn open(path: impl AsRef<Path>) -> Result<Self, AgentSessionCatalogError> {
-        let mut catalog = Self::open_connection(
-            path.as_ref(),
-            OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )?;
-        initialize_or_validate(&mut catalog.connection)?;
-        configure(&catalog.connection)?;
-        catalog.capture_sidecar_identities()?;
-        catalog.ensure_live_binding()?;
-        Ok(catalog)
+    /// Rejects invalid connection URLs, connectivity failures, or incompatible
+    /// schema versions.
+    pub fn open(database_url: &str) -> Result<Self, AgentSessionCatalogError> {
+        let worker = PgWorker::connect(database_url, "pg-agent-sessions")?;
+        worker.exec(initialize_or_validate)?;
+        Ok(Self { worker })
     }
 
-    fn open_connection(path: &Path, flags: OpenFlags) -> Result<Self, AgentSessionCatalogError> {
-        let path = canonical_catalog_path(path)?;
-        let database_parent = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .ok_or_else(|| AgentSessionCatalogError::MissingParent(path.clone()))?
-            .to_path_buf();
-        let database_parent_identity = inspect_directory(&database_parent)?;
-        let database_before = inspect_regular_file(&path, true)?;
-        let wal_path = sidecar_path(&path, "-wal");
-        let shm_path = sidecar_path(&path, "-shm");
-        let wal_before = inspect_regular_file(&wal_path, true)?;
-        let shm_before = inspect_regular_file(&shm_path, true)?;
-        if database_before.is_none() {
-            if wal_before.is_some() {
-                return Err(AgentSessionCatalogError::DatabaseSidecarWithoutMain(
-                    wal_path,
-                ));
-            }
-            if shm_before.is_some() {
-                return Err(AgentSessionCatalogError::DatabaseSidecarWithoutMain(
-                    shm_path,
-                ));
-            }
-        }
-
-        let connection = Connection::open_with_flags(&path, flags).map_err(|source| {
-            AgentSessionCatalogError::Open {
-                path: path.clone(),
-                source,
-            }
-        })?;
-        let database_after = inspect_regular_file(&path, false)?.ok_or_else(|| {
-            AgentSessionCatalogError::DatabasePathInvariant {
-                path: path.clone(),
-                detail: "SQLite open returned without a regular database file",
-            }
-        })?;
-        if let Some(expected) = database_before
-            && expected != database_after
-        {
-            return Err(AgentSessionCatalogError::DatabasePathChanged(path));
-        }
-        ensure_directory_identity(&database_parent, database_parent_identity)?;
-
-        let mut catalog = Self {
-            path,
-            database_parent,
-            database_parent_identity,
-            database_identity: database_after,
-            wal_identity: wal_before,
-            shm_identity: shm_before,
-            connection,
-        };
-        catalog.connection.busy_timeout(BUSY_TIMEOUT)?;
-        catalog.capture_sidecar_identities()?;
-        catalog.ensure_live_binding()?;
-        Ok(catalog)
-    }
-
-    /// Open an already-created catalog without creating a new empty database.
-    ///
-    /// Read-only resolution callers should use this entry point when the
-    /// application-global catalog may not have been issued yet.  A missing
-    /// main database returns `Ok(None)` after validating the parent and
-    /// rejecting orphaned sidecars; malformed existing paths and schemas
-    /// remain errors.
+    /// Open an already-initialized logical Agent session catalog without
+    /// creating tables or mutating schema state. Returns `Ok(None)` when the
+    /// session schema has not been initialized yet.
     ///
     /// # Errors
-    /// Returns path-integrity, orphan-sidecar, schema or SQLite errors; an absent catalog without sidecars is `None`.
-    pub fn open_existing(path: impl AsRef<Path>) -> Result<Option<Self>, AgentSessionCatalogError> {
-        let Some(path) = existing_catalog_path(path.as_ref())? else {
+    /// Rejects invalid URLs, connectivity errors, damaged schemas, or
+    /// unsupported schema versions.
+    pub fn open_existing(database_url: &str) -> Result<Option<Self>, AgentSessionCatalogError> {
+        let worker = PgWorker::connect(database_url, "pg-agent-sessions-ro")?;
+        let initialized = worker.exec(validate_existing_without_init)?;
+        if !initialized {
             return Ok(None);
-        };
-        Self::open(path).map(Some)
+        }
+        Ok(Some(Self { worker }))
     }
 
-    /// Resolve from existing authority without schema creation, migration or
-    /// persistent journal configuration. An empty/foreign catalog is refused.
+    /// Alias preserved for read-only callers validating an existing catalog
+    /// without schema creation or mutation.
     ///
     /// # Errors
-    /// Returns path-integrity, schema ownership or SQLite read errors.
+    /// Rejects invalid URLs, connectivity errors, damaged schemas, or
+    /// unsupported schema versions.
     pub fn open_existing_read_only(
-        path: impl AsRef<Path>,
+        database_url: &str,
     ) -> Result<Option<Self>, AgentSessionCatalogError> {
-        let Some(path) = existing_catalog_path(path.as_ref())? else {
-            return Ok(None);
-        };
-        let mut catalog = Self::open_connection(
-            &path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )?;
-        {
-            let snapshot = catalog.connection.transaction()?;
-            let (application_id, user_version, object_count) = catalog_ownership(&snapshot)?;
-            if application_id != AGENT_SESSION_APPLICATION_ID
-                || user_version != AGENT_SESSION_SCHEMA_VERSION
-            {
-                return Err(AgentSessionCatalogError::Ownership {
-                    application_id,
-                    user_version,
-                    object_count,
-                });
-            }
-            validate_schema(&snapshot)?;
-            snapshot.commit()?;
-        }
-        catalog.ensure_live_binding()?;
-        Ok(Some(catalog))
+        Self::open_existing(database_url)
     }
 
     /// Issue a new logical session, or return the durable session already
-    /// associated with this principal and retry nonce.  A retry may propose a
+    /// associated with this principal and retry nonce. A retry may propose a
     /// different random ID; the first committed ID remains authoritative.
     ///
     /// # Errors
-    /// Returns identity conflicts, path-integrity failures, or SQLite transaction errors.
+    /// Returns identity conflicts or PostgreSQL transaction errors.
     pub fn open_session(
         &mut self,
         command: &OpenAgentSession,
     ) -> Result<AgentSessionOpenOutcome, AgentSessionCatalogError> {
-        self.ensure_live_binding()?;
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (principal_kind, principal_id) = encode_principal(command.principal());
-        let request_id = command.request_id().into_uuid().into_bytes();
-        let existing_id = transaction
-            .query_row(
-                SELECT_SESSION_ID_BY_REQUEST_SQL,
-                params![
-                    principal_kind,
-                    principal_id.as_slice(),
-                    request_id.as_slice()
-                ],
-                |row| row.get::<_, Vec<u8>>(0),
-            )
-            .optional()?;
+        let command = *command;
+        self.worker.exec(move |client| {
+            let mut transaction = client.transaction().map_err(|error| {
+                AgentSessionCatalogError::Postgres(crate::pg_worker::redact_pg_error(
+                    "session catalog query",
+                    &error,
+                ))
+            })?;
+            let (principal_kind, principal_id) = encode_principal(command.principal());
+            let request_id = command.request_id().into_uuid().into_bytes();
+            let existing_id = transaction
+                .query_opt(
+                    SELECT_SESSION_ID_BY_REQUEST_SQL,
+                    &[
+                        &principal_kind,
+                        &principal_id.as_slice(),
+                        &request_id.as_slice(),
+                    ],
+                )
+                .map_err(|error| {
+                    AgentSessionCatalogError::Postgres(crate::pg_worker::redact_pg_error(
+                        "session catalog query",
+                        &error,
+                    ))
+                })?
+                .map(|row| row.get::<_, Vec<u8>>(0));
 
-        if let Some(existing_id) = existing_id {
-            let existing_id = decode_session_id(&existing_id, "session_id")?;
-            let session = load_session(&transaction, existing_id)?
-                .ok_or(AgentSessionCatalogError::SessionMissing(existing_id))?;
-            transaction.commit()?;
-            self.ensure_live_binding()?;
-            return Ok(AgentSessionOpenOutcome::new(session, false));
-        }
+            if let Some(existing_id) = existing_id {
+                let existing_id = decode_session_id(&existing_id, "session_id")?;
+                let session = load_session(&mut transaction, existing_id)?
+                    .ok_or(AgentSessionCatalogError::SessionMissing(existing_id))?;
+                transaction.commit().map_err(|error| {
+                    AgentSessionCatalogError::Postgres(crate::pg_worker::redact_pg_error(
+                        "session catalog query",
+                        &error,
+                    ))
+                })?;
+                return Ok(AgentSessionOpenOutcome::new(session, false));
+            }
 
-        if load_session(&transaction, command.proposed_id())?.is_some() {
-            return Err(AgentSessionCatalogError::SessionIdConflict(
+            if load_session(&mut transaction, command.proposed_id())?.is_some() {
+                return Err(AgentSessionCatalogError::SessionIdConflict(
+                    command.proposed_id(),
+                ));
+            }
+            let session = RegisteredAgentSession::open(
                 command.proposed_id(),
-            ));
-        }
-        let session = RegisteredAgentSession::open(
-            command.proposed_id(),
-            command.request_id(),
-            command.principal(),
-            command.observed_at(),
-        );
-        insert_session(&transaction, &session)?;
-        transaction.commit()?;
-        self.ensure_live_binding()?;
-        Ok(AgentSessionOpenOutcome::new(session, true))
+                command.request_id(),
+                command.principal(),
+                command.observed_at(),
+            );
+            let inserted = insert_session(&mut transaction, &session)?;
+            if inserted == 0 {
+                let existing_id = transaction
+                    .query_opt(
+                        SELECT_SESSION_ID_BY_REQUEST_SQL,
+                        &[
+                            &principal_kind,
+                            &principal_id.as_slice(),
+                            &request_id.as_slice(),
+                        ],
+                    )
+                    .map_err(|error| {
+                        AgentSessionCatalogError::Postgres(crate::pg_worker::redact_pg_error(
+                            "session catalog query",
+                            &error,
+                        ))
+                    })?
+                    .map(|row| row.get::<_, Vec<u8>>(0))
+                    .ok_or(AgentSessionCatalogError::Integrity)?;
+                let existing_id = decode_session_id(&existing_id, "session_id")?;
+                let existing = load_session(&mut transaction, existing_id)?
+                    .ok_or(AgentSessionCatalogError::SessionMissing(existing_id))?;
+                transaction.commit().map_err(|error| {
+                    AgentSessionCatalogError::Postgres(crate::pg_worker::redact_pg_error(
+                        "session catalog query",
+                        &error,
+                    ))
+                })?;
+                return Ok(AgentSessionOpenOutcome::new(existing, false));
+            }
+            transaction.commit().map_err(|error| {
+                AgentSessionCatalogError::Postgres(crate::pg_worker::redact_pg_error(
+                    "session catalog query",
+                    &error,
+                ))
+            })?;
+            Ok(AgentSessionOpenOutcome::new(session, true))
+        })
     }
 
     /// Resolve a session only when the supplied principal is its exact owner.
@@ -315,16 +207,16 @@ impl AgentSessionCatalog {
     /// existence oracle at this boundary.
     ///
     /// # Errors
-    /// Returns path-integrity, SQLite or stored-record decoding errors; missing and foreign sessions are `None`.
+    /// Returns PostgreSQL or stored-record decoding errors; missing and foreign sessions are `None`.
     pub fn resolve(
         &self,
         id: AgentSessionId,
         principal: AuthenticatedPrincipal,
     ) -> Result<Option<RegisteredAgentSession>, AgentSessionCatalogError> {
-        self.ensure_live_binding()?;
-        let session = load_session(&self.connection, id)?;
-        self.ensure_live_binding()?;
-        Ok(session.filter(|session| session.principal() == principal))
+        self.worker.exec(move |client| {
+            let session = load_session(client, id)?;
+            Ok(session.filter(|session| session.principal() == principal))
+        })
     }
 
     /// Read the caller's exact Session-open receipt without repeating the open.
@@ -332,53 +224,59 @@ impl AgentSessionCatalog {
     /// denied and terminal state is retained for the exact owner.
     ///
     /// # Errors
-    /// Returns path-integrity, SQLite or corrupt stored-identity errors.
+    /// Returns PostgreSQL or corrupt stored-identity errors.
     pub fn resolve_open_request(
         &self,
         request: AgentSessionOpenRequestId,
         principal: AuthenticatedPrincipal,
     ) -> Result<Option<RegisteredAgentSession>, AgentSessionCatalogError> {
-        self.ensure_live_binding()?;
-        let (kind, principal_id) = encode_principal(principal);
-        let request_id = request.into_uuid().into_bytes();
-        let id = self
-            .connection
-            .query_row(
-                SELECT_SESSION_ID_BY_REQUEST_SQL,
-                params![kind, principal_id.as_slice(), request_id.as_slice()],
-                |row| row.get::<_, Vec<u8>>(0),
-            )
-            .optional()?;
-        let session = id
-            .map(|id| {
-                let id = decode_session_id(&id, "session_id")?;
-                load_session(&self.connection, id)?
-                    .ok_or(AgentSessionCatalogError::SessionMissing(id))
-            })
-            .transpose()?;
-        if session.is_none() {
-            let foreign_id = self
-                .connection
-                .query_row(
-                    SELECT_SESSION_ID_BY_REQUEST_ANY_PRINCIPAL_SQL,
-                    params![request_id.as_slice()],
-                    |row| row.get::<_, Vec<u8>>(0),
+        self.worker.exec(move |client| {
+            let (kind, principal_id) = encode_principal(principal);
+            let request_id = request.into_uuid().into_bytes();
+            let id = client
+                .query_opt(
+                    SELECT_SESSION_ID_BY_REQUEST_SQL,
+                    &[&kind, &principal_id.as_slice(), &request_id.as_slice()],
                 )
-                .optional()?;
-            if let Some(foreign_id) = foreign_id {
-                self.ensure_live_binding()?;
-                return Err(AgentSessionCatalogError::ForeignPrincipal(
-                    decode_session_id(&foreign_id, "session_id")?,
-                ));
+                .map_err(|error| {
+                    AgentSessionCatalogError::Postgres(crate::pg_worker::redact_pg_error(
+                        "session catalog query",
+                        &error,
+                    ))
+                })?
+                .map(|row| row.get::<_, Vec<u8>>(0));
+            let session = id
+                .map(|id| {
+                    let id = decode_session_id(&id, "session_id")?;
+                    load_session(client, id)?.ok_or(AgentSessionCatalogError::SessionMissing(id))
+                })
+                .transpose()?;
+            if session.is_none() {
+                let foreign_id = client
+                    .query_opt(
+                        SELECT_SESSION_ID_BY_REQUEST_ANY_PRINCIPAL_SQL,
+                        &[&request_id.as_slice()],
+                    )
+                    .map_err(|error| {
+                        AgentSessionCatalogError::Postgres(crate::pg_worker::redact_pg_error(
+                            "session catalog query",
+                            &error,
+                        ))
+                    })?
+                    .map(|row| row.get::<_, Vec<u8>>(0));
+                if let Some(foreign_id) = foreign_id {
+                    return Err(AgentSessionCatalogError::ForeignPrincipal(
+                        decode_session_id(&foreign_id, "session_id")?,
+                    ));
+                }
             }
-        }
-        self.ensure_live_binding()?;
-        if session.as_ref().is_some_and(|session| {
-            session.principal() != principal || session.request_id() != request
-        }) {
-            return Err(AgentSessionCatalogError::Integrity);
-        }
-        Ok(session)
+            if session.as_ref().is_some_and(|session| {
+                session.principal() != principal || session.request_id() != request
+            }) {
+                return Err(AgentSessionCatalogError::Integrity);
+            }
+            Ok(session)
+        })
     }
 
     /// Close one session under exact principal and revision compare-and-set.
@@ -386,7 +284,7 @@ impl AgentSessionCatalog {
     /// rather than silently reopening it.
     ///
     /// # Errors
-    /// Returns missing or foreign session, revision/lifecycle conflict, path-integrity or SQLite transaction errors.
+    /// Returns missing or foreign session, revision/lifecycle conflict, or PostgreSQL transaction errors.
     pub fn close(
         &mut self,
         id: AgentSessionId,
@@ -394,516 +292,326 @@ impl AgentSessionCatalog {
         expected_revision: AgentSessionRevision,
         observed_at: TimestampMillis,
     ) -> Result<RegisteredAgentSession, AgentSessionCatalogError> {
-        self.ensure_live_binding()?;
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let current =
-            load_session(&transaction, id)?.ok_or(AgentSessionCatalogError::SessionMissing(id))?;
-        if current.principal() != principal {
-            return Err(AgentSessionCatalogError::ForeignPrincipal(id));
-        }
-        home_acceptance::ensure_session_unpinned(&transaction, id)?;
-        let closed = current.close(expected_revision, observed_at)?;
-        let (principal_kind, principal_id) = encode_principal(principal);
-        let id_bytes = id.into_uuid().into_bytes();
-        let changed = transaction.execute(
-            CLOSE_SESSION_SQL,
-            params![
-                encode_state(closed.state()),
-                closed.updated_at().get(),
-                closed.revision().get(),
-                id_bytes.as_slice(),
-                principal_kind,
-                principal_id.as_slice(),
-                expected_revision.get(),
-                encode_state(AgentSessionState::Open),
-            ],
-        )?;
-        if changed != 1 {
-            return Err(AgentSessionCatalogError::RevisionConflict(id));
-        }
-        transaction.commit()?;
-        self.ensure_live_binding()?;
-        Ok(closed)
-    }
-
-    fn ensure_live_binding(&self) -> Result<(), AgentSessionCatalogError> {
-        ensure_directory_identity(&self.database_parent, self.database_parent_identity)?;
-        let observed_database = inspect_regular_file(&self.path, false)?.ok_or_else(|| {
-            AgentSessionCatalogError::DatabasePathInvariant {
-                path: self.path.clone(),
-                detail: "database file disappeared",
+        self.worker.exec(move |client| {
+            let mut transaction = client.transaction().map_err(|error| {
+                AgentSessionCatalogError::Postgres(crate::pg_worker::redact_pg_error(
+                    "session catalog query",
+                    &error,
+                ))
+            })?;
+            let current = load_session_for_update(&mut transaction, id)?
+                .ok_or(AgentSessionCatalogError::SessionMissing(id))?;
+            if current.principal() != principal {
+                return Err(AgentSessionCatalogError::ForeignPrincipal(id));
             }
-        })?;
-        if observed_database != self.database_identity {
-            return Err(AgentSessionCatalogError::DatabasePathChanged(
-                self.path.clone(),
-            ));
-        }
-        for (path, expected) in [
-            (sidecar_path(&self.path, "-wal"), self.wal_identity),
-            (sidecar_path(&self.path, "-shm"), self.shm_identity),
-        ] {
-            let observed = inspect_regular_file(&path, true)?;
-            if let (Some(expected), Some(observed)) = (expected, observed)
-                && expected != observed
-            {
-                return Err(AgentSessionCatalogError::DatabasePathChanged(path));
+            home_acceptance::ensure_session_unpinned(&mut transaction, id)?;
+            let closed = current.close(expected_revision, observed_at)?;
+            let (principal_kind, principal_id) = encode_principal(principal);
+            let id_bytes = id.into_uuid().into_bytes();
+            let changed = transaction
+                .execute(
+                    CLOSE_SESSION_SQL,
+                    &[
+                        &encode_state(closed.state()),
+                        &closed.updated_at().get(),
+                        &closed.revision().get(),
+                        &id_bytes.as_slice(),
+                        &principal_kind,
+                        &principal_id.as_slice(),
+                        &expected_revision.get(),
+                        &encode_state(AgentSessionState::Open),
+                    ],
+                )
+                .map_err(|error| {
+                    AgentSessionCatalogError::Postgres(crate::pg_worker::redact_pg_error(
+                        "session catalog query",
+                        &error,
+                    ))
+                })?;
+            if changed != 1 {
+                return Err(AgentSessionCatalogError::RevisionConflict(id));
             }
-        }
-        Ok(())
-    }
-
-    fn capture_sidecar_identities(&mut self) -> Result<(), AgentSessionCatalogError> {
-        self.wal_identity = inspect_regular_file(&sidecar_path(&self.path, "-wal"), true)?;
-        self.shm_identity = inspect_regular_file(&sidecar_path(&self.path, "-shm"), true)?;
-        Ok(())
+            transaction.commit().map_err(|error| {
+                AgentSessionCatalogError::Postgres(crate::pg_worker::redact_pg_error(
+                    "session catalog query",
+                    &error,
+                ))
+            })?;
+            Ok(closed)
+        })
     }
 }
 
-fn canonical_catalog_path(requested_path: &Path) -> Result<PathBuf, AgentSessionCatalogError> {
-    let parent = requested_path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .ok_or_else(|| AgentSessionCatalogError::MissingParent(requested_path.to_path_buf()))?;
-    // Inspect the requested parent before canonicalization so a caller cannot
-    // silently route the catalog through a final symlink component.
-    inspect_directory(parent)?;
-    let canonical_parent =
-        fs::canonicalize(parent).map_err(|source| AgentSessionCatalogError::PathIo {
-            path: parent.to_path_buf(),
-            source,
-        })?;
-    let file_name = requested_path
-        .file_name()
-        .ok_or_else(|| AgentSessionCatalogError::MissingParent(requested_path.to_path_buf()))?;
-    Ok(canonical_parent.join(file_name))
-}
-
-fn existing_catalog_path(path: &Path) -> Result<Option<PathBuf>, AgentSessionCatalogError> {
-    let path = canonical_catalog_path(path)?;
-    if inspect_regular_file(&path, true)?.is_none() {
-        for suffix in ["-wal", "-shm"] {
-            let sidecar = sidecar_path(&path, suffix);
-            if inspect_regular_file(&sidecar, true)?.is_some() {
-                return Err(AgentSessionCatalogError::DatabaseSidecarWithoutMain(
-                    sidecar,
-                ));
-            }
-        }
-        return Ok(None);
-    }
-    Ok(Some(path))
-}
-
-fn sidecar_path(database: &Path, suffix: &str) -> PathBuf {
-    let mut file_name = database
-        .file_name()
-        .map_or_else(std::ffi::OsString::new, std::ffi::OsStr::to_os_string);
-    file_name.push(suffix);
-    database.with_file_name(file_name)
-}
-
-fn inspect_regular_file(
-    path: &Path,
-    allow_missing: bool,
-) -> Result<Option<FileIdentity>, AgentSessionCatalogError> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(source) if allow_missing && source.kind() == io::ErrorKind::NotFound => {
-            return Ok(None);
-        }
-        Err(source) => {
-            return Err(AgentSessionCatalogError::PathIo {
-                path: path.to_path_buf(),
-                source,
-            });
-        }
-    };
-    if metadata.file_type().is_symlink() {
-        return Err(AgentSessionCatalogError::DatabasePathSymlink(
-            path.to_path_buf(),
-        ));
-    }
-    if !metadata.is_file() {
-        return Err(AgentSessionCatalogError::DatabasePathNotRegular(
-            path.to_path_buf(),
-        ));
-    }
-    let identity = FileIdentity::from_metadata(&metadata);
-    if identity.links != 1 {
-        return Err(AgentSessionCatalogError::DatabasePathHardlink {
-            path: path.to_path_buf(),
-            links: identity.links,
-        });
-    }
-    Ok(Some(identity))
-}
-
-fn inspect_directory(path: &Path) -> Result<DirectoryIdentity, AgentSessionCatalogError> {
-    let metadata =
-        fs::symlink_metadata(path).map_err(|source| AgentSessionCatalogError::PathIo {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    if metadata.file_type().is_symlink() {
-        return Err(AgentSessionCatalogError::DatabaseParentSymlink(
-            path.to_path_buf(),
-        ));
-    }
-    if !metadata.is_dir() {
-        return Err(AgentSessionCatalogError::DatabaseParentNotDirectory(
-            path.to_path_buf(),
-        ));
-    }
-    Ok(DirectoryIdentity::from_metadata(&metadata))
-}
-
-fn ensure_directory_identity(
-    path: &Path,
-    expected: DirectoryIdentity,
-) -> Result<(), AgentSessionCatalogError> {
-    if inspect_directory(path)? != expected {
-        return Err(AgentSessionCatalogError::DatabaseParentChanged(
-            path.to_path_buf(),
-        ));
-    }
-    Ok(())
-}
-
-fn configure(connection: &Connection) -> Result<(), AgentSessionCatalogError> {
-    connection.busy_timeout(BUSY_TIMEOUT)?;
-    connection.pragma_update(None, "foreign_keys", true)?;
-    for attempt in 0..JOURNAL_MODE_RETRY_LIMIT {
-        match connection.pragma_update(None, "journal_mode", "WAL") {
-            Ok(()) => break,
-            Err(error) if is_busy_error(&error) && attempt + 1 < JOURNAL_MODE_RETRY_LIMIT => {
-                std::thread::sleep(JOURNAL_MODE_RETRY_DELAY);
-            }
-            Err(error) => return Err(error.into()),
-        }
-    }
-    connection.pragma_update(None, "synchronous", "FULL")?;
-    Ok(())
-}
-
-fn is_busy_error(error: &rusqlite::Error) -> bool {
-    matches!(
-        error,
-        rusqlite::Error::SqliteFailure(
-            error,
-            _
-        ) if matches!(error.code, ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
-    )
-}
-
-fn initialize_or_validate(connection: &mut Connection) -> Result<(), AgentSessionCatalogError> {
-    // First classify and validate in one read snapshot. Existing current
-    // catalogs do not take a writer lock on ordinary opens.
-    let ownership = {
-        let snapshot = connection.transaction()?;
-        let ownership = catalog_ownership(&snapshot)?;
-        match ownership {
-            (0, 0, 0) => {}
-            (AGENT_SESSION_APPLICATION_ID, AGENT_SESSION_SCHEMA_VERSION, _) => {
-                validate_schema(&snapshot)?;
-            }
-            (application_id, user_version, object_count) => {
-                return Err(AgentSessionCatalogError::Ownership {
-                    application_id,
-                    user_version,
-                    object_count,
-                });
-            }
-        }
-        snapshot.commit()?;
-        ownership
-    };
-    if ownership.1 == AGENT_SESSION_SCHEMA_VERSION {
-        return Ok(());
-    }
-
-    // A create writer must recheck because another opener may have won
-    // between the read snapshot and this IMMEDIATE transaction.
-    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    match catalog_ownership(&transaction)? {
-        (0, 0, 0) => {
-            transaction.execute_batch(AGENT_SESSIONS_TABLE_SQL)?;
-            transaction.execute_batch(AGENT_SESSIONS_INDEX_SQL)?;
-            home_acceptance::schema::create_schema(&transaction)
-                .map_err(|error| AgentSessionCatalogError::HomeAcceptance(Box::new(error)))?;
-            transaction.pragma_update(None, "application_id", AGENT_SESSION_APPLICATION_ID)?;
-            transaction.pragma_update(None, "user_version", AGENT_SESSION_SCHEMA_VERSION)?;
-        }
-        (AGENT_SESSION_APPLICATION_ID, AGENT_SESSION_SCHEMA_VERSION, _) => {
-            validate_schema(&transaction)?;
-        }
-        (application_id, user_version, object_count) => {
-            return Err(AgentSessionCatalogError::Ownership {
-                application_id,
-                user_version,
-                object_count,
-            });
-        }
-    }
-    transaction.commit()?;
-    validate_schema(connection)
-}
-
-pub(super) fn catalog_ownership(
-    connection: &Connection,
-) -> Result<(i64, i64, i64), AgentSessionCatalogError> {
-    let application_id: i64 =
-        connection.pragma_query_value(None, "application_id", |row| row.get(0))?;
-    let user_version: i64 =
-        connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    let object_count: i64 = connection.query_row(COUNT_SCHEMA_OBJECTS_SQL, [], |row| row.get(0))?;
-    Ok((application_id, user_version, object_count))
-}
-
-pub(super) fn validate_schema(connection: &Connection) -> Result<(), AgentSessionCatalogError> {
-    validate_schema_contents(connection)?;
-    home_acceptance::schema::validate_schema(connection)
-        .map_err(|error| AgentSessionCatalogError::HomeAcceptance(Box::new(error)))?;
-    validate_catalog_object_names(connection)
-}
-
-fn validate_schema_contents(connection: &Connection) -> Result<(), AgentSessionCatalogError> {
-    let quick: String = connection.query_row(QUICK_CHECK_SQL, [], |row| row.get(0))?;
-    if quick != "ok" {
-        return Err(AgentSessionCatalogError::Integrity);
-    }
-    let object_count: i64 = connection.query_row(COUNT_SCHEMA_OBJECTS_SQL, [], |row| row.get(0))?;
-    if object_count != AGENT_SESSION_OBJECT_COUNT {
-        return Err(AgentSessionCatalogError::Schema("object count"));
-    }
-    validate_schema_sql(
-        connection,
-        "table",
-        "agent_sessions",
-        AGENT_SESSIONS_TABLE_SQL,
-    )?;
-    validate_schema_sql(
-        connection,
-        "index",
-        "agent_sessions_state_updated_idx",
-        AGENT_SESSIONS_INDEX_SQL,
-    )?;
-    let mut statement = connection.prepare(TABLE_INFO_AGENT_SESSIONS_SQL)?;
-    let mut rows = statement.query([])?;
-    let columns = collect_bounded_metadata(&mut rows, "agent_sessions columns", |row| {
-        Ok((
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, i64>(3)?,
-            row.get::<_, i64>(5)?,
+fn initialize_or_validate(client: &mut postgres::Client) -> Result<(), AgentSessionCatalogError> {
+    let mut transaction = client.transaction().map_err(|error| {
+        AgentSessionCatalogError::Postgres(crate::pg_worker::redact_pg_error(
+            "session catalog query",
+            &error,
         ))
     })?;
-    let columns_match = columns.len() == EXPECTED_COLUMNS.len()
-        && columns.iter().zip(EXPECTED_COLUMNS.iter()).all(
-            |((name, data_type, not_null, primary_key), expected)| {
-                name == expected.0
-                    && data_type == expected.1
-                    && *not_null == expected.2
-                    && *primary_key == expected.3
-            },
-        );
-    if !columns_match {
-        return Err(AgentSessionCatalogError::Schema("agent_sessions columns"));
-    }
-    let mut index_list = connection.prepare(INDEX_LIST_AGENT_SESSIONS_SQL)?;
-    let mut index_rows = index_list.query([])?;
-    let indexes = collect_bounded_metadata(&mut index_rows, "agent_sessions indexes", |row| {
-        Ok((row.get::<_, String>(1)?, row.get::<_, i64>(2)?))
-    })?;
-    let Some((_, unique)) = indexes
-        .iter()
-        .find(|(name, _)| name == "agent_sessions_state_updated_idx")
-    else {
-        return Err(AgentSessionCatalogError::Schema(
-            "agent_sessions state index",
-        ));
-    };
-    if *unique != 0 {
-        return Err(AgentSessionCatalogError::Schema(
-            "agent_sessions state index uniqueness",
-        ));
-    }
-    let mut index_info = connection.prepare(INDEX_INFO_STATE_UPDATED_SQL)?;
-    let mut index_rows = index_info.query([])?;
-    let index_columns = collect_bounded_metadata(
-        &mut index_rows,
-        "agent_sessions state index columns",
-        |row| row.get::<_, String>(2),
-    )?;
-    if index_columns != ["state", "updated_at_ms", "session_id"] {
-        return Err(AgentSessionCatalogError::Schema(
-            "agent_sessions state index columns",
-        ));
-    }
-    let foreign_key_violation = connection
-        .prepare(FOREIGN_KEY_CHECK_SQL)?
-        .query([])?
-        .next()?
-        .is_some();
-    if foreign_key_violation {
-        return Err(AgentSessionCatalogError::Integrity);
-    }
-    Ok(())
-}
-
-fn validate_catalog_object_names(connection: &Connection) -> Result<(), AgentSessionCatalogError> {
-    let mut statement = connection.prepare(LIST_SCHEMA_OBJECTS_SQL)?;
-    let rows = statement.query_map([], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-    })?;
-    let actual = rows.collect::<Result<Vec<_>, _>>()?;
-    let mut expected = vec![
-        ("index", "agent_sessions_state_updated_idx"),
-        ("table", "agent_sessions"),
-    ];
-    expected.extend(home_acceptance::schema::object_names());
-    expected.sort_unstable();
-    if actual.len() != expected.len()
-        || actual.iter().zip(expected).any(
-            |((actual_type, actual_name), (expected_type, expected_name))| {
-                actual_type != expected_type || actual_name != expected_name
-            },
-        )
-    {
-        return Err(AgentSessionCatalogError::Schema("catalog object names"));
-    }
-    Ok(())
-}
-
-fn validate_schema_sql(
-    connection: &Connection,
-    object_type: &'static str,
-    name: &'static str,
-    expected: &str,
-) -> Result<(), AgentSessionCatalogError> {
-    let length: Option<i64> = connection
-        .query_row(
-            SELECT_SCHEMA_SQL_LENGTH_SQL,
-            params![object_type, name],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let Some(length) = length else {
-        return Err(AgentSessionCatalogError::Schema(name));
-    };
-    let actual = usize::try_from(length).unwrap_or(usize::MAX);
-    if actual > MAX_SCHEMA_SQL_BYTES {
-        return Err(AgentSessionCatalogError::SchemaSqlTooLarge {
-            object: name,
-            actual,
-            maximum: MAX_SCHEMA_SQL_BYTES,
-        });
-    }
-    let sql: String =
-        connection.query_row(SELECT_SCHEMA_SQL, params![object_type, name], |row| {
-            row.get(0)
+    transaction
+        .execute(ADVISORY_LOCK_SQL, &[&AGENT_SESSION_APPLICATION_ID])
+        .map_err(|error| {
+            AgentSessionCatalogError::Postgres(crate::pg_worker::redact_pg_error(
+                "session catalog query",
+                &error,
+            ))
         })?;
-    if normalize_sql(&sql) != normalize_sql(expected) {
-        return Err(AgentSessionCatalogError::Schema(name));
+    transaction
+        .batch_execute(SCHEMA_MIGRATIONS_TABLE_SQL)
+        .map_err(|error| {
+            AgentSessionCatalogError::Postgres(crate::pg_worker::redact_pg_error(
+                "session catalog query",
+                &error,
+            ))
+        })?;
+
+    let existing_version = transaction
+        .query_opt(SELECT_SCHEMA_VERSION_SQL, &[&SCHEMA_COMPONENT])
+        .map_err(|error| {
+            AgentSessionCatalogError::Postgres(crate::pg_worker::redact_pg_error(
+                "session catalog query",
+                &error,
+            ))
+        })?
+        .map(|row| row.get::<_, i32>(0));
+
+    match existing_version {
+        None => {
+            let has_sessions: bool = transaction
+                .query_one(AGENT_SESSIONS_TABLE_EXISTS_SQL, &[])
+                .map_err(|error| {
+                    AgentSessionCatalogError::Postgres(crate::pg_worker::redact_pg_error(
+                        "session catalog query",
+                        &error,
+                    ))
+                })?
+                .get(0);
+            if has_sessions {
+                return Err(AgentSessionCatalogError::Schema(
+                    "agent_sessions exists without schema version metadata",
+                ));
+            }
+            transaction
+                .batch_execute(AGENT_SESSIONS_TABLE_SQL)
+                .map_err(|error| {
+                    AgentSessionCatalogError::Postgres(crate::pg_worker::redact_pg_error(
+                        "session catalog query",
+                        &error,
+                    ))
+                })?;
+            transaction
+                .batch_execute(AGENT_SESSIONS_INDEX_SQL)
+                .map_err(|error| {
+                    AgentSessionCatalogError::Postgres(crate::pg_worker::redact_pg_error(
+                        "session catalog query",
+                        &error,
+                    ))
+                })?;
+            home_acceptance::schema::create_schema(&mut transaction)
+                .map_err(|error| AgentSessionCatalogError::HomeAcceptance(Box::new(error)))?;
+            let now_ms = current_unix_millis();
+            transaction
+                .execute(
+                    UPSERT_SCHEMA_VERSION_SQL,
+                    &[&SCHEMA_COMPONENT, &SCHEMA_VERSION_I32, &now_ms],
+                )
+                .map_err(|error| {
+                    AgentSessionCatalogError::Postgres(crate::pg_worker::redact_pg_error(
+                        "session catalog query",
+                        &error,
+                    ))
+                })?;
+        }
+        Some(SCHEMA_VERSION_I32) => {
+            validate_schema(&mut transaction)?;
+        }
+        Some(other) => {
+            return Err(AgentSessionCatalogError::UnsupportedSchemaVersion(other));
+        }
     }
+
+    transaction.commit().map_err(|error| {
+        AgentSessionCatalogError::Postgres(crate::pg_worker::redact_pg_error(
+            "session catalog query",
+            &error,
+        ))
+    })?;
     Ok(())
 }
 
-fn normalize_sql(value: &str) -> String {
-    value
-        .trim()
-        .trim_end_matches(';')
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .replace("( ", "(")
-        .replace(" )", ")")
-        .replace(" ,", ",")
+fn validate_existing_without_init(
+    client: &mut postgres::Client,
+) -> Result<bool, AgentSessionCatalogError> {
+    let has_migrations: bool = client
+        .query_one(SCHEMA_MIGRATIONS_EXISTS_SQL, &[])
+        .map_err(|error| {
+            AgentSessionCatalogError::Postgres(crate::pg_worker::redact_pg_error(
+                "session catalog query",
+                &error,
+            ))
+        })?
+        .get(0);
+    let has_sessions: bool = client
+        .query_one(AGENT_SESSIONS_TABLE_EXISTS_SQL, &[])
+        .map_err(|error| {
+            AgentSessionCatalogError::Postgres(crate::pg_worker::redact_pg_error(
+                "session catalog query",
+                &error,
+            ))
+        })?
+        .get(0);
+
+    if !has_migrations {
+        if has_sessions {
+            return Err(AgentSessionCatalogError::Schema(
+                "agent_sessions exists without schema version metadata",
+            ));
+        }
+        return Ok(false);
+    }
+
+    let version = client
+        .query_opt(SELECT_SCHEMA_VERSION_SQL, &[&SCHEMA_COMPONENT])
+        .map_err(|error| {
+            AgentSessionCatalogError::Postgres(crate::pg_worker::redact_pg_error(
+                "session catalog query",
+                &error,
+            ))
+        })?
+        .map(|row| row.get::<_, i32>(0));
+
+    match version {
+        None => {
+            if has_sessions {
+                return Err(AgentSessionCatalogError::Schema(
+                    "agent_sessions exists without schema version metadata",
+                ));
+            }
+            Ok(false)
+        }
+        Some(SCHEMA_VERSION_I32) => {
+            validate_schema(client)?;
+            Ok(true)
+        }
+        Some(other) => Err(AgentSessionCatalogError::UnsupportedSchemaVersion(other)),
+    }
 }
 
-fn collect_bounded_metadata<T, F>(
-    rows: &mut Rows<'_>,
-    object: &'static str,
-    mut decode: F,
-) -> Result<Vec<T>, AgentSessionCatalogError>
-where
-    F: FnMut(&Row<'_>) -> rusqlite::Result<T>,
-{
-    let mut values = Vec::new();
-    while let Some(row) = rows.next()? {
-        if values.len() >= MAX_SCHEMA_METADATA_ROWS {
-            return Err(AgentSessionCatalogError::SchemaMetadataTooLarge {
-                object,
-                maximum: MAX_SCHEMA_METADATA_ROWS,
-            });
-        }
-        values.push(decode(row)?);
+pub(super) fn validate_schema(
+    client: &mut impl GenericClient,
+) -> Result<(), AgentSessionCatalogError> {
+    let has_sessions: bool = client
+        .query_one(AGENT_SESSIONS_TABLE_EXISTS_SQL, &[])
+        .map_err(|error| {
+            AgentSessionCatalogError::Postgres(crate::pg_worker::redact_pg_error(
+                "session catalog query",
+                &error,
+            ))
+        })?
+        .get(0);
+    if !has_sessions {
+        return Err(AgentSessionCatalogError::Schema("agent_sessions"));
     }
-    Ok(values)
+    home_acceptance::schema::validate_schema(client)
+        .map_err(|error| AgentSessionCatalogError::HomeAcceptance(Box::new(error)))?;
+    Ok(())
+}
+
+fn current_unix_millis() -> i64 {
+    let elapsed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
 }
 
 fn insert_session(
-    transaction: &Transaction<'_>,
+    client: &mut impl GenericClient,
     session: &RegisteredAgentSession,
-) -> Result<(), AgentSessionCatalogError> {
+) -> Result<u64, AgentSessionCatalogError> {
     let (principal_kind, principal_id) = encode_principal(session.principal());
     let session_id = session.id().into_uuid().into_bytes();
     let request_id = session.request_id().into_uuid().into_bytes();
-    transaction
+    client
         .execute(
             INSERT_SESSION_SQL,
-            params![
-                session_id.as_slice(),
-                principal_kind,
-                principal_id.as_slice(),
-                request_id.as_slice(),
-                encode_state(session.state()),
-                session.created_at().get(),
-                session.updated_at().get(),
-                session.revision().get(),
+            &[
+                &session_id.as_slice(),
+                &principal_kind,
+                &principal_id.as_slice(),
+                &request_id.as_slice(),
+                &encode_state(session.state()),
+                &session.created_at().get(),
+                &session.updated_at().get(),
+                &session.revision().get(),
             ],
         )
-        .map(|_| ())
-        .map_err(AgentSessionCatalogError::from)
+        .map_err(|error| {
+            if is_unique_violation(&error) {
+                AgentSessionCatalogError::SessionIdConflict(session.id())
+            } else {
+                AgentSessionCatalogError::Postgres(crate::pg_worker::redact_pg_error(
+                    "session catalog query",
+                    &error,
+                ))
+            }
+        })
 }
 
 #[derive(Debug)]
-struct RawAgentSession {
-    session_id: Vec<u8>,
-    principal_kind: i64,
-    principal_id: Option<Vec<u8>>,
-    request_id: Vec<u8>,
-    state: i64,
-    created_at: i64,
-    updated_at: i64,
-    revision: i64,
+pub(crate) struct RawAgentSession {
+    pub(crate) session_id: Vec<u8>,
+    pub(crate) principal_kind: i64,
+    pub(crate) principal_id: Option<Vec<u8>>,
+    pub(crate) request_id: Vec<u8>,
+    pub(crate) state: i64,
+    pub(crate) created_at: i64,
+    pub(crate) updated_at: i64,
+    pub(crate) revision: i64,
 }
 
 fn load_session(
-    connection: &Connection,
+    client: &mut impl GenericClient,
+    id: AgentSessionId,
+) -> Result<Option<RegisteredAgentSession>, AgentSessionCatalogError> {
+    load_session_with_sql(client, LOAD_SESSION_SQL, id)
+}
+
+fn load_session_for_update(
+    client: &mut impl GenericClient,
+    id: AgentSessionId,
+) -> Result<Option<RegisteredAgentSession>, AgentSessionCatalogError> {
+    load_session_with_sql(client, LOAD_SESSION_FOR_UPDATE_SQL, id)
+}
+
+fn load_session_with_sql(
+    client: &mut impl GenericClient,
+    sql: &str,
     id: AgentSessionId,
 ) -> Result<Option<RegisteredAgentSession>, AgentSessionCatalogError> {
     let id_bytes = id.into_uuid().into_bytes();
-    let raw = connection
-        .query_row(LOAD_SESSION_SQL, params![id_bytes.as_slice()], |row| {
-            Ok(RawAgentSession {
-                session_id: row.get(0)?,
-                principal_kind: row.get(1)?,
-                principal_id: row.get(2)?,
-                request_id: row.get(3)?,
-                state: row.get(4)?,
-                created_at: row.get(5)?,
-                updated_at: row.get(6)?,
-                revision: row.get(7)?,
-            })
-        })
-        .optional()?;
+    let raw = client
+        .query_opt(sql, &[&id_bytes.as_slice()])
+        .map_err(|error| {
+            AgentSessionCatalogError::Postgres(crate::pg_worker::redact_pg_error(
+                "session catalog query",
+                &error,
+            ))
+        })?
+        .map(|row| RawAgentSession {
+            session_id: row.get(0),
+            principal_kind: row.get(1),
+            principal_id: row.get(2),
+            request_id: row.get(3),
+            state: row.get(4),
+            created_at: row.get(5),
+            updated_at: row.get(6),
+            revision: row.get(7),
+        });
     raw.map(decode_session).transpose()
 }
 
-fn decode_session(
+pub(crate) fn decode_session(
     raw: RawAgentSession,
 ) -> Result<RegisteredAgentSession, AgentSessionCatalogError> {
     let id = decode_session_id(&raw.session_id, "session_id")?;
@@ -926,7 +634,7 @@ fn decode_session(
     .map_err(AgentSessionCatalogError::Transition)
 }
 
-fn decode_session_id(
+pub(crate) fn decode_session_id(
     bytes: &[u8],
     field: &'static str,
 ) -> Result<AgentSessionId, AgentSessionCatalogError> {
@@ -944,7 +652,7 @@ fn decode_uuid(field: &'static str, bytes: &[u8]) -> Result<Uuid, AgentSessionCa
     Uuid::from_slice(bytes).map_err(|source| AgentSessionCatalogError::Uuid { field, source })
 }
 
-fn encode_principal(principal: AuthenticatedPrincipal) -> (i64, [u8; UUID_BYTES]) {
+pub(crate) fn encode_principal(principal: AuthenticatedPrincipal) -> (i64, [u8; UUID_BYTES]) {
     match principal {
         AuthenticatedPrincipal::TrustedStdio => (0, [0; UUID_BYTES]),
         AuthenticatedPrincipal::DirectToken(id) => (1, id.into_uuid().into_bytes()),
@@ -989,7 +697,7 @@ fn decode_principal(
     }
 }
 
-const fn encode_state(state: AgentSessionState) -> i64 {
+pub(crate) const fn encode_state(state: AgentSessionState) -> i64 {
     match state {
         AgentSessionState::Open => 1,
         AgentSessionState::Closed => 2,
@@ -1006,65 +714,18 @@ fn decode_state(value: i64) -> Result<AgentSessionState, AgentSessionCatalogErro
 
 #[derive(Debug, Error)]
 pub enum AgentSessionCatalogError {
-    #[error(transparent)]
-    Sql(#[from] rusqlite::Error),
+    #[error("PostgreSQL session catalog error: {0}")]
+    Postgres(String),
+    #[error("PostgreSQL session catalog URL is invalid")]
+    InvalidDatabaseUrl,
+    #[error("Agent session catalog schema version {0} is unsupported")]
+    UnsupportedSchemaVersion(i32),
     #[error(transparent)]
     HomeAcceptance(#[from] Box<HomeAcceptanceSessionError>),
     #[error("Agent session has a pending Home acceptance hold: {0}")]
     HomeAcceptancePending(AgentSessionId),
-    #[error("failed to open Agent session catalog at {path}")]
-    Open {
-        path: PathBuf,
-        #[source]
-        source: rusqlite::Error,
-    },
-    #[error("Agent session catalog path has no usable parent: {0}")]
-    MissingParent(PathBuf),
-    #[error("failed to inspect Agent session catalog path {path}")]
-    PathIo {
-        path: PathBuf,
-        #[source]
-        source: io::Error,
-    },
-    #[error("Agent session catalog database path is a symbolic link: {0}")]
-    DatabasePathSymlink(PathBuf),
-    #[error("Agent session catalog database path is not a regular file: {0}")]
-    DatabasePathNotRegular(PathBuf),
-    #[error("Agent session catalog database path has {links} hard links: {path}")]
-    DatabasePathHardlink { path: PathBuf, links: u64 },
-    #[error("Agent session catalog database sidecar exists without its main database: {0}")]
-    DatabaseSidecarWithoutMain(PathBuf),
-    #[error("Agent session catalog database path identity changed: {0}")]
-    DatabasePathChanged(PathBuf),
-    #[error("Agent session catalog database invariant failed for {path}: {detail}")]
-    DatabasePathInvariant { path: PathBuf, detail: &'static str },
-    #[error("Agent session catalog parent is a symbolic link: {0}")]
-    DatabaseParentSymlink(PathBuf),
-    #[error("Agent session catalog parent is not a directory: {0}")]
-    DatabaseParentNotDirectory(PathBuf),
-    #[error("Agent session catalog parent identity changed: {0}")]
-    DatabaseParentChanged(PathBuf),
-    #[error(
-        "Agent session catalog ownership is invalid: application_id={application_id}, user_version={user_version}, object_count={object_count}"
-    )]
-    Ownership {
-        application_id: i64,
-        user_version: i64,
-        object_count: i64,
-    },
     #[error("Agent session catalog is missing or has invalid schema object {0}")]
     Schema(&'static str),
-    #[error("Agent session catalog schema object {object} is {actual} bytes; maximum is {maximum}")]
-    SchemaSqlTooLarge {
-        object: &'static str,
-        actual: usize,
-        maximum: usize,
-    },
-    #[error("Agent session catalog schema metadata for {object} exceeds {maximum} rows")]
-    SchemaMetadataTooLarge {
-        object: &'static str,
-        maximum: usize,
-    },
     #[error("Agent session catalog integrity check failed")]
     Integrity,
     #[error("Agent session identity already exists: {0}")]
@@ -1099,28 +760,24 @@ pub enum AgentSessionCatalogError {
     Transition(#[from] AgentSessionTransitionError),
 }
 
+impl From<PgWorkerError> for AgentSessionCatalogError {
+    fn from(error: PgWorkerError) -> Self {
+        match error {
+            PgWorkerError::InvalidDatabaseUrl => Self::InvalidDatabaseUrl,
+            other => Self::Postgres(other.to_string()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error;
-    use std::fs;
-    use std::fs::hard_link;
     use std::io;
-    use std::os::unix::fs::symlink;
-    use std::path::PathBuf;
     use std::sync::{Arc, Barrier};
     use std::thread;
 
     use super::*;
-
-    fn database(name: &str) -> Result<(PathBuf, PathBuf), Box<dyn Error>> {
-        let root = std::env::temp_dir().join(format!(
-            "heterarchy-forge-agent-session-{name}-{}-{}",
-            std::process::id(),
-            Uuid::now_v7()
-        ));
-        fs::create_dir(&root)?;
-        Ok((root.clone(), root.join("catalog.sqlite3")))
-    }
+    use crate::test_postgres::TestPostgresSchema;
 
     fn command(
         session: u128,
@@ -1143,10 +800,10 @@ mod tests {
     #[test]
     fn open_request_readback_is_principal_bound_and_preserves_terminal_identity()
     -> Result<(), Box<dyn Error>> {
-        let (root, path) = database("open-request-readback")?;
+        let schema = TestPostgresSchema::create()?;
         let owner = token_principal(10);
         let request = AgentSessionOpenRequestId::from_uuid(Uuid::from_u128(7));
-        let mut catalog = AgentSessionCatalog::open(&path)?;
+        let mut catalog = AgentSessionCatalog::open(schema.database_url())?;
         let opened = catalog.open_session(&command(1, 7, owner, 1)?)?;
         let original = opened.session().clone();
         assert_eq!(
@@ -1172,7 +829,7 @@ mod tests {
             TimestampMillis::new(2)?,
         )?;
         drop(catalog);
-        let reader = AgentSessionCatalog::open_existing_read_only(&path)?
+        let reader = AgentSessionCatalog::open_existing_read_only(schema.database_url())?
             .ok_or("read-only catalog missing")?;
         assert_eq!(
             reader.resolve_open_request(request, owner)?,
@@ -1180,21 +837,15 @@ mod tests {
         );
         assert_eq!(closed.id(), original.id());
         assert_eq!(closed.state(), AgentSessionState::Closed);
-        drop(reader);
-        cleanup(root)
-    }
-
-    fn cleanup(root: PathBuf) -> Result<(), Box<dyn Error>> {
-        fs::remove_dir_all(root)?;
         Ok(())
     }
 
     #[test]
     fn one_hundred_retries_return_the_first_server_issued_identity() -> Result<(), Box<dyn Error>> {
-        let (root, path) = database("retries")?;
+        let schema = TestPostgresSchema::create()?;
         let principal = token_principal(10);
         let request = AgentSessionOpenRequestId::from_uuid(Uuid::from_u128(11));
-        let mut catalog = AgentSessionCatalog::open(&path)?;
+        let mut catalog = AgentSessionCatalog::open(schema.database_url())?;
         let first = catalog.open_session(&command(12, 11, principal, 1)?)?;
         assert!(first.created());
         for retry in 0..100_u128 {
@@ -1206,16 +857,15 @@ mod tests {
             assert_eq!(result.session().request_id(), request);
             assert_eq!(result.session().created_at(), first.session().created_at());
         }
-        cleanup(root)?;
         Ok(())
     }
 
     #[test]
     fn same_request_is_durable_across_restart_and_closed_sessions_do_not_reopen()
     -> Result<(), Box<dyn Error>> {
-        let (root, path) = database("restart-close")?;
+        let schema = TestPostgresSchema::create()?;
         let principal = token_principal(20);
-        let mut catalog = AgentSessionCatalog::open(&path)?;
+        let mut catalog = AgentSessionCatalog::open(schema.database_url())?;
         let first = catalog.open_session(&command(21, 22, principal, 10)?)?;
         let closed = catalog.close(
             first.session().id(),
@@ -1224,26 +874,25 @@ mod tests {
             TimestampMillis::new(11)?,
         )?;
         drop(catalog);
-        let mut reopened = AgentSessionCatalog::open(&path)?;
+        let mut reopened = AgentSessionCatalog::open(schema.database_url())?;
         let retry = reopened.open_session(&command(23, 22, principal, 12)?)?;
         assert!(!retry.created());
         assert_eq!(retry.session(), &closed);
         assert_eq!(reopened.resolve(closed.id(), principal)?, Some(closed));
-        cleanup(root)?;
         Ok(())
     }
 
     #[test]
     fn concurrent_same_request_creates_exactly_one_session() -> Result<(), Box<dyn Error>> {
-        let (root, path) = database("concurrent")?;
-        let path = Arc::new(path);
+        let schema = TestPostgresSchema::create()?;
+        let url = Arc::new(schema.database_url().to_owned());
         let barrier = Arc::new(Barrier::new(2));
         let principal = token_principal(30);
-        let left_path = Arc::clone(&path);
+        let left_url = Arc::clone(&url);
         let left_barrier = Arc::clone(&barrier);
         let left = thread::spawn(move || -> Result<AgentSessionOpenOutcome, String> {
             left_barrier.wait();
-            let mut catalog = AgentSessionCatalog::open(left_path.as_ref())
+            let mut catalog = AgentSessionCatalog::open(left_url.as_ref())
                 .map_err(|error| format!("left catalog open: {error}"))?;
             catalog
                 .open_session(
@@ -1252,11 +901,11 @@ mod tests {
                 )
                 .map_err(|error| format!("left session open: {error}"))
         });
-        let right_path = Arc::clone(&path);
+        let right_url = Arc::clone(&url);
         let right_barrier = Arc::clone(&barrier);
         let right = thread::spawn(move || -> Result<AgentSessionOpenOutcome, String> {
             right_barrier.wait();
-            let mut catalog = AgentSessionCatalog::open(right_path.as_ref())
+            let mut catalog = AgentSessionCatalog::open(right_url.as_ref())
                 .map_err(|error| format!("right catalog open: {error}"))?;
             catalog
                 .open_session(
@@ -1275,17 +924,15 @@ mod tests {
             .map_err(io::Error::other)?;
         assert_ne!(left.created(), right.created());
         assert_eq!(left.session().id(), right.session().id());
-        drop(path);
-        cleanup(root)?;
         Ok(())
     }
 
     #[test]
     fn foreign_principal_is_not_resolvable_and_close_is_rejected() -> Result<(), Box<dyn Error>> {
-        let (root, path) = database("principal")?;
+        let schema = TestPostgresSchema::create()?;
         let owner = token_principal(40);
         let foreign = token_principal(41);
-        let mut catalog = AgentSessionCatalog::open(&path)?;
+        let mut catalog = AgentSessionCatalog::open(schema.database_url())?;
         let session = catalog
             .open_session(&command(42, 43, owner, 1)?)?
             .into_session();
@@ -1299,15 +946,14 @@ mod tests {
             ),
             Err(AgentSessionCatalogError::ForeignPrincipal(id)) if id == session.id()
         ));
-        cleanup(root)?;
         Ok(())
     }
 
     #[test]
     fn close_uses_exact_revision_and_preserves_terminal_state() -> Result<(), Box<dyn Error>> {
-        let (root, path) = database("revision")?;
+        let schema = TestPostgresSchema::create()?;
         let principal = AuthenticatedPrincipal::TrustedStdio;
-        let mut catalog = AgentSessionCatalog::open(&path)?;
+        let mut catalog = AgentSessionCatalog::open(schema.database_url())?;
         let session = catalog
             .open_session(&command(50, 51, principal, 10)?)?
             .into_session();
@@ -1339,114 +985,46 @@ mod tests {
                 AgentSessionTransitionError::AlreadyClosed
             ))
         ));
-        cleanup(root)?;
         Ok(())
     }
 
     #[test]
-    fn foreign_database_is_rejected_without_reconfiguration() -> Result<(), Box<dyn Error>> {
-        let (root, path) = database("foreign-unchanged")?;
-        {
-            let connection = Connection::open(&path)?;
-            connection.execute_batch(
-                "CREATE TABLE another_application (value INTEGER);
-                 INSERT INTO another_application(value) VALUES (1);
-                 PRAGMA application_id = 0x12345678;
-                 PRAGMA user_version = 7;",
-            )?;
-        }
-        let database_before = fs::read(&path)?;
-        let wal_path = sidecar_path(&path, "-wal");
-        let shm_path = sidecar_path(&path, "-shm");
-        assert!(!wal_path.exists());
-        assert!(!shm_path.exists());
-
+    fn invalid_url_and_unsupported_schema_version_are_rejected_fail_closed()
+    -> Result<(), Box<dyn Error>> {
         assert!(matches!(
-            AgentSessionCatalog::open(&path),
-            Err(AgentSessionCatalogError::Ownership { .. })
+            AgentSessionCatalog::open("sqlite:///tmp/nope.sqlite3"),
+            Err(AgentSessionCatalogError::InvalidDatabaseUrl)
         ));
-        assert_eq!(fs::read(&path)?, database_before);
-        assert!(!wal_path.exists());
-        assert!(!shm_path.exists());
-        cleanup(root)?;
-        Ok(())
-    }
-
-    #[test]
-    fn malformed_schema_and_path_are_rejected_fail_closed() -> Result<(), Box<dyn Error>> {
-        let (root, path) = database("malformed")?;
-        {
-            let connection = Connection::open(&path)?;
-            connection.execute_batch(
-                "CREATE TABLE agent_sessions (session_id BLOB PRIMARY KEY);
-                 PRAGMA application_id = 0x48464153;
-                 PRAGMA user_version = 1;",
-            )?;
-        }
-        let database_before = fs::read(&path)?;
-        let wal_path = sidecar_path(&path, "-wal");
-        let shm_path = sidecar_path(&path, "-shm");
-        assert!(!wal_path.exists());
-        assert!(!shm_path.exists());
-        assert!(matches!(
-            AgentSessionCatalog::open(&path),
-            Err(AgentSessionCatalogError::Schema(_) | AgentSessionCatalogError::Ownership { .. })
-        ));
-        assert_eq!(fs::read(&path)?, database_before);
-        assert!(!wal_path.exists());
-        assert!(!shm_path.exists());
-
-        let symlink_path = root.join("symlink.sqlite3");
-        symlink(&path, &symlink_path)?;
-        assert!(matches!(
-            AgentSessionCatalog::open(&symlink_path),
-            Err(AgentSessionCatalogError::DatabasePathSymlink(_))
-        ));
-
-        let hardlink_path = root.join("hardlink.sqlite3");
-        hard_link(&path, &hardlink_path)?;
-        assert!(matches!(
-            AgentSessionCatalog::open(&hardlink_path),
-            Err(AgentSessionCatalogError::DatabasePathHardlink { .. })
-        ));
-        cleanup(root)?;
-        Ok(())
-    }
-
-    #[test]
-    fn non_v1_schema_version_is_rejected_without_migration() -> Result<(), Box<dyn Error>> {
-        let (root, path) = database("schema-v2-rejected")?;
-        let catalog = AgentSessionCatalog::open(&path)?;
-        catalog
-            .connection
-            .pragma_update(None, "user_version", 2_i64)?;
+        let schema = TestPostgresSchema::create()?;
+        assert!(AgentSessionCatalog::open_existing(schema.database_url())?.is_none());
+        let catalog = AgentSessionCatalog::open(schema.database_url())?;
         drop(catalog);
-        let database_before = fs::read(&path)?;
+        schema.exec_sql(
+            "UPDATE orchestration_schema_migrations SET schema_version = 2 WHERE component = 'agent_sessions'",
+        )?;
         assert!(matches!(
-            AgentSessionCatalog::open_existing_read_only(&path),
-            Err(AgentSessionCatalogError::Ownership {
-                user_version: 2,
-                ..
-            })
+            AgentSessionCatalog::open_existing_read_only(schema.database_url()),
+            Err(AgentSessionCatalogError::UnsupportedSchemaVersion(2))
         ));
         assert!(matches!(
-            AgentSessionCatalog::open(&path),
-            Err(AgentSessionCatalogError::Ownership {
-                user_version: 2,
-                ..
-            })
+            AgentSessionCatalog::open(schema.database_url()),
+            Err(AgentSessionCatalogError::UnsupportedSchemaVersion(2))
         ));
-        assert_eq!(fs::read(&path)?, database_before);
-        cleanup(root)?;
         Ok(())
     }
 
     #[test]
-    fn open_existing_does_not_create_an_unissued_catalog() -> Result<(), Box<dyn Error>> {
-        let (root, path) = database("open-existing")?;
-        assert!(AgentSessionCatalog::open_existing(&path)?.is_none());
-        assert!(!path.exists());
-        cleanup(root)?;
+    fn unversioned_existing_table_is_rejected_fail_closed() -> Result<(), Box<dyn Error>> {
+        let schema = TestPostgresSchema::create()?;
+        schema.exec_sql("CREATE TABLE agent_sessions (session_id BYTEA PRIMARY KEY)")?;
+        assert!(matches!(
+            AgentSessionCatalog::open(schema.database_url()),
+            Err(AgentSessionCatalogError::Schema(_))
+        ));
+        assert!(matches!(
+            AgentSessionCatalog::open_existing(schema.database_url()),
+            Err(AgentSessionCatalogError::Schema(_))
+        ));
         Ok(())
     }
 }

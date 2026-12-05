@@ -1,52 +1,40 @@
-//! Canonical additive schema for logical Session acceptance pins.
+//! Canonical PostgreSQL schema management for logical Session acceptance pins.
 
-use rusqlite::{Connection, OptionalExtension};
+use postgres::GenericClient;
 
 use super::HomeAcceptanceSessionError;
-use crate::catalog::sql::{HOME_ACCEPTANCE_OBJECT_SQL as OBJECT_SQL, SELECT_SCHEMA_SQL};
+use crate::catalog::sql::{HOME_ACCEPTANCE_DDL_STATEMENTS, HOME_ACCEPTANCE_PINS_TABLE_EXISTS_SQL};
 
 pub(in crate::catalog) fn create_schema(
-    connection: &Connection,
+    client: &mut impl GenericClient,
 ) -> Result<(), HomeAcceptanceSessionError> {
-    for (_, _, sql) in OBJECT_SQL {
-        connection.execute_batch(sql)?;
+    for sql in HOME_ACCEPTANCE_DDL_STATEMENTS {
+        client.batch_execute(sql).map_err(|error| {
+            HomeAcceptanceSessionError::Postgres(crate::pg_worker::redact_pg_error(
+                "session home acceptance schema",
+                &error,
+            ))
+        })?;
     }
     Ok(())
 }
 
 pub(in crate::catalog) fn validate_schema(
-    connection: &Connection,
+    client: &mut impl GenericClient,
 ) -> Result<(), HomeAcceptanceSessionError> {
-    for (object_type, name, expected) in OBJECT_SQL {
-        let actual: Option<String> = connection
-            .query_row(
-                SELECT_SCHEMA_SQL,
-                rusqlite::params![object_type, name],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let Some(actual) = actual else {
-            return Err(HomeAcceptanceSessionError::Schema(name));
-        };
-        if actual.len() > 16 * 1024 || normalize_sql(&actual) != normalize_sql(expected) {
-            return Err(HomeAcceptanceSessionError::Schema(name));
-        }
+    let exists: bool = client
+        .query_one(HOME_ACCEPTANCE_PINS_TABLE_EXISTS_SQL, &[])
+        .map_err(|error| {
+            HomeAcceptanceSessionError::Postgres(crate::pg_worker::redact_pg_error(
+                "session home acceptance schema",
+                &error,
+            ))
+        })?
+        .get(0);
+    if !exists {
+        return Err(HomeAcceptanceSessionError::Schema(
+            "home_acceptance_session_pins",
+        ));
     }
     Ok(())
-}
-
-pub(in crate::catalog) fn object_names() -> Vec<(&'static str, &'static str)> {
-    OBJECT_SQL
-        .iter()
-        .map(|(object_type, name, _)| (*object_type, *name))
-        .collect()
-}
-
-fn normalize_sql(sql: &str) -> String {
-    sql.trim()
-        .trim_end_matches(';')
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_ascii_lowercase()
 }

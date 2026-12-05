@@ -1,5 +1,4 @@
 use std::error::Error;
-use std::fs;
 
 use forge_domain::{
     AgentAssignmentTarget, AgentInstanceId, AgentInstanceRevision, AgentSessionId,
@@ -12,13 +11,7 @@ use uuid::Uuid;
 use super::*;
 use crate::HomeAcceptanceSessionError;
 use crate::catalog::AgentSessionCatalog;
-
-fn temp_catalog() -> Result<(std::path::PathBuf, std::path::PathBuf), Box<dyn Error>> {
-    let root = std::env::temp_dir().join(format!("home-session-recovery-{}", Uuid::now_v7()));
-    fs::create_dir(&root)?;
-    let path = root.join("agent-sessions.sqlite3");
-    Ok((root, path))
-}
+use crate::test_postgres::TestPostgresSchema;
 
 fn intent(
     acceptance_id: Uuid,
@@ -82,17 +75,27 @@ fn persisted_absent_abort_absorbs_late_acquire_and_changed_request() -> Result<(
     // This fixture tests the local absorbing-row transition. Its terminal
     // digests are synthetic and do not prove another catalog wrote Source or
     // Operations receipts.
-    let (root, path) = temp_catalog()?;
+    let schema = TestPostgresSchema::create()?;
     let principal = AuthenticatedPrincipal::TrustedStdio;
     let issuer = OrchestrationIssuerId::from_uuid(Uuid::now_v7());
     let acceptance_id = Uuid::now_v7();
     let unborn_session = AgentSessionId::from_uuid(Uuid::now_v7());
     let request = intent(acceptance_id, unborn_session, principal, issuer)?;
     let record = synthetic_aborted_record(&request, TimestampMillis::new(12)?)?;
-    let mut catalog = AgentSessionCatalog::open(&path)?;
-    let transaction = catalog.connection.transaction()?;
-    insert_resolved_absent(&transaction, &record)?;
-    transaction.commit()?;
+    let mut catalog = AgentSessionCatalog::open(schema.database_url())?;
+    let record_to_insert = record;
+    catalog
+        .worker
+        .exec(move |client| -> Result<(), HomeAcceptanceSessionError> {
+            let mut transaction = client
+                .transaction()
+                .map_err(|error| HomeAcceptanceSessionError::Postgres(error.to_string()))?;
+            insert_resolved_absent(&mut transaction, &record_to_insert)?;
+            transaction
+                .commit()
+                .map_err(|error| HomeAcceptanceSessionError::Postgres(error.to_string()))?;
+            Ok(())
+        })?;
 
     let delayed = catalog.acquire_home_acceptance_session(&request, principal, issuer, || {
         Err(HomeAcceptanceSessionError::Clock)
@@ -114,14 +117,16 @@ fn persisted_absent_abort_absorbs_late_acquire_and_changed_request() -> Result<(
         catalog.home_acceptance_session(acceptance_id, issuer, principal)?,
         Some(record)
     );
-    let held: i64 = catalog.connection.query_row(
-        "SELECT COUNT(*) FROM home_acceptance_session_pins WHERE acceptance_id=?1 AND state=0",
-        [acceptance_id.as_bytes()],
-        |row| row.get(0),
-    )?;
+    let held: i64 = catalog.worker.exec(move |client| -> Result<i64, HomeAcceptanceSessionError> {
+        let id_bytes = acceptance_id.into_bytes();
+        let row = client
+            .query_one(
+                "SELECT COUNT(*) FROM home_acceptance_session_pins WHERE acceptance_id = $1 AND state = 0",
+                &[&id_bytes.as_slice()],
+            )
+            .map_err(|error| HomeAcceptanceSessionError::Postgres(error.to_string()))?;
+        Ok(row.get(0))
+    })?;
     assert_eq!(held, 0);
-
-    drop(catalog);
-    fs::remove_dir_all(root)?;
     Ok(())
 }
