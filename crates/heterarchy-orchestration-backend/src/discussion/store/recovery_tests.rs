@@ -116,7 +116,7 @@ fn fresh_store_has_v5_generation_and_stable_step_identities() -> TestResult {
 
     let conn = Connection::open(dir.path().join(DB_FILENAME))?;
     let version: i32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    assert_eq!(version, 6);
+    assert_eq!(version, 7);
     Ok(())
 }
 
@@ -147,7 +147,7 @@ fn v4_upgrade_adds_generation_and_step_identity_tables_without_losing_sessions()
     assert_eq!(record.response.status, DiscussionStatus::Unavailable);
     let conn = Connection::open(db_path)?;
     let version: i32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    assert_eq!(version, 6);
+    assert_eq!(version, 7);
     Ok(())
 }
 

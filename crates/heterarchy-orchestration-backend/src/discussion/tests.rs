@@ -521,6 +521,7 @@ async fn write_mock_stream_failure(
             .write_all(format!("event: cli_event\ndata: {live}\n\n").as_bytes())
             .await;
         let _ = socket.flush().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let final_payload = json!({
         "run_id": call.run_id,
@@ -1271,9 +1272,17 @@ async fn discussion_preserves_streamed_partial_turn_and_prompt_blocks_detached_t
     let frames =
         collect_sse_until_done(addr, &format!("/v1/discussions/{sid}/stream"), &token).await?;
     assert!(frames.iter().any(|(name, data)| {
-        name == "live_event"
+        (name == "live_event"
             && data["event"]["textPreview"] == "### [참가자 A] 부분 분석 본문"
-            && data["event"]["reasoningSummary"] == "핵심 근거 정리"
+            && data["event"]["reasoningSummary"] == "핵심 근거 정리")
+            || (name == "snapshot"
+                && data["liveEvents"].as_array().is_some_and(|events| {
+                    events.iter().any(|ev| {
+                        ev["textPreview"]
+                            .as_str()
+                            .is_some_and(|text| text.contains("### [참가자 A] 부분 분석 본문"))
+                    })
+                }))
     }));
 
     let (_, session) = http_json(

@@ -798,7 +798,7 @@ fn schema_v1_migrates_in_place_to_v2_preserving_sessions_turns_and_reconciling_r
     let store = DiscussionStore::open(dir.path(), 1_700_000_500_000)?;
     let verify_conn = Connection::open(&db_path)?;
     let ver: i32 = verify_conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    assert_eq!(ver, 6);
+    assert_eq!(ver, 7);
 
     let done = store
         .get_session("disc-v1-done")?
@@ -2477,7 +2477,7 @@ fn schema_v3_migrates_idempotently_to_v4_on_startup() -> TestResult {
     let store = DiscussionStore::open(dir.path(), 1_700_000_600_000)?;
     let verify_conn = Connection::open(&db_path)?;
     let ver: i32 = verify_conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    assert_eq!(ver, 6);
+    assert_eq!(ver, 7);
     assert!(store.list_sessions(None)?.is_empty());
     Ok(())
 }
@@ -4857,8 +4857,19 @@ async fn multiparty_interventions_are_consumed_at_barriers_and_after_synthesis()
 
     tokio::time::timeout(Duration::from_secs(5), p5_started.notified()).await?;
     let late = "종합 이후 질문: 도입 일정은 어떻게 되나요";
-    post_intervention(addr, &token, &sid, late).await?;
+    let (closed_status, _) = http_json(
+        addr,
+        "POST",
+        &format!("/v1/discussions/{sid}/interventions"),
+        Some(&token),
+        Some(&json!({ "text": late })),
+    )
+    .await?;
+    assert_eq!(closed_status, StatusCode::CONFLICT);
     p5_release.notify_waiters();
+    collect_sse_until_done(addr, &format!("/v1/discussions/{sid}/stream"), &token).await?;
+    let started_epoch2 = post_intervention(addr, &token, &sid, late).await?;
+    assert_eq!(started_epoch2["status"], "running");
     collect_sse_until_done(addr, &format!("/v1/discussions/{sid}/stream"), &token).await?;
     let finished = get_discussion(addr, &token, &sid).await?;
     assert_epoch2_completed(&finished)?;

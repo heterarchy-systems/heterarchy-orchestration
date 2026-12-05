@@ -2920,8 +2920,7 @@ fn configure_connection(conn: &mut Connection, now_ms: i64) -> Result<(), Discus
             ensure_v5_schema(conn)?;
             ensure_v6_schema(conn)?;
         }
-        (APPLICATION_ID, 6) => ensure_v6_schema(conn)?,
-        (APPLICATION_ID, SCHEMA_VERSION) => {}
+        (APPLICATION_ID, 6 | SCHEMA_VERSION) => ensure_v6_schema(conn)?,
         _ => return Err(DiscussionStoreError::CorruptDatabase),
     }
     ensure_v7_schema(conn)?;
@@ -5229,40 +5228,42 @@ fn current_epoch_interventions_reviewed_in_tx(
         serde_json::from_str(&step_attributions_json)?;
     let turn_attributions: Vec<DiscussionTurnAttributionWire> =
         serde_json::from_str(&turn_attributions_json)?;
-    let required_reviews: Vec<&DiscussionStepAttributionWire> = step_attributions
+    let epoch_prefix = format!("epoch-{epoch_number}:");
+    let completed_review_turns: Vec<(&str, u32)> = step_attributions
         .iter()
         .filter(|attribution| {
-            attribution.required && attribution.phase_kind == DiscussionPhaseKind::Phase3CrossReview
+            attribution.required
+                && attribution.phase_id.starts_with(&epoch_prefix)
+                && matches!(
+                    attribution.phase_kind,
+                    DiscussionPhaseKind::Phase3CrossReview | DiscussionPhaseKind::Phase4FinalStance
+                )
+        })
+        .filter_map(|attribution| {
+            let step = steps.get(attribution.step_index)?;
+            if step.status != DiscussionStepStatus::Completed {
+                return None;
+            }
+            let turn = turn_attributions
+                .iter()
+                .find(|turn| turn.step_id.as_deref() == Some(attribution.step_id.as_str()))?;
+            Some((attribution.participant_id.as_str(), turn.turn_seq))
         })
         .collect();
-    let reviewers: HashSet<&str> = required_reviews
-        .iter()
-        .map(|attribution| attribution.participant_id.as_str())
-        .collect();
-    if reviewers.len() < 2 {
-        return Ok(false);
-    }
     for intervention_turn in intervention_turns {
         let Some(intervention_turn) = intervention_turn.and_then(|value| u32::try_from(value).ok())
         else {
             return Ok(false);
         };
-        for attribution in &required_reviews {
-            let Some(step) = steps.get(attribution.step_index) else {
-                return Ok(false);
-            };
-            if step.status != DiscussionStepStatus::Completed {
-                return Ok(false);
-            }
-            let Some(turn) = turn_attributions
-                .iter()
-                .find(|turn| turn.step_id.as_deref() == Some(attribution.step_id.as_str()))
-            else {
-                return Ok(false);
-            };
-            if turn.turn_seq <= intervention_turn || turn.turn_seq >= conclusion_turn_seq {
-                return Ok(false);
-            }
+        let responded_seats: HashSet<&str> = completed_review_turns
+            .iter()
+            .filter(|(_, turn_seq)| {
+                *turn_seq > intervention_turn && *turn_seq < conclusion_turn_seq
+            })
+            .map(|(participant_id, _)| *participant_id)
+            .collect();
+        if responded_seats.len() < 2 {
+            return Ok(false);
         }
     }
     Ok(true)
