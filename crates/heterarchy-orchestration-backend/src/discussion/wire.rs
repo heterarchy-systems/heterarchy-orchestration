@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
+use base64::Engine as _;
 use heterarchy_orchestration_runtime::execution_supervisor::{
     CliRunEvent, MAX_ATTACHED_IMAGES, MAX_TOTAL_IMAGE_BYTES, RunnerActionKind, RunnerLiveEvent,
     RunnerProvider, validate_attached_image_paths,
@@ -2304,6 +2305,68 @@ pub struct DiscussionSessionSummaryWire {
 #[serde(rename_all = "camelCase")]
 pub struct DiscussionListResponse {
     pub sessions: Vec<DiscussionSessionSummaryWire>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DiscussionCompletionHistoryCursorWire {
+    pub ended_at_ms: i64,
+    pub session_id: String,
+    pub epoch_number: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListDiscussionCompletionHistoryQuery {
+    pub cursor: Option<String>,
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscussionCompletionHistoryItemWire {
+    pub session_id: String,
+    pub title: String,
+    pub completion: DiscussionEpochCompletionWire,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscussionCompletionHistoryPageWire {
+    pub items: Vec<DiscussionCompletionHistoryItemWire>,
+    pub next_cursor: Option<String>,
+}
+
+/// Encode one discussion completion history pagination cursor as URL-safe base64 JSON.
+///
+/// # Errors
+/// Returns [`serde_json::Error`] if `cursor` fails JSON serialization.
+pub fn encode_discussion_completion_cursor(
+    cursor: &DiscussionCompletionHistoryCursorWire,
+) -> Result<String, serde_json::Error> {
+    let encoded =
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(cursor)?);
+    Ok(encoded)
+}
+
+/// Decode and validate a URL-safe base64 discussion completion history pagination cursor.
+///
+/// # Errors
+/// Returns a static validation message when `cursor` is malformed base64/JSON or contains
+/// invalid pagination bounds.
+pub fn decode_discussion_completion_cursor(
+    cursor: &str,
+) -> Result<DiscussionCompletionHistoryCursorWire, &'static str> {
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(cursor)
+        .map_err(|_| "Discussion completion cursor is invalid.")?;
+    let decoded: DiscussionCompletionHistoryCursorWire =
+        serde_json::from_slice(&bytes).map_err(|_| "Discussion completion cursor is invalid.")?;
+    if decoded.ended_at_ms < 0 || decoded.session_id.trim().is_empty() || decoded.epoch_number == 0
+    {
+        return Err("Discussion completion cursor is invalid.");
+    }
+    Ok(decoded)
 }
 
 /// Response returned by `DELETE /v1/discussions/{session_id}`.

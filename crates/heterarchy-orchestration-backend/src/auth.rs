@@ -251,6 +251,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
+
     /// Started token authority over an isolated temp catalog; the worker is
     /// kept alive by the returned guard.
     struct TempAuthority {
