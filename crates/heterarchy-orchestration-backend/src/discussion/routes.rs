@@ -4,12 +4,14 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::StatusCode;
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+use forge_domain::AuthenticatedPrincipal;
 use futures_core::Stream;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -32,10 +34,10 @@ use super::wire::{
     UpsertDiscussionPersonaRequest, UpsertModeratorSystemPromptRequest,
 };
 
-const MAX_DISCUSSION_BODY_BYTES: usize = 512 * 1024;
+const MAX_DISCUSSION_BODY_BYTES: usize = 4 * 1024 * 1024;
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
 
-pub(crate) fn routes() -> Router<BackendState> {
+pub(crate) fn routes(state: BackendState) -> Router<BackendState> {
     Router::new()
         .route(
             "/v1/discussion-personas",
@@ -95,6 +97,37 @@ pub(crate) fn routes() -> Router<BackendState> {
             get(stream_discussion),
         )
         .layer(DefaultBodyLimit::max(MAX_DISCUSSION_BODY_BYTES))
+        .route_layer(middleware::from_fn_with_state(
+            state,
+            require_discussion_operator,
+        ))
+}
+
+async fn require_discussion_operator(
+    State(state): State<BackendState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let Some(principal) = request
+        .extensions()
+        .get::<AuthenticatedPrincipal>()
+        .copied()
+    else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(ErrorResponse {
+                code: "UNAUTHENTICATED",
+                message: "A valid bearer token is required.",
+                retryable: false,
+            }),
+        )
+            .into_response();
+    };
+    if let Err(error) = state.runtime.require_operator(principal) {
+        let (status, body) = crate::app_support::runtime_error_response(&error);
+        return (status, Json(body)).into_response();
+    }
+    next.run(request).await
 }
 
 async fn list_discussion_personas(State(state): State<BackendState>) -> Response {
@@ -467,10 +500,16 @@ fn parse_optional_json<T: DeserializeOwned + Default>(bytes: &[u8]) -> Result<T,
 fn sse_response(
     sub: DiscussionSubscription,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>> + Send + 'static> {
-    let terminal_initial = sub.initial.status != DiscussionStatus::Running;
+    let terminal_initial =
+        (sub.initial.status != DiscussionStatus::Running).then(|| DiscussionStreamDoneWire {
+            session_id: sub.initial.session_id.clone(),
+            revision: sub.initial.revision,
+            status: sub.initial.status,
+        });
     let stream = DiscussionSseStream {
         pending_initial: Some(sub.initial),
         pending_done_after_initial: terminal_initial,
+        last_snapshot: None,
         finished: false,
         rx: BroadcastStream::new(sub.rx),
         latest_rx: sub.latest_rx,
@@ -548,10 +587,27 @@ impl Stream for PlanHandoffSseStream {
 
 struct DiscussionSseStream {
     pending_initial: Option<DiscussionSessionResponse>,
-    pending_done_after_initial: bool,
+    pending_done_after_initial: Option<DiscussionStreamDoneWire>,
+    last_snapshot: Option<(u64, DiscussionStatus)>,
     finished: bool,
     rx: BroadcastStream<DiscussionStreamSignal>,
     latest_rx: watch::Receiver<Option<DiscussionSessionResponse>>,
+}
+
+fn snapshot_meta_advances(
+    last: Option<(u64, DiscussionStatus)>,
+    next_revision: u64,
+    next_status: DiscussionStatus,
+) -> bool {
+    match last {
+        None => true,
+        Some((prev_revision, prev_status)) => {
+            next_revision > prev_revision
+                || (next_revision == prev_revision
+                    && prev_status == DiscussionStatus::Running
+                    && next_status != DiscussionStatus::Running)
+        }
+    }
 }
 
 impl Stream for DiscussionSseStream {
@@ -564,25 +620,26 @@ impl Stream for DiscussionSseStream {
         }
 
         if let Some(snapshot) = this.pending_initial.take() {
+            this.last_snapshot = Some((snapshot.revision, snapshot.status));
             return Poll::Ready(Some(Ok(encode_json_event("snapshot", &snapshot))));
         }
 
-        if this.pending_done_after_initial {
+        if let Some(done) = this.pending_done_after_initial.take() {
             this.finished = true;
-            if let Some(latest) = this.latest_rx.borrow().clone() {
-                let done = DiscussionStreamDoneWire {
-                    session_id: latest.session_id,
-                    revision: latest.revision,
-                    status: latest.status,
-                };
-                return Poll::Ready(Some(Ok(encode_json_event("done", &done))));
-            }
-            return Poll::Ready(None);
+            return Poll::Ready(Some(Ok(encode_json_event("done", &done))));
         }
 
         loop {
             match Pin::new(&mut this.rx).poll_next(cx) {
                 Poll::Ready(Some(Ok(DiscussionStreamSignal::Snapshot(snapshot)))) => {
+                    if !snapshot_meta_advances(
+                        this.last_snapshot,
+                        snapshot.revision,
+                        snapshot.status,
+                    ) {
+                        continue;
+                    }
+                    this.last_snapshot = Some((snapshot.revision, snapshot.status));
                     return Poll::Ready(Some(Ok(encode_json_event("snapshot", &snapshot))));
                 }
                 Poll::Ready(Some(Ok(DiscussionStreamSignal::LiveEvent(mut live)))) => {
@@ -595,10 +652,26 @@ impl Stream for DiscussionSseStream {
                 }
                 Poll::Ready(Some(Err(BroadcastStreamRecvError::Lagged(_)))) => {
                     if let Some(latest) = this.latest_rx.borrow().clone() {
-                        if latest.status != DiscussionStatus::Running {
-                            this.pending_done_after_initial = true;
+                        let done_wire = (latest.status != DiscussionStatus::Running).then(|| {
+                            DiscussionStreamDoneWire {
+                                session_id: latest.session_id.clone(),
+                                revision: latest.revision,
+                                status: latest.status,
+                            }
+                        });
+                        if snapshot_meta_advances(
+                            this.last_snapshot,
+                            latest.revision,
+                            latest.status,
+                        ) {
+                            this.last_snapshot = Some((latest.revision, latest.status));
+                            this.pending_done_after_initial = done_wire;
+                            return Poll::Ready(Some(Ok(encode_json_event("snapshot", &latest))));
                         }
-                        return Poll::Ready(Some(Ok(encode_json_event("snapshot", &latest))));
+                        if let Some(done) = done_wire {
+                            this.finished = true;
+                            return Poll::Ready(Some(Ok(encode_json_event("done", &done))));
+                        }
                     }
                 }
                 Poll::Ready(None) => {
@@ -694,4 +767,125 @@ fn discussion_error_response(error: &DiscussionError) -> Response {
         }),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::task::{Context, Poll, Waker};
+    use tokio::sync::broadcast;
+
+    fn test_snapshot(
+        revision: u64,
+        status: DiscussionStatus,
+    ) -> Result<DiscussionSessionResponse, serde_json::Error> {
+        let slot = |id: &str| {
+            serde_json::json!({
+                "id": id,
+                "provider": "codex",
+                "modelId": "gpt-6.1-sol",
+                "effect": "high"
+            })
+        };
+        serde_json::from_value(serde_json::json!({
+            "sessionId": "00000000-0000-0000-0000-000000000101",
+            "requestId": "req-sse-test",
+            "title": "SSE Monotonicity",
+            "goal": "Verify stream monotonicity",
+            "presetId": "default",
+            "harnessVersion": "v2",
+            "status": status,
+            "models": {
+                "a": slot("a"),
+                "moderator": slot("moderator"),
+                "b": slot("b")
+            },
+            "enableWebSearch": false,
+            "roundCounter": 1,
+            "maxRounds": 3,
+            "steps": [],
+            "turns": [],
+            "stoppedByUser": false,
+            "pendingInterventionsCount": 0,
+            "favorite": false,
+            "revision": revision,
+            "startedAtMs": 1000,
+            "createdAtMs": 1000,
+            "updatedAtMs": 1000
+        }))
+    }
+
+    #[test]
+    fn discussion_sse_stream_suppresses_stale_and_duplicate_snapshots_and_closes_after_lag()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (tx, rx) = broadcast::channel::<DiscussionStreamSignal>(2);
+        let initial = test_snapshot(5, DiscussionStatus::Running)?;
+        let (latest_tx, latest_rx) = watch::channel(Some(initial.clone()));
+
+        // Queue a stale rev-4 and duplicate rev-5 before the stream polls.
+        let _ = tx.send(DiscussionStreamSignal::Snapshot(Box::new(test_snapshot(
+            4,
+            DiscussionStatus::Running,
+        )?)));
+        let _ = tx.send(DiscussionStreamSignal::Snapshot(Box::new(test_snapshot(
+            5,
+            DiscussionStatus::Running,
+        )?)));
+
+        let mut stream = DiscussionSseStream {
+            pending_initial: Some(initial),
+            pending_done_after_initial: None,
+            last_snapshot: None,
+            finished: false,
+            rx: BroadcastStream::new(rx),
+            latest_rx,
+        };
+
+        let mut cx = Context::from_waker(Waker::noop());
+        // 1. Initial rev-5 snapshot is emitted.
+        assert!(matches!(
+            Pin::new(&mut stream).poll_next(&mut cx),
+            Poll::Ready(Some(Ok(_)))
+        ));
+        assert_eq!(stream.last_snapshot, Some((5, DiscussionStatus::Running)));
+
+        // 2. Both stale rev-4 and duplicate rev-5 are skipped; stream yields Pending.
+        assert!(matches!(
+            Pin::new(&mut stream).poll_next(&mut cx),
+            Poll::Pending
+        ));
+
+        // 3. Overflow capacity=2 channel so subscriber lags, while latest_rx moves to terminal rev 6.
+        let rev6_running = test_snapshot(6, DiscussionStatus::Running)?;
+        let rev6_done = test_snapshot(6, DiscussionStatus::Completed)?;
+        let _ = latest_tx.send(Some(rev6_done.clone()));
+        let _ = tx.send(DiscussionStreamSignal::Snapshot(Box::new(rev6_running)));
+        let _ = tx.send(DiscussionStreamSignal::Snapshot(Box::new(
+            rev6_done.clone(),
+        )));
+        let _ = tx.send(DiscussionStreamSignal::Done(DiscussionStreamDoneWire {
+            session_id: rev6_done.session_id.clone(),
+            revision: 6,
+            status: DiscussionStatus::Completed,
+        }));
+
+        // Lagged path emits latest terminal snapshot (rev 6, Completed) and arms pending done.
+        assert!(matches!(
+            Pin::new(&mut stream).poll_next(&mut cx),
+            Poll::Ready(Some(Ok(_)))
+        ));
+        assert_eq!(stream.last_snapshot, Some((6, DiscussionStatus::Completed)));
+        assert!(stream.pending_done_after_initial.is_some());
+
+        // Next poll emits terminal `done`, then stream ends with None.
+        assert!(matches!(
+            Pin::new(&mut stream).poll_next(&mut cx),
+            Poll::Ready(Some(Ok(_)))
+        ));
+        assert!(matches!(
+            Pin::new(&mut stream).poll_next(&mut cx),
+            Poll::Ready(None)
+        ));
+        Ok(())
+    }
 }

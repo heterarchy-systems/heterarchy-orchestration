@@ -3,13 +3,19 @@
 
 use super::*;
 use crate::discussion::prompt::{
-    GateDecision, build_format_repair_prompt, classify_synthesis_outcome,
-    engine_fixed_envelope_wrapper, parse_gate_decision, parse_gate_markers, should_continue_round,
+    AssistantDelegationTask, AssistantScoutPromptInput, DelegationDecision, FactCheckNeed,
+    GateDecision, allocate_water_filling_brief_bytes, build_assistant_scout_prompt,
+    build_format_repair_prompt, classify_synthesis_outcome, engine_fixed_envelope_wrapper,
+    extract_key_headline, parse_delegation_reply, parse_fact_check_needed, parse_gate_decision,
+    parse_gate_markers, sanitize_assistant_fact_report, should_continue_round,
+    should_open_triad_assistant_gate,
 };
 use crate::discussion::wire::{
-    DiscussionConsensusOutcome, DiscussionEvidenceRelation, DiscussionEvidenceStatus,
-    DiscussionIssueCategory, DiscussionIssueConsensusGrade, DiscussionIssueStatus,
-    DiscussionPhaseKind, DiscussionStanceKind,
+    DiscussionConsensusOutcome, DiscussionContextPreset, DiscussionEvidenceRelation,
+    DiscussionEvidenceStatus, DiscussionIssueCategory, DiscussionIssueConsensusGrade,
+    DiscussionIssueStatus, DiscussionPhaseKind, DiscussionRole, DiscussionSeatAssistantSpecWire,
+    DiscussionSeatSpecWire, DiscussionSkillInstructionWire, DiscussionStanceKind,
+    DiscussionTurnWire,
 };
 
 const CONCLUDED: &str = "CONCLUDED";
@@ -414,14 +420,16 @@ fn gate_instructions_are_single_sourced_and_require_both_markers() -> TestResult
             &gate.final_synthesis_instruction,
         ] {
             assert!(text.contains("[DEBATE_STATUS: CONCLUDED]"));
+            assert!(text.contains("[DEBATE_STATUS: CONTINUE_ROUND]"));
             assert!(text.contains("[CONSENSUS_OUTCOME: REMAINING_DISAGREEMENT]"));
             assert!(text.contains("[CONSENSUS_OUTCOME: EXPLICIT_CONSENSUS]"));
             assert!(text.contains("[CONSENSUS_OUTCOME: INSUFFICIENT_EVIDENCE]"));
+            assert!(text.contains("[FACT_CHECK_NEEDED: NONE]"));
+            assert!(text.contains("[FACT_CHECK_NEEDED: A]"));
+            assert!(text.contains("[FACT_CHECK_NEEDED: B]"));
+            assert!(text.contains("[FACT_CHECK_NEEDED: BOTH]"));
         }
-        assert!(
-            gate.gate_instruction_template
-                .contains("[DEBATE_STATUS: CONTINUE_ROUND]")
-        );
+        assert!(!gate.final_synthesis_instruction.contains("효력이 없다"));
 
         let gate_instructions = harness
             .initial_steps
@@ -450,4 +458,514 @@ fn gate_instructions_are_single_sourced_and_require_both_markers() -> TestResult
         }
     }
     Ok(())
+}
+
+#[test]
+fn ui_mockup_prompt_contract_activates_only_when_enabled() -> TestResult {
+    let harness = crate::discussion_harness::load_default_preset(None)?;
+    let personas = crate::discussion::wire::DiscussionAppliedPersonasWire::default();
+    let step_a = DiscussionStepWire {
+        step_index: 0,
+        round: 1,
+        role: DiscussionParticipantRole::A,
+        opening: true,
+        blind_parallel: false,
+        convergence_gate: false,
+        is_steering: false,
+        short_label: "A 첫 의견".to_owned(),
+        title: "참가자 A 제안".to_owned(),
+        instruction: "UI 설계를 제안하라.".to_owned(),
+        status: DiscussionStepStatus::Pending,
+    };
+    let step_mod_gate = DiscussionStepWire {
+        step_index: 5,
+        round: 2,
+        role: DiscussionParticipantRole::Moderator,
+        opening: false,
+        blind_parallel: false,
+        convergence_gate: true,
+        is_steering: false,
+        short_label: "중재 최종 결론".to_owned(),
+        title: "중재자 최종 종합".to_owned(),
+        instruction: "최종 결론을 정리하라.".to_owned(),
+        status: DiscussionStepStatus::Pending,
+    };
+    let build = |step: &DiscussionStepWire, enabled: bool| {
+        assemble_step_prompt(&PromptBuildInput {
+            harness: &harness,
+            step,
+            goal: "대시보드 레이아웃 검토",
+            workspace_name: None,
+            workspace_path: None,
+            participant_id: None,
+            skill_instructions: &[],
+            personas: &personas,
+            moderator_system_prompt: None,
+            fallback_persona: None,
+            previous_turns: &[],
+            assistant_briefs: &[],
+            enable_ui_mockups: enabled,
+            context_preset: DiscussionContextPreset::Standard,
+            delegation_max_tasks: None,
+            round_counter: 2,
+            max_rounds: 2,
+        })
+    };
+
+    let debater_on = build(&step_a, true);
+    assert!(debater_on.contains("[UI MOCKUP GENERATION CONTRACT — ACTIVE]"));
+    assert!(debater_on.contains("```html-mockup"));
+    assert!(debater_on.contains("previousTurns"));
+    assert!(!debater_on.contains("[UI 시안 최종 종합 필수]"));
+
+    let mod_on = build(&step_mod_gate, true);
+    assert!(mod_on.contains("[UI MOCKUP GENERATION CONTRACT — ACTIVE]"));
+    assert!(mod_on.contains("최종 권고 UI 시안"));
+    assert!(mod_on.contains("[UI 시안 최종 종합 필수]"));
+
+    for off_prompt in [build(&step_a, false), build(&step_mod_gate, false)] {
+        assert!(!off_prompt.contains("[UI MOCKUP GENERATION CONTRACT"));
+        assert!(!off_prompt.contains("[UI 시안 최종 종합 필수]"));
+    }
+    Ok(())
+}
+
+#[test]
+fn fact_check_needed_parses_order_independently_and_strips_from_headlines() {
+    assert_eq!(
+        parse_fact_check_needed(
+            "[FACT_CHECK_NEEDED: A]\n[DEBATE_STATUS: CONTINUE_ROUND]\n[CONSENSUS_OUTCOME: INSUFFICIENT_EVIDENCE]\n본문"
+        ),
+        FactCheckNeed::A
+    );
+    assert_eq!(
+        parse_fact_check_needed("[DEBATE_STATUS: CONTINUE_ROUND]\n[fact_check_needed: A, B]"),
+        FactCheckNeed::Both
+    );
+    assert_eq!(
+        parse_fact_check_needed("［FACT_CHECK_NEEDED：양측］\n본문"),
+        FactCheckNeed::Both
+    );
+    assert_eq!(
+        parse_fact_check_needed("[FACT_CHECK_NEEDED: A & B]"),
+        FactCheckNeed::Both
+    );
+    assert_eq!(
+        parse_fact_check_needed("[FACT_CHECK_NEEDED: both]"),
+        FactCheckNeed::Both
+    );
+    assert_eq!(
+        parse_fact_check_needed("[FACT_CHECK_NEEDED: B]"),
+        FactCheckNeed::B
+    );
+    assert_eq!(
+        parse_fact_check_needed("```\n[FACT_CHECK_NEEDED: A]\n```\n[FACT_CHECK_NEEDED: NONE]"),
+        FactCheckNeed::None
+    );
+    assert_eq!(
+        parse_fact_check_needed("[FACT_CHECK_NEEDED: UNKNOWN_TOKEN]"),
+        FactCheckNeed::None
+    );
+    assert_eq!(
+        parse_fact_check_needed("일반 중재자 요약"),
+        FactCheckNeed::None
+    );
+
+    let headline = extract_key_headline(
+        "[DEBATE_STATUS: CONTINUE_ROUND]\n[CONSENSUS_OUTCOME: INSUFFICIENT_EVIDENCE]\n［FACT_CHECK_NEEDED：BOTH］\n핵심 시장 지표 재검증 필요",
+        96,
+    );
+    assert_eq!(headline.as_deref(), Some("핵심 시장 지표 재검증 필요"));
+    let inline_fullwidth = extract_key_headline("［FACT_CHECK_NEEDED：A］ 인라인 헤드라인", 96);
+    assert_eq!(inline_fullwidth.as_deref(), Some("인라인 헤드라인"));
+}
+
+#[test]
+fn workspace_absent_prompts_have_zero_coding_jargon_while_workspace_bound_injects_readonly_rules()
+-> TestResult {
+    let harness = crate::discussion_harness::load_default_preset(None)?;
+    let personas = crate::discussion::wire::DiscussionAppliedPersonasWire::default();
+    let initial_steps = crate::discussion::prompt::build_initial_steps(
+        &harness,
+        "SaaS 엔터프라이즈 요금제 개편 전략 비교",
+    );
+    let step_a = &initial_steps[0];
+    let step_b = &initial_steps[1];
+    let step_mod = &initial_steps[5];
+    let forbidden_without_workspace = [
+        "grep",
+        "node_modules",
+        "cargo test",
+        "make test",
+        "코드를 구현하지 말고",
+        "파일을 수정하거나",
+        "호출 경로",
+        "동시성·상태 전이·테스트 커버리지",
+        "파일 경로#L시작-L끝",
+        "실제 프로젝트 코드",
+    ];
+    for step in [step_a, step_b, step_mod] {
+        let prompt = assemble_step_prompt(&PromptBuildInput {
+            harness: &harness,
+            step,
+            goal: "SaaS 엔터프라이즈 요금제 개편 전략 비교",
+            workspace_name: None,
+            workspace_path: None,
+            participant_id: None,
+            skill_instructions: &[],
+            personas: &personas,
+            moderator_system_prompt: None,
+            fallback_persona: None,
+            previous_turns: &[],
+            assistant_briefs: &[],
+            enable_ui_mockups: false,
+            context_preset: DiscussionContextPreset::Standard,
+            delegation_max_tasks: Some(2),
+            round_counter: step.round,
+            max_rounds: 4,
+        });
+        for jargon in forbidden_without_workspace {
+            assert!(
+                !prompt.contains(jargon),
+                "workspace_path=None prompt for {:?} leaked coding jargon `{jargon}`",
+                step.role
+            );
+        }
+    }
+    let scout_no_ws = build_assistant_scout_prompt(&AssistantScoutPromptInput {
+        harness: &harness,
+        owner_role: DiscussionParticipantRole::A,
+        assistant_index: 1,
+        assistant_total: 1,
+        focus_slice: "경쟁사 2026년 연매출 공시 수치 확인",
+        hint: Some("SEC 10-K"),
+        goal: "SaaS 엔터프라이즈 요금제 개편 전략 비교",
+        workspace_name: None,
+        workspace_path: None,
+        skill_instructions: &[],
+        context_preset: DiscussionContextPreset::Standard,
+        round_counter: 1,
+        max_rounds: 4,
+    });
+    for jargon in forbidden_without_workspace {
+        assert!(
+            !scout_no_ws.contains(jargon),
+            "workspace_path=None scout prompt leaked coding jargon `{jargon}`"
+        );
+    }
+
+    let bound_debater = assemble_step_prompt(&PromptBuildInput {
+        harness: &harness,
+        step: step_a,
+        goal: "런타임 락 경계 검증",
+        workspace_name: Some("heterarchy-orchestration"),
+        workspace_path: Some("/tmp/repo"),
+        participant_id: None,
+        skill_instructions: &[],
+        personas: &personas,
+        moderator_system_prompt: None,
+        fallback_persona: None,
+        previous_turns: &[],
+        assistant_briefs: &[],
+        enable_ui_mockups: false,
+        context_preset: DiscussionContextPreset::Standard,
+        delegation_max_tasks: None,
+        round_counter: 1,
+        max_rounds: 4,
+    });
+    assert!(bound_debater.contains("읽기 전용 프로젝트 경로: /tmp/repo"));
+    assert!(bound_debater.contains("[표시 이름](파일 경로#L시작-L끝)"));
+    assert!(bound_debater.contains("Scoped Minimal Verification"));
+    Ok(())
+}
+
+#[test]
+fn delegation_parser_handles_none_request_fallback_bom_fences_and_fullwidth() {
+    assert_eq!(
+        parse_delegation_reply(
+            "\u{FEFF}[ASSISTANT_DISPATCH: NONE]\n## 최종 의견\n근거 제시",
+            3
+        ),
+        DelegationDecision::DirectFinalTurn("## 최종 의견\n근거 제시".to_owned())
+    );
+    assert_eq!(
+        parse_delegation_reply(
+            "```markdown\n［assistant_dispatch：REQUEST］\nTASK: 2025년 CPI 수치 확인 || HINT: 통계청\nTASK: 기준금리 추이 || HINT: -\nTASK: 초과 과제 || HINT: 무시\n```",
+            2
+        ),
+        DelegationDecision::RequestScouts(vec![
+            AssistantDelegationTask {
+                task: "2025년 CPI 수치 확인".to_owned(),
+                hint: Some("통계청".to_owned()),
+            },
+            AssistantDelegationTask {
+                task: "기준금리 추이".to_owned(),
+                hint: None,
+            },
+        ])
+    );
+    // No marker + TASK lines -> REQUEST.
+    assert_eq!(
+        parse_delegation_reply("- TASK: 매출 증가율 확인 || HINT: IR 자료", 3),
+        DelegationDecision::RequestScouts(vec![AssistantDelegationTask {
+            task: "매출 증가율 확인".to_owned(),
+            hint: Some("IR 자료".to_owned()),
+        }])
+    );
+    // No marker + plain prose -> DirectFinalTurn (1 call).
+    assert_eq!(
+        parse_delegation_reply("외부 조사 없이 바로 답변하는 본문입니다.", 3),
+        DelegationDecision::DirectFinalTurn("외부 조사 없이 바로 답변하는 본문입니다.".to_owned())
+    );
+    // REQUEST with 0 valid tasks or empty NONE -> FallbackToPass2.
+    assert_eq!(
+        parse_delegation_reply("[ASSISTANT_DISPATCH: REQUEST]\n설명만 적고 TASK 누락", 3),
+        DelegationDecision::FallbackToPass2
+    );
+    assert_eq!(
+        parse_delegation_reply("[ASSISTANT_DISPATCH: NONE]\n   ", 3),
+        DelegationDecision::FallbackToPass2
+    );
+}
+
+#[test]
+fn sanitize_assistant_fact_report_drops_opinions_and_downgrades_unverified_facts_to_gap() {
+    let raw = "\
+제 개인 의견으로는 A안이 훨씬 낫습니다.\n\
+FACT: 매출은 120억원이다 || SRC: https://example.com/ir-2026\n\
+FACT: 내부 파일에 상수가 768KiB다 || SRC: crates/foo/src/lib.rs#L10-L20\n\
+FACT: 스킬 기준은 24k 토큰이다 || SRC: skill:budget-guide\n\
+FACT: 출처 없는 단정 주장\n\
+FACT: SSRF 주소 || SRC: http://127.0.0.1:8080/secret\n\
+GAP: 2027년 가이던스는 아직 미공시";
+
+    // No workspace, web search ON, skill `budget-guide` attached:
+    // - opinion line dropped
+    // - https URL kept as FACT
+    // - local file ref downgraded to GAP (workspace_path=None!)
+    // - skill:budget-guide kept as FACT
+    // - missing SRC & SSRF URL downgraded to GAP
+    // - GAP kept
+    let web_only = sanitize_assistant_fact_report(raw, false, true, &["budget-guide"]);
+    assert!(!web_only.contains("개인 의견"));
+    assert!(web_only.contains("FACT: 매출은 120억원이다 || SRC: https://example.com/ir-2026"));
+    assert!(web_only.contains("GAP: [출처 미검증] 내부 파일에 상수가 768KiB다"));
+    assert!(web_only.contains("FACT: 스킬 기준은 24k 토큰이다 || SRC: skill:budget-guide"));
+    assert!(web_only.contains("GAP: [출처 미검증] 출처 없는 단정 주장"));
+    assert!(web_only.contains("GAP: [출처 미검증] SSRF 주소"));
+    assert!(web_only.contains("GAP: 2027년 가이던스는 아직 미공시"));
+
+    // Workspace ON, web search OFF, no skills:
+    // - https URL downgraded to GAP (!enable_web_search!)
+    // - bare web domains (example.com, example.com/ir) downgraded to GAP even with workspace ON
+    // - local file ref kept as FACT
+    // - unknown skill:budget-guide downgraded to GAP
+    let ws_raw = format!(
+        "{raw}\nFACT: 도메인 출처 || SRC: example.com\nFACT: 경로형 도메인 || SRC: example.com/ir"
+    );
+    let ws_only = sanitize_assistant_fact_report(&ws_raw, true, false, &[]);
+    assert!(ws_only.contains("GAP: [출처 미검증] 매출은 120억원이다"));
+    assert!(
+        ws_only.contains("FACT: 내부 파일에 상수가 768KiB다 || SRC: crates/foo/src/lib.rs#L10-L20")
+    );
+    assert!(ws_only.contains("GAP: [출처 미검증] 스킬 기준은 24k 토큰이다"));
+    assert!(ws_only.contains("GAP: [출처 미검증] 도메인 출처"));
+    assert!(ws_only.contains("GAP: [출처 미검증] 경로형 도메인"));
+
+    // Opinions-only reply emits only a GAP line.
+    let opinions_only =
+        sanitize_assistant_fact_report("저는 B안을 강력 추천합니다.", true, true, &[]);
+    assert!(opinions_only.starts_with("GAP:"));
+    assert!(!opinions_only.contains("강력 추천"));
+}
+
+#[test]
+fn water_filling_brief_budget_enforces_single_and_total_caps() {
+    // Standard: total=18,000 B, single_max=10,500 B
+    assert_eq!(
+        allocate_water_filling_brief_bytes(&[15_000], DiscussionContextPreset::Standard),
+        vec![10_500]
+    );
+    assert_eq!(
+        allocate_water_filling_brief_bytes(
+            &[2_000, 10_000, 10_000],
+            DiscussionContextPreset::Standard
+        ),
+        vec![2_000, 8_000, 8_000]
+    );
+    // Deep: total=48,000 B, single_max=27,000 B
+    assert_eq!(
+        allocate_water_filling_brief_bytes(&[30_000], DiscussionContextPreset::Deep),
+        vec![27_000]
+    );
+    let deep_three =
+        allocate_water_filling_brief_bytes(&[6_000, 26_000, 26_000], DiscussionContextPreset::Deep);
+    assert_eq!(deep_three, vec![6_000, 21_000, 21_000]);
+    assert!(
+        deep_three.iter().sum::<usize>()
+            <= DiscussionContextPreset::Deep.max_assistant_brief_total_bytes()
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn smart_gate_enforces_capability_rounds_steering_and_fact_check_targeting() {
+    let make_step =
+        |round: u32, role: DiscussionParticipantRole, is_steering: bool| DiscussionStepWire {
+            step_index: 0,
+            round,
+            role,
+            opening: round == 1,
+            blind_parallel: false,
+            convergence_gate: false,
+            is_steering,
+            short_label: "step".to_owned(),
+            title: "step".to_owned(),
+            instruction: "go".to_owned(),
+            status: DiscussionStepStatus::Pending,
+        };
+    let debater_seat = DiscussionSeatSpecWire {
+        id: "gpt-6.2-sol".to_owned(),
+        label: Some("Sol".to_owned()),
+        provider: heterarchy_orchestration_runtime::execution_supervisor::RunnerProvider::Codex,
+        model_id: "gpt-6.2-sol".to_owned(),
+        effect: "high".to_owned(),
+        attached_skills: Vec::new(),
+        assistant_count: 2,
+        assistant: Some(DiscussionSeatAssistantSpecWire {
+            id: "gpt-6-luna".to_owned(),
+            label: Some("Luna".to_owned()),
+            provider: heterarchy_orchestration_runtime::execution_supervisor::RunnerProvider::Codex,
+            model_id: "gpt-6-luna".to_owned(),
+            effect: "high".to_owned(),
+            attached_skills: Vec::new(),
+        }),
+    };
+    let skill_slice = [DiscussionSkillInstructionWire {
+        id: "s1".to_owned(),
+        name: "S1".to_owned(),
+        content: "facts".to_owned(),
+        participant_id: None,
+    }];
+    // Closed when zero evidence capability (no workspace, no web search, no skills).
+    assert!(!should_open_triad_assistant_gate(
+        &make_step(1, DiscussionParticipantRole::A, false),
+        &debater_seat,
+        None,
+        false,
+        &[],
+        &[]
+    ));
+    // Open in Round 1 and Round 2 when capability exists (e.g. skills only).
+    assert!(should_open_triad_assistant_gate(
+        &make_step(1, DiscussionParticipantRole::A, false),
+        &debater_seat,
+        None,
+        false,
+        &skill_slice,
+        &[]
+    ));
+    assert!(should_open_triad_assistant_gate(
+        &make_step(2, DiscussionParticipantRole::B, false),
+        &debater_seat,
+        None,
+        true,
+        &[],
+        &[]
+    ));
+    // Closed for Moderator even with capability.
+    assert!(!should_open_triad_assistant_gate(
+        &make_step(1, DiscussionParticipantRole::Moderator, false),
+        &debater_seat,
+        Some("/tmp/repo"),
+        true,
+        &skill_slice,
+        &[]
+    ));
+    // Round 3: opens ONLY for seat targeted by Round 2 Moderator's [FACT_CHECK_NEEDED: A].
+    let r2_turns = vec![
+        DiscussionTurnWire {
+            turn_seq: 1,
+            role: DiscussionRole::A,
+            model: "sol".to_owned(),
+            text: "A2".to_owned(),
+            reasoning_summary: None,
+            job_id: "j1".to_owned(),
+            round_index: 2,
+            step_label: None,
+            is_steering: false,
+            events: Vec::new(),
+            latency_ms: None,
+            created_at_ms: 1,
+        },
+        DiscussionTurnWire {
+            turn_seq: 2,
+            role: DiscussionRole::B,
+            model: "argon".to_owned(),
+            text: "B2".to_owned(),
+            reasoning_summary: None,
+            job_id: "j2".to_owned(),
+            round_index: 2,
+            step_label: None,
+            is_steering: false,
+            events: Vec::new(),
+            latency_ms: None,
+            created_at_ms: 2,
+        },
+        DiscussionTurnWire {
+            turn_seq: 3,
+            role: DiscussionRole::Moderator,
+            model: "astra".to_owned(),
+            text: "[DEBATE_STATUS: CONTINUE_ROUND]\n[FACT_CHECK_NEEDED: A]\nA 수치 재확인"
+                .to_owned(),
+            reasoning_summary: None,
+            job_id: "j3".to_owned(),
+            round_index: 2,
+            step_label: None,
+            is_steering: false,
+            events: Vec::new(),
+            latency_ms: None,
+            created_at_ms: 3,
+        },
+    ];
+    assert!(should_open_triad_assistant_gate(
+        &make_step(3, DiscussionParticipantRole::A, false),
+        &debater_seat,
+        None,
+        true,
+        &[],
+        &r2_turns
+    ));
+    assert!(!should_open_triad_assistant_gate(
+        &make_step(3, DiscussionParticipantRole::B, false),
+        &debater_seat,
+        None,
+        true,
+        &[],
+        &r2_turns
+    ));
+    // Human intervention since B's last turn re-opens Round 3 gate for B even when FACT_CHECK_NEEDED was A.
+    let mut r2_with_human = r2_turns;
+    r2_with_human.push(DiscussionTurnWire {
+        turn_seq: 4,
+        role: DiscussionRole::Human,
+        model: "user".to_owned(),
+        text: "신규 규제 근거를 확인해 주세요".to_owned(),
+        reasoning_summary: None,
+        job_id: "j4".to_owned(),
+        round_index: 3,
+        step_label: None,
+        is_steering: true,
+        events: Vec::new(),
+        latency_ms: None,
+        created_at_ms: 4,
+    });
+    assert!(should_open_triad_assistant_gate(
+        &make_step(3, DiscussionParticipantRole::B, false),
+        &debater_seat,
+        None,
+        true,
+        &[],
+        &r2_with_human
+    ));
 }

@@ -7,8 +7,10 @@
 
 use std::collections::HashSet;
 use std::env;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::Read;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 use axum::extract::{Query, State};
@@ -136,10 +138,26 @@ impl Default for DiscussionTurnTimeouts {
 
 impl DiscussionTurnTimeouts {
     /// Select the per-turn timeout matching the participant's reasoning `effect`
+    /// (resolved through the active model catalog's `runner_effort` mapping)
     /// and whether the step is a convergence/synthesis gate.
     #[must_use]
     pub fn turn_timeout_for(self, effect: &str, is_convergence_gate: bool) -> std::time::Duration {
-        let normalized = effect.trim().to_ascii_lowercase();
+        let catalog =
+            heterarchy_orchestration_runtime::swarm_autonomous::model_catalog::active_model_catalog(
+            );
+        self.turn_timeout_for_in(&catalog, effect, is_convergence_gate)
+    }
+
+    /// Select the per-turn timeout for `effect` using one explicit [`ModelCatalog`] snapshot.
+    #[must_use]
+    pub fn turn_timeout_for_in(
+        self,
+        catalog: &heterarchy_orchestration_runtime::swarm_autonomous::model_catalog::ModelCatalog,
+        effect: &str,
+        is_convergence_gate: bool,
+    ) -> std::time::Duration {
+        let resolved = catalog.resolve_runner_effort(effect.trim());
+        let normalized = resolved.trim().to_ascii_lowercase();
         let secs = match normalized.as_str() {
             "xhigh" | "extra" | "max" => self.xhigh_turn_secs,
             "high" => self.high_turn_secs,
@@ -417,6 +435,68 @@ pub struct DiscussionSteeringStepWire {
     pub instruction: String,
 }
 
+/// Prompt and skill token/byte limits for a single Discussion context preset (`camelCase`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscussionContextBudgetPresetWire {
+    pub prompt_tokens: usize,
+    pub prompt_bytes: usize,
+    pub per_seat_skill_tokens: usize,
+    pub session_unique_skill_tokens: usize,
+}
+
+impl DiscussionContextBudgetPresetWire {
+    #[must_use]
+    pub const fn for_preset(preset: crate::discussion::wire::DiscussionContextPreset) -> Self {
+        Self {
+            prompt_tokens: preset.max_prompt_tokens(),
+            prompt_bytes: preset.max_prompt_bytes(),
+            per_seat_skill_tokens: preset.max_seat_skill_tokens(),
+            session_unique_skill_tokens: preset.max_session_unique_skill_tokens(),
+        }
+    }
+}
+
+/// Authoritative Discussion context and skill budget limits returned by `GET /v1/discussion-harness`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscussionHarnessContextBudgetsWire {
+    pub standard: DiscussionContextBudgetPresetWire,
+    pub deep: DiscussionContextBudgetPresetWire,
+    pub per_skill_cap_tokens: usize,
+    pub max_attached_skills: usize,
+}
+
+impl DiscussionHarnessContextBudgetsWire {
+    #[must_use]
+    pub const fn canonical() -> Self {
+        use crate::discussion::wire::{
+            DiscussionContextPreset, MAX_ATTACHED_SKILLS, MAX_SKILL_INSTRUCTION_TOKENS,
+        };
+        Self {
+            standard: DiscussionContextBudgetPresetWire::for_preset(
+                DiscussionContextPreset::Standard,
+            ),
+            deep: DiscussionContextBudgetPresetWire::for_preset(DiscussionContextPreset::Deep),
+            per_skill_cap_tokens: MAX_SKILL_INSTRUCTION_TOKENS,
+            max_attached_skills: MAX_ATTACHED_SKILLS,
+        }
+    }
+}
+
+/// Route-level HTTP response DTO for `GET /v1/discussion-harness`.
+///
+/// Wraps [`DiscussionHarnessResponse`] via `#[serde(flatten)]` so `contextBudgets` is served on
+/// the HTTP query endpoint without altering `DiscussionFrozenPromptBundle.harness_snapshot` or its
+/// persisted SHA-256 digest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscussionHarnessHttpResponse {
+    #[serde(flatten)]
+    pub harness: DiscussionHarnessResponse,
+    pub context_budgets: DiscussionHarnessContextBudgetsWire,
+}
+
 #[derive(Debug, Default, Deserialize)]
 struct DiscussionHarnessQuery {
     #[serde(default)]
@@ -453,7 +533,14 @@ async fn get_discussion_harness(
         .load_discussion_harness_preset(preset.as_deref())
         .await
     {
-        Ok(harness) => (StatusCode::OK, Json(harness)).into_response(),
+        Ok(harness) => (
+            StatusCode::OK,
+            Json(DiscussionHarnessHttpResponse {
+                harness,
+                context_budgets: DiscussionHarnessContextBudgetsWire::canonical(),
+            }),
+        )
+            .into_response(),
         Err(DiscussionHarnessError::UnknownPreset) => (
             StatusCode::BAD_REQUEST,
             Json(ErrorResponse {
@@ -503,12 +590,16 @@ pub fn resolve_default_path() -> Result<PathBuf, DiscussionHarnessError> {
     if let Ok(exe) = env::current_exe() {
         roots.push(exe);
     }
+    #[cfg(test)]
     roots.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")));
 
     for root in roots {
         for ancestor in root.ancestors() {
             let candidate = ancestor.join(DEFAULT_RELATIVE_CONFIG_PATH);
-            if candidate.is_file() {
+            if fs::symlink_metadata(&candidate).is_ok_and(|meta| {
+                let ft = meta.file_type();
+                !ft.is_symlink() && ft.is_file()
+            }) {
                 return Ok(candidate);
             }
         }
@@ -1032,6 +1123,17 @@ fn validate_gate_tag(tag: &str) -> Result<(), DiscussionHarnessError> {
 }
 
 fn read_bounded(path: &Path, maximum: usize) -> Result<Vec<u8>, DiscussionHarnessError> {
+    let link_meta = fs::symlink_metadata(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            DiscussionHarnessError::MissingFile
+        } else {
+            DiscussionHarnessError::ReadFailed
+        }
+    })?;
+    let link_type = link_meta.file_type();
+    if link_type.is_symlink() || !link_type.is_file() {
+        return Err(DiscussionHarnessError::ReadFailed);
+    }
     let file = File::open(path).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             DiscussionHarnessError::MissingFile
@@ -1039,10 +1141,23 @@ fn read_bounded(path: &Path, maximum: usize) -> Result<Vec<u8>, DiscussionHarnes
             DiscussionHarnessError::ReadFailed
         }
     })?;
+    let meta = file
+        .metadata()
+        .map_err(|_| DiscussionHarnessError::ReadFailed)?;
+    if !meta.is_file() {
+        return Err(DiscussionHarnessError::ReadFailed);
+    }
+    #[cfg(unix)]
+    if meta.dev() != link_meta.dev() || meta.ino() != link_meta.ino() {
+        return Err(DiscussionHarnessError::ReadFailed);
+    }
     let read_limit = u64::try_from(maximum)
         .ok()
         .and_then(|limit| limit.checked_add(1))
         .ok_or(DiscussionHarnessError::TooLarge)?;
+    if meta.len() >= read_limit {
+        return Err(DiscussionHarnessError::TooLarge);
+    }
     let mut bytes = Vec::with_capacity(maximum.min(16 * 1024));
     file.take(read_limit)
         .read_to_end(&mut bytes)

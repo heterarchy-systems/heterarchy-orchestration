@@ -9,8 +9,8 @@ use uuid::Uuid;
 
 use super::*;
 use crate::discussion::wire::{
-    DiscussionAppliedPersonasWire, DiscussionRole, DiscussionSeatSpecWire, DiscussionStepStatus,
-    DiscussionStepWire,
+    DiscussionAppliedPersonasWire, DiscussionAssistantReceiptWire, DiscussionAssistantRunStatus,
+    DiscussionRole, DiscussionSeatSpecWire, DiscussionStepStatus, DiscussionStepWire,
 };
 use crate::discussion_harness::DiscussionParticipantRole;
 
@@ -43,6 +43,7 @@ fn models() -> DiscussionModelsWire {
         provider,
         model_id: id.to_owned(),
         effect: "high".to_owned(),
+        attached_skills: Vec::new(),
         assistant_count: 0,
         assistant: None,
     };
@@ -95,6 +96,7 @@ fn create_session(
         image_paths: &[],
         personas: &DiscussionAppliedPersonasWire::default(),
         enable_web_search: false,
+        enable_ui_mockups: false,
         round_counter: 1,
         max_rounds: 2,
         steps: &steps(),
@@ -242,6 +244,7 @@ fn ambiguous_v1_turn_is_preserved_but_cannot_be_attributed_for_resume() -> TestR
         forked_from_turn_seq: 1,
         branch_label: "legacy branch",
         enable_web_search: false,
+        enable_ui_mockups: false,
         round_counter: 1,
         max_rounds: 2,
         steps: &[],
@@ -973,6 +976,7 @@ fn fork_uses_copied_turn_step_identity_to_restore_only_confirmed_steps() -> Test
         forked_from_turn_seq: parent.response.turns[0].turn_seq,
         branch_label: "B only",
         enable_web_search: false,
+        enable_ui_mockups: false,
         round_counter: 1,
         max_rounds: 2,
         steps: &[],
@@ -1043,6 +1047,7 @@ fn frozen_fork_parent_with_prompt(
         image_paths: &[],
         personas: &DiscussionAppliedPersonasWire::default(),
         enable_web_search: false,
+        enable_ui_mockups: false,
         round_counter: 1,
         max_rounds: 2,
         steps: &fixture_steps,
@@ -1061,6 +1066,7 @@ fn frozen_fork_parent_with_prompt(
         participants,
         reference_scope: None,
         max_concurrency: 3,
+        context_preset: super::super::wire::DiscussionContextPreset::Standard,
         frozen_at_ms: 100,
         spec_sha256: String::new(),
     };
@@ -1184,6 +1190,7 @@ fn frozen_fork<'a>(parent: &'a StoredDiscussionRecord, child: &'a str) -> ForkSe
         forked_from_turn_seq: 2,
         branch_label: "Frozen branch",
         enable_web_search: false,
+        enable_ui_mockups: false,
         round_counter: 1,
         max_rounds: 2,
         steps: &parent.response.steps,
@@ -1286,8 +1293,8 @@ fn fork_rejects_effective_skill_limit_overflow_without_saving_a_child() -> TestR
         ),
         (
             "total",
-            (0..3)
-                .map(|i| fork_skill(&format!("skill-{i}"), None, &"가".repeat(16_000)))
+            (0..2)
+                .map(|i| fork_skill(&format!("skill-{i}"), None, &"가".repeat(12_000)))
                 .collect(),
             fork_skill("extra", None, "x"),
         ),
@@ -1518,5 +1525,727 @@ fn fork_keeps_a_frozen_custom_protocol_when_the_catalog_changes() -> TestResult 
             .map(|s| s.content.as_str()),
         Some("Later catalog protocol")
     );
+    Ok(())
+}
+
+fn configure_multi_party_running(
+    store: &mut DiscussionStore,
+    record: &StoredDiscussionRecord,
+    now_ms: i64,
+) -> TestResult<DiscussionBudgetStateWire> {
+    let prompt = store.resolve_moderator_prompt_snapshot("inquiry")?;
+    let mut participants = participants_from_legacy_models(&models(), None, now_ms);
+    let moderator = participants.last_mut().ok_or("missing moderator")?;
+    moderator.moderator_system_prompt_id = Some(prompt.id.clone());
+    moderator.moderator_system_prompt_snapshot = Some(prompt.clone());
+    let mut spec = DiscussionSpecWire {
+        spec_revision: 1,
+        legacy_triad_upgraded: false,
+        protocol_id: prompt.id.clone(),
+        moderator_system_prompt: Some(prompt),
+        participants,
+        reference_scope: None,
+        max_concurrency: 3,
+        context_preset: super::super::wire::DiscussionContextPreset::Standard,
+        frozen_at_ms: now_ms,
+        spec_sha256: String::new(),
+    };
+    spec.spec_sha256 = compute_spec_sha256(&spec);
+    let step_attributions = ["seat-1", "seat-2"]
+        .into_iter()
+        .enumerate()
+        .map(
+            |(step_index, participant_id)| DiscussionStepAttributionWire {
+                step_index,
+                step_id: record.step_ids[step_index].0.clone(),
+                participant_id: participant_id.to_owned(),
+                phase_id: format!("phase-{step_index}"),
+                phase_kind: DiscussionPhaseKind::Phase1Opening,
+                required: true,
+                parallel_group: None,
+                baseline_id: None,
+                assigned_issue_ids: Vec::new(),
+            },
+        )
+        .collect();
+    let budget =
+        DiscussionBudgetStateWire::for_roster(2, 1, None).map_err(|err| format!("{err:?}"))?;
+    store.set_initial_multi_party_state(
+        &record.response.session_id,
+        &MultiPartyStatePatch {
+            spec: Some(spec),
+            budget: Some(budget.clone()),
+            step_attributions: Some(step_attributions),
+            ..MultiPartyStatePatch::default()
+        },
+        now_ms,
+    )?;
+    Ok(budget)
+}
+
+fn assistant_receipt_fixture(
+    receipt_id: &str,
+    step_id: &str,
+    status: DiscussionAssistantRunStatus,
+    reason_code: Option<&str>,
+    budget_settled: bool,
+    updated_at_ms: i64,
+) -> DiscussionAssistantReceiptWire {
+    DiscussionAssistantReceiptWire {
+        receipt_id: receipt_id.to_owned(),
+        participant_id: "seat-1".to_owned(),
+        phase_id: "phase-0".to_owned(),
+        step_id: step_id.to_owned(),
+        assistant_index: 0,
+        assistant_total: 1,
+        provider: RunnerProvider::Codex,
+        model_id: "model-a".to_owned(),
+        status,
+        reason_code: reason_code.map(str::to_owned),
+        input_sha256: "input-hash".to_owned(),
+        budget_settled,
+        latency_ms: None,
+        updated_at_ms,
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn reconcile_orphan_run_fences_stale_settles_artifacts_and_is_idempotent() -> TestResult {
+    let dir = TempDir::new("discussion-reconcile-orphan")?;
+    let mut store = DiscussionStore::open(dir.path(), 1_700_000_000_000)?;
+    let initial = create_session(&mut store, "orphan-unavailable")?;
+    let stale_fence = initial.run_fence();
+    store
+        .finish_fenced_run(
+            &stale_fence,
+            DiscussionStatus::Unavailable,
+            None,
+            None,
+            false,
+            1_700_000_000_001,
+        )?
+        .ok_or("initial finish failed")?;
+    let ResumeSessionOutcome::Activated {
+        record: resumed,
+        fence: live_fence,
+        ..
+    } = store.prepare_resume_latest(
+        "orphan-unavailable",
+        None,
+        |_, _, _, _| Vec::new(),
+        1_700_000_000_002,
+    )?
+    else {
+        return Err("resume did not activate".into());
+    };
+    configure_multi_party_running(&mut store, &resumed, 1_700_000_000_003)?;
+
+    let attempt = AttemptIdentity {
+        step_id: resumed.step_ids[0].clone(),
+        run_id: "orphan-run-a".to_owned(),
+        runner_instance_id: "runner-1".to_owned(),
+    };
+    assert!(matches!(
+        store.register_attempt(&live_fence, &attempt, None, 1_700_000_000_004)?,
+        AttemptMutationOutcome::Applied(_)
+    ));
+    let reserved = store.reserve_assistant_call_fenced(
+        &live_fence,
+        0,
+        &AssistantAttemptReservationParams {
+            reservation_id: "res-orphan-1",
+            phase_id: "phase-0",
+            participant_id: "seat-1",
+            step_id: &attempt.step_id.0,
+            assistant_index: 0,
+            run_id: "assistant-run-1",
+            input_sha256: "input-hash",
+        },
+        assistant_receipt_fixture(
+            "rcpt-running",
+            &attempt.step_id.0,
+            DiscussionAssistantRunStatus::Running,
+            None,
+            false,
+            1_700_000_000_005,
+        ),
+        1_700_000_000_005,
+    )?;
+    assert_eq!(reserved, AssistantReservationOutcome::Reserved);
+    assert!(store.record_assistant_skip_fenced(
+        &live_fence,
+        assistant_receipt_fixture(
+            "rcpt-skipped",
+            &attempt.step_id.0,
+            DiscussionAssistantRunStatus::Skipped,
+            Some("not_needed"),
+            true,
+            1_700_000_000_006,
+        ),
+        1_700_000_000_006,
+    )?);
+
+    let before = store
+        .get_session("orphan-unavailable")?
+        .ok_or("missing session before reconcile")?;
+
+    // (a) Stale generation fence must return StaleFence without touching session, attempt, or revision.
+    assert!(matches!(
+        store.reconcile_orphan_run(&stale_fence, 1_700_000_000_010)?,
+        AttemptMutationOutcome::StaleFence
+    ));
+    let after_stale = store
+        .get_session("orphan-unavailable")?
+        .ok_or("missing session after stale reconcile")?;
+    assert_eq!(after_stale.response.status, DiscussionStatus::Running);
+    assert_eq!(after_stale.run_generation, before.run_generation);
+    assert_eq!(after_stale.response.revision, before.response.revision);
+    assert_eq!(
+        after_stale.response.updated_at_ms,
+        before.response.updated_at_ms
+    );
+    assert_eq!(after_stale.response.steps, before.response.steps);
+    assert_eq!(
+        after_stale.response.assistant_receipts,
+        before.response.assistant_receipts
+    );
+    let step_row_after_stale: (String, i64) = store.conn.query_row(
+        "SELECT state, updated_at_ms FROM discussion_step_attempts WHERE session_id = ?1 AND step_id = ?2 AND run_id = ?3",
+        params!["orphan-unavailable", attempt.step_id.0, attempt.run_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert_eq!(
+        step_row_after_stale,
+        ("registered".to_owned(), 1_700_000_000_004)
+    );
+    let asst_row_after_stale: (String, i64, i64) = store.conn.query_row(
+        "SELECT state, settled, updated_at_ms FROM discussion_assistant_attempts WHERE reservation_id = 'res-orphan-1'",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    assert_eq!(
+        asst_row_after_stale,
+        ("reserved".to_owned(), 0, 1_700_000_000_005)
+    );
+
+    // (b) Current fence settles registered -> unknown, status -> Unavailable (no AI turn/draft),
+    // advances run_generation and revision by 1, settles assistant attempts, and cleans Running receipts.
+    let AttemptMutationOutcome::Applied(reconciled) =
+        store.reconcile_orphan_run(&live_fence, 1_700_000_000_020)?
+    else {
+        return Err("current fence reconcile did not apply".into());
+    };
+    assert_eq!(reconciled.response.status, DiscussionStatus::Unavailable);
+    assert_eq!(reconciled.run_generation, before.run_generation + 1);
+    assert_eq!(reconciled.response.revision, before.response.revision + 1);
+    let step_row: (String, i64) = store.conn.query_row(
+        "SELECT state, updated_at_ms FROM discussion_step_attempts WHERE session_id = ?1 AND step_id = ?2 AND run_id = ?3",
+        params!["orphan-unavailable", attempt.step_id.0, attempt.run_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert_eq!(step_row, ("unknown".to_owned(), 1_700_000_000_020));
+    let asst_row: (String, i64, i64) = store.conn.query_row(
+        "SELECT state, settled, updated_at_ms FROM discussion_assistant_attempts WHERE reservation_id = 'res-orphan-1'",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    assert_eq!(asst_row, ("interrupted".to_owned(), 1, 1_700_000_000_020));
+    assert!(
+        reconciled
+            .response
+            .assistant_receipts
+            .iter()
+            .all(|r| r.status != DiscussionAssistantRunStatus::Running)
+    );
+    let cleaned_rcpt = reconciled
+        .response
+        .assistant_receipts
+        .iter()
+        .find(|r| r.receipt_id == "rcpt-running")
+        .ok_or("missing cleaned assistant receipt")?;
+    assert_eq!(cleaned_rcpt.status, DiscussionAssistantRunStatus::Failed);
+    assert!(cleaned_rcpt.budget_settled);
+    assert_eq!(cleaned_rcpt.updated_at_ms, 1_700_000_000_020);
+    let skipped_rcpt = reconciled
+        .response
+        .assistant_receipts
+        .iter()
+        .find(|r| r.receipt_id == "rcpt-skipped")
+        .ok_or("missing skipped assistant receipt")?;
+    assert_eq!(skipped_rcpt.status, DiscussionAssistantRunStatus::Skipped);
+    assert_eq!(skipped_rcpt.reason_code.as_deref(), Some("not_needed"));
+
+    // (c) Re-invoking with the same fence is idempotent and leaves durable state untouched.
+    assert!(matches!(
+        store.reconcile_orphan_run(&live_fence, 1_700_000_000_099)?,
+        AttemptMutationOutcome::StaleFence
+    ));
+    let replayed = store
+        .get_session("orphan-unavailable")?
+        .ok_or("missing session after replay")?;
+    assert_eq!(replayed.response.status, reconciled.response.status);
+    assert_eq!(replayed.run_generation, reconciled.run_generation);
+    assert_eq!(replayed.response.revision, reconciled.response.revision);
+    assert_eq!(
+        replayed.response.updated_at_ms,
+        reconciled.response.updated_at_ms
+    );
+    assert_eq!(
+        replayed.response.assistant_receipts,
+        reconciled.response.assistant_receipts
+    );
+    let step_row_replayed: (String, i64) = store.conn.query_row(
+        "SELECT state, updated_at_ms FROM discussion_step_attempts WHERE session_id = ?1 AND step_id = ?2 AND run_id = ?3",
+        params!["orphan-unavailable", attempt.step_id.0, attempt.run_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert_eq!(step_row_replayed, step_row);
+
+    // (b-partial) Draft presence or confirmed AI turn presence each yields Partial (+1 gen, +1 rev).
+    let with_draft = create_session(&mut store, "orphan-draft")?;
+    let draft_fence = with_draft.run_fence();
+    let draft_attempt = AttemptIdentity {
+        step_id: with_draft.step_ids[0].clone(),
+        run_id: "draft-run".to_owned(),
+        runner_instance_id: "runner-1".to_owned(),
+    };
+    store.register_attempt(&draft_fence, &draft_attempt, None, 1_700_000_000_030)?;
+    store.persist_attempt_draft(
+        &draft_fence,
+        &draft_attempt,
+        "Streaming partial answer",
+        1_700_000_000_031,
+    )?;
+    let before_draft = store
+        .get_session("orphan-draft")?
+        .ok_or("missing draft session")?;
+    let AttemptMutationOutcome::Applied(reconciled_draft) =
+        store.reconcile_orphan_run(&draft_fence, 1_700_000_000_032)?
+    else {
+        return Err("draft orphan reconcile did not apply".into());
+    };
+    assert_eq!(reconciled_draft.response.status, DiscussionStatus::Partial);
+    assert_eq!(
+        reconciled_draft.run_generation,
+        before_draft.run_generation + 1
+    );
+    assert_eq!(
+        reconciled_draft.response.revision,
+        before_draft.response.revision + 1
+    );
+
+    let with_turn = create_session(&mut store, "orphan-ai-turn")?;
+    let turn_fence = with_turn.run_fence();
+    let turn_attempt_a = AttemptIdentity {
+        step_id: with_turn.step_ids[0].clone(),
+        run_id: "turn-run-a".to_owned(),
+        runner_instance_id: "runner-1".to_owned(),
+    };
+    let orphan_attempt_b = AttemptIdentity {
+        step_id: with_turn.step_ids[1].clone(),
+        run_id: "turn-run-b".to_owned(),
+        runner_instance_id: "runner-1".to_owned(),
+    };
+    store.register_attempt(&turn_fence, &turn_attempt_a, None, 1_700_000_000_040)?;
+    store.commit_step_attempts(
+        &turn_fence,
+        &[FencedTurnCommit {
+            attempt: &turn_attempt_a,
+            turn: NewTurnRecord {
+                role: DiscussionRole::A,
+                model: "model-a",
+                text: "Confirmed opening turn",
+                reasoning_summary: None,
+                job_id: "turn-run-a",
+                round_index: 1,
+                step_label: Some("A 의견"),
+                is_steering: false,
+                events: &[],
+                latency_ms: Some(1),
+                created_at_ms: 1_700_000_000_041,
+            },
+        }],
+        1_700_000_000_041,
+    )?;
+    store.register_attempt(&turn_fence, &orphan_attempt_b, None, 1_700_000_000_042)?;
+    let before_turn = store
+        .get_session("orphan-ai-turn")?
+        .ok_or("missing ai-turn session")?;
+    let AttemptMutationOutcome::Applied(reconciled_turn) =
+        store.reconcile_orphan_run(&turn_fence, 1_700_000_000_043)?
+    else {
+        return Err("ai-turn orphan reconcile did not apply".into());
+    };
+    assert_eq!(reconciled_turn.response.status, DiscussionStatus::Partial);
+    assert_eq!(
+        reconciled_turn.run_generation,
+        before_turn.run_generation + 1
+    );
+    assert_eq!(
+        reconciled_turn.response.revision,
+        before_turn.response.revision + 1
+    );
+    assert_eq!(
+        store.list_unknown_attempts("orphan-ai-turn")?,
+        vec![orphan_attempt_b]
+    );
+    Ok(())
+}
+
+#[test]
+fn complete_multi_party_without_epoch_fenced_settles_registered_attempts_to_unknown() -> TestResult
+{
+    let dir = TempDir::new("discussion-mp-complete-settles")?;
+    let mut store = DiscussionStore::open(dir.path(), 1_700_000_000_000)?;
+    let record = create_session(&mut store, "mp-complete")?;
+    let fence = record.run_fence();
+    let budget = configure_multi_party_running(&mut store, &record, 1_700_000_000_001)?;
+
+    let completed_attempt = AttemptIdentity {
+        step_id: record.step_ids[0].clone(),
+        run_id: "mp-run-a".to_owned(),
+        runner_instance_id: "runner-1".to_owned(),
+    };
+    store.register_attempt(&fence, &completed_attempt, None, 1_700_000_000_002)?;
+    store.commit_step_attempts(
+        &fence,
+        &[FencedTurnCommit {
+            attempt: &completed_attempt,
+            turn: NewTurnRecord {
+                role: DiscussionRole::A,
+                model: "model-a",
+                text: "Confirmed multi-party turn",
+                reasoning_summary: None,
+                job_id: "mp-run-a",
+                round_index: 1,
+                step_label: Some("A 의견"),
+                is_steering: false,
+                events: &[],
+                latency_ms: Some(1),
+                created_at_ms: 1_700_000_000_003,
+            },
+        }],
+        1_700_000_000_003,
+    )?;
+
+    let lingering_registered = AttemptIdentity {
+        step_id: record.step_ids[1].clone(),
+        run_id: "mp-run-b".to_owned(),
+        runner_instance_id: "runner-1".to_owned(),
+    };
+    assert!(matches!(
+        store.register_attempt(&fence, &lingering_registered, None, 1_700_000_000_004)?,
+        AttemptMutationOutcome::Applied(_)
+    ));
+
+    let AttemptMutationOutcome::Applied(completed) =
+        store.complete_multi_party_without_epoch_fenced(&fence, &budget, 1_700_000_000_005)?
+    else {
+        return Err("complete_multi_party_without_epoch_fenced did not apply".into());
+    };
+    assert_eq!(completed.response.status, DiscussionStatus::Completed);
+
+    let registered_count: i64 = store.conn.query_row(
+        "SELECT COUNT(*) FROM discussion_step_attempts WHERE session_id = 'mp-complete' AND state = 'registered'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(registered_count, 0);
+
+    let settled_state: String = store.conn.query_row(
+        "SELECT state FROM discussion_step_attempts WHERE session_id = 'mp-complete' AND step_id = ?1 AND run_id = ?2",
+        params![lingering_registered.step_id.0, lingering_registered.run_id],
+        |row| row.get(0),
+    )?;
+    assert_eq!(settled_state, "unknown");
+    assert_eq!(
+        store.list_unknown_attempts("mp-complete")?,
+        vec![lingering_registered]
+    );
+    Ok(())
+}
+
+#[test]
+fn record_recovered_attempt_receipt_reaps_completed_session_and_rejects_running() -> TestResult {
+    let dir = TempDir::new("discussion-reap-completed")?;
+    let mut store = DiscussionStore::open(dir.path(), 1_700_000_000_000)?;
+    let record = create_session(&mut store, "reap-completed")?;
+    let fence = record.run_fence();
+    let budget = configure_multi_party_running(&mut store, &record, 1_700_000_000_001)?;
+
+    let attempt = AttemptIdentity {
+        step_id: record.step_ids[0].clone(),
+        run_id: "uncertain-completed-run".to_owned(),
+        runner_instance_id: "runner-1".to_owned(),
+    };
+    store.register_attempt(&fence, &attempt, None, 1_700_000_000_002)?;
+
+    // Running session must reject recovered receipt attachment with InvalidState.
+    let running_before = store
+        .get_session("reap-completed")?
+        .ok_or("missing running session")?;
+    assert!(matches!(
+        store.record_recovered_attempt_receipt(
+            "reap-completed",
+            &attempt,
+            AttemptReceipt::Reaped,
+            1_700_000_000_003,
+        )?,
+        AttemptMutationOutcome::InvalidState
+    ));
+    let running_after = store
+        .get_session("reap-completed")?
+        .ok_or("missing running session after rejection")?;
+    assert_eq!(running_after.response.status, DiscussionStatus::Running);
+    assert_eq!(
+        running_after.response.revision,
+        running_before.response.revision
+    );
+
+    // Complete the session so the registered attempt settles to `unknown` on a `completed` row.
+    let AttemptMutationOutcome::Applied(completed) =
+        store.complete_multi_party_without_epoch_fenced(&fence, &budget, 1_700_000_000_004)?
+    else {
+        return Err("failed to complete multi-party session".into());
+    };
+    assert_eq!(completed.response.status, DiscussionStatus::Completed);
+    assert_eq!(
+        store.list_unknown_attempts("reap-completed")?,
+        vec![attempt.clone()]
+    );
+
+    let AttemptMutationOutcome::Applied(reaped) = store.record_recovered_attempt_receipt(
+        "reap-completed",
+        &attempt,
+        AttemptReceipt::Reaped,
+        1_700_000_000_005,
+    )?
+    else {
+        return Err("reaping unknown attempt on completed session did not apply".into());
+    };
+    assert_eq!(reaped.response.status, DiscussionStatus::Completed);
+    assert_eq!(reaped.response.revision, completed.response.revision + 1);
+
+    let state: String = store.conn.query_row(
+        "SELECT state FROM discussion_step_attempts WHERE session_id = 'reap-completed' AND step_id = ?1 AND run_id = ?2",
+        params![attempt.step_id.0, attempt.run_id],
+        |row| row.get(0),
+    )?;
+    assert_eq!(state, "reaped");
+    assert!(store.list_unknown_attempts("reap-completed")?.is_empty());
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn extension_approval_rejects_unresolved_attempts_without_mutating_session() -> TestResult {
+    let dir = TempDir::new("discussion-extension-unresolved")?;
+    let mut store = DiscussionStore::open(dir.path(), 1_700_000_000_000)?;
+    let extension_steps = vec![
+        DiscussionStepWire {
+            step_index: 0,
+            round: 2,
+            role: DiscussionParticipantRole::A,
+            opening: false,
+            blind_parallel: false,
+            convergence_gate: false,
+            is_steering: false,
+            short_label: "A 의견".to_owned(),
+            title: "A 의견".to_owned(),
+            instruction: "A 의견 작성".to_owned(),
+            status: DiscussionStepStatus::Pending,
+        },
+        DiscussionStepWire {
+            step_index: 1,
+            round: 2,
+            role: DiscussionParticipantRole::Moderator,
+            opening: false,
+            blind_parallel: false,
+            convergence_gate: true,
+            is_steering: false,
+            short_label: "종합 정리".to_owned(),
+            title: "종합 정리".to_owned(),
+            instruction: "정리 작성".to_owned(),
+            status: DiscussionStepStatus::Pending,
+        },
+    ];
+    let created = store.create_session(&NewSessionRecord {
+        session_id: "extension-unresolved",
+        request_id: "request-ext",
+        title: "Extension guard",
+        goal: "Block approval while unresolved attempts remain",
+        preset_id: "standard-debate",
+        harness_version: "test",
+        workspace_id: None,
+        workspace_name: None,
+        workspace_path: None,
+        models: &models(),
+        attached_skills: &[],
+        skill_instructions: &[],
+        image_paths: &[],
+        personas: &DiscussionAppliedPersonasWire::default(),
+        enable_web_search: false,
+        enable_ui_mockups: false,
+        round_counter: 2,
+        max_rounds: 2,
+        steps: &extension_steps,
+        now_ms: 1_700_000_000_000,
+    })?;
+    let fence = created.run_fence();
+
+    let unresolved_a = AttemptIdentity {
+        step_id: created.step_ids[0].clone(),
+        run_id: "ext-run-a".to_owned(),
+        runner_instance_id: "runner-1".to_owned(),
+    };
+    store.register_attempt(&fence, &unresolved_a, None, 1_700_000_000_001)?;
+    store.mark_step_failed(&fence, &created.step_ids[0], 1_700_000_000_002)?;
+
+    let mod_attempt = AttemptIdentity {
+        step_id: created.step_ids[1].clone(),
+        run_id: "ext-run-mod".to_owned(),
+        runner_instance_id: "runner-1".to_owned(),
+    };
+    store.register_attempt(&fence, &mod_attempt, None, 1_700_000_000_003)?;
+    store.commit_step_attempts(
+        &fence,
+        &[FencedTurnCommit {
+            attempt: &mod_attempt,
+            turn: NewTurnRecord {
+                role: DiscussionRole::Moderator,
+                model: "model-moderator",
+                text: "핵심 이견이 남아 추가 라운드가 필요합니다.\n[CONSENSUS_OUTCOME: REMAINING_DISAGREEMENT]\n[DEBATE_STATUS: CONTINUE_ROUND]",
+                reasoning_summary: None,
+                job_id: "ext-run-mod",
+                round_index: 2,
+                step_label: Some("종합 정리"),
+                is_steering: false,
+                events: &[],
+                latency_ms: Some(1),
+                created_at_ms: 1_700_000_000_004,
+            },
+        }],
+        1_700_000_000_004,
+    )?;
+
+    let StepCommitOutcome::PausedForExtension(paused) = store.finalize_fenced_session(
+        &fence,
+        "CONCLUDED",
+        "CONTINUE_ROUND",
+        |round, index, _| DiscussionStepWire {
+            step_index: index,
+            round,
+            role: DiscussionParticipantRole::Moderator,
+            opening: false,
+            blind_parallel: false,
+            convergence_gate: false,
+            is_steering: true,
+            short_label: "개입".to_owned(),
+            title: "개입".to_owned(),
+            instruction: "개입".to_owned(),
+            status: DiscussionStepStatus::Pending,
+        },
+        |_, _, _, _| Vec::new(),
+        1_700_000_000_005,
+    )?
+    else {
+        return Err("session did not pause for extension".into());
+    };
+    assert_eq!(paused.response.status, DiscussionStatus::Partial);
+    assert!(paused.response.pending_extension.is_some());
+    assert_eq!(
+        store.list_unknown_attempts("extension-unresolved")?,
+        vec![unresolved_a.clone()]
+    );
+
+    let extra_steps = |round: u32, _new_max: u32, start_index: usize, _goal: &str| {
+        vec![DiscussionStepWire {
+            step_index: start_index,
+            round,
+            role: DiscussionParticipantRole::A,
+            opening: false,
+            blind_parallel: false,
+            convergence_gate: false,
+            is_steering: false,
+            short_label: "연장 라운드".to_owned(),
+            title: "연장 라운드".to_owned(),
+            instruction: "추가 논의".to_owned(),
+            status: DiscussionStepStatus::Pending,
+        }]
+    };
+
+    // Case 1: unresolved `unknown` attempt blocks extension approval without mutating state.
+    let before_unknown = store
+        .get_session("extension-unresolved")?
+        .ok_or("missing paused session")?;
+    assert!(matches!(
+        store.apply_extension_decision(ExtensionDecisionParams {
+            session_id: "extension-unresolved",
+            approve: true,
+            extra_rounds: 1,
+            concluded_tag: "CONCLUDED",
+            continue_tag: "CONTINUE_ROUND",
+            build_extra_steps: extra_steps,
+            now_ms: 1_700_000_000_006,
+        })?,
+        ExtensionDecisionOutcome::UnresolvedAttempt
+    ));
+    let after_unknown = store
+        .get_session("extension-unresolved")?
+        .ok_or("missing session after unknown rejection")?;
+    assert_eq!(
+        after_unknown.response.status,
+        before_unknown.response.status
+    );
+    assert_eq!(after_unknown.run_generation, before_unknown.run_generation);
+    assert_eq!(
+        after_unknown.response.revision,
+        before_unknown.response.revision
+    );
+    assert_eq!(after_unknown.response.steps, before_unknown.response.steps);
+    assert_eq!(after_unknown.step_ids, before_unknown.step_ids);
+
+    // Case 2: unresolved `registered` attempt (defense-in-depth INV-R2 guard) also blocks approval.
+    let forced = store.conn.execute(
+        "UPDATE discussion_step_attempts SET state = 'registered' WHERE session_id = 'extension-unresolved' AND step_id = ?1 AND run_id = ?2",
+        params![unresolved_a.step_id.0, unresolved_a.run_id],
+    )?;
+    assert_eq!(forced, 1);
+    let before_registered = store
+        .get_session("extension-unresolved")?
+        .ok_or("missing session before registered check")?;
+    assert!(matches!(
+        store.apply_extension_decision(ExtensionDecisionParams {
+            session_id: "extension-unresolved",
+            approve: true,
+            extra_rounds: 1,
+            concluded_tag: "CONCLUDED",
+            continue_tag: "CONTINUE_ROUND",
+            build_extra_steps: extra_steps,
+            now_ms: 1_700_000_000_007,
+        })?,
+        ExtensionDecisionOutcome::UnresolvedAttempt
+    ));
+    let after_registered = store
+        .get_session("extension-unresolved")?
+        .ok_or("missing session after registered rejection")?;
+    assert_eq!(
+        after_registered.response.status,
+        before_registered.response.status
+    );
+    assert_eq!(
+        after_registered.run_generation,
+        before_registered.run_generation
+    );
+    assert_eq!(
+        after_registered.response.revision,
+        before_registered.response.revision
+    );
+    assert_eq!(
+        after_registered.response.steps,
+        before_registered.response.steps
+    );
+    assert_eq!(after_registered.step_ids, before_registered.step_ids);
     Ok(())
 }

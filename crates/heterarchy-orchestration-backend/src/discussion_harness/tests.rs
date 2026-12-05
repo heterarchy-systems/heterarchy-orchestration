@@ -293,7 +293,10 @@ async fn http_get(
 async fn http_endpoint_serves_camel_case_discussion_harness_with_auth_and_redacted_errors()
 -> TestResult {
     let dir = TempDir::create("discussion-harness-http")?;
-    let catalog = McpTokenCatalog::open(dir.path().join("tokens.sqlite3"))?;
+    let pg_schema = heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema::create()?;
+    let database_url =
+        heterarchy_orchestration_auth::PostgresDatabaseUrl::parse(pg_schema.database_url())?;
+    let catalog = McpTokenCatalog::open(&database_url)?;
     let (tokens, _worker) = McpTokenWorker::start(McpTokenService::new([0x42; 32], catalog))?;
     let issued = tokens.issue(McpTokenIssueRequest::new(
         McpTokenLabel::new("harness-reader".to_owned())?,
@@ -302,7 +305,7 @@ async fn http_endpoint_serves_camel_case_discussion_harness_with_auth_and_redact
     let principal = AuthenticatedPrincipal::DirectToken(DirectTokenId::from_uuid(
         issued.metadata().id().into_uuid(),
     ));
-    let runtime = OrchestrationRuntime::open(dir.path())?
+    let runtime = OrchestrationRuntime::open(dir.path(), pg_schema.database_url())?
         .with_operator_policy(OperatorPolicy::new(vec![principal])?);
     let state = BackendState::new(runtime, Arc::new(RealtimeHub::new()));
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -329,6 +332,7 @@ async fn http_endpoint_serves_camel_case_discussion_harness_with_auth_and_redact
     let parsed: Value = serde_json::from_str(&ok_body)?;
     assert_eq!(parsed["schemaVersion"], 1);
     assert_eq!(parsed["defaultMaxRounds"], 4);
+    assert_canonical_context_budgets(&parsed, &ok_body)?;
     assert!(parsed["system"]["participantPreamble"].is_string());
     assert!(parsed["system"]["untrustedTurnsGuard"].is_string());
     assert!(parsed["system"]["citationHarness"].is_string());
@@ -382,6 +386,39 @@ async fn http_endpoint_serves_camel_case_discussion_harness_with_auth_and_redact
 
     assert_missing_override_fails_closed(dir.path(), state, tokens, issued.reveal().as_str())
         .await?;
+    Ok(())
+}
+
+fn assert_canonical_context_budgets(parsed: &Value, raw_body: &str) -> TestResult {
+    assert_eq!(parsed["contextBudgets"]["standard"]["promptTokens"], 80_000);
+    assert_eq!(parsed["contextBudgets"]["standard"]["promptBytes"], 240_000);
+    assert_eq!(
+        parsed["contextBudgets"]["standard"]["perSeatSkillTokens"],
+        24_000
+    );
+    assert_eq!(
+        parsed["contextBudgets"]["standard"]["sessionUniqueSkillTokens"],
+        96_000
+    );
+    assert_eq!(parsed["contextBudgets"]["deep"]["promptTokens"], 200_000);
+    assert_eq!(parsed["contextBudgets"]["deep"]["promptBytes"], 600_000);
+    assert_eq!(
+        parsed["contextBudgets"]["deep"]["perSeatSkillTokens"],
+        48_000
+    );
+    assert_eq!(
+        parsed["contextBudgets"]["deep"]["sessionUniqueSkillTokens"],
+        160_000
+    );
+    assert_eq!(parsed["contextBudgets"]["perSkillCapTokens"], 16_000);
+    assert_eq!(parsed["contextBudgets"]["maxAttachedSkills"], 32);
+
+    let http_wire: DiscussionHarnessHttpResponse = serde_json::from_str(raw_body)?;
+    assert_eq!(
+        http_wire.context_budgets,
+        DiscussionHarnessContextBudgetsWire::canonical()
+    );
+    assert_eq!(http_wire.harness, load_default()?);
     Ok(())
 }
 
@@ -483,5 +520,36 @@ fn discussion_harness_validates_tiered_timeouts_and_rejects_inverted_bounds() ->
         parse_and_validate(&inverted).err(),
         Some(DiscussionHarnessError::InvalidSchema)
     );
+    Ok(())
+}
+
+#[test]
+fn discussion_harness_context_budgets_do_not_alter_frozen_prompt_bundle_digest() -> TestResult {
+    use crate::discussion::wire::{DiscussionFrozenPromptBundle, compute_prompt_bundle_sha256};
+
+    let harness = parse_and_validate(BUNDLED_DISCUSSION_HARNESS_TOML)?;
+    let harness_json = serde_json::to_value(&harness)?;
+    assert!(
+        harness_json.get("contextBudgets").is_none(),
+        "DiscussionHarnessResponse must never serialize contextBudgets into frozen bundles"
+    );
+
+    let bundle =
+        DiscussionFrozenPromptBundle::capture_current(&harness, None, false, 1_700_000_000_000);
+    let legacy_json = serde_json::to_string(&bundle)?;
+    assert!(!legacy_json.contains("contextBudgets"));
+    let restored: DiscussionFrozenPromptBundle = serde_json::from_str(&legacy_json)?;
+    assert_eq!(
+        restored.bundle_sha256,
+        compute_prompt_bundle_sha256(&restored)
+    );
+
+    let http_dto = DiscussionHarnessHttpResponse {
+        harness,
+        context_budgets: DiscussionHarnessContextBudgetsWire::canonical(),
+    };
+    let http_json = serde_json::to_value(&http_dto)?;
+    assert_eq!(http_json["contextBudgets"]["perSkillCapTokens"], 16_000);
+    assert_eq!(http_json["contextBudgets"]["maxAttachedSkills"], 32);
     Ok(())
 }

@@ -6,8 +6,8 @@ use crate::discussion::prompt::{
     MultiPartyPromptInput, assemble_multi_party_prompt, build_assistant_scout_prompt,
 };
 use crate::discussion::wire::{
-    DiscussionAppliedPersonasWire, DiscussionInputBaselineWire, DiscussionPhaseKind,
-    DiscussionSpecWire,
+    CURRENT_PROMPT_BUNDLE_VERSION, DiscussionAppliedPersonasWire, DiscussionContextPreset,
+    DiscussionInputBaselineWire, DiscussionPhaseKind, DiscussionSpecWire,
 };
 use crate::discussion_harness::load_default_preset;
 
@@ -64,6 +64,8 @@ fn ac01_ac02_bundled_markdown_preserves_exact_assembly_and_ignores_cwd_files() -
     let legacy_a = assemble_step_prompt(&PromptBuildInput {
         harness: &harness,
         personas: &personas,
+        moderator_system_prompt: None,
+        fallback_persona: None,
         step: &step_a,
         participant_id: Some("a"),
         goal: "권한 경계 검토",
@@ -72,6 +74,9 @@ fn ac01_ac02_bundled_markdown_preserves_exact_assembly_and_ignores_cwd_files() -
         skill_instructions: &[],
         previous_turns: &[],
         assistant_briefs: &[],
+        enable_ui_mockups: false,
+        context_preset: DiscussionContextPreset::Standard,
+        delegation_max_tasks: None,
         round_counter: 1,
         max_rounds: 4,
     });
@@ -83,6 +88,8 @@ fn ac01_ac02_bundled_markdown_preserves_exact_assembly_and_ignores_cwd_files() -
     let legacy_mod = assemble_step_prompt(&PromptBuildInput {
         harness: &harness,
         personas: &personas,
+        moderator_system_prompt: None,
+        fallback_persona: None,
         step: &step_mod,
         participant_id: Some("moderator"),
         goal: "권한 경계 검토",
@@ -91,6 +98,9 @@ fn ac01_ac02_bundled_markdown_preserves_exact_assembly_and_ignores_cwd_files() -
         skill_instructions: &[],
         previous_turns: &[],
         assistant_briefs: &[],
+        enable_ui_mockups: false,
+        context_preset: DiscussionContextPreset::Standard,
+        delegation_max_tasks: None,
         round_counter: 2,
         max_rounds: 4,
     });
@@ -99,18 +109,78 @@ fn ac01_ac02_bundled_markdown_preserves_exact_assembly_and_ignores_cwd_files() -
     assert!(!legacy_mod.contains("[DEBATER DELIBERATION CONSTITUTION]"));
     assert!(!legacy_mod.contains("[BACKSTAGE ASSISTANT"));
 
-    let scout = build_assistant_scout_prompt(&AssistantScoutPromptInput {
+    // Verify Triad moderator facilitation protocol injection (moderator only) & spec persona fallback.
+    let mod_protocol = crate::discussion::wire::DiscussionFrozenInstructionSnapshotWire {
+        id: "comparison".to_owned(),
+        display_name: "비교 평가 규약".to_owned(),
+        content: "MOD_PROTOCOL_BODY_MARKER".to_owned(),
+        sha256: "deadbeef".to_owned(),
+    };
+    let fallback_snap = crate::discussion::wire::DiscussionFrozenInstructionSnapshotWire {
+        id: "fallback-persona".to_owned(),
+        display_name: "폴백 페르소나".to_owned(),
+        content: "FALLBACK_PERSONA_BODY_MARKER".to_owned(),
+        sha256: "cafebabe".to_owned(),
+    };
+    let triad_mod_with_protocol = assemble_step_prompt(&PromptBuildInput {
         harness: &harness,
-        owner_role: DiscussionParticipantRole::A,
-        step: &step_a,
-        assistant_index: 1,
-        assistant_total: 2,
-        focus_slice: "호출 경로 사실 조사",
+        personas: &personas,
+        moderator_system_prompt: Some(&mod_protocol),
+        fallback_persona: Some(&fallback_snap),
+        step: &step_mod,
+        participant_id: Some("moderator"),
         goal: "권한 경계 검토",
         workspace_name: None,
         workspace_path: None,
         skill_instructions: &[],
         previous_turns: &[],
+        assistant_briefs: &[],
+        enable_ui_mockups: false,
+        context_preset: DiscussionContextPreset::Standard,
+        delegation_max_tasks: None,
+        round_counter: 2,
+        max_rounds: 4,
+    });
+    assert!(
+        triad_mod_with_protocol
+            .contains("[MODERATOR FACILITATION PROTOCOL — 비교 평가 규약 (comparison)]")
+    );
+    assert!(triad_mod_with_protocol.contains("MOD_PROTOCOL_BODY_MARKER"));
+    assert!(triad_mod_with_protocol.contains("FALLBACK_PERSONA_BODY_MARKER"));
+    let triad_a_no_protocol = assemble_step_prompt(&PromptBuildInput {
+        harness: &harness,
+        personas: &personas,
+        moderator_system_prompt: Some(&mod_protocol),
+        fallback_persona: Some(&fallback_snap),
+        step: &step_a,
+        participant_id: Some("seat-1"),
+        goal: "권한 경계 검토",
+        workspace_name: None,
+        workspace_path: None,
+        skill_instructions: &[],
+        previous_turns: &[],
+        assistant_briefs: &[],
+        enable_ui_mockups: false,
+        context_preset: DiscussionContextPreset::Standard,
+        delegation_max_tasks: None,
+        round_counter: 1,
+        max_rounds: 4,
+    });
+    assert!(!triad_a_no_protocol.contains("[MODERATOR FACILITATION PROTOCOL"));
+    assert!(triad_a_no_protocol.contains("FALLBACK_PERSONA_BODY_MARKER"));
+
+    let scout = build_assistant_scout_prompt(&AssistantScoutPromptInput {
+        harness: &harness,
+        owner_role: DiscussionParticipantRole::A,
+        assistant_index: 1,
+        assistant_total: 2,
+        focus_slice: "핵심 근거 사실 조사",
+        hint: Some("공식 문서"),
+        goal: "권한 경계 검토",
+        workspace_name: None,
+        workspace_path: None,
+        skill_instructions: &[],
+        context_preset: DiscussionContextPreset::Standard,
         round_counter: 1,
         max_rounds: 4,
     });
@@ -118,6 +188,20 @@ fn ac01_ac02_bundled_markdown_preserves_exact_assembly_and_ignores_cwd_files() -
     assert!(scout.contains("[OUTPUT FORMAT — 엄수]"));
     assert!(!scout.contains("[MODERATOR NEUTRALITY & STEERING CONSTITUTION]"));
     assert!(!scout.contains("[DEBATER DELIBERATION CONSTITUTION]"));
+    assert_eq!(CURRENT_PROMPT_BUNDLE_VERSION, "2026.12.v2");
+    // Backward compatibility: stored 2026.12.v1 frozen prompt bundles still verify cleanly.
+    let mut legacy_v1_bundle =
+        crate::discussion::wire::DiscussionFrozenPromptBundle::capture_current(
+            &harness, None, false, 1,
+        );
+    legacy_v1_bundle.bundle_version = "2026.12.v1".to_owned();
+    legacy_v1_bundle.bundle_sha256 =
+        crate::discussion::wire::compute_prompt_bundle_sha256(&legacy_v1_bundle);
+    let legacy_v1_json = serde_json::to_string(&legacy_v1_bundle)?;
+    assert!(matches!(
+        crate::discussion::wire::DiscussionFrozenPromptBundle::parse_and_verify(&legacy_v1_json),
+        crate::discussion::wire::StoredPromptBundleState::Verified(b) if b.bundle_version == "2026.12.v1"
+    ));
 
     let spec: DiscussionSpecWire = serde_json::from_value(json!({
         "specRevision": 1,
@@ -158,6 +242,7 @@ fn ac01_ac02_bundled_markdown_preserves_exact_assembly_and_ignores_cwd_files() -
         turn_attributions: &[],
         assistant_briefs: &[],
         plan_assignee_cap: None,
+        prior_epoch: None,
     });
     let MultiPartyPromptAssembly::Ready {
         prompt: debater_p,
@@ -210,7 +295,10 @@ async fn ac03_ac04_frozen_bundle_resume_digest_stability_rejection_and_fork_cont
     })
     .await?;
 
-    let catalog = McpTokenCatalog::open(dir.path().join("tokens.sqlite3"))?;
+    let pg_schema = heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema::create()?;
+    let database_url =
+        heterarchy_orchestration_auth::PostgresDatabaseUrl::parse(pg_schema.database_url())?;
+    let catalog = McpTokenCatalog::open(&database_url)?;
     let (tokens, _worker) = McpTokenWorker::start(McpTokenService::new([0x24; 32], catalog))?;
     let issued = tokens.issue(McpTokenIssueRequest::new(
         McpTokenLabel::new("bundle-tester".to_owned())?,
@@ -219,7 +307,7 @@ async fn ac03_ac04_frozen_bundle_resume_digest_stability_rejection_and_fork_cont
     let principal = AuthenticatedPrincipal::DirectToken(DirectTokenId::from_uuid(
         issued.metadata().id().into_uuid(),
     ));
-    let runtime = OrchestrationRuntime::open(dir.path())?
+    let runtime = OrchestrationRuntime::open(dir.path(), pg_schema.database_url())?
         .with_operator_policy(OperatorPolicy::new(vec![principal])?);
     let proc_runner =
         heterarchy_orchestration_runtime::execution_supervisor::LocalProcessRunner::new(
@@ -766,6 +854,7 @@ async fn ac05_ac06_ac07_trust_boundaries_envelope_context_and_compaction_obligat
         turn_attributions: &attrs,
         assistant_briefs: &[malicious_brief],
         plan_assignee_cap: None,
+        prior_epoch: None,
     });
     let MultiPartyPromptAssembly::Ready {
         prompt: mp_text,
@@ -992,8 +1081,19 @@ async fn ac05_ac06_ac07_trust_boundaries_envelope_context_and_compaction_obligat
     let runner = MockRunnerServer::start(|_, call| {
         assert_eq!(call.approval_mode, "read-only");
         assert!(!call.has_privileged_env);
+        if call.run_id.starts_with("disc-delegate-") {
+            return MockRunnerReply::Immediate {
+                reply: "[ASSISTANT_DISPATCH: REQUEST]\nTASK: 첨부 스킬 사실 확인 || HINT: skill:agy-facts"
+                    .to_owned(),
+                emit_live_thinking: false,
+            };
+        }
         if call.run_id.starts_with("disc-assist-") && call.provider == "agy" {
             assert!(!call.enable_web_search);
+            return MockRunnerReply::Immediate {
+                reply: "FACT: 스킬 기준 확인됨 || SRC: skill:agy-facts".to_owned(),
+                emit_live_thinking: false,
+            };
         }
         MockRunnerReply::Immediate {
             reply: "[DEBATE_STATUS: CONCLUDED]\n확인된 사실 보고".to_owned(),
@@ -1003,15 +1103,24 @@ async fn ac05_ac06_ac07_trust_boundaries_envelope_context_and_compaction_obligat
     .await?;
     let (addr, token, state, _worker, shutdown, server) =
         start_backend(dir.path(), Some(runner.addr)).await?;
+    let ws_dir = super::NonSsdWorkspaceDir::create("ac09-assistant-boundary")?;
     let mut payload = sample_create_payload("조수 권한 경계 E2E");
+    payload["workspacePath"] = json!(ws_dir.path().to_string_lossy());
     payload["models"]["b"]["assistantCount"] = json!(1);
     payload["models"]["b"]["assistant"] = json!({
         "id": "gemini-4-neon",
         "label": "Neon",
         "provider": "agy",
         "modelId": "gemini-4-neon",
-        "effect": "high"
+        "effect": "high",
+        "attachedSkills": ["agy-facts"]
     });
+    payload["skillInstructions"] = json!([{
+        "id": "agy-facts",
+        "name": "AGY Facts",
+        "participantId": "seat-2:assistant",
+        "content": "검증용 기준 데이터"
+    }]);
     let (st, created) = http_json(
         addr,
         "POST",
@@ -1096,7 +1205,7 @@ async fn ac08_ac09_ac10_ac11_multiparty_assistants_privacy_budget_and_lifecycle(
         } else if call.prompt.contains("단계: phase_1_opening") {
             "독립 발제\n```heterarchy-discussion-json\n{\"claims\":[{\"claimId\":\"c1\",\"summary\":\"발제 요약\",\"falsificationCondition\":\"반증 조건\",\"valueJudgment\":false}],\"evidenceRefs\":[],\"issueResponses\":[],\"finalStances\":[]}\n```".to_owned()
         } else if call.prompt.contains("단계: phase_2_issue_structuring") {
-            "쟁점 정리\n```heterarchy-discussion-json\n{\"issues\":[{\"issueId\":\"iss-1\",\"title\":\"성능 경계\",\"category\":\"fact_conflict\",\"description\":\"처리량 비교\",\"status\":\"active\",\"priority\":1,\"sourceTurnSeqs\":[1,2,3],\"deferredReason\":null,\"currentDraftRevision\":null}],\"assignments\":[{\"issueId\":\"iss-1\",\"sourceClaimId\":\"c1\",\"sourceTurnSeq\":1,\"participantId\":\"seat-1\",\"required\":true,\"question\":\"seat-1 검증 질문?\",\"parallelizable\":true,\"maxResponseChars\":2000}],\"deferredIssues\":[]}\n```".to_owned()
+            "쟁점 정리\n```heterarchy-discussion-json\n{\"issues\":[{\"issueId\":\"iss-1\",\"title\":\"성능 경계\",\"category\":\"fact_conflict\",\"description\":\"처리량 비교\",\"status\":\"active\",\"priority\":1,\"sourceTurnSeqs\":[1,2,3],\"deferredReason\":null,\"currentDraftRevision\":null}],\"assignments\":[{\"issueId\":\"iss-1\",\"sourceClaimId\":\"c1\",\"sourceTurnSeq\":2,\"participantId\":\"seat-1\",\"required\":true,\"question\":\"seat-1 검증 질문?\",\"parallelizable\":true,\"maxResponseChars\":2000}],\"deferredIssues\":[]}\n```".to_owned()
         } else if call.prompt.contains("단계: phase_3_cross_review") {
             "교차 검토 응답\n```heterarchy-discussion-json\n{\"claims\":[],\"evidenceRefs\":[],\"issueResponses\":[{\"issueId\":\"iss-1\",\"disposition\":\"maintain\",\"summary\":\"질문 답변 완료\",\"citedTurns\":[1]}],\"finalStances\":[]}\n```".to_owned()
         } else if call.prompt.contains("단계: phase_3_5_resolution_draft") {
@@ -1224,9 +1333,10 @@ async fn ac08_ac09_ac10_ac11_multiparty_assistants_privacy_budget_and_lifecycle(
             .iter()
             .filter(|c| c.run_id.starts_with("disc-mp-assist-moderator-"))
             .count();
-        // seat-1 ran scouts in Phase 1 + Phase 3 (assigned question); seat-2 ran Phase 1 only (0 Phase 3 questions).
+        // seat-1 ran scouts in Phase 1 + Phase 3 (it verifies seat-2's turn 2); seat-2 ran Phase 1
+        // + the rebuttal round (it answers seat-1's critique of its own claim).
         assert_eq!(seat1_scouts, 2);
-        assert_eq!(seat2_scouts, 1);
+        assert_eq!(seat2_scouts, 2);
         assert_eq!(seat3_scouts, 0);
         assert_eq!(mod_scouts, 0);
 
@@ -1283,7 +1393,7 @@ async fn ac08_ac09_ac10_ac11_multiparty_assistants_privacy_budget_and_lifecycle(
     let receipts = session["assistantReceipts"]
         .as_array()
         .ok_or("missing assistantReceipts array")?;
-    assert_eq!(receipts.len(), 3);
+    assert_eq!(receipts.len(), 4);
     for rec in receipts {
         assert!(rec.get("report").is_none());
         assert!(rec.get("privateBrief").is_none());
@@ -1291,7 +1401,9 @@ async fn ac08_ac09_ac10_ac11_multiparty_assistants_privacy_budget_and_lifecycle(
         assert_eq!(rec["budgetSettled"], true);
         let phase_id = rec["phaseId"].as_str().unwrap_or_default();
         assert!(
-            phase_id.contains("phase_1_opening") || phase_id.contains("phase_3_cross_review"),
+            phase_id.contains("phase_1_opening")
+                || phase_id.contains("phase_3_cross_review")
+                || phase_id.contains("phase_3_rebuttal"),
             "assistants must never run in closing phases: {phase_id}"
         );
     }
@@ -1305,7 +1417,7 @@ async fn ac08_ac09_ac10_ac11_multiparty_assistants_privacy_budget_and_lifecycle(
             [sid],
             |r| r.get(0),
         )?;
-        assert_eq!(private_count, 3);
+        assert_eq!(private_count, 4);
     }
 
     // Verify plan-handoff & adr-draft also never leak private briefs:
@@ -1601,6 +1713,7 @@ async fn ac08_ac09_ac10_ac11_multiparty_assistants_privacy_budget_and_lifecycle(
         skill_instructions: &[],
         image_paths: &[],
         enable_web_search: false,
+        enable_ui_mockups: false,
         round_counter: 1,
         max_rounds: 3,
         steps: &steps,
@@ -1810,7 +1923,14 @@ async fn ac12_ac13_ac14_ac15_rebuttal_reask_evidence_receipts_and_honest_outcome
                 "seat-2 발제\n```heterarchy-discussion-json\n{\"claims\":[{\"claimId\":\"c2\",\"summary\":\"미확인 반론\",\"falsificationCondition\":\"로그 확인 시\",\"valueJudgment\":false}],\"evidenceRefs\":[{\"label\":\"없는 파일\",\"sourceRef\":\"src/missing.rs#L1-L2\",\"status\":\"source_verified\",\"issueId\":\"iss-2\",\"claimId\":\"c2\",\"modelRelation\":\"insufficient\"},{\"label\":\"출처 없는 주장\",\"sourceRef\":null,\"status\":\"claim_compared\",\"issueId\":\"iss-2\"}],\"issueResponses\":[],\"finalStances\":[]}\n```".to_owned()
             }
         } else if call.prompt.contains("단계: phase_2_issue_structuring") {
-            "쟁점 정리\n```heterarchy-discussion-json\n{\"issues\":[{\"issueId\":\"iss-1\",\"title\":\"쟁점 1\",\"category\":\"fact_conflict\",\"description\":\"정책 확인\",\"status\":\"active\",\"priority\":1,\"sourceTurnSeqs\":[1,2],\"deferredReason\":null,\"currentDraftRevision\":null},{\"issueId\":\"iss-2\",\"title\":\"쟁점 2\",\"category\":\"assumption_scope_diff\",\"description\":\"미확인 가정\",\"status\":\"active\",\"priority\":2,\"sourceTurnSeqs\":[1,2],\"deferredReason\":null,\"currentDraftRevision\":null}],\"assignments\":[{\"issueId\":\"iss-1\",\"sourceClaimId\":\"c1\",\"sourceTurnSeq\":1,\"participantId\":\"seat-1\",\"required\":true,\"question\":\"Q1 for seat-1?\",\"parallelizable\":true},{\"issueId\":\"iss-1\",\"sourceClaimId\":\"c1\",\"sourceTurnSeq\":1,\"participantId\":\"seat-2\",\"required\":true,\"question\":\"Q1 for seat-2?\",\"parallelizable\":true},{\"issueId\":\"iss-2\",\"sourceClaimId\":\"c2\",\"sourceTurnSeq\":2,\"participantId\":\"seat-2\",\"required\":true,\"question\":\"Q2 for seat-2?\",\"parallelizable\":true}],\"deferredIssues\":[]}\n```".to_owned()
+            "쟁점 정리\n```heterarchy-discussion-json\n{\"issues\":[{\"issueId\":\"iss-1\",\"title\":\"쟁점 1\",\"category\":\"fact_conflict\",\"description\":\"정책 확인\",\"status\":\"active\",\"priority\":1,\"sourceTurnSeqs\":[1,2],\"deferredReason\":null,\"currentDraftRevision\":null},{\"issueId\":\"iss-2\",\"title\":\"쟁점 2\",\"category\":\"assumption_scope_diff\",\"description\":\"미확인 가정\",\"status\":\"active\",\"priority\":2,\"sourceTurnSeqs\":[1,2],\"deferredReason\":null,\"currentDraftRevision\":null}],\"assignments\":[{\"issueId\":\"iss-1\",\"sourceClaimId\":\"c2\",\"sourceTurnSeq\":2,\"participantId\":\"seat-1\",\"required\":true,\"question\":\"Q1 for seat-1?\",\"parallelizable\":true},{\"issueId\":\"iss-1\",\"sourceClaimId\":\"c1\",\"sourceTurnSeq\":1,\"participantId\":\"seat-2\",\"required\":true,\"question\":\"Q1 for seat-2?\",\"parallelizable\":true},{\"issueId\":\"iss-2\",\"sourceClaimId\":\"c1\",\"sourceTurnSeq\":1,\"participantId\":\"seat-2\",\"required\":true,\"question\":\"Q2 for seat-2?\",\"parallelizable\":true}],\"deferredIssues\":[]}\n```".to_owned()
+        } else if call.prompt.contains("epoch-1:phase_3_rebuttal") {
+            // Rebuttal round: each author answers the critique of its own claim directly.
+            if call.prompt.contains("participantId: seat-1") {
+                "seat-1 재반박\n```heterarchy-discussion-json\n{\"claims\":[],\"evidenceRefs\":[],\"issueResponses\":[{\"issueId\":\"iss-2\",\"disposition\":\"maintain\",\"summary\":\"반박에 근거로 답변\",\"citedTurns\":[5],\"targetTurnSeq\":5}],\"finalStances\":[]}\n```".to_owned()
+            } else {
+                "seat-2 재반박\n```heterarchy-discussion-json\n{\"claims\":[],\"evidenceRefs\":[],\"issueResponses\":[{\"issueId\":\"iss-1\",\"disposition\":\"revise\",\"summary\":\"반박 수용해 수정\",\"citedTurns\":[4],\"targetTurnSeq\":4}],\"finalStances\":[]}\n```".to_owned()
+            }
         } else if call.prompt.contains("epoch-1:phase_3_extra_cross_review") {
             // Cycle 2 bounded re-ask: seat-2 answers iss-1 cleanly, STILL leaves iss-2 as needs_verification!
             "재질문 응답\n```heterarchy-discussion-json\n{\"claims\":[],\"evidenceRefs\":[],\"issueResponses\":[{\"issueId\":\"iss-1\",\"disposition\":\"revise\",\"summary\":\"iss-1 재질문에 수정 답변\",\"citedTurns\":[1],\"targetTurnSeq\":1,\"contestedPoint\":\"정책 범위\"},{\"issueId\":\"iss-2\",\"disposition\":\"needs_verification\",\"summary\":\"여전히 추가 확인 필요\",\"citedTurns\":[2]}],\"finalStances\":[]}\n```".to_owned()
@@ -1982,8 +2102,8 @@ async fn ac12_ac13_ac14_ac15_rebuttal_reask_evidence_receipts_and_honest_outcome
     assert_eq!(q_iss2["reasonCode"], "unanswered_after_reask");
 
     // -----------------------------------------------------------------------
-    // 3. AC13 tight-budget path: insufficient optional budget skips re-ask cleanly
-    //    and records `budget_insufficient` without invading Closing Reserve (N+1 = 3)!
+    // 3. AC13 tight-budget path: an unaffordable re-ask asks the user first; resuming without a
+    //    top-up skips it, records `budget_insufficient` and never invades Closing Reserve (N+1 = 3)!
     // -----------------------------------------------------------------------
     let tight_reask_runner = MockRunnerServer::start(|_idx, call| {
         let reply = if call.prompt.contains("단계: phase_1_opening") {
@@ -2048,7 +2168,57 @@ async fn ac12_ac13_ac14_ac15_rebuttal_reask_evidence_receipts_and_honest_outcome
         None,
     )
     .await?;
-    assert_eq!(tsession["status"], "completed");
+    // The re-ask round is needed but unaffordable: the user is asked (fund it or conclude now).
+    assert_eq!(tsession["status"], "partial");
+    assert_eq!(tsession["pauseReason"], "budget_waiting");
+    assert_eq!(
+        tsession["budget"]["waitingPhaseId"],
+        "epoch-1:phase_3_extra_cross_review"
+    );
+    // 1 re-asked seat + the refreshed draft, with 0 optional calls left.
+    assert_eq!(tsession["budget"]["requiredExtraCallsMin"], 2);
+    let tmsg = tsession["unavailableMessage"]
+        .as_str()
+        .ok_or("missing re-ask pause message")?;
+    assert!(
+        tmsg.contains("2회 더 필요") && tmsg.contains("추가 없이 재개하면 재질문 라운드 없이"),
+        "{tmsg}"
+    );
+    // Resuming without a top-up declines the round and concludes without asking again.
+    let (tres_st, tresumed) = http_json(
+        tight_addr,
+        "POST",
+        &format!("/v1/discussions/{tsid}/resume"),
+        Some(&tight_bearer),
+        Some(&json!({})),
+    )
+    .await?;
+    assert_eq!(tres_st, StatusCode::OK, "{tresumed}");
+    let _ = collect_sse_until_done(
+        tight_addr,
+        &format!("/v1/discussions/{tsid}/stream"),
+        &tight_bearer,
+    )
+    .await?;
+    let (_, tsession) = http_json(
+        tight_addr,
+        "GET",
+        &format!("/v1/discussions/{tsid}"),
+        Some(&tight_bearer),
+        None,
+    )
+    .await?;
+    assert_eq!(
+        tsession["status"], "completed",
+        "{}",
+        tsession["unavailableMessage"]
+    );
+    assert_eq!(
+        tsession["budget"]["topUpDeclinedPhases"],
+        json!(["epoch-1:phase_3_extra_cross_review"])
+    );
+    assert!(tsession["budget"]["waitingPhaseId"].is_null());
+    assert_eq!(tsession["budget"]["budgetExhaustedWaiting"], false);
     assert_eq!(tsession["budget"]["extraReviewCyclesUsed"], 0);
     assert_eq!(tsession["budget"]["closingCallsUsed"], 3);
     let tunres = tsession["outcomeAxes"]["unresolvedQuestions"]
@@ -2313,5 +2483,138 @@ async fn ac12_ac13_ac14_ac15_rebuttal_reask_evidence_receipts_and_honest_outcome
         json!("unanswered")
     );
 
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn verify_assistant_runner_capability_blocks_symlink_escape_and_missing_dirs() -> TestResult {
+    use std::os::unix::fs::symlink;
+
+    use crate::discussion::engine::verify_assistant_runner_capability;
+    use crate::discussion::wire::{DiscussionReferenceScopeWire, DiscussionSeatAssistantSpecWire};
+    use heterarchy_orchestration_runtime::execution_supervisor::RunnerProvider;
+
+    let dir = TempDir::create("ac05-symlink-confinement")?;
+    let ws_root = super::NonSsdWorkspaceDir::create("ac05-symlink-confinement")?;
+    let room_ws = ws_root.path().join("room-ws");
+    let valid_sub = room_ws.join("crates");
+    let outside_dir = ws_root.path().join("outside-secret");
+    let ssh_dir = ws_root.path().join(".ssh");
+    std::fs::create_dir_all(&valid_sub)?;
+    std::fs::create_dir_all(&outside_dir)?;
+    std::fs::create_dir_all(&ssh_dir)?;
+
+    let escape_link = room_ws.join("escape-link");
+    symlink(&outside_dir, &escape_link)?;
+    let ssh_link = room_ws.join("ssh-link");
+    symlink(&ssh_dir, &ssh_link)?;
+
+    let codex_scout = DiscussionSeatAssistantSpecWire {
+        id: "gpt-6-luna".to_owned(),
+        label: Some("Luna".to_owned()),
+        provider: RunnerProvider::Codex,
+        model_id: "gpt-6-luna".to_owned(),
+        effect: "high".to_owned(),
+        attached_skills: Vec::new(),
+    };
+
+    // Valid existing subdirectory inside room_ws succeeds with canonical path.
+    let ok_scope = DiscussionReferenceScopeWire {
+        workspace_path: Some(valid_sub.to_string_lossy().into_owned()),
+        read_only: true,
+        ..DiscussionReferenceScopeWire::default()
+    };
+    let verified = verify_assistant_runner_capability(
+        dir.path(),
+        true,
+        &codex_scout,
+        Some(&room_ws.to_string_lossy()),
+        Some(&ok_scope),
+        None,
+        false,
+    )?;
+    let canonical_sub = std::fs::canonicalize(&valid_sub)?;
+    assert_eq!(
+        verified.confined_cwd.as_deref(),
+        Some(canonical_sub.to_string_lossy().as_ref())
+    );
+
+    // Nonexistent workspace path fails closed.
+    let missing_ws = ws_root.path().join("does-not-exist");
+    assert_eq!(
+        verify_assistant_runner_capability(
+            dir.path(),
+            true,
+            &codex_scout,
+            Some(&missing_ws.to_string_lossy()),
+            None,
+            None,
+            false,
+        )
+        .err()
+        .map(|e| e.reason_code),
+        Some("scope_denied")
+    );
+
+    // Symlink inside room_ws escaping outside room_ws OR into `.ssh` is rejected.
+    for link in [&escape_link, &ssh_link] {
+        let escaping_scope = DiscussionReferenceScopeWire {
+            workspace_path: Some(link.to_string_lossy().into_owned()),
+            read_only: true,
+            ..DiscussionReferenceScopeWire::default()
+        };
+        assert_eq!(
+            verify_assistant_runner_capability(
+                dir.path(),
+                true,
+                &codex_scout,
+                Some(&room_ws.to_string_lossy()),
+                Some(&escaping_scope),
+                None,
+                false,
+            )
+            .err()
+            .map(|e| e.reason_code),
+            Some("scope_denied")
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn capture_input_baseline_skips_symlinks_and_oversized_files() -> TestResult {
+    use std::os::unix::fs::symlink;
+
+    use crate::discussion::engine::capture_input_baseline;
+
+    let dir = TempDir::create("ac05-baseline-bounded")?;
+    let ws_root = super::NonSsdWorkspaceDir::create("ac05-baseline-bounded")?;
+    let room_ws = ws_root.path().join("room-ws");
+    let outside_dir = ws_root.path().join("outside-secret");
+    std::fs::create_dir_all(room_ws.join(".agents"))?;
+    std::fs::create_dir_all(&outside_dir)?;
+
+    std::fs::write(room_ws.join("AGENTS.md"), "bounded agents instructions")?;
+    let external_secret = outside_dir.join("secret.md");
+    std::fs::write(&external_secret, "TOP_SECRET_OUTSIDE_WORKSPACE")?;
+    symlink(&external_secret, room_ws.join("GEMINI.md"))?;
+    std::fs::write(
+        room_ws.join(".agents/README.md"),
+        vec![b'x'; 256 * 1024 + 16],
+    )?;
+
+    let baseline = capture_input_baseline(
+        dir.path(),
+        "baseline test",
+        1,
+        "phase_1",
+        &[],
+        Some(&room_ws.to_string_lossy()),
+        1_700_000_000_000,
+    );
+    assert_eq!(baseline.auto_instruction_hashes.len(), 1);
+    assert!(baseline.auto_instruction_hashes[0].starts_with("AGENTS.md:"));
     Ok(())
 }

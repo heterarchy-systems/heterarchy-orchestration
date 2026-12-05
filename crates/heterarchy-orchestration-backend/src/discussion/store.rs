@@ -1,6 +1,7 @@
 // Phase-1 fenced recovery store APIs are staged ahead of Phase-2 engine integration.
 #![allow(dead_code)]
 
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -12,12 +13,15 @@ use crate::discussion_harness::DiscussionParticipantRole;
 
 use super::handoff::sanitize_live_text_preview;
 use super::prompt::{
-    build_epoch_summary_headline, build_moderator_auto_compaction, classify_synthesis_outcome,
-    extract_extension_reason, synthesize_auto_compactions, synthesize_moderator_auto_compactions,
+    build_auto_compaction_slice, build_epoch_summary_headline,
+    build_moderator_auto_compaction_for_preset, classify_multi_party_completion,
+    classify_synthesis_outcome, extract_extension_reason, synthesize_auto_compactions_for_preset,
+    synthesize_moderator_auto_compactions_for_preset,
 };
 use super::wire::{
     DiscussionActiveStepWire, DiscussionAdrReceiptWire, DiscussionAppliedPersonasWire,
-    DiscussionBudgetStateWire, DiscussionCompactionItemWire, DiscussionConsensusOutcome,
+    DiscussionBudgetStateWire, DiscussionCompactionItemWire, DiscussionCompactionSource,
+    DiscussionConsensusOutcome, DiscussionContextPreset, DiscussionEpochArchiveWire,
     DiscussionEpochCompletionWire, DiscussionFinalStanceWire,
     DiscussionFrozenInstructionSnapshotWire, DiscussionInputBaselineWire,
     DiscussionInterventionKind, DiscussionInterventionLifecycle, DiscussionInterventionReceiptWire,
@@ -40,6 +44,10 @@ use super::wire::{
 const DB_FILENAME: &str = "discussions.sqlite3";
 const APPLICATION_ID: i32 = 0x4844_5343; // "HDSC"
 const SCHEMA_VERSION: i32 = 6;
+/// Round index of a multi-party follow-up human turn (it opens the next epoch's Phase 2).
+pub(crate) const MULTI_PARTY_FOLLOWUP_ROUND: u32 = 2;
+/// Step label of a multi-party follow-up human turn.
+pub(crate) const MULTI_PARTY_FOLLOWUP_LABEL: &str = "사용자 후속 질문";
 const LIST_LIMIT: usize = 200;
 const MAX_PLAN_HISTORY: usize = 20;
 const MAX_DRAFT_BYTES: usize = 8 * 1024;
@@ -192,6 +200,7 @@ pub(crate) struct NewSessionRecord<'a> {
     pub image_paths: &'a [String],
     pub personas: &'a DiscussionAppliedPersonasWire,
     pub enable_web_search: bool,
+    pub enable_ui_mockups: bool,
     pub round_counter: u32,
     pub max_rounds: u32,
     pub steps: &'a [DiscussionStepWire],
@@ -219,6 +228,7 @@ pub(crate) struct ForkSessionRecord<'a> {
     pub forked_from_turn_seq: u32,
     pub branch_label: &'a str,
     pub enable_web_search: bool,
+    pub enable_ui_mockups: bool,
     pub round_counter: u32,
     pub max_rounds: u32,
     pub steps: &'a [DiscussionStepWire],
@@ -260,6 +270,9 @@ pub(crate) enum StepCommitOutcome {
     ContinueRunning(Box<StoredDiscussionRecord>),
     PausedForExtension(Box<StoredDiscussionRecord>),
     EpochCompleted(Box<StoredDiscussionRecord>),
+    /// Multi-party epoch completed while follow-up interventions were queued: they are now human
+    /// turns and the run stays `running` so the worker continues into the next epoch.
+    EpochCompletedContinue(Box<StoredDiscussionRecord>),
     NotFound,
     StaleFence,
     InvalidState,
@@ -276,40 +289,7 @@ pub(crate) enum ExtensionDecisionOutcome {
     },
     NotFound,
     InvalidState,
-}
-
-/// Parameters for atomically persisting completed step turn(s) and checking completion / steering.
-pub(crate) struct CommitStepParams<'a, FSteer, FReview>
-where
-    FSteer: FnOnce(u32, usize, &str) -> DiscussionStepWire,
-    FReview: FnOnce(u32, u32, usize, &str) -> Vec<DiscussionStepWire>,
-{
-    pub session_id: &'a str,
-    pub turns: &'a [NewTurnRecord<'a>],
-    pub steps_after_step: &'a [DiscussionStepWire],
-    pub insert_steering_at: usize,
-    pub round_counter: u32,
-    pub max_rounds: u32,
-    pub concluded_tag: &'a str,
-    pub continue_tag: &'a str,
-    pub build_steering_step: FSteer,
-    pub build_review_steps: FReview,
-    pub now_ms: i64,
-}
-
-/// Parameters for finalizing a pending epoch or scheduling intervention review in SQLite.
-pub(crate) struct PendingCompletionParams<'a, FReview>
-where
-    FReview: FnOnce(u32, u32, usize, &str) -> Vec<DiscussionStepWire>,
-{
-    pub session_id: &'a str,
-    pub steps: &'a [DiscussionStepWire],
-    pub round_counter: u32,
-    pub max_rounds: u32,
-    pub concluded_tag: &'a str,
-    pub continue_tag: &'a str,
-    pub build_review_steps: FReview,
-    pub now_ms: i64,
+    UnresolvedAttempt,
 }
 
 /// Parameters for persisting a user round-extension approval or decline decision.
@@ -347,7 +327,7 @@ struct ExtensionSessionRow {
     run_generation_raw: i64,
 }
 
-/// Parameters for one newly inserted turn inside [`DiscussionStore::append_turns_and_update`].
+/// Parameters for one human turn persisted as part of a fenced run operation.
 #[derive(Debug, Clone)]
 pub(crate) struct NewTurnRecord<'a> {
     pub role: DiscussionRole,
@@ -368,33 +348,8 @@ pub(crate) struct FencedTurnCommit<'a> {
     pub turn: NewTurnRecord<'a>,
 }
 
-/// Parameters for persisting one newly produced turn + updated session state.
-#[derive(Debug, Clone)]
-pub(crate) struct AppendTurnParams<'a> {
-    pub session_id: &'a str,
-    pub role: DiscussionRole,
-    pub model: &'a str,
-    pub text: &'a str,
-    pub reasoning_summary: Option<&'a str>,
-    pub job_id: &'a str,
-    pub round_index: u32,
-    pub step_label: Option<&'a str>,
-    pub is_steering: bool,
-    pub events: &'a [CliRunEvent],
-    pub latency_ms: Option<u64>,
-    pub next_status: DiscussionStatus,
-    pub round_counter: u32,
-    pub max_rounds: u32,
-    pub steps: &'a [DiscussionStepWire],
-    pub active_step: Option<&'a DiscussionActiveStepWire>,
-    pub unavailable_message: Option<&'a str>,
-    pub quota_exhausted_role: Option<DiscussionParticipantRole>,
-    pub stopped_by_user: bool,
-    pub step_started_at_ms: Option<i64>,
-    pub now_ms: i64,
-}
-
 /// Parameters for updating session progress without adding a turn row.
+#[cfg(test)]
 #[derive(Debug, Clone)]
 pub(crate) struct ProgressUpdateParams<'a> {
     pub session_id: &'a str,
@@ -442,11 +397,11 @@ impl DiscussionStore {
                 revision, started_at_ms, step_started_at_ms, created_at_ms, updated_at_ms,
                 personas_json, parent_session_id, forked_from_turn_seq, branch_label,
                 quota_exhausted_role, adr_receipt_json, compactions_json, run_generation,
-                image_paths_json
+                image_paths_json, enable_ui_mockups
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
                 NULL, NULL, 0, 0, 1, ?18, NULL, ?18, ?18, ?19, NULL, NULL, NULL, NULL, NULL, '[]', 1,
-                ?20
+                ?20, ?21
             )
             ",
             params![
@@ -470,6 +425,7 @@ impl DiscussionStore {
                 new.now_ms,
                 serde_json::to_string(new.personas)?,
                 serde_json::to_string(new.image_paths)?,
+                i64::from(new.enable_ui_mockups),
             ],
         )?;
         sync_step_identity_rows_in_tx(&tx, new.session_id, new.steps, None)?;
@@ -549,6 +505,11 @@ impl DiscussionStore {
         } else {
             fork.status
         };
+        let persisted_compactions = filter_persistable_fork_compactions(
+            fork.compactions,
+            fork.copied_turns,
+            fork.forked_from_turn_seq,
+        );
         tx.execute(
             r"
             INSERT INTO discussion_sessions (
@@ -560,11 +521,11 @@ impl DiscussionStore {
                 revision, started_at_ms, step_started_at_ms, created_at_ms, updated_at_ms,
                 personas_json, parent_session_id, forked_from_turn_seq, branch_label,
                 quota_exhausted_role, adr_receipt_json, compactions_json, run_generation,
-                image_paths_json
+                image_paths_json, enable_ui_mockups
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
                 NULL, NULL, 0, 0, 1, ?18, NULL, ?18, ?18, ?19, ?20, ?21, ?22, NULL, NULL, ?23,
-                ?24, ?25
+                ?24, ?25, ?26
             )
             ",
             params![
@@ -590,9 +551,10 @@ impl DiscussionStore {
                 fork.parent_session_id,
                 i64::from(fork.forked_from_turn_seq),
                 fork.branch_label,
-                serde_json::to_string(fork.compactions)?,
+                serde_json::to_string(&persisted_compactions)?,
                 i64::from(effective_status == DiscussionStatus::Running),
                 serde_json::to_string(&parent.response.image_paths)?,
+                i64::from(fork.enable_ui_mockups),
             ],
         )?;
         let step_ids = sync_step_identity_rows_in_tx(
@@ -744,6 +706,9 @@ impl DiscussionStore {
             let participant_count = parsed_spec
                 .as_ref()
                 .map_or(3, |s| u32::try_from(s.participants.len()).unwrap_or(3));
+            let context_preset = parsed_spec
+                .as_ref()
+                .map_or(DiscussionContextPreset::Standard, |s| s.context_preset);
             let protocol_id = parsed_spec.map(|s| s.protocol_id);
             let current_phase = row
                 .get::<_, Option<String>>(28)?
@@ -775,6 +740,7 @@ impl DiscussionStore {
                 current_phase,
                 pause_reason,
                 protocol_id,
+                context_preset,
                 revision: u64_from_i64(row.get(15)?)?,
                 started_at_ms: row.get(16)?,
                 step_started_at_ms: row.get(17)?,
@@ -789,6 +755,7 @@ impl DiscussionStore {
         Ok(out)
     }
 
+    #[cfg(test)]
     pub(crate) fn update_progress(
         &mut self,
         update: &ProgressUpdateParams<'_>,
@@ -1172,8 +1139,24 @@ impl DiscussionStore {
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
-    /// Attach a trusted Runner receipt to an attempt retained by startup recovery.
-    /// This recovery write is only accepted while the session remains terminal.
+    /// Returns whether any attempt row was registered for `(session_id, step_id)` in `fence.generation`.
+    pub(crate) fn has_step_attempt_in_generation(
+        &self,
+        fence: &RunFence,
+        step_id: &StepIdentity,
+    ) -> Result<bool, DiscussionStoreError> {
+        let generation =
+            i64::try_from(fence.generation).map_err(|_| DiscussionStoreError::CorruptDatabase)?;
+        let exists: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM discussion_step_attempts WHERE session_id = ?1 AND step_id = ?2 AND run_generation = ?3)",
+            params![fence.session_id, step_id.0, generation],
+            |row| row.get(0),
+        )?;
+        Ok(exists)
+    }
+
+    /// Attach a trusted Runner receipt to an attempt retained by recovery while the session is
+    /// non-running.
     pub(crate) fn record_recovered_attempt_receipt(
         &mut self,
         session_id: &str,
@@ -1197,10 +1180,7 @@ impl DiscussionStore {
         let Some(status) = status else {
             return Ok(AttemptMutationOutcome::NotFound);
         };
-        if !matches!(
-            str_to_status(&status)?,
-            DiscussionStatus::Partial | DiscussionStatus::Unavailable
-        ) {
+        if str_to_status(&status)? == DiscussionStatus::Running {
             return Ok(AttemptMutationOutcome::InvalidState);
         }
         let state = match receipt {
@@ -1215,10 +1195,13 @@ impl DiscussionStore {
         if changed != 1 {
             return Ok(AttemptMutationOutcome::UnresolvedAttempt);
         }
-        tx.execute(
-            "UPDATE discussion_sessions SET updated_at_ms = ?1, revision = revision + 1 WHERE session_id = ?2 AND status IN ('partial', 'unavailable')",
+        let session_changed = tx.execute(
+            "UPDATE discussion_sessions SET updated_at_ms = ?1, revision = revision + 1 WHERE session_id = ?2 AND status != 'running'",
             params![now_ms, session_id],
         )?;
+        if session_changed != 1 {
+            return Ok(AttemptMutationOutcome::InvalidState);
+        }
         let record =
             load_record_in_tx(&tx, session_id)?.ok_or(DiscussionStoreError::CorruptDatabase)?;
         tx.commit()?;
@@ -1467,6 +1450,40 @@ impl DiscussionStore {
             )
         });
 
+        // Multi-party sessions never receive legacy steering/review steps: queued interventions
+        // after Phase 5 become the next epoch's follow-up and the worker continues into it.
+        if load_multi_party_outcome_in_tx(&tx, &fence.session_id)?.is_some() {
+            if resume_index.is_some() {
+                // Safety net only: the phase loop left an unfinished step; the engine pauses.
+                let record = load_record_in_tx(&tx, &fence.session_id)?
+                    .ok_or(DiscussionStoreError::CorruptDatabase)?;
+                tx.commit()?;
+                return Ok(StepCommitOutcome::ContinueRunning(Box::new(record)));
+            }
+            let keep_running = !interventions.is_empty();
+            if keep_running {
+                consume_interventions_into_turns_in_tx(
+                    &tx,
+                    &fence.session_id,
+                    &interventions,
+                    MULTI_PARTY_FOLLOWUP_ROUND,
+                    MULTI_PARTY_FOLLOWUP_LABEL,
+                    now_ms,
+                )?;
+            }
+            return complete_multi_party_epoch_in_tx(
+                tx,
+                &fence.session_id,
+                &title,
+                round_counter,
+                max_rounds,
+                &steps,
+                now_ms,
+                fence,
+                keep_running,
+            );
+        }
+
         if let Some(insert_at) = resume_index {
             if !interventions.is_empty() {
                 consume_interventions_into_turns_in_tx(
@@ -1580,7 +1597,7 @@ impl DiscussionStore {
             concluded_tag,
             continue_tag,
             now_ms,
-            Some(fence),
+            fence,
         )
     }
 
@@ -1622,10 +1639,7 @@ impl DiscussionStore {
         }
         let run_gen =
             i64::try_from(fence.generation).map_err(|_| DiscussionStoreError::CorruptDatabase)?;
-        tx.execute(
-            "UPDATE discussion_step_attempts SET state = 'unknown', updated_at_ms = ?1 WHERE session_id = ?2 AND run_generation = ?3 AND state = 'registered' AND EXISTS (SELECT 1 FROM discussion_sessions s WHERE s.session_id = ?2 AND s.run_generation = ?3 AND s.status = 'running')",
-            params![now_ms, fence.session_id, run_gen],
-        )?;
+        settle_interrupted_run_artifacts_in_tx(&tx, fence, "aborted", now_ms)?;
         let confirmed_ai_turns: i64 = tx.query_row(
             "SELECT COUNT(*) FROM discussion_turns WHERE session_id = ?1 AND role != 'human'",
             params![fence.session_id],
@@ -1673,81 +1687,34 @@ impl DiscussionStore {
         Ok(Some(record))
     }
 
-    pub(crate) fn append_turn_and_update(
+    /// Reconcile an orphaned running row using the startup-recovery transition under its fence.
+    pub(crate) fn reconcile_orphan_run(
         &mut self,
-        append: &AppendTurnParams<'_>,
-    ) -> Result<Option<StoredDiscussionRecord>, DiscussionStoreError> {
-        let turn = NewTurnRecord {
-            role: append.role,
-            model: append.model,
-            text: append.text,
-            reasoning_summary: append.reasoning_summary,
-            job_id: append.job_id,
-            round_index: append.round_index,
-            step_label: append.step_label,
-            is_steering: append.is_steering,
-            events: append.events,
-            latency_ms: append.latency_ms,
-            created_at_ms: append.now_ms,
-        };
-        let update = ProgressUpdateParams {
-            session_id: append.session_id,
-            status: append.next_status,
-            round_counter: append.round_counter,
-            max_rounds: append.max_rounds,
-            steps: append.steps,
-            active_step: append.active_step,
-            unavailable_message: append.unavailable_message,
-            quota_exhausted_role: append.quota_exhausted_role,
-            stopped_by_user: append.stopped_by_user,
-            step_started_at_ms: append.step_started_at_ms,
-            now_ms: append.now_ms,
-        };
-        self.append_turns_and_update(&[turn], &update)
-    }
-
-    pub(crate) fn append_turns_and_update(
-        &mut self,
-        turns: &[NewTurnRecord<'_>],
-        update: &ProgressUpdateParams<'_>,
-    ) -> Result<Option<StoredDiscussionRecord>, DiscussionStoreError> {
-        if turns.is_empty() || turns.iter().any(|turn| turn.role != DiscussionRole::Human) {
-            return Err(DiscussionStoreError::InvalidState);
-        }
+        fence: &RunFence,
+        now_ms: i64,
+    ) -> Result<AttemptMutationOutcome, DiscussionStoreError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let session_running: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM discussion_sessions WHERE session_id = ?1 AND status = 'running')",
-            params![update.session_id],
-            |row| row.get(0),
-        )?;
-        if session_running {
-            return Err(DiscussionStoreError::InvalidState);
+        match check_run_fence_in_tx(&tx, fence)? {
+            RunFenceState::NotFound => return Ok(AttemptMutationOutcome::NotFound),
+            RunFenceState::Stale | RunFenceState::NotRunning => {
+                return Ok(AttemptMutationOutcome::StaleFence);
+            }
+            RunFenceState::Running => {}
         }
-        let start_seq = insert_turns_in_tx(&tx, update.session_id, turns)?;
-
-        let changed = apply_progress_update_in_tx(&tx, update)?;
-        if changed == 0 {
-            return Ok(None);
+        match reconcile_interrupted_run_in_tx(&tx, fence, now_ms) {
+            Ok(()) => {}
+            Err(DiscussionStoreError::StaleRunFence) => {
+                return Ok(AttemptMutationOutcome::StaleFence);
+            }
+            Err(error) => return Err(error),
         }
-        if turns
-            .iter()
-            .any(|turn| turn.role == DiscussionRole::Moderator)
-        {
-            sync_auto_compactions_on_moderator_turns(
-                &tx,
-                update.session_id,
-                u32_from_i64(start_seq)?,
-            )?;
-        }
-        let record = load_record_in_tx(&tx, update.session_id)?
+        let record = load_record_in_tx(&tx, &fence.session_id)?
             .ok_or(DiscussionStoreError::CorruptDatabase)?;
         tx.commit()?;
-        if update.status != DiscussionStatus::Running {
-            checkpoint_wal_passive(&self.conn);
-        }
-        Ok(Some(record))
+        checkpoint_wal_passive(&self.conn);
+        Ok(AttemptMutationOutcome::Applied(Box::new(record)))
     }
 
     pub(crate) fn upsert_compaction(
@@ -1757,24 +1724,30 @@ impl DiscussionStore {
         now_ms: i64,
     ) -> Result<UpsertCompactionOutcome, DiscussionStoreError> {
         let tx = self.conn.transaction()?;
-        let row: Option<(String, String, String)> = tx
+        let row: Option<(String, String, String, Option<String>)> = tx
             .query_row(
-                "SELECT status, goal, compactions_json FROM discussion_sessions WHERE session_id = ?1",
+                "SELECT status, goal, compactions_json, spec_json FROM discussion_sessions WHERE session_id = ?1",
                 params![session_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
-        let Some((status_raw, goal, compactions_json)) = row else {
+        let Some((status_raw, goal, compactions_json, spec_json)) = row else {
             return Ok(UpsertCompactionOutcome::NotFound);
         };
         if str_to_status(&status_raw)? == DiscussionStatus::Running {
             return Ok(UpsertCompactionOutcome::InvalidState);
         }
+        let context_preset = spec_json
+            .as_deref()
+            .map(serde_json::from_str::<DiscussionSpecWire>)
+            .transpose()?
+            .map_or(DiscussionContextPreset::Standard, |s| s.context_preset);
         let turns = load_turns_in_conn(&tx, session_id)?;
         let mut compactions: Vec<DiscussionCompactionItemWire> =
             serde_json::from_str(&compactions_json)?;
         if compactions.is_empty() && !turns.is_empty() {
-            compactions = synthesize_moderator_auto_compactions(&goal, &turns);
+            compactions =
+                synthesize_moderator_auto_compactions_for_preset(&goal, &turns, context_preset);
         }
         upsert_compaction_entry(&mut compactions, compaction.clone());
         tx.execute(
@@ -1964,6 +1937,7 @@ impl DiscussionStore {
                     participants,
                     reference_scope: None,
                     max_concurrency: super::wire::DEFAULT_DISCUSSION_MAX_CONCURRENCY,
+                    context_preset: DiscussionContextPreset::Standard,
                     frozen_at_ms: now_ms,
                     spec_sha256: String::new(),
                 };
@@ -2400,120 +2374,6 @@ impl DiscussionStore {
         })
     }
 
-    pub(crate) fn commit_step_turns_and_maybe_finalize<FSteer, FReview>(
-        &mut self,
-        params: CommitStepParams<'_, FSteer, FReview>,
-    ) -> Result<StepCommitOutcome, DiscussionStoreError>
-    where
-        FSteer: FnOnce(u32, usize, &str) -> DiscussionStepWire,
-        FReview: FnOnce(u32, u32, usize, &str) -> Vec<DiscussionStepWire>,
-    {
-        if params.turns.is_empty()
-            || params
-                .turns
-                .iter()
-                .any(|turn| turn.role != DiscussionRole::Human)
-        {
-            return Err(DiscussionStoreError::InvalidState);
-        }
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let current_status: Option<String> = tx
-            .query_row(
-                "SELECT status FROM discussion_sessions WHERE session_id = ?1",
-                params![params.session_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if current_status.as_deref() == Some("running") {
-            return Ok(StepCommitOutcome::InvalidState);
-        }
-        let Some((title, goal, last_cap_decision_rounds)) =
-            load_step_commit_header_in_tx(&tx, params.session_id)?
-        else {
-            return Ok(StepCommitOutcome::NotFound);
-        };
-
-        let start_seq = insert_turns_in_tx(&tx, params.session_id, params.turns)?;
-        if params
-            .turns
-            .iter()
-            .any(|turn| turn.role == DiscussionRole::Moderator)
-        {
-            sync_auto_compactions_on_moderator_turns(
-                &tx,
-                params.session_id,
-                u32_from_i64(start_seq)?,
-            )?;
-        }
-
-        let mut steps = params.steps_after_step.to_vec();
-        let unconsumed = load_unconsumed_interventions_in_tx(&tx, params.session_id)?;
-        if steps
-            .iter()
-            .any(|step| step.status == DiscussionStepStatus::Pending)
-        {
-            let record = advance_pending_steps_in_tx(
-                &tx,
-                params.session_id,
-                &goal,
-                &unconsumed,
-                &mut steps,
-                params.insert_steering_at,
-                params.round_counter,
-                params.max_rounds,
-                params.build_steering_step,
-                params.now_ms,
-            )?;
-            tx.commit()?;
-            return Ok(StepCommitOutcome::ContinueRunning(Box::new(record)));
-        }
-
-        if !unconsumed.is_empty() {
-            let record = schedule_intervention_review_in_tx(
-                &tx,
-                params.session_id,
-                &goal,
-                &unconsumed,
-                &mut steps,
-                params.round_counter,
-                params.max_rounds,
-                params.build_review_steps,
-                params.now_ms,
-            )?;
-            tx.commit()?;
-            return Ok(StepCommitOutcome::ContinueRunning(Box::new(record)));
-        }
-
-        let outcome = finalize_epoch_in_tx(
-            tx,
-            params.session_id,
-            &title,
-            params.round_counter,
-            params.max_rounds,
-            last_cap_decision_rounds,
-            &steps,
-            params.concluded_tag,
-            params.continue_tag,
-            params.now_ms,
-            None,
-        )?;
-        checkpoint_wal_passive(&self.conn);
-        Ok(outcome)
-    }
-
-    #[allow(clippy::unused_self)]
-    pub(crate) fn try_finalize_pending_completion<FReview>(
-        &mut self,
-        _params: PendingCompletionParams<'_, FReview>,
-    ) -> Result<StepCommitOutcome, DiscussionStoreError>
-    where
-        FReview: FnOnce(u32, u32, usize, &str) -> Vec<DiscussionStepWire>,
-    {
-        Err(DiscussionStoreError::InvalidState)
-    }
-
     pub(crate) fn apply_extension_decision<F>(
         &mut self,
         params: ExtensionDecisionParams<'_, F>,
@@ -2540,6 +2400,14 @@ impl DiscussionStore {
         let max_rounds = u32_from_i64(sess.max_raw)?;
 
         if params.approve {
+            let unresolved_attempts: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM discussion_step_attempts WHERE session_id = ?1 AND state IN ('registered', 'unknown')",
+                params![params.session_id],
+                |row| row.get(0),
+            )?;
+            if unresolved_attempts > 0 {
+                return Ok(ExtensionDecisionOutcome::UnresolvedAttempt);
+            }
             let resume_index = steps.len();
             let clamped_extra = params.extra_rounds.clamp(1, 3);
             let next_round = round_counter.saturating_add(1);
@@ -2779,6 +2647,7 @@ fn mask_prefixed_tokens(line: &str) -> String {
     out
 }
 
+#[cfg(test)]
 fn apply_progress_update_in_tx(
     tx: &rusqlite::Transaction<'_>,
     update: &ProgressUpdateParams<'_>,
@@ -3057,6 +2926,12 @@ fn ensure_v6_schema(conn: &mut Connection) -> Result<(), DiscussionStoreError> {
         "TEXT NOT NULL DEFAULT '[]'",
     )?;
     ensure_column_in_tx(&tx, "discussion_sessions", "outcome_axes_json", "TEXT NULL")?;
+    ensure_column_in_tx(
+        &tx,
+        "discussion_sessions",
+        "epoch_archives_json",
+        "TEXT NOT NULL DEFAULT '[]'",
+    )?;
     ensure_column_in_tx(&tx, "discussion_sessions", "pause_reason", "TEXT NULL")?;
     ensure_column_in_tx(
         &tx,
@@ -3087,6 +2962,12 @@ fn ensure_v6_schema(conn: &mut Connection) -> Result<(), DiscussionStoreError> {
         "discussion_sessions",
         "image_paths_json",
         "TEXT NOT NULL DEFAULT '[]'",
+    )?;
+    ensure_column_in_tx(
+        &tx,
+        "discussion_sessions",
+        "enable_ui_mockups",
+        "INTEGER NOT NULL DEFAULT 0",
     )?;
     ensure_column_in_tx(
         &tx,
@@ -3194,7 +3075,9 @@ fn init_fresh_schema(conn: &Connection) -> Result<(), DiscussionStoreError> {
             step_attributions_json TEXT NOT NULL DEFAULT '[]',
             prompt_bundle_json TEXT NULL,
             assistant_receipts_json TEXT NOT NULL DEFAULT '[]',
-            image_paths_json TEXT NOT NULL DEFAULT '[]'
+            image_paths_json TEXT NOT NULL DEFAULT '[]',
+            epoch_archives_json TEXT NOT NULL DEFAULT '[]',
+            enable_ui_mockups INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX idx_discussion_sessions_updated
             ON discussion_sessions (updated_at_ms DESC);
@@ -3688,99 +3571,150 @@ fn backfill_step_identities_in_tx(
     Ok(())
 }
 
+fn settle_interrupted_run_artifacts_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    fence: &RunFence,
+    reason: &str,
+    now_ms: i64,
+) -> Result<(), DiscussionStoreError> {
+    let run_generation =
+        i64::try_from(fence.generation).map_err(|_| DiscussionStoreError::CorruptDatabase)?;
+    tx.execute(
+        "UPDATE discussion_step_attempts SET state = 'unknown', updated_at_ms = ?1 WHERE session_id = ?2 AND run_generation = ?3 AND state = 'registered'",
+        params![now_ms, fence.session_id, run_generation],
+    )?;
+    tx.execute(
+        "UPDATE discussion_assistant_attempts SET state = 'interrupted', settled = 1, updated_at_ms = ?1 WHERE session_id = ?2 AND run_generation = ?3 AND settled = 0",
+        params![now_ms, fence.session_id, run_generation],
+    )?;
+
+    let receipts_raw: String = tx.query_row(
+        "SELECT assistant_receipts_json FROM discussion_sessions WHERE session_id = ?1 AND run_generation = ?2",
+        params![fence.session_id, run_generation],
+        |row| row.get(0),
+    )?;
+    let (mut receipts, mut changed): (Vec<super::wire::DiscussionAssistantReceiptWire>, bool) =
+        match serde_json::from_str(&receipts_raw) {
+            Ok(receipts) => (receipts, false),
+            Err(_) => (Vec::new(), true),
+        };
+    for receipt in &mut receipts {
+        if receipt.status == super::wire::DiscussionAssistantRunStatus::Running {
+            receipt.status = super::wire::DiscussionAssistantRunStatus::Failed;
+            receipt.reason_code = Some(reason.to_owned());
+            receipt.budget_settled = true;
+            receipt.updated_at_ms = now_ms;
+            changed = true;
+        }
+    }
+    if changed {
+        // The enclosing run exit advances session revision/time once; receipt bookkeeping alone
+        // must not advance either value.
+        tx.execute(
+            "UPDATE discussion_sessions SET assistant_receipts_json = ?1 WHERE session_id = ?2 AND run_generation = ?3",
+            params![serde_json::to_string(&receipts)?, fence.session_id, run_generation],
+        )?;
+    }
+    Ok(())
+}
+
+fn reconcile_interrupted_run_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    fence: &RunFence,
+    now_ms: i64,
+) -> Result<(), DiscussionStoreError> {
+    let run_generation =
+        i64::try_from(fence.generation).map_err(|_| DiscussionStoreError::CorruptDatabase)?;
+    let row: Option<(String, i64, i64)> = tx
+        .query_row(
+            r"
+            SELECT s.steps_json,
+                   (SELECT COUNT(*) FROM discussion_turns t WHERE t.session_id = s.session_id AND t.role != 'human'),
+                   (SELECT COUNT(*) FROM discussion_step_attempts a WHERE a.session_id = s.session_id AND a.draft_text IS NOT NULL)
+            FROM discussion_sessions s
+            WHERE s.session_id = ?1 AND s.status = 'running' AND s.run_generation = ?2
+            ",
+            params![fence.session_id, run_generation],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((steps_json, ai_turns, drafts)) = row else {
+        return Err(DiscussionStoreError::StaleRunFence);
+    };
+
+    let mut steps: Vec<DiscussionStepWire> = serde_json::from_str(&steps_json)?;
+    for step in &mut steps {
+        if matches!(
+            step.status,
+            DiscussionStepStatus::Running | DiscussionStepStatus::Pending
+        ) {
+            step.status = DiscussionStepStatus::Stopped;
+        }
+    }
+    let next_status = if ai_turns > 0 || drafts > 0 {
+        DiscussionStatus::Partial
+    } else {
+        DiscussionStatus::Unavailable
+    };
+    let next_generation = run_generation
+        .checked_add(1)
+        .ok_or(DiscussionStoreError::CorruptDatabase)?;
+    settle_interrupted_run_artifacts_in_tx(tx, fence, "backend_restarted", now_ms)?;
+    let changed = tx.execute(
+        r"
+        UPDATE discussion_sessions
+        SET status = ?1,
+            steps_json = ?2,
+            active_step_json = NULL,
+            unavailable_message = COALESCE(unavailable_message, ?3),
+            run_generation = ?4,
+            step_started_at_ms = NULL,
+            updated_at_ms = ?5,
+            revision = revision + 1
+        WHERE session_id = ?6 AND status = 'running' AND run_generation = ?7
+        ",
+        params![
+            status_to_str(next_status),
+            serde_json::to_string(&steps)?,
+            "Orchestration 백엔드가 재시작되어 진행 중이던 토론이 중단되었어요.",
+            next_generation,
+            now_ms,
+            fence.session_id,
+            run_generation,
+        ],
+    )?;
+    if changed != 1 {
+        return Err(DiscussionStoreError::StaleRunFence);
+    }
+    Ok(())
+}
+
 fn reconcile_interrupted_sessions(
     conn: &mut Connection,
     now_ms: i64,
 ) -> Result<(), DiscussionStoreError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let interrupted: Vec<(String, String, i64, i64, i64)> = {
+    let interrupted: Vec<(String, u64)> = {
         let mut stmt = tx.prepare(
-            r"
-            SELECT s.session_id, s.steps_json,
-                   (SELECT COUNT(*) FROM discussion_turns t WHERE t.session_id = s.session_id AND t.role != 'human') AS ai_turns,
-                   (SELECT COUNT(*) FROM discussion_step_attempts a WHERE a.session_id = s.session_id AND a.draft_text IS NOT NULL) AS drafts,
-                   s.run_generation
-            FROM discussion_sessions s
-            WHERE s.status = 'running'
-            ",
+            "SELECT session_id, run_generation FROM discussion_sessions WHERE status = 'running'",
         )?;
         let mut rows = stmt.query([])?;
         let mut collected = Vec::new();
         while let Some(row) = rows.next()? {
-            collected.push((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-            ));
+            collected.push((row.get(0)?, u64_from_i64(row.get(1)?)?));
         }
         collected
     };
     let had_interrupted = !interrupted.is_empty();
 
-    for (session_id, steps_json, ai_turns, drafts, run_generation) in interrupted {
-        let mut steps: Vec<DiscussionStepWire> = serde_json::from_str(&steps_json)?;
-        for step in &mut steps {
-            if matches!(
-                step.status,
-                DiscussionStepStatus::Running | DiscussionStepStatus::Pending
-            ) {
-                step.status = DiscussionStepStatus::Stopped;
-            }
-        }
-        let next_status = if ai_turns > 0 || drafts > 0 {
-            DiscussionStatus::Partial
-        } else {
-            DiscussionStatus::Unavailable
-        };
-        let message = "Orchestration 백엔드가 재시작되어 진행 중이던 토론이 중단되었어요.";
-        tx.execute(
-            "UPDATE discussion_step_attempts SET state = 'unknown', updated_at_ms = ?1 WHERE session_id = ?2 AND run_generation = ?3 AND state = 'registered'",
-            params![now_ms, session_id, run_generation],
-        )?;
-        tx.execute(
-            "UPDATE discussion_assistant_attempts SET state = 'interrupted', settled = 1, updated_at_ms = ?1 WHERE session_id = ?2 AND run_generation = ?3 AND settled = 0",
-            params![now_ms, session_id, run_generation],
-        )?;
-        let receipts_raw: String = tx.query_row(
-            "SELECT assistant_receipts_json FROM discussion_sessions WHERE session_id = ?1",
-            params![session_id],
-            |r| r.get(0),
-        )?;
-        let mut receipts: Vec<super::wire::DiscussionAssistantReceiptWire> =
-            serde_json::from_str(&receipts_raw).unwrap_or_default();
-        for rec in &mut receipts {
-            if rec.status == super::wire::DiscussionAssistantRunStatus::Running {
-                rec.status = super::wire::DiscussionAssistantRunStatus::Failed;
-                rec.reason_code = Some("backend_restarted".to_owned());
-                rec.budget_settled = true;
-                rec.updated_at_ms = now_ms;
-            }
-        }
-        tx.execute(
-            r"
-            UPDATE discussion_sessions
-            SET status = ?1,
-                steps_json = ?2,
-                active_step_json = NULL,
-                unavailable_message = COALESCE(unavailable_message, ?3),
-                assistant_receipts_json = ?4,
-                run_generation = run_generation + 1,
-                step_started_at_ms = NULL,
-                updated_at_ms = ?5,
-                revision = revision + 1
-            WHERE session_id = ?6 AND status = 'running' AND run_generation = ?7
-            ",
-            params![
-                status_to_str(next_status),
-                serde_json::to_string(&steps)?,
-                message,
-                serde_json::to_string(&receipts)?,
-                now_ms,
+    for (session_id, generation) in interrupted {
+        reconcile_interrupted_run_in_tx(
+            &tx,
+            &RunFence {
                 session_id,
-                run_generation,
-            ],
+                generation,
+            },
+            now_ms,
         )?;
     }
     tx.commit()?;
@@ -3850,6 +3784,8 @@ struct RawSessionRow {
     prompt_bundle_json: Option<String>,
     assistant_receipts_json: String,
     image_paths_json: String,
+    epoch_archives_json: String,
+    enable_ui_mockups: i64,
 }
 
 fn query_session_row(
@@ -3871,7 +3807,7 @@ fn query_session_row(
             budget_json, issues_json, phase_plans_json, resolution_drafts_json,
             final_stances_json, participant_failures_json, outcome_axes_json,
             pause_reason, turn_attributions_json, step_attributions_json, prompt_bundle_json,
-            assistant_receipts_json, image_paths_json
+            assistant_receipts_json, image_paths_json, epoch_archives_json, enable_ui_mockups
         FROM discussion_sessions
         WHERE session_id = ?1
         ",
@@ -3930,6 +3866,8 @@ fn query_session_row(
                 prompt_bundle_json: row.get(49)?,
                 assistant_receipts_json: row.get(50)?,
                 image_paths_json: row.get(51)?,
+                epoch_archives_json: row.get(52)?,
+                enable_ui_mockups: row.get(53)?,
             })
         },
     )
@@ -3985,10 +3923,38 @@ fn load_record_in_conn(
         .as_deref()
         .map(serde_json::from_str)
         .transpose()?;
+    let spec: Option<DiscussionSpecWire> = data
+        .spec_json
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()?;
+    let context_preset = spec
+        .as_ref()
+        .map_or(DiscussionContextPreset::Standard, |s| s.context_preset);
     let mut compactions: Vec<DiscussionCompactionItemWire> =
         serde_json::from_str(&data.compactions_json)?;
     if compactions.is_empty() && !turns.is_empty() {
-        compactions = synthesize_auto_compactions(&data.goal, &turns);
+        compactions = synthesize_auto_compactions_for_preset(&data.goal, &turns, context_preset);
+    } else if !turns.is_empty() {
+        let trailing_start = turns
+            .iter()
+            .rposition(|turn| turn.role == DiscussionRole::Moderator)
+            .map_or(0, |idx| idx + 1);
+        if trailing_start < turns.len() {
+            let last_seq = turns.last().map_or(0, |turn| turn.turn_seq);
+            if !compactions
+                .iter()
+                .any(|item| item.up_to_turn_seq >= last_seq)
+            {
+                compactions.push(build_auto_compaction_slice(
+                    &data.goal,
+                    &turns,
+                    trailing_start,
+                    turns.len() - 1,
+                    context_preset,
+                ));
+            }
+        }
     }
     let epoch_completions = load_epoch_completions_in_conn(conn, session_id)?;
     let latest_completion = epoch_completions.last().cloned();
@@ -4000,11 +3966,6 @@ fn load_record_in_conn(
     let last_intervention_receipt = load_last_intervention_receipt_in_conn(conn, session_id)?;
     let pending_interventions_count = count_unconsumed_interventions_in_conn(conn, session_id)?;
     let plan_history = load_plan_history_in_conn(conn, session_id)?;
-    let spec: Option<DiscussionSpecWire> = data
-        .spec_json
-        .as_deref()
-        .map(serde_json::from_str)
-        .transpose()?;
     let current_phase = data.current_phase.as_deref().and_then(str_to_phase_kind);
     let current_baseline: Option<DiscussionInputBaselineWire> = data
         .current_baseline_json
@@ -4036,6 +3997,8 @@ fn load_record_in_conn(
     let assistant_receipts: Vec<super::wire::DiscussionAssistantReceiptWire> =
         serde_json::from_str(&data.assistant_receipts_json)?;
     let image_paths: Vec<String> = serde_json::from_str(&data.image_paths_json)?;
+    let epoch_archives: Vec<DiscussionEpochArchiveWire> =
+        serde_json::from_str(&data.epoch_archives_json)?;
     let prompt_bundle_state = match data.prompt_bundle_json.as_deref() {
         None => super::wire::StoredPromptBundleState::LegacyAbsent,
         Some(raw) => super::wire::DiscussionFrozenPromptBundle::parse_and_verify(raw),
@@ -4057,6 +4020,8 @@ fn load_record_in_conn(
             attached_skills,
             image_paths,
             enable_web_search: data.enable_web_search != 0,
+            enable_ui_mockups: data.enable_ui_mockups != 0,
+            context_preset,
             round_counter: u32_from_i64(data.round_counter)?,
             max_rounds: u32_from_i64(data.max_rounds)?,
             steps,
@@ -4082,6 +4047,7 @@ fn load_record_in_conn(
             turn_attributions,
             step_attributions,
             assistant_receipts,
+            epoch_archives,
             adr_receipt,
             epoch_completions,
             latest_completion,
@@ -4319,27 +4285,65 @@ fn str_to_participant_role(raw: &str) -> Result<DiscussionParticipantRole, Discu
     }
 }
 
+/// Filter compaction items before persisting them into a forked child's `compactions_json`.
+///
+/// Read-time trailing partial-round `Auto` projections are never persisted onto the child;
+/// `Auto` items are retained only when anchored on a `Moderator` turn inside `retained_turns`,
+/// while explicit `Moderator`-source compactions up to `fork_cutoff` are always preserved.
+#[must_use]
+pub(crate) fn filter_persistable_fork_compactions(
+    compactions: &[DiscussionCompactionItemWire],
+    retained_turns: &[DiscussionTurnWire],
+    fork_cutoff: u32,
+) -> Vec<DiscussionCompactionItemWire> {
+    compactions
+        .iter()
+        .filter(|item| {
+            item.up_to_turn_seq <= fork_cutoff
+                && match item.source {
+                    DiscussionCompactionSource::Moderator => true,
+                    DiscussionCompactionSource::Auto => retained_turns.iter().any(|turn| {
+                        turn.turn_seq == item.up_to_turn_seq
+                            && turn.role == DiscussionRole::Moderator
+                    }),
+                }
+        })
+        .cloned()
+        .collect()
+}
+
 fn sync_auto_compactions_on_moderator_turns(
     tx: &rusqlite::Transaction<'_>,
     session_id: &str,
     newly_added_start_seq: u32,
 ) -> Result<(), DiscussionStoreError> {
-    let (goal, compactions_json): (String, String) = tx.query_row(
-        "SELECT goal, compactions_json FROM discussion_sessions WHERE session_id = ?1",
+    let (goal, compactions_json, spec_json): (String, String, Option<String>) = tx.query_row(
+        "SELECT goal, compactions_json, spec_json FROM discussion_sessions WHERE session_id = ?1",
         params![session_id],
-        |row| Ok((row.get(0)?, row.get(1)?)),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
+    let context_preset = spec_json
+        .as_deref()
+        .map(serde_json::from_str::<DiscussionSpecWire>)
+        .transpose()?
+        .map_or(DiscussionContextPreset::Standard, |s| s.context_preset);
     let all_turns = load_turns_in_conn(tx, session_id)?;
     let mut compactions: Vec<DiscussionCompactionItemWire> =
         serde_json::from_str(&compactions_json)?;
     if compactions.is_empty() {
-        compactions = synthesize_moderator_auto_compactions(&goal, &all_turns);
+        compactions =
+            synthesize_moderator_auto_compactions_for_preset(&goal, &all_turns, context_preset);
     } else {
         for (idx, turn) in all_turns.iter().enumerate() {
             if turn.turn_seq >= newly_added_start_seq && turn.role == DiscussionRole::Moderator {
                 upsert_compaction_entry(
                     &mut compactions,
-                    build_moderator_auto_compaction(&goal, &all_turns, idx),
+                    build_moderator_auto_compaction_for_preset(
+                        &goal,
+                        &all_turns,
+                        idx,
+                        context_preset,
+                    ),
                 );
             }
         }
@@ -4569,19 +4573,6 @@ fn load_extension_session_row_in_tx(
     .map_err(Into::into)
 }
 
-fn load_step_commit_header_in_tx(
-    tx: &rusqlite::Transaction<'_>,
-    session_id: &str,
-) -> Result<Option<(String, String, Option<i64>)>, DiscussionStoreError> {
-    tx.query_row(
-        "SELECT title, goal, last_cap_decision_rounds FROM discussion_sessions WHERE session_id = ?1",
-        params![session_id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    )
-    .optional()
-    .map_err(Into::into)
-}
-
 fn build_intervention_disposition(
     assigned_epoch: u32,
     current_epoch_open: bool,
@@ -4628,22 +4619,35 @@ where
             step.status = DiscussionStepStatus::Pending;
         }
     }
-    let next_round = u32_from_i64(sess.round_raw)?.max(2).saturating_add(1);
-    let new_max_rounds = u32_from_i64(sess.max_raw)?.max(next_round);
-    let followup_start = steps.len();
-    steps.extend(build_followup_steps(
-        next_round,
-        new_max_rounds,
-        followup_start,
-        &sess.goal,
-    ));
+    // A multi-party follow-up appends no legacy steps: the interventions become human turns and
+    // the phase loop starts the continuation epoch at its transition.
+    let multi_party = load_multi_party_outcome_in_tx(tx, session_id)?.is_some();
+    let (next_round, new_max_rounds, followup_round) = if multi_party {
+        let round = u32_from_i64(sess.round_raw)?;
+        (
+            round,
+            u32_from_i64(sess.max_raw)?.max(round),
+            MULTI_PARTY_FOLLOWUP_ROUND,
+        )
+    } else {
+        let next_round = u32_from_i64(sess.round_raw)?.max(2).saturating_add(1);
+        let new_max_rounds = u32_from_i64(sess.max_raw)?.max(next_round);
+        let followup_start = steps.len();
+        steps.extend(build_followup_steps(
+            next_round,
+            new_max_rounds,
+            followup_start,
+            &sess.goal,
+        ));
+        (next_round, new_max_rounds, next_round)
+    };
     sync_step_identity_rows_in_tx(tx, session_id, &steps, None)?;
     consume_interventions_into_turns_in_tx(
         tx,
         session_id,
         interventions,
-        next_round,
-        "사용자 후속 질문",
+        followup_round,
+        MULTI_PARTY_FOLLOWUP_LABEL,
         now_ms,
     )?;
     let changed = tx.execute(
@@ -4684,103 +4688,6 @@ where
     }
     let record = load_record_in_tx(tx, session_id)?.ok_or(DiscussionStoreError::CorruptDatabase)?;
     Ok((record, resume_index))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn advance_pending_steps_in_tx<FSteer>(
-    tx: &rusqlite::Transaction<'_>,
-    session_id: &str,
-    goal: &str,
-    unconsumed: &[(i64, String)],
-    steps: &mut Vec<DiscussionStepWire>,
-    insert_steering_at: usize,
-    round_counter: u32,
-    max_rounds: u32,
-    build_steering_step: FSteer,
-    now_ms: i64,
-) -> Result<StoredDiscussionRecord, DiscussionStoreError>
-where
-    FSteer: FnOnce(u32, usize, &str) -> DiscussionStepWire,
-{
-    if !unconsumed.is_empty() {
-        consume_interventions_into_turns_in_tx(
-            tx,
-            session_id,
-            unconsumed,
-            round_counter,
-            "직접 개입",
-            now_ms,
-        )?;
-        let steer = build_steering_step(round_counter, insert_steering_at, goal);
-        let clamped = insert_steering_at.min(steps.len());
-        steps.insert(clamped, steer);
-        for (idx, step) in steps.iter_mut().enumerate() {
-            step.step_index = idx;
-        }
-    }
-    apply_progress_update_in_tx(
-        tx,
-        &ProgressUpdateParams {
-            session_id,
-            status: DiscussionStatus::Running,
-            round_counter,
-            max_rounds,
-            steps,
-            active_step: None,
-            unavailable_message: None,
-            quota_exhausted_role: None,
-            stopped_by_user: false,
-            step_started_at_ms: None,
-            now_ms,
-        },
-    )?;
-    load_record_in_tx(tx, session_id)?.ok_or(DiscussionStoreError::CorruptDatabase)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn schedule_intervention_review_in_tx<FReview>(
-    tx: &rusqlite::Transaction<'_>,
-    session_id: &str,
-    goal: &str,
-    unconsumed: &[(i64, String)],
-    steps: &mut Vec<DiscussionStepWire>,
-    round_counter: u32,
-    max_rounds: u32,
-    build_review_steps: FReview,
-    now_ms: i64,
-) -> Result<StoredDiscussionRecord, DiscussionStoreError>
-where
-    FReview: FnOnce(u32, u32, usize, &str) -> Vec<DiscussionStepWire>,
-{
-    let next_round = round_counter.saturating_add(1);
-    let new_max = max_rounds.max(next_round);
-    consume_interventions_into_turns_in_tx(
-        tx,
-        session_id,
-        unconsumed,
-        next_round,
-        "추가 조건 검토",
-        now_ms,
-    )?;
-    let start_idx = steps.len();
-    steps.extend(build_review_steps(next_round, new_max, start_idx, goal));
-    apply_progress_update_in_tx(
-        tx,
-        &ProgressUpdateParams {
-            session_id,
-            status: DiscussionStatus::Running,
-            round_counter: next_round,
-            max_rounds: new_max,
-            steps,
-            active_step: None,
-            unavailable_message: None,
-            quota_exhausted_role: None,
-            stopped_by_user: false,
-            step_started_at_ms: None,
-            now_ms,
-        },
-    )?;
-    load_record_in_tx(tx, session_id)?.ok_or(DiscussionStoreError::CorruptDatabase)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4905,7 +4812,7 @@ fn finalize_epoch_in_tx(
     concluded_tag: &str,
     continue_tag: &str,
     now_ms: i64,
-    expected_fence: Option<&RunFence>,
+    fence: &RunFence,
 ) -> Result<StepCommitOutcome, DiscussionStoreError> {
     let turns = load_turns_in_conn(&tx, session_id)?;
     let synth_turn = turns
@@ -4915,8 +4822,26 @@ fn finalize_epoch_in_tx(
         .or_else(|| turns.last());
     let (conclusion_turn_seq, synth_text) =
         synth_turn.map_or((0, ""), |t| (t.turn_seq, t.text.as_str()));
-    let classification = classify_synthesis_outcome(synth_text, concluded_tag, continue_tag);
     let epoch_number = load_latest_epoch_number_in_tx(&tx, session_id)?.saturating_add(1);
+
+    // Multi-party sessions (frozen spec + step attribution) finish through the Phase 5 structured
+    // outcome: the legacy gate tags and round cap do not apply, and the legacy "extend rounds?"
+    // pause would append steps the multi-party loop cannot run.
+    if load_multi_party_outcome_in_tx(&tx, session_id)?.is_some() {
+        return complete_multi_party_epoch_in_tx(
+            tx,
+            session_id,
+            title,
+            round_counter,
+            max_rounds,
+            steps,
+            now_ms,
+            fence,
+            false,
+        );
+    }
+
+    let classification = classify_synthesis_outcome(synth_text, concluded_tag, continue_tag);
     let hit_cap = round_counter >= max_rounds;
     // The Moderator's explicit `CONCLUDED` gate decision is authoritative: concluding while
     // handing remaining disagreement to implementation or a user decision is a valid ending and
@@ -4936,7 +4861,7 @@ fn finalize_epoch_in_tx(
             steps,
             extract_extension_reason(synth_text, classification.has_concrete_disagreement),
             now_ms,
-            expected_fence,
+            fence,
         )?;
         tx.commit()?;
         return Ok(StepCommitOutcome::PausedForExtension(Box::new(record)));
@@ -4969,10 +4894,146 @@ fn finalize_epoch_in_tx(
         steps,
         &completion,
         now_ms,
-        expected_fence,
+        fence,
     )?;
     tx.commit()?;
     Ok(StepCommitOutcome::EpochCompleted(Box::new(record)))
+}
+
+/// Multi-party steps the phase loop can run are attributed; an unattributed step that never
+/// completed is a dangling legacy follow-up/steering step. Drop those (renumbering the kept steps
+/// and their attributions, keeping step identity rows consistent) and return what is kept.
+fn drop_dangling_unattributed_steps_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    session_id: &str,
+) -> Result<(Vec<DiscussionStepWire>, Vec<DiscussionStepAttributionWire>), DiscussionStoreError> {
+    let (steps_json, attrs_json): (String, String) = tx.query_row(
+        "SELECT steps_json, step_attributions_json FROM discussion_sessions WHERE session_id = ?1",
+        params![session_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let steps: Vec<DiscussionStepWire> = serde_json::from_str(&steps_json)?;
+    let mut attrs: Vec<DiscussionStepAttributionWire> = serde_json::from_str(&attrs_json)?;
+    let attributed: HashSet<usize> = attrs.iter().map(|a| a.step_index).collect();
+    let mut index_map: HashMap<usize, usize> = HashMap::new();
+    let mut kept: Vec<DiscussionStepWire> = Vec::with_capacity(steps.len());
+    for (old_index, mut step) in steps.into_iter().enumerate() {
+        if attributed.contains(&old_index) || step.status == DiscussionStepStatus::Completed {
+            index_map.insert(old_index, kept.len());
+            step.step_index = kept.len();
+            kept.push(step);
+        }
+    }
+    for attr in &mut attrs {
+        attr.step_index = index_map
+            .get(&attr.step_index)
+            .copied()
+            .ok_or(DiscussionStoreError::CorruptDatabase)?;
+    }
+    sync_step_identity_rows_in_tx(tx, session_id, &kept, None)?;
+    Ok((kept, attrs))
+}
+
+/// Write the multi-party epoch completion row from the persisted structured outcome. With
+/// `keep_running` the session stays `running` (a continuation epoch follows in the same run).
+#[allow(clippy::too_many_arguments)]
+fn complete_multi_party_epoch_in_tx(
+    tx: rusqlite::Transaction<'_>,
+    session_id: &str,
+    title: &str,
+    round_counter: u32,
+    max_rounds: u32,
+    steps: &[DiscussionStepWire],
+    now_ms: i64,
+    fence: &RunFence,
+    keep_running: bool,
+) -> Result<StepCommitOutcome, DiscussionStoreError> {
+    let turns = load_turns_in_conn(&tx, session_id)?;
+    let conclusion_turn_seq = turns
+        .iter()
+        .rev()
+        .find(|t| t.role == DiscussionRole::Moderator)
+        .or_else(|| turns.last())
+        .map_or(0, |t| t.turn_seq);
+    let epoch_number = load_latest_epoch_number_in_tx(&tx, session_id)?.saturating_add(1);
+    let outcome = load_multi_party_outcome_in_tx(&tx, session_id)?.flatten();
+    let classified = classify_multi_party_completion(title, epoch_number, outcome.as_ref());
+    let completion = DiscussionEpochCompletionWire {
+        epoch_number,
+        conclusion_turn_seq,
+        ended_at_ms: now_ms,
+        termination_reason: classified.termination_reason,
+        consensus_outcome: classified.consensus_outcome,
+        has_concrete_disagreement: classified.has_concrete_disagreement,
+        summary_headline: classified.summary_headline,
+    };
+    if !keep_running {
+        let record = complete_epoch_in_tx(
+            &tx,
+            session_id,
+            round_counter,
+            max_rounds,
+            steps,
+            &completion,
+            now_ms,
+            fence,
+        )?;
+        tx.commit()?;
+        return Ok(StepCommitOutcome::EpochCompleted(Box::new(record)));
+    }
+    sync_step_identity_rows_in_tx(&tx, session_id, steps, None)?;
+    insert_epoch_completion_in_tx(&tx, session_id, &completion)?;
+    let generation =
+        i64::try_from(fence.generation).map_err(|_| DiscussionStoreError::CorruptDatabase)?;
+    let changed = tx.execute(
+        r"
+        UPDATE discussion_sessions
+        SET steps_json = ?1, active_step_json = NULL, pending_extension_json = NULL,
+            step_started_at_ms = NULL, updated_at_ms = ?2, revision = revision + 1
+        WHERE session_id = ?3 AND status = 'running' AND run_generation = ?4
+        ",
+        params![
+            serde_json::to_string(steps)?,
+            now_ms,
+            session_id,
+            generation
+        ],
+    )?;
+    if changed != 1 {
+        return Ok(StepCommitOutcome::StaleFence);
+    }
+    let record =
+        load_record_in_tx(&tx, session_id)?.ok_or(DiscussionStoreError::CorruptDatabase)?;
+    tx.commit()?;
+    Ok(StepCommitOutcome::EpochCompletedContinue(Box::new(record)))
+}
+
+/// `Some(outcome axes)` when the session is multi-party (frozen spec and non-empty step
+/// attribution, the engine's own discriminator); `None` for legacy sessions.
+#[allow(clippy::option_option)]
+fn load_multi_party_outcome_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    session_id: &str,
+) -> Result<Option<Option<DiscussionOutcomeAxesWire>>, DiscussionStoreError> {
+    let row: Option<(Option<String>, String, Option<String>)> = tx
+        .query_row(
+            "SELECT spec_json, step_attributions_json, outcome_axes_json FROM discussion_sessions WHERE session_id = ?1",
+            params![session_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((Some(_spec), step_attributions_json, outcome_axes_json)) = row else {
+        return Ok(None);
+    };
+    let step_attributions: Vec<serde_json::Value> = serde_json::from_str(&step_attributions_json)?;
+    if step_attributions.is_empty() {
+        return Ok(None);
+    }
+    let outcome = outcome_axes_json
+        .as_deref()
+        .map(serde_json::from_str::<DiscussionOutcomeAxesWire>)
+        .transpose()?;
+    Ok(Some(outcome))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4985,7 +5046,7 @@ fn pause_for_extension_in_tx(
     steps: &[DiscussionStepWire],
     reason: String,
     now_ms: i64,
-    expected_fence: Option<&RunFence>,
+    fence: &RunFence,
 ) -> Result<StoredDiscussionRecord, DiscussionStoreError> {
     sync_step_identity_rows_in_tx(tx, session_id, steps, None)?;
     let pending_ext = DiscussionPendingExtensionWire {
@@ -4995,52 +5056,29 @@ fn pause_for_extension_in_tx(
         trigger_kind: "max_rounds_disagreement".to_owned(),
         requested_at_ms: now_ms,
     };
-    let changed = if let Some(fence) = expected_fence {
-        tx.execute(
-            r"
-            UPDATE discussion_sessions
-            SET status = ?1, round_counter = ?2, max_rounds = ?3, steps_json = ?4,
-                active_step_json = NULL, pending_extension_json = ?5,
-                unavailable_message = NULL, quota_exhausted_role = NULL,
-                stopped_by_user = 0, step_started_at_ms = NULL,
-                updated_at_ms = ?6, revision = revision + 1
-            WHERE session_id = ?7 AND run_generation = ?8 AND status = 'running'
-            ",
-            params![
-                status_to_str(DiscussionStatus::Partial),
-                i64::from(round_counter),
-                i64::from(max_rounds),
-                serde_json::to_string(steps)?,
-                serde_json::to_string(&pending_ext)?,
-                now_ms,
-                session_id,
-                i64::try_from(fence.generation)
-                    .map_err(|_| DiscussionStoreError::CorruptDatabase)?,
-            ],
-        )?
-    } else {
-        tx.execute(
-            r"
-            UPDATE discussion_sessions
-            SET status = ?1, round_counter = ?2, max_rounds = ?3, steps_json = ?4,
-                active_step_json = NULL, pending_extension_json = ?5,
-                unavailable_message = NULL, quota_exhausted_role = NULL,
-                stopped_by_user = 0, step_started_at_ms = NULL,
-                updated_at_ms = ?6, revision = revision + 1
-            WHERE session_id = ?7
-            ",
-            params![
-                status_to_str(DiscussionStatus::Partial),
-                i64::from(round_counter),
-                i64::from(max_rounds),
-                serde_json::to_string(steps)?,
-                serde_json::to_string(&pending_ext)?,
-                now_ms,
-                session_id,
-            ],
-        )?
-    };
-    if expected_fence.is_some() && changed != 1 {
+    settle_interrupted_run_artifacts_in_tx(tx, fence, "aborted", now_ms)?;
+    let changed = tx.execute(
+        r"
+        UPDATE discussion_sessions
+        SET status = ?1, round_counter = ?2, max_rounds = ?3, steps_json = ?4,
+            active_step_json = NULL, pending_extension_json = ?5,
+            unavailable_message = NULL, quota_exhausted_role = NULL,
+            stopped_by_user = 0, step_started_at_ms = NULL,
+            updated_at_ms = ?6, revision = revision + 1
+        WHERE session_id = ?7 AND run_generation = ?8 AND status = 'running'
+        ",
+        params![
+            status_to_str(DiscussionStatus::Partial),
+            i64::from(round_counter),
+            i64::from(max_rounds),
+            serde_json::to_string(steps)?,
+            serde_json::to_string(&pending_ext)?,
+            now_ms,
+            session_id,
+            i64::try_from(fence.generation).map_err(|_| DiscussionStoreError::CorruptDatabase)?,
+        ],
+    )?;
+    if changed != 1 {
         return Err(DiscussionStoreError::StaleRunFence);
     }
     load_record_in_tx(tx, session_id)?.ok_or(DiscussionStoreError::CorruptDatabase)
@@ -5055,54 +5093,32 @@ fn complete_epoch_in_tx(
     steps: &[DiscussionStepWire],
     completion: &DiscussionEpochCompletionWire,
     now_ms: i64,
-    expected_fence: Option<&RunFence>,
+    fence: &RunFence,
 ) -> Result<StoredDiscussionRecord, DiscussionStoreError> {
     sync_step_identity_rows_in_tx(tx, session_id, steps, None)?;
     insert_epoch_completion_in_tx(tx, session_id, completion)?;
-    let changed = if let Some(fence) = expected_fence {
-        tx.execute(
-            r"
-            UPDATE discussion_sessions
-            SET status = ?1, round_counter = ?2, max_rounds = ?3, steps_json = ?4,
-                active_step_json = NULL, pending_extension_json = NULL,
-                unavailable_message = NULL, quota_exhausted_role = NULL,
-                stopped_by_user = 0, step_started_at_ms = NULL,
-                updated_at_ms = ?5, revision = revision + 1
-            WHERE session_id = ?6 AND run_generation = ?7 AND status = 'running'
-            ",
-            params![
-                status_to_str(DiscussionStatus::Completed),
-                i64::from(round_counter),
-                i64::from(max_rounds),
-                serde_json::to_string(steps)?,
-                now_ms,
-                session_id,
-                i64::try_from(fence.generation)
-                    .map_err(|_| DiscussionStoreError::CorruptDatabase)?,
-            ],
-        )?
-    } else {
-        tx.execute(
-            r"
-            UPDATE discussion_sessions
-            SET status = ?1, round_counter = ?2, max_rounds = ?3, steps_json = ?4,
-                active_step_json = NULL, pending_extension_json = NULL,
-                unavailable_message = NULL, quota_exhausted_role = NULL,
-                stopped_by_user = 0, step_started_at_ms = NULL,
-                updated_at_ms = ?5, revision = revision + 1
-            WHERE session_id = ?6
-            ",
-            params![
-                status_to_str(DiscussionStatus::Completed),
-                i64::from(round_counter),
-                i64::from(max_rounds),
-                serde_json::to_string(steps)?,
-                now_ms,
-                session_id,
-            ],
-        )?
-    };
-    if expected_fence.is_some() && changed != 1 {
+    settle_interrupted_run_artifacts_in_tx(tx, fence, "aborted", now_ms)?;
+    let changed = tx.execute(
+        r"
+        UPDATE discussion_sessions
+        SET status = ?1, round_counter = ?2, max_rounds = ?3, steps_json = ?4,
+            active_step_json = NULL, pending_extension_json = NULL,
+            unavailable_message = NULL, quota_exhausted_role = NULL,
+            stopped_by_user = 0, step_started_at_ms = NULL,
+            updated_at_ms = ?5, revision = revision + 1
+        WHERE session_id = ?6 AND run_generation = ?7 AND status = 'running'
+        ",
+        params![
+            status_to_str(DiscussionStatus::Completed),
+            i64::from(round_counter),
+            i64::from(max_rounds),
+            serde_json::to_string(steps)?,
+            now_ms,
+            session_id,
+            i64::try_from(fence.generation).map_err(|_| DiscussionStoreError::CorruptDatabase)?,
+        ],
+    )?;
+    if changed != 1 {
         return Err(DiscussionStoreError::StaleRunFence);
     }
     load_record_in_tx(tx, session_id)?.ok_or(DiscussionStoreError::CorruptDatabase)
@@ -5721,6 +5737,10 @@ fn prepare_fork_context_in_tx(
         }
     }
     let replaces_roster = request.is_some_and(|req| req.participants.is_some());
+    let inherited_preset = parent.response.context_preset;
+    let effective_preset = request
+        .and_then(|req| req.context_preset)
+        .unwrap_or(inherited_preset);
     if let Some(request) = request {
         if let Some(participants) = &request.participants {
             let mut participants = participants.clone();
@@ -5748,14 +5768,16 @@ fn prepare_fork_context_in_tx(
                     .map_or(super::wire::DEFAULT_DISCUSSION_MAX_CONCURRENCY, |s| {
                         s.max_concurrency
                     }),
+                context_preset: effective_preset,
                 frozen_at_ms: fork.now_ms,
                 spec_sha256: String::new(),
             });
         }
-        // Prompt/scope-only changes are explicit forks even with an omitted roster.
+        // Prompt/scope/preset changes are explicit forks even with an omitted roster.
         if spec.is_none()
             && (request.moderator_system_prompt_id.is_some()
                 || request.reference_scope.is_some()
+                || request.context_preset.is_some()
                 || request
                     .skill_instructions
                     .iter()
@@ -5773,6 +5795,7 @@ fn prepare_fork_context_in_tx(
                 ),
                 reference_scope: None,
                 max_concurrency: super::wire::DEFAULT_DISCUSSION_MAX_CONCURRENCY,
+                context_preset: effective_preset,
                 frozen_at_ms: fork.now_ms,
                 spec_sha256: String::new(),
             });
@@ -5851,6 +5874,7 @@ fn prepare_fork_context_in_tx(
         if let Some(scope) = request.and_then(|req| req.reference_scope.as_ref()) {
             spec.reference_scope = Some(scope.clone());
         }
+        spec.context_preset = effective_preset;
         if spec.moderator_system_prompt.is_none() {
             let prompt = resolve_moderator_prompt_snapshot_in_conn(tx, "inquiry")?;
             spec.protocol_id.clone_from(&prompt.id);
@@ -5861,6 +5885,7 @@ fn prepare_fork_context_in_tx(
                 || req.models.is_some()
                 || req.moderator_system_prompt_id.is_some()
                 || req.reference_scope.is_some()
+                || req.context_preset.is_some()
                 || !req.skill_instructions.is_empty()
         }) {
             spec.spec_revision = 1;
@@ -5878,10 +5903,10 @@ fn prepare_fork_context_in_tx(
     }
     let mut skills = parent.skill_instructions.clone();
     let mut replacements = fork.skill_instructions.to_vec();
-    validate_skill_instructions(&mut replacements)
+    validate_skill_instructions(&mut replacements, effective_preset)
         .map_err(|_| DiscussionStoreError::InvalidState)?;
     let mut requested_skills = request.map_or_else(Vec::new, |req| req.skill_instructions.clone());
-    validate_skill_instructions(&mut requested_skills)
+    validate_skill_instructions(&mut requested_skills, effective_preset)
         .map_err(|_| DiscussionStoreError::InvalidState)?;
     for incoming in [&replacements[..], &requested_skills[..]] {
         for skill in incoming {
@@ -5915,7 +5940,8 @@ fn prepare_fork_context_in_tx(
         return Err(DiscussionStoreError::InvalidState);
     }
     // Raw requests can fit while their inherited union exceeds the budget.
-    validate_skill_instructions(&mut skills).map_err(|_| DiscussionStoreError::InvalidState)?;
+    validate_skill_instructions(&mut skills, effective_preset)
+        .map_err(|_| DiscussionStoreError::InvalidState)?;
     Ok((spec, skills))
 }
 
@@ -6387,6 +6413,222 @@ impl DiscussionStore {
         Ok(AttemptMutationOutcome::Applied(Box::new(record)))
     }
 
+    /// Start a multi-party continuation epoch in one fenced write: archive the finished epoch's
+    /// working state, reset `issues`/`phasePlans`/`resolutionDrafts`/`finalStances`/`outcomeAxes`,
+    /// install the re-armed `budget` and the new epoch's `baseline`, clear any pause, and drop
+    /// dangling unattributed non-completed (legacy follow-up) steps the multi-party loop can
+    /// never run.
+    pub(crate) fn begin_multi_party_epoch_fenced(
+        &mut self,
+        fence: &RunFence,
+        archive: &DiscussionEpochArchiveWire,
+        budget: &DiscussionBudgetStateWire,
+        baseline: &DiscussionInputBaselineWire,
+        now_ms: i64,
+    ) -> Result<AttemptMutationOutcome, DiscussionStoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        match check_run_fence_in_tx(&tx, fence)? {
+            RunFenceState::NotFound => return Ok(AttemptMutationOutcome::NotFound),
+            RunFenceState::Stale => return Ok(AttemptMutationOutcome::StaleFence),
+            RunFenceState::NotRunning => return Ok(AttemptMutationOutcome::InvalidState),
+            RunFenceState::Running => {}
+        }
+        let archives_json: String = tx.query_row(
+            "SELECT epoch_archives_json FROM discussion_sessions WHERE session_id = ?1",
+            params![fence.session_id],
+            |row| row.get(0),
+        )?;
+        let mut archives: Vec<DiscussionEpochArchiveWire> = serde_json::from_str(&archives_json)?;
+        // Archiving is once per epoch: a resume mid-continuation never archives again.
+        if archives
+            .last()
+            .is_some_and(|last| last.epoch_number >= archive.epoch_number)
+        {
+            return Ok(AttemptMutationOutcome::InvalidState);
+        }
+        let (kept, attrs) = drop_dangling_unattributed_steps_in_tx(&tx, &fence.session_id)?;
+        archives.push(archive.clone());
+        let changed = tx.execute(
+            r"
+            UPDATE discussion_sessions
+            SET steps_json = ?1, step_attributions_json = ?2, epoch_archives_json = ?3,
+                issues_json = '[]', phase_plans_json = '[]', resolution_drafts_json = '[]',
+                final_stances_json = '[]', outcome_axes_json = NULL,
+                current_phase = ?4, current_baseline_json = ?5, budget_json = ?6,
+                pause_reason = NULL, unavailable_message = NULL, active_step_json = NULL,
+                updated_at_ms = ?7, revision = revision + 1
+            WHERE session_id = ?8 AND run_generation = ?9 AND status = 'running'
+            ",
+            params![
+                serde_json::to_string(&kept)?,
+                serde_json::to_string(&attrs)?,
+                serde_json::to_string(&archives)?,
+                DiscussionPhaseKind::Phase2IssueStructuring.as_str(),
+                serde_json::to_string(baseline)?,
+                serde_json::to_string(budget)?,
+                now_ms,
+                fence.session_id,
+                i64::try_from(fence.generation)
+                    .map_err(|_| DiscussionStoreError::CorruptDatabase)?,
+            ],
+        )?;
+        if changed != 1 {
+            return Ok(AttemptMutationOutcome::StaleFence);
+        }
+        let record = load_record_in_tx(&tx, &fence.session_id)?
+            .ok_or(DiscussionStoreError::CorruptDatabase)?;
+        tx.commit()?;
+        Ok(AttemptMutationOutcome::Applied(Box::new(record)))
+    }
+
+    /// Multi-party phase barrier: consume every queued intervention into a human turn
+    /// (`round_index`, `step_label`) under the run fence. `None` when nothing was queued;
+    /// otherwise `Applied` with the refreshed record (or the fence failure).
+    pub(crate) fn consume_interventions_fenced(
+        &mut self,
+        fence: &RunFence,
+        round_index: u32,
+        step_label: &str,
+        now_ms: i64,
+    ) -> Result<Option<AttemptMutationOutcome>, DiscussionStoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        match check_run_fence_in_tx(&tx, fence)? {
+            RunFenceState::NotFound => return Ok(Some(AttemptMutationOutcome::NotFound)),
+            RunFenceState::Stale => return Ok(Some(AttemptMutationOutcome::StaleFence)),
+            RunFenceState::NotRunning => return Ok(Some(AttemptMutationOutcome::InvalidState)),
+            RunFenceState::Running => {}
+        }
+        let interventions = load_unconsumed_interventions_in_tx(&tx, &fence.session_id)?;
+        if interventions.is_empty() {
+            return Ok(None);
+        }
+        consume_interventions_into_turns_in_tx(
+            &tx,
+            &fence.session_id,
+            &interventions,
+            round_index,
+            step_label,
+            now_ms,
+        )?;
+        tx.execute(
+            "UPDATE discussion_sessions SET updated_at_ms = ?1, revision = revision + 1 WHERE session_id = ?2",
+            params![now_ms, fence.session_id],
+        )?;
+        let record = load_record_in_tx(&tx, &fence.session_id)?
+            .ok_or(DiscussionStoreError::CorruptDatabase)?;
+        tx.commit()?;
+        Ok(Some(AttemptMutationOutcome::Applied(Box::new(record))))
+    }
+
+    /// Finish a running multi-party session whose latest epoch is already completed without
+    /// starting a continuation epoch (no follow-up pending, or the user declined to fund one):
+    /// the previous epoch's result stands and the pause state is cleared.
+    pub(crate) fn complete_multi_party_without_epoch_fenced(
+        &mut self,
+        fence: &RunFence,
+        budget: &DiscussionBudgetStateWire,
+        now_ms: i64,
+    ) -> Result<AttemptMutationOutcome, DiscussionStoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        match check_run_fence_in_tx(&tx, fence)? {
+            RunFenceState::NotFound => return Ok(AttemptMutationOutcome::NotFound),
+            RunFenceState::Stale => return Ok(AttemptMutationOutcome::StaleFence),
+            RunFenceState::NotRunning => return Ok(AttemptMutationOutcome::InvalidState),
+            RunFenceState::Running => {}
+        }
+        let (kept, attrs) = drop_dangling_unattributed_steps_in_tx(&tx, &fence.session_id)?;
+        settle_interrupted_run_artifacts_in_tx(&tx, fence, "aborted", now_ms)?;
+        let changed = tx.execute(
+            r"
+            UPDATE discussion_sessions
+            SET status = ?1, budget_json = ?2, pause_reason = NULL, unavailable_message = NULL,
+                active_step_json = NULL, quota_exhausted_role = NULL, stopped_by_user = 0,
+                step_started_at_ms = NULL, updated_at_ms = ?3, revision = revision + 1,
+                steps_json = ?6, step_attributions_json = ?7
+            WHERE session_id = ?4 AND run_generation = ?5 AND status = 'running'
+            ",
+            params![
+                status_to_str(DiscussionStatus::Completed),
+                serde_json::to_string(budget)?,
+                now_ms,
+                fence.session_id,
+                i64::try_from(fence.generation)
+                    .map_err(|_| DiscussionStoreError::CorruptDatabase)?,
+                serde_json::to_string(&kept)?,
+                serde_json::to_string(&attrs)?,
+            ],
+        )?;
+        if changed != 1 {
+            return Ok(AttemptMutationOutcome::StaleFence);
+        }
+        let record = load_record_in_tx(&tx, &fence.session_id)?
+            .ok_or(DiscussionStoreError::CorruptDatabase)?;
+        tx.commit()?;
+        Ok(AttemptMutationOutcome::Applied(Box::new(record)))
+    }
+
+    /// Park a non-running multi-party session whose follow-up cannot fund a continuation epoch:
+    /// queued interventions become human turns now (never lost or duplicated), the budget waits
+    /// for a top-up tied to the next epoch's Phase 2, and nothing is dispatched (`AC19`).
+    pub(crate) fn park_multi_party_followup(
+        &mut self,
+        session_id: &str,
+        waiting_budget: &DiscussionBudgetStateWire,
+        message: &str,
+        now_ms: i64,
+    ) -> Result<Option<StoredDiscussionRecord>, DiscussionStoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let status_raw: Option<String> = tx
+            .query_row(
+                "SELECT status FROM discussion_sessions WHERE session_id = ?1",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(status_raw) = status_raw else {
+            return Ok(None);
+        };
+        if str_to_status(&status_raw)? == DiscussionStatus::Running {
+            return Err(DiscussionStoreError::InvalidState);
+        }
+        let interventions = load_unconsumed_interventions_in_tx(&tx, session_id)?;
+        consume_interventions_into_turns_in_tx(
+            &tx,
+            session_id,
+            &interventions,
+            MULTI_PARTY_FOLLOWUP_ROUND,
+            MULTI_PARTY_FOLLOWUP_LABEL,
+            now_ms,
+        )?;
+        tx.execute(
+            r"
+            UPDATE discussion_sessions
+            SET budget_json = ?1, pause_reason = 'budget_waiting', unavailable_message = ?2,
+                status = CASE WHEN status = 'completed' THEN 'partial' ELSE status END,
+                updated_at_ms = ?3, revision = revision + 1
+            WHERE session_id = ?4 AND status != 'running'
+            ",
+            params![
+                serde_json::to_string(waiting_budget)?,
+                message,
+                now_ms,
+                session_id
+            ],
+        )?;
+        let record =
+            load_record_in_tx(&tx, session_id)?.ok_or(DiscussionStoreError::CorruptDatabase)?;
+        tx.commit()?;
+        Ok(Some(record))
+    }
+
     /// Record ALL concurrent seat failures without overwriting each other and pause session (`AC17`).
     ///
     /// `state_patch` (budget, turn attributions, ...) is written in the same transaction as the
@@ -6442,10 +6684,7 @@ impl DiscussionStore {
                 step.status = DiscussionStepStatus::Stopped;
             }
         }
-        tx.execute(
-            "UPDATE discussion_step_attempts SET state = 'unknown', updated_at_ms = ?1 WHERE session_id = ?2 AND run_generation = ?3 AND state = 'registered'",
-            params![now_ms, fence.session_id, run_gen],
-        )?;
+        settle_interrupted_run_artifacts_in_tx(&tx, fence, "aborted", now_ms)?;
         let changed = tx.execute(
             r"
             UPDATE discussion_sessions
@@ -6507,9 +6746,9 @@ impl DiscussionStore {
             return Ok(None);
         };
         let mut budget: DiscussionBudgetStateWire = serde_json::from_str(&raw)?;
-        budget.budget_exhausted_waiting = true;
-        budget.required_extra_calls_min = Some(required_min);
-        budget.required_extra_calls_max = Some(required_max);
+        // A follow-up wait is not tied to one optional phase of the running epoch.
+        budget.clear_top_up_wait();
+        budget.mark_waiting_for_top_up(required_min, required_max);
         tx.execute(
             r"
             UPDATE discussion_sessions

@@ -398,6 +398,7 @@ async fn multiparty_steering_fork_dispatches_only_after_atomic_initialization() 
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn multiparty_skill_bodies_are_isolated_by_seat_and_session() -> TestResult {
     use super::super::prompt::{
         MultiPartyPromptAssembly, MultiPartyPromptInput, assemble_multi_party_prompt,
@@ -455,6 +456,7 @@ fn multiparty_skill_bodies_are_isolated_by_seat_and_session() -> TestResult {
                 turn_attributions: &[],
                 assistant_briefs: &[],
                 plan_assignee_cap: None,
+                prior_epoch: None,
             })
         };
         let MultiPartyPromptAssembly::Ready { prompt, .. } = build(&skills) else {
@@ -481,8 +483,13 @@ fn multiparty_skill_bodies_are_isolated_by_seat_and_session() -> TestResult {
             participant_id: Some(participant_id),
             skill_instructions: &skills,
             personas: &DiscussionAppliedPersonasWire::default(),
+            moderator_system_prompt: None,
+            fallback_persona: None,
             previous_turns: &[],
             assistant_briefs: &[],
+            enable_ui_mockups: false,
+            context_preset: crate::discussion::wire::DiscussionContextPreset::Standard,
+            delegation_max_tasks: None,
             round_counter: 1,
             max_rounds: 2,
         });
@@ -888,8 +895,13 @@ fn moderator_and_human_turns_anchored_during_prompt_compaction() -> TestResult {
         participant_id: None,
         skill_instructions: &[],
         personas: &DiscussionAppliedPersonasWire::default(),
+        moderator_system_prompt: None,
+        fallback_persona: None,
         previous_turns: &turns,
         assistant_briefs: &[],
+        enable_ui_mockups: false,
+        context_preset: crate::discussion::wire::DiscussionContextPreset::Standard,
+        delegation_max_tasks: None,
         round_counter: 3,
         max_rounds: 4,
     });
@@ -1237,6 +1249,7 @@ async fn quota_exhausted_halts_without_retry_preserves_partial_and_resumes_after
         provider: heterarchy_orchestration_runtime::execution_supervisor::RunnerProvider::Agy,
         model_id: "claude-4.5-sonnet".to_owned(),
         effect: "high".to_owned(),
+        attached_skills: Vec::new(),
         assistant_count: 0,
         assistant: None,
     };
@@ -2641,10 +2654,16 @@ async fn max_rounds_disagreement_prompts_extension_and_handles_approve_or_declin
     let runner = MockRunnerServer::start(|call_idx, call| {
         if call.prompt.contains("승인 연장") {
             match call_idx {
-                5 => MockRunnerReply::Immediate {
-                    reply: "[DEBATE_STATUS: CONTINUE_ROUND]\n## 합의 사항\n- 기본 API 형태 합의\n\n## 남은 이견\n- SQLite WAL vs Redis 캐시 정합성 미해결".to_owned(),
-                    emit_live_thinking: false,
-                },
+                5 => {
+                    assert!(
+                        call.prompt.contains("[DEBATE_STATUS: CONTINUE_ROUND]"),
+                        "final synthesis prompt at max_rounds must allow CONTINUE_ROUND"
+                    );
+                    MockRunnerReply::Immediate {
+                        reply: "[DEBATE_STATUS: CONTINUE_ROUND]\n[CONSENSUS_OUTCOME: REMAINING_DISAGREEMENT]\n## 최종(잠정) 권고안\n- 기본 API 형태 합의\n\n## 남은 이견\n- SQLite WAL vs Redis 캐시 정합성 미해결\n\n## 다음 라운드 표적 검증 질문\n- A/B 각각 WAL 직렬화 근거를 제출하라".to_owned(),
+                        emit_live_thinking: false,
+                    }
+                }
                 8 => MockRunnerReply::Immediate {
                     reply: "[DEBATE_STATUS: CONCLUDED]\n## 최종 권고안\n- SQLite IMMEDIATE 직렬화로 확정\n\n## 남은 이견\n없음".to_owned(),
                     emit_live_thinking: false,
@@ -3686,6 +3705,7 @@ fn seed_session_with_interrupted_attempt(
         provider: heterarchy_orchestration_runtime::execution_supervisor::RunnerProvider::Codex,
         model_id: id.to_owned(),
         effect: "high".to_owned(),
+        attached_skills: Vec::new(),
         assistant_count: 0,
         assistant: None,
     };
@@ -3729,6 +3749,7 @@ fn seed_session_with_interrupted_attempt(
         image_paths: &[],
         personas: &DiscussionAppliedPersonasWire::default(),
         enable_web_search: false,
+        enable_ui_mockups: false,
         round_counter: 1,
         max_rounds: 2,
         steps: &steps,
@@ -3787,7 +3808,8 @@ async fn resume_recovers_unknown_attempts_from_runner_evidence_or_reports_unreso
         "unknown"
     );
 
-    // Owning Runner process restarted: reaped without a cancel probe, resume proceeds.
+    // Owning Runner process restarted: cancel probe confirms the old run is absent before reaping,
+    // then resume proceeds.
     let (status, resumed) = http_json(
         addr,
         "POST",
@@ -3827,7 +3849,7 @@ async fn resume_recovers_unknown_attempts_from_runner_evidence_or_reports_unreso
                 .count(),
             3
         );
-        assert!(!calls.iter().any(|id| id == "disc-turn-old-boot"));
+        assert!(calls.iter().any(|id| id == "disc-turn-old-boot"));
     }
     let blocked = get_discussion(addr, &token, "disc-still-active").await?;
     assert_ne!(blocked["status"], "running");
@@ -4086,6 +4108,940 @@ async fn multiparty_recovered_seat_failure_is_cleared_on_successful_retry() -> T
         "{}",
         finished["outcomeAxes"]["participationCompleteness"]
     );
+    shutdown.cancel();
+    server.await??;
+    state.stop_admission();
+    state.drain().await;
+    Ok(())
+}
+
+const REBUTTAL_PHASE_ID: &str = "epoch-1:phase_3_rebuttal";
+
+/// Self-directed cross review (asking a debater about their own claim) is a format error the
+/// moderator must repair; a cross-directed, `null`-source or moderator-sourced assignment is valid.
+#[test]
+fn phase_plan_validation_rejects_only_self_directed_assignments() -> TestResult {
+    use std::collections::HashMap;
+
+    use crate::discussion::wire::{
+        ModeratorPhasePlanEnvelope, validate_phase_plan_before_dispatch,
+    };
+
+    let spec = multiparty_contract_spec()?;
+    let authors: HashMap<u32, &str> =
+        HashMap::from([(1, "seat-a"), (2, "seat-b"), (3, "moderator")]);
+    let validate = |assignment: Value| -> TestResult<Result<(), String>> {
+        let plan: ModeratorPhasePlanEnvelope = serde_json::from_value(json!({
+            "issues": [{
+                "issueId": "issue-1", "title": "Tradeoff", "category": "fact_conflict",
+                "description": "d", "status": "active", "priority": 1, "sourceTurnSeqs": [1, 2]
+            }],
+            "assignments": [assignment]
+        }))?;
+        Ok(
+            validate_phase_plan_before_dispatch(&spec, &plan, 3, &authors)
+                .map_err(|err| format!("{err:?}")),
+        )
+    };
+
+    let rejected = validate(json!({
+        "issueId": "issue-1", "sourceTurnSeq": 1, "participantId": "seat-a", "question": "Own claim?"
+    }))?;
+    assert!(
+        rejected
+            .as_ref()
+            .is_err_and(|e| e.contains("self-directed")),
+        "{rejected:?}"
+    );
+    for valid in [
+        json!({ "issueId": "issue-1", "sourceTurnSeq": 1, "participantId": "seat-b", "question": "Rebut A's premise?" }),
+        json!({ "issueId": "issue-1", "participantId": "seat-a", "question": "Unsourced?" }),
+        json!({ "issueId": "issue-1", "sourceTurnSeq": 3, "participantId": "seat-a", "question": "Moderator framing?" }),
+    ] {
+        assert_eq!(validate(valid.clone())?, Ok(()), "{valid}");
+    }
+    Ok(())
+}
+
+/// `turnSeq` of `seat`'s first (or last) turn rendered in a multi-party prompt transcript.
+fn prompt_turn_seq(prompt: &str, seat: &str, last: bool) -> u32 {
+    let marker = format!(" — {seat} (model:");
+    let found = if last {
+        prompt.rfind(&marker)
+    } else {
+        prompt.find(&marker)
+    };
+    found
+        .and_then(|end| {
+            let head = &prompt[..end];
+            let start = head.rfind("### Turn ")? + "### Turn ".len();
+            head[start..].trim().parse().ok()
+        })
+        .unwrap_or(1)
+}
+
+/// Two debaters critique each other's opening (cross-directed Phase 2 plan) and answer the
+/// critique of their own claim in the rebuttal round; everything else answers cleanly.
+fn cross_directed_reply(prompt: &str) -> String {
+    let me = if prompt.contains("participantId: seat-a") {
+        "seat-a"
+    } else {
+        "seat-b"
+    };
+    let other = if me == "seat-a" { "seat-b" } else { "seat-a" };
+    let envelope = if prompt.contains("단계: phase_2_issue_structuring") {
+        json!({ "issues": [{
+            "issueId": "issue-1", "title": "Tradeoff", "category": "fact_conflict",
+            "description": "Compare the evidence", "status": "active", "priority": 1,
+            "sourceTurnSeqs": [1, 2]
+        }], "assignments": [
+            { "issueId": "issue-1", "sourceTurnSeq": prompt_turn_seq(prompt, "seat-b", false),
+              "participantId": "seat-a", "question": "Verify B's numbers",
+              "askedByParticipantId": "seat-b" },
+            { "issueId": "issue-1", "sourceTurnSeq": prompt_turn_seq(prompt, "seat-a", false),
+              "participantId": "seat-b", "question": "Verify A's premise" }
+        ] })
+    } else if prompt.contains("(epoch-1:phase_3_cross_review)") {
+        json!({ "claims": [], "issueResponses": [{
+            "issueId": "issue-1", "disposition": "maintain", "summary": "Critique",
+            "targetTurnSeq": prompt_turn_seq(prompt, other, false),
+            "contestedPoint": format!("{other} premise is unproven")
+        }] })
+    } else if prompt.contains(&format!("({REBUTTAL_PHASE_ID})")) {
+        json!({ "claims": [], "issueResponses": [{
+            "issueId": "issue-1", "disposition": "revise", "summary": "Accepted the critique",
+            "targetTurnSeq": prompt_turn_seq(prompt, other, true)
+        }] })
+    } else {
+        return multiparty_contract_reply(prompt, false);
+    };
+    format!("Reply\n```heterarchy-discussion-json\n{envelope}\n```")
+}
+
+fn step_indices_of(session: &Value, phase_id: &str) -> TestResult<Vec<u64>> {
+    Ok(session["stepAttributions"]
+        .as_array()
+        .ok_or("missing step attributions")?
+        .iter()
+        .filter(|a| a["phaseId"] == phase_id)
+        .filter_map(|a| a["stepIndex"].as_u64())
+        .collect())
+}
+
+async fn create_and_run(
+    addr: std::net::SocketAddr,
+    token: &str,
+    total_call_budget: Option<u32>,
+) -> TestResult<(String, Value)> {
+    let mut payload = multiparty_contract_payload()?;
+    if let Some(total) = total_call_budget {
+        payload["totalCallBudget"] = json!(total);
+    }
+    let (status, created) =
+        http_json(addr, "POST", "/v1/discussions", Some(token), Some(&payload)).await?;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let sid = created["sessionId"]
+        .as_str()
+        .ok_or("missing session")?
+        .to_owned();
+    collect_sse_until_done(addr, &format!("/v1/discussions/{sid}/stream"), token).await?;
+    let session = get_discussion(addr, token, &sid).await?;
+    Ok((sid, session))
+}
+
+async fn resume_and_run(
+    addr: std::net::SocketAddr,
+    token: &str,
+    sid: &str,
+    body: &Value,
+) -> TestResult<Value> {
+    let (status, resumed) = http_json(
+        addr,
+        "POST",
+        &format!("/v1/discussions/{sid}/resume"),
+        Some(token),
+        Some(body),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{resumed}");
+    collect_sse_until_done(addr, &format!("/v1/discussions/{sid}/stream"), token).await?;
+    get_discussion(addr, token, sid).await
+}
+
+/// Production regression: cross review degenerated into the moderator questioning each debater
+/// about their own claim, so nobody ever answered the opponent. Critiques aimed at another
+/// debater's turn must produce an engine-derived rebuttal round (asked by the critic) that runs
+/// before Phase 3.5, and a `goal_met` outcome must finish as `converged`, not `max_rounds_reached`.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn multiparty_cross_critiques_produce_rebuttal_round_and_converged_completion() -> TestResult
+{
+    let dir = TempDir::create("discussion-multiparty-rebuttal")?;
+    let runner = MockRunnerServer::start(|_, call| MockRunnerReply::Immediate {
+        reply: cross_directed_reply(&call.prompt),
+        emit_live_thinking: false,
+    })
+    .await?;
+    let (addr, token, state, _worker, shutdown, server) =
+        start_backend(dir.path(), Some(runner.addr)).await?;
+    let (_sid, finished) = create_and_run(addr, &token, None).await?;
+    assert_eq!(
+        finished["status"], "completed",
+        "{}",
+        finished["unavailableMessage"]
+    );
+    // Default budget 4N + 6 funds the rebuttal round.
+    assert_eq!(finished["budget"]["totalCallLimit"], 14);
+
+    let plans = finished["phasePlans"]
+        .as_array()
+        .ok_or("missing phase plans")?;
+    let cross = plans
+        .iter()
+        .find(|p| p["phaseId"] == "epoch-1:phase_3_cross_review")
+        .ok_or("missing cross review plan")?;
+    assert!(
+        cross["assignments"]
+            .as_array()
+            .ok_or("missing assignments")?
+            .iter()
+            .all(|a| a["askedByParticipantId"] == "moderator"),
+        "the engine owns askedByParticipantId: {cross}"
+    );
+    let rebuttal = plans
+        .iter()
+        .find(|p| p["phaseId"] == REBUTTAL_PHASE_ID)
+        .ok_or("missing rebuttal plan")?;
+    let assignments = rebuttal["assignments"]
+        .as_array()
+        .ok_or("missing rebuttal assignments")?;
+    assert_eq!(assignments.len(), 2, "{rebuttal}");
+    let attrs = finished["turnAttributions"]
+        .as_array()
+        .ok_or("missing turn attributions")?;
+    for (author, critic) in [("seat-a", "seat-b"), ("seat-b", "seat-a")] {
+        let assign = assignments
+            .iter()
+            .find(|a| a["participantId"] == author)
+            .ok_or("missing rebuttal assignment")?;
+        assert_eq!(assign["askedByParticipantId"], critic);
+        assert_eq!(assign["issueId"], "issue-1");
+        assert_eq!(assign["required"], true);
+        let source = attrs
+            .iter()
+            .find(|a| a["turnSeq"] == assign["sourceTurnSeq"])
+            .ok_or("rebuttal source turn must be committed")?;
+        assert_eq!(source["participantId"], critic);
+        assert_eq!(source["phaseId"], "epoch-1:phase_3_cross_review");
+    }
+
+    let rebuttal_steps = step_indices_of(&finished, REBUTTAL_PHASE_ID)?;
+    let draft_steps = step_indices_of(&finished, "epoch-1:phase_3_5_resolution_draft")?;
+    assert_eq!(rebuttal_steps.len(), 2);
+    assert!(
+        rebuttal_steps.iter().max() < draft_steps.iter().min(),
+        "the rebuttal round runs before Phase 3.5: {rebuttal_steps:?} vs {draft_steps:?}"
+    );
+    {
+        let calls = runner.calls.lock().map_err(|_| "lock poisoned")?;
+        let a_rebuttal = calls
+            .iter()
+            .find(|c| {
+                c.prompt.contains(&format!("({REBUTTAL_PHASE_ID})"))
+                    && c.prompt.contains("participantId: seat-a")
+            })
+            .ok_or("missing seat-a rebuttal call")?;
+        assert!(
+            a_rebuttal.prompt.contains("B(seat-b)")
+                && a_rebuttal.prompt.contains("seat-a premise is unproven"),
+            "the rebuttal question must quote the critic and its contested point"
+        );
+    }
+    assert!(
+        finished["outcomeAxes"]["unresolvedQuestions"]
+            .as_array()
+            .ok_or("missing unresolved questions")?
+            .is_empty(),
+        "{}",
+        finished["outcomeAxes"]["unresolvedQuestions"]
+    );
+
+    let completion = &finished["latestCompletion"];
+    assert_eq!(completion["terminationReason"], "converged");
+    assert_eq!(completion["consensusOutcome"], "explicit_consensus");
+    assert_eq!(completion["hasConcreteDisagreement"], false);
+    assert!(
+        !completion["summaryHeadline"]
+            .as_str()
+            .ok_or("missing headline")?
+            .contains("최대 라운드"),
+        "{completion}"
+    );
+    assert!(finished["pendingExtension"].is_null());
+
+    shutdown.cancel();
+    server.await??;
+    state.stop_admission();
+    state.drain().await;
+    Ok(())
+}
+
+/// An unaffordable rebuttal round is never skipped silently: the run pauses `budget_waiting` for
+/// that phase with the exact top-up. Resuming with the top-up runs it; resuming without it
+/// declines the round for good and concludes without pausing again.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn multiparty_unaffordable_rebuttal_asks_for_top_up_and_honours_the_choice() -> TestResult {
+    let dir = TempDir::create("discussion-multiparty-rebuttal-budget")?;
+    let runner = MockRunnerServer::start(|_, call| MockRunnerReply::Immediate {
+        reply: cross_directed_reply(&call.prompt),
+        emit_live_thinking: false,
+    })
+    .await?;
+    let (addr, token, state, _worker, shutdown, server) =
+        start_backend(dir.path(), Some(runner.addr)).await?;
+
+    // N=2, total 9: closing 3, general 6. Phase 1 (2) + Phase 2 (1) + Phase 3 (2) leave 0
+    // optional calls (draft slot protected) while the rebuttal round needs 2.
+    for fund in [true, false] {
+        let (sid, paused) = create_and_run(addr, &token, Some(9)).await?;
+        assert_eq!(paused["status"], "partial");
+        assert_eq!(paused["pauseReason"], "budget_waiting");
+        assert_eq!(paused["budget"]["waitingPhaseId"], REBUTTAL_PHASE_ID);
+        assert_eq!(paused["budget"]["budgetExhaustedWaiting"], true);
+        assert_eq!(paused["budget"]["requiredExtraCallsMin"], 2);
+        let msg = paused["unavailableMessage"]
+            .as_str()
+            .ok_or("missing pause message")?;
+        assert!(
+            msg.contains("2회 더 필요")
+                && msg.contains("남은 일반 호출 예산은 0회")
+                && msg.contains("추가 없이 재개하면 3단계 재반박 없이 결론 단계로 넘어갑니다"),
+            "{msg}"
+        );
+        assert!(
+            step_indices_of(&paused, REBUTTAL_PHASE_ID)?.is_empty(),
+            "nothing of the round is dispatched before the user decides"
+        );
+        assert!(
+            paused["phasePlans"]
+                .as_array()
+                .ok_or("missing phase plans")?
+                .iter()
+                .any(|p| p["phaseId"] == REBUTTAL_PHASE_ID),
+            "the derived rebuttal plan is persisted with the pause"
+        );
+
+        let body = if fund {
+            json!({ "extraCallBudget": 2 })
+        } else {
+            json!({})
+        };
+        let finished = resume_and_run(addr, &token, &sid, &body).await?;
+        assert_eq!(
+            finished["status"], "completed",
+            "{}",
+            finished["unavailableMessage"]
+        );
+        assert!(finished["budget"]["waitingPhaseId"].is_null());
+        assert_eq!(finished["budget"]["budgetExhaustedWaiting"], false);
+        assert_eq!(
+            phase_attr_count(&finished, "epoch-1:phase_3_5_resolution_draft")?,
+            1
+        );
+        let unresolved = finished["outcomeAxes"]["unresolvedQuestions"]
+            .as_array()
+            .ok_or("missing unresolved questions")?;
+        if fund {
+            assert_eq!(step_indices_of(&finished, REBUTTAL_PHASE_ID)?.len(), 2);
+            assert_eq!(finished["budget"]["topUpDeclinedPhases"], json!([]));
+            assert!(unresolved.is_empty(), "{unresolved:?}");
+        } else {
+            assert!(step_indices_of(&finished, REBUTTAL_PHASE_ID)?.is_empty());
+            assert_eq!(
+                finished["budget"]["topUpDeclinedPhases"],
+                json!([REBUTTAL_PHASE_ID])
+            );
+            // The critiques were never answered: recorded honestly, not as evasion.
+            assert_eq!(unresolved.len(), 2, "{unresolved:?}");
+            assert!(
+                unresolved
+                    .iter()
+                    .all(|q| q["reasonCode"] == "budget_insufficient" && q["reaskCount"] == 0),
+                "{unresolved:?}"
+            );
+        }
+    }
+    shutdown.cancel();
+    server.await??;
+    state.stop_admission();
+    state.drain().await;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Multi-party continuation epochs (follow-ups and interventions)
+// ---------------------------------------------------------------------------------------------
+
+const EPOCH2_P2_ID: &str = "epoch-2:phase_2_issue_structuring";
+
+async fn post_intervention(
+    addr: std::net::SocketAddr,
+    token: &str,
+    sid: &str,
+    text: &str,
+) -> TestResult<Value> {
+    let (status, body) = http_json(
+        addr,
+        "POST",
+        &format!("/v1/discussions/{sid}/interventions"),
+        Some(token),
+        Some(&json!({ "text": text })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    Ok(body)
+}
+
+/// Total calls spent (`generalCallsUsed + closingCallsUsed`).
+fn calls_used(session: &Value) -> u64 {
+    session["budget"]["generalCallsUsed"].as_u64().unwrap_or(0)
+        + session["budget"]["closingCallsUsed"].as_u64().unwrap_or(0)
+}
+
+fn json_len(value: &Value) -> usize {
+    value.as_array().map_or(0, Vec::len)
+}
+
+fn epoch_numbers(session: &Value) -> Vec<u64> {
+    session["epochCompletions"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|c| c["epochNumber"].as_u64())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Shape every finished continuation epoch must have: epoch-2 phase ids only (no Phase 1, no
+/// legacy steps), epoch 1 archived, a second completion row, `2회차 · ` labels.
+fn assert_epoch2_completed(session: &Value) -> TestResult {
+    assert_eq!(
+        session["status"], "completed",
+        "{}",
+        session["unavailableMessage"]
+    );
+    assert!(session["pauseReason"].is_null());
+    assert_eq!(epoch_numbers(session), vec![1, 2]);
+    assert_eq!(session["latestCompletion"]["epochNumber"], 2);
+    let archives = session["epochArchives"]
+        .as_array()
+        .ok_or("missing epochArchives")?;
+    assert_eq!(archives.len(), 1, "{archives:?}");
+    let epoch1 = &archives[0];
+    assert_eq!(epoch1["epochNumber"], 1);
+    assert!(epoch1["archivedAtMs"].as_i64().is_some_and(|ms| ms > 0));
+    assert!(json_len(&epoch1["issues"]) > 0);
+    assert!(json_len(&epoch1["resolutionDrafts"]) > 0);
+    assert!(json_len(&epoch1["finalStances"]) > 0);
+    assert!(!epoch1["outcomeAxes"].is_null());
+    assert!(
+        epoch1["phasePlans"]
+            .as_array()
+            .ok_or("missing archived plans")?
+            .iter()
+            .all(|p| p["phaseId"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("epoch-1:")))
+    );
+    assert!(
+        session["phasePlans"]
+            .as_array()
+            .ok_or("missing plans")?
+            .iter()
+            .all(|p| p["phaseId"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("epoch-2:")))
+    );
+    // Every step is a multi-party step: no legacy follow-up step was appended.
+    let steps = session["steps"].as_array().ok_or("missing steps")?;
+    let attrs = session["stepAttributions"]
+        .as_array()
+        .ok_or("missing step attributions")?;
+    assert_eq!(steps.len(), attrs.len());
+    assert!(steps.iter().all(|s| s["status"] == "completed"));
+    assert_eq!(phase_attr_count(session, "epoch-1:phase_1_opening")?, 2);
+    assert!(
+        attrs
+            .iter()
+            .all(|a| a["phaseId"] != "epoch-2:phase_1_opening"),
+        "a continuation epoch never runs Phase 1"
+    );
+    for phase in [
+        EPOCH2_P2_ID,
+        "epoch-2:phase_3_5_resolution_draft",
+        "epoch-2:phase_5_synthesis",
+    ] {
+        assert_eq!(phase_attr_count(session, phase)?, 1, "{phase}");
+    }
+    assert_eq!(
+        phase_attr_count(session, "epoch-2:phase_4_final_stance")?,
+        2
+    );
+    for idx in step_indices_of(session, "epoch-2:phase_4_final_stance")? {
+        let step = &steps[usize::try_from(idx)?];
+        assert!(
+            step["shortLabel"]
+                .as_str()
+                .is_some_and(|l| l.starts_with("2회차 · "))
+                && step["title"]
+                    .as_str()
+                    .is_some_and(|t| t.starts_with("2회차 · ")),
+            "{step}"
+        );
+    }
+    Ok(())
+}
+
+/// A follow-up on a completed multi-party session runs a continuation epoch (Phase 2 → 5 under
+/// `epoch-2:` ids) instead of appending legacy steps the phase engine can never run.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn multiparty_followup_after_completion_runs_continuation_epoch() -> TestResult {
+    let dir = TempDir::create("discussion-multiparty-followup-epoch")?;
+    let runner = MockRunnerServer::start(|_, call| MockRunnerReply::Immediate {
+        reply: multiparty_contract_reply(&call.prompt, false),
+        emit_live_thinking: false,
+    })
+    .await?;
+    let (addr, token, state, _worker, shutdown, server) =
+        start_backend(dir.path(), Some(runner.addr)).await?;
+    let (sid, epoch1) = create_and_run(addr, &token, None).await?;
+    assert_eq!(epoch1["status"], "completed");
+    assert_eq!(epoch1["epochArchives"], json!([]));
+    assert_eq!(calls_used(&epoch1), 7);
+
+    let followup = "후속: 비용 상한을 두면 결론이 달라지는지 검토해 주세요";
+    let accepted = post_intervention(addr, &token, &sid, followup).await?;
+    assert_eq!(accepted["status"], "running");
+    collect_sse_until_done(addr, &format!("/v1/discussions/{sid}/stream"), &token).await?;
+    let finished = get_discussion(addr, &token, &sid).await?;
+    assert_epoch2_completed(&finished)?;
+    // Phase 2 (1) + draft (1) + closing (N + 1 = 3) on top of epoch 1's 7 calls.
+    assert_eq!(calls_used(&finished), 12);
+    assert_eq!(finished["pendingInterventionsCount"], 0);
+    let turns = finished["turns"].as_array().ok_or("missing turns")?;
+    let human: Vec<&Value> = turns.iter().filter(|t| t["role"] == "human").collect();
+    assert_eq!(human.len(), 1, "consumed exactly once");
+    assert_eq!(human[0]["text"], followup);
+    assert_eq!(human[0]["stepLabel"], "사용자 후속 질문");
+    // The timeline groups turns by round: epoch-2 AI turns must sort after every epoch-1 round.
+    let followup_seq = human[0]["turnSeq"].as_u64().ok_or("missing turnSeq")?;
+    let epoch2_rounds: Vec<u64> = turns
+        .iter()
+        .filter(|t| t["role"] != "human" && t["turnSeq"].as_u64() > Some(followup_seq))
+        .filter_map(|t| t["roundIndex"].as_u64())
+        .collect();
+    assert_eq!(epoch2_rounds, [7, 8, 9, 9, 10]);
+
+    {
+        let calls = runner.calls.lock().map_err(|_| "lock poisoned")?;
+        let p2 = calls
+            .iter()
+            .filter(|c| c.prompt.contains(&format!("({EPOCH2_P2_ID})")))
+            .collect::<Vec<_>>();
+        assert_eq!(p2.len(), 1);
+        let prompt = &p2[0].prompt;
+        assert!(
+            prompt.contains(followup),
+            "follow-up reaches the epoch-2 plan"
+        );
+        assert!(prompt.contains("human_to_moderator (인증된 사용자 개입)"));
+        assert!(prompt.contains("[PREVIOUS EPOCH OUTCOME — TRUSTED ENGINE SUMMARY]"));
+        assert!(prompt.contains("[issue-1] Tradeoff — 판정: 만장일치 합의 — Conclusion"));
+        assert!(prompt.contains("[CONTINUATION EPOCH RULE]"));
+        let p4 = calls
+            .iter()
+            .filter(|c| c.prompt.contains("(epoch-2:phase_4_final_stance)"))
+            .collect::<Vec<_>>();
+        assert_eq!(p4.len(), 2);
+        assert!(
+            p4.iter().all(|c| c.prompt.contains(followup)),
+            "the user directive reaches every seat"
+        );
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.prompt.contains("(epoch-1:phase_2_issue_structuring)")
+                    && c.prompt.contains("[PREVIOUS EPOCH OUTCOME")),
+            "epoch 1 has no continuation section"
+        );
+    }
+
+    shutdown.cancel();
+    server.await??;
+    state.stop_admission();
+    state.drain().await;
+    Ok(())
+}
+
+/// A follow-up the budget cannot fund parks `budget_waiting` for the next epoch's Phase 2 with
+/// zero calls. Resuming with the top-up runs the continuation epoch; resuming without it ends
+/// `completed` on the previous epoch's result (nothing archived, nothing recorded as declined).
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn multiparty_unfundable_followup_parks_and_honours_the_choice() -> TestResult {
+    let dir = TempDir::create("discussion-multiparty-followup-budget")?;
+    let runner = MockRunnerServer::start(|_, call| MockRunnerReply::Immediate {
+        reply: multiparty_contract_reply(&call.prompt, false),
+        emit_live_thinking: false,
+    })
+    .await?;
+    let (addr, token, state, _worker, shutdown, server) =
+        start_backend(dir.path(), Some(runner.addr)).await?;
+
+    for fund in [true, false] {
+        // N=2, total 9: epoch 1 spends 7, leaving 2 < N + 3 = 5.
+        let (sid, epoch1) = create_and_run(addr, &token, Some(9)).await?;
+        assert_eq!(epoch1["status"], "completed");
+        assert_eq!(calls_used(&epoch1), 7);
+        let calls_before = runner.calls.lock().map_err(|_| "lock poisoned")?.len();
+
+        let parked = post_intervention(addr, &token, &sid, "후속 질문입니다").await?;
+        assert_eq!(parked["status"], "partial");
+        assert_eq!(parked["pauseReason"], "budget_waiting");
+        let budget = &parked["budget"];
+        assert_eq!(budget["waitingPhaseId"], EPOCH2_P2_ID);
+        assert_eq!(budget["budgetExhaustedWaiting"], true);
+        // min: shortfall to N + 3; max: shortfall to the full epoch 4N + 4.
+        assert_eq!(budget["requiredExtraCallsMin"], 3);
+        assert_eq!(budget["requiredExtraCallsMax"], 10);
+        assert_eq!(
+            parked["unavailableMessage"],
+            "후속 2회차를 시작하려면 호출 예산이 최소 3회 더 필요합니다(전체 진행 시 최대 10회). 예산을 추가해 재개하면 후속 회차를 진행하고, 추가 없이 재개하면 후속 회차 없이 이전 회차 결론으로 종료합니다."
+        );
+        assert_eq!(parked["pendingInterventionsCount"], 0);
+        assert_eq!(
+            parked["turns"]
+                .as_array()
+                .ok_or("missing turns")?
+                .iter()
+                .filter(|t| t["role"] == "human")
+                .count(),
+            1,
+            "the follow-up is kept as a human turn while parked"
+        );
+        assert_eq!(
+            runner.calls.lock().map_err(|_| "lock poisoned")?.len(),
+            calls_before,
+            "parking dispatches nothing"
+        );
+
+        let body = if fund {
+            json!({ "extraCallBudget": 3 })
+        } else {
+            json!({})
+        };
+        let finished = resume_and_run(addr, &token, &sid, &body).await?;
+        assert!(finished["budget"]["waitingPhaseId"].is_null());
+        assert_eq!(finished["budget"]["budgetExhaustedWaiting"], false);
+        assert_eq!(finished["budget"]["topUpDeclinedPhases"], json!([]));
+        if fund {
+            assert_epoch2_completed(&finished)?;
+            assert_eq!(calls_used(&finished), 12);
+        } else {
+            assert_eq!(finished["status"], "completed");
+            assert!(finished["pauseReason"].is_null());
+            assert_eq!(epoch_numbers(&finished), vec![1]);
+            assert_eq!(finished["epochArchives"], json!([]));
+            assert_eq!(finished["outcomeAxes"], epoch1["outcomeAxes"]);
+            assert_eq!(finished["issues"], epoch1["issues"]);
+            assert_eq!(phase_attr_count(&finished, EPOCH2_P2_ID)?, 0);
+            assert_eq!(calls_used(&finished), 7);
+        }
+    }
+    shutdown.cancel();
+    server.await??;
+    state.stop_admission();
+    state.drain().await;
+    Ok(())
+}
+
+/// An intervention queued while a phase runs is consumed at the next phase barrier (it reaches
+/// the next dispatched phase); one queued after the last barrier makes the same run continue
+/// into a continuation epoch instead of appending legacy steps.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn multiparty_interventions_are_consumed_at_barriers_and_after_synthesis() -> TestResult {
+    let dir = TempDir::create("discussion-multiparty-barriers")?;
+    let p2_started = Arc::new(Notify::new());
+    let p2_release = Arc::new(Notify::new());
+    let p5_started = Arc::new(Notify::new());
+    let p5_release = Arc::new(Notify::new());
+    let (p2s, p2r, p5s, p5r) = (
+        Arc::clone(&p2_started),
+        Arc::clone(&p2_release),
+        Arc::clone(&p5_started),
+        Arc::clone(&p5_release),
+    );
+    let runner = MockRunnerServer::start(move |_, call| {
+        let reply = multiparty_contract_reply(&call.prompt, false);
+        if call.prompt.contains("(epoch-1:phase_2_issue_structuring)") {
+            return MockRunnerReply::HoldUntilReleased {
+                notify_started: Arc::clone(&p2s),
+                release: Arc::clone(&p2r),
+                reply,
+            };
+        }
+        if call.prompt.contains("(epoch-1:phase_5_synthesis)") {
+            return MockRunnerReply::HoldUntilReleased {
+                notify_started: Arc::clone(&p5s),
+                release: Arc::clone(&p5r),
+                reply,
+            };
+        }
+        MockRunnerReply::Immediate {
+            reply,
+            emit_live_thinking: false,
+        }
+    })
+    .await?;
+    let (addr, token, state, _worker, shutdown, server) =
+        start_backend(dir.path(), Some(runner.addr)).await?;
+    let (status, created) = http_json(
+        addr,
+        "POST",
+        "/v1/discussions",
+        Some(&token),
+        Some(&multiparty_contract_payload()?),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let sid = created["sessionId"]
+        .as_str()
+        .ok_or("missing session")?
+        .to_owned();
+
+    tokio::time::timeout(Duration::from_secs(5), p2_started.notified()).await?;
+    let mid = "중간 개입: 규제 리스크도 반영하세요";
+    let queued = post_intervention(addr, &token, &sid, mid).await?;
+    assert_eq!(queued["status"], "running");
+    assert_eq!(queued["pendingInterventionsCount"], 1);
+    p2_release.notify_waiters();
+
+    tokio::time::timeout(Duration::from_secs(5), p5_started.notified()).await?;
+    let late = "종합 이후 질문: 도입 일정은 어떻게 되나요";
+    post_intervention(addr, &token, &sid, late).await?;
+    p5_release.notify_waiters();
+    collect_sse_until_done(addr, &format!("/v1/discussions/{sid}/stream"), &token).await?;
+    let finished = get_discussion(addr, &token, &sid).await?;
+    assert_epoch2_completed(&finished)?;
+
+    let turns = finished["turns"].as_array().ok_or("missing turns")?;
+    let human_turn = |text: &str| {
+        turns
+            .iter()
+            .find(|t| t["role"] == "human" && t["text"] == text)
+            .cloned()
+    };
+    let mid_turn = human_turn(mid).ok_or("mid-run intervention not consumed")?;
+    assert_eq!(mid_turn["stepLabel"], "직접 개입");
+    let late_turn = human_turn(late).ok_or("late intervention not consumed")?;
+    assert_eq!(late_turn["stepLabel"], "사용자 후속 질문");
+    let epoch1_conclusion = finished["epochCompletions"][0]["conclusionTurnSeq"]
+        .as_u64()
+        .ok_or("missing conclusion")?;
+    assert!(mid_turn["turnSeq"].as_u64() < Some(epoch1_conclusion));
+    assert!(late_turn["turnSeq"].as_u64() > Some(epoch1_conclusion));
+
+    {
+        let calls = runner.calls.lock().map_err(|_| "lock poisoned")?;
+        let prompt_of = |phase_id: &str| {
+            calls
+                .iter()
+                .find(|c| c.prompt.contains(&format!("({phase_id})")))
+                .map(|c| c.prompt.clone())
+        };
+        let p2_epoch1 = prompt_of("epoch-1:phase_2_issue_structuring").ok_or("missing P2")?;
+        assert!(!p2_epoch1.contains(mid), "queued after Phase 2 dispatched");
+        let draft_epoch1 = prompt_of("epoch-1:phase_3_5_resolution_draft").ok_or("missing P3.5")?;
+        assert!(draft_epoch1.contains(mid), "consumed at the next barrier");
+        let p5_epoch1 = prompt_of("epoch-1:phase_5_synthesis").ok_or("missing P5")?;
+        assert!(!p5_epoch1.contains(late));
+        let p2_epoch2 = prompt_of(EPOCH2_P2_ID).ok_or("missing epoch-2 P2")?;
+        assert!(p2_epoch2.contains(late) && p2_epoch2.contains(mid));
+    }
+
+    shutdown.cancel();
+    server.await??;
+    state.stop_admission();
+    state.drain().await;
+    Ok(())
+}
+
+/// Production recovery: a pre-fix follow-up left a completed epoch-1 session `partial` /
+/// `review_required` with the human turn committed and unattributed pending legacy steps at the
+/// tail, on a v6 database written before `epoch_archives_json` existed. The column migrates in,
+/// the row reads back, and a resume starts epoch 2 with the dangling steps dropped.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn multiparty_stuck_legacy_followup_shape_recovers_into_epoch2() -> TestResult {
+    let dir = TempDir::create("discussion-multiparty-stuck-followup")?;
+    let runner = MockRunnerServer::start(|_, call| MockRunnerReply::Immediate {
+        reply: multiparty_contract_reply(&call.prompt, false),
+        emit_live_thinking: false,
+    })
+    .await?;
+    let sid = {
+        let (addr, token, state, _worker, shutdown, server) =
+            start_backend(dir.path(), Some(runner.addr)).await?;
+        let (sid, epoch1) = create_and_run(addr, &token, None).await?;
+        assert_eq!(epoch1["status"], "completed");
+        shutdown.cancel();
+        server.await??;
+        state.stop_admission();
+        state.drain().await;
+        sid
+    };
+
+    let followup = "후속 질문: 소규모 팀에도 적용되나요";
+    {
+        let conn = Connection::open(dir.path().join("discussions.sqlite3"))?;
+        conn.execute_batch("ALTER TABLE discussion_sessions DROP COLUMN epoch_archives_json;")?;
+        let steps_json: String = conn.query_row(
+            "SELECT steps_json FROM discussion_sessions WHERE session_id = ?1",
+            [&sid],
+            |row| row.get(0),
+        )?;
+        let mut steps: Vec<Value> = serde_json::from_str(&steps_json)?;
+        let template = steps.last().cloned().ok_or("missing steps")?;
+        let base = steps.len();
+        for (offset, role) in ["a", "b", "moderator"].into_iter().enumerate() {
+            let mut step = template.clone();
+            step["stepIndex"] = json!(base + offset);
+            step["round"] = json!(3);
+            step["role"] = json!(role);
+            step["status"] = json!("pending");
+            step["shortLabel"] = json!("후속 응답");
+            step["title"] = json!("사용자 후속 질문 응답");
+            steps.push(step);
+            conn.execute(
+                "INSERT INTO discussion_step_identities (session_id, step_id, step_index) VALUES (?1, ?2, ?3)",
+                rusqlite::params![sid, format!("legacy-followup-{offset}"), i64::try_from(base + offset)?],
+            )?;
+        }
+        let next_seq: i64 = conn.query_row(
+            "SELECT MAX(turn_seq) + 1 FROM discussion_turns WHERE session_id = ?1",
+            [&sid],
+            |row| row.get(0),
+        )?;
+        conn.execute(
+            r"INSERT INTO discussion_turns (session_id, turn_seq, role, model, text, reasoning_summary,
+                job_id, round_index, step_label, is_steering, events_json, created_at_ms, latency_ms, step_id)
+              VALUES (?1, ?2, 'human', 'user', ?3, NULL, 'human-stuck', 3, '사용자 후속 질문', 1, '[]', 1, NULL, NULL)",
+            rusqlite::params![sid, next_seq, followup],
+        )?;
+        conn.execute(
+            "UPDATE discussion_sessions SET steps_json = ?1, status = 'partial', pause_reason = 'review_required', round_counter = 3, max_rounds = 3 WHERE session_id = ?2",
+            rusqlite::params![serde_json::to_string(&steps)?, sid],
+        )?;
+    }
+
+    let (addr, token, state, _worker, shutdown, server) =
+        start_backend(dir.path(), Some(runner.addr)).await?;
+    let stuck = get_discussion(addr, &token, &sid).await?;
+    assert_eq!(stuck["status"], "partial");
+    assert_eq!(
+        stuck["epochArchives"],
+        json!([]),
+        "migrated column reads back"
+    );
+    assert_eq!(
+        json_len(&stuck["steps"]),
+        json_len(&stuck["stepAttributions"]) + 3
+    );
+
+    let finished = resume_and_run(addr, &token, &sid, &json!({})).await?;
+    assert_epoch2_completed(&finished)?;
+    assert!(
+        finished["steps"]
+            .as_array()
+            .ok_or("missing steps")?
+            .iter()
+            .all(|s| s["shortLabel"] != "후속 응답"),
+        "dangling legacy steps are dropped"
+    );
+    {
+        let calls = runner.calls.lock().map_err(|_| "lock poisoned")?;
+        assert!(calls.iter().any(
+            |c| c.prompt.contains(&format!("({EPOCH2_P2_ID})")) && c.prompt.contains(followup)
+        ));
+    }
+
+    shutdown.cancel();
+    server.await??;
+    state.stop_admission();
+    state.drain().await;
+    Ok(())
+}
+
+/// Stopping mid-epoch-2 and resuming continues epoch 2: no second archive, completed
+/// continuation steps are not re-run.
+#[tokio::test]
+async fn multiparty_resume_mid_continuation_epoch_does_not_rearchive() -> TestResult {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = TempDir::create("discussion-multiparty-epoch2-resume")?;
+    let held = Arc::new(Notify::new());
+    let hold_once = Arc::new(AtomicBool::new(true));
+    let (started_ref, once_ref) = (Arc::clone(&held), Arc::clone(&hold_once));
+    let runner = MockRunnerServer::start(move |_, call| {
+        if call.prompt.contains("(epoch-2:phase_3_5_resolution_draft)")
+            && once_ref.swap(false, Ordering::SeqCst)
+        {
+            return MockRunnerReply::HoldUntilCancelled {
+                notify_started: Arc::clone(&started_ref),
+            };
+        }
+        MockRunnerReply::Immediate {
+            reply: multiparty_contract_reply(&call.prompt, false),
+            emit_live_thinking: false,
+        }
+    })
+    .await?;
+    let (addr, token, state, _worker, shutdown, server) =
+        start_backend(dir.path(), Some(runner.addr)).await?;
+    let (sid, _) = create_and_run(addr, &token, None).await?;
+    post_intervention(addr, &token, &sid, "후속 질문").await?;
+    tokio::time::timeout(Duration::from_secs(5), held.notified()).await?;
+    let (stop_status, _) = http_json(
+        addr,
+        "POST",
+        &format!("/v1/discussions/{sid}/stop"),
+        Some(&token),
+        None,
+    )
+    .await?;
+    assert_eq!(stop_status, StatusCode::OK);
+    collect_sse_until_done(addr, &format!("/v1/discussions/{sid}/stream"), &token).await?;
+    let stopped = get_discussion(addr, &token, &sid).await?;
+    assert_eq!(stopped["status"], "partial");
+    assert_eq!(json_len(&stopped["epochArchives"]), 1);
+    assert_eq!(epoch_numbers(&stopped), vec![1]);
+
+    let finished = resume_and_run(addr, &token, &sid, &json!({})).await?;
+    assert_epoch2_completed(&finished)?;
+    let p2_calls = runner
+        .calls
+        .lock()
+        .map_err(|_| "lock poisoned")?
+        .iter()
+        .filter(|c| c.prompt.contains(&format!("({EPOCH2_P2_ID})")))
+        .count();
+    assert_eq!(p2_calls, 1, "the completed epoch-2 Phase 2 is not re-run");
+
     shutdown.cancel();
     server.await??;
     state.stop_admission();

@@ -1,10 +1,14 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use heterarchy_orchestration_runtime::execution_supervisor::{
     CliRunEvent, MAX_ATTACHED_IMAGES, MAX_TOTAL_IMAGE_BYTES, RunnerActionKind, RunnerLiveEvent,
     RunnerProvider, validate_attached_image_paths,
 };
+use heterarchy_orchestration_runtime::swarm_autonomous::model_catalog::{
+    ModelCatalog, active_model_catalog,
+};
+use heterarchy_orchestration_sessions::CliEngine;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -14,9 +18,25 @@ pub(super) const MAX_GOAL_CHARS: usize = 64_000;
 pub(super) const MAX_TITLE_CHARS: usize = 200;
 pub(super) const MAX_BRANCH_LABEL_CHARS: usize = 160;
 pub(super) const MAX_INTERVENTION_CHARS: usize = 32_000;
-pub(super) const MAX_ATTACHED_SKILLS: usize = 32;
-pub(super) const MAX_SKILL_INSTRUCTION_CHARS: usize = 16_000;
-pub(super) const MAX_TOTAL_SKILL_CHARS: usize = 48_000;
+pub const MAX_ATTACHED_SKILLS: usize = 32;
+pub const MAX_SKILL_INSTRUCTION_TOKENS: usize = 16_000;
+pub const MAX_SKILL_INSTRUCTION_BYTES: usize = MAX_SKILL_INSTRUCTION_TOKENS * 3;
+pub const STANDARD_PROMPT_TOKENS: usize = 80_000;
+pub const STANDARD_PROMPT_BYTES: usize = STANDARD_PROMPT_TOKENS * 3;
+pub const DEEP_PROMPT_TOKENS: usize = 200_000;
+pub const DEEP_PROMPT_BYTES: usize = DEEP_PROMPT_TOKENS * 3;
+pub const STANDARD_SEAT_SKILL_TOKENS: usize = 24_000;
+pub const DEEP_SEAT_SKILL_TOKENS: usize = 48_000;
+pub const STANDARD_SESSION_UNIQUE_SKILL_TOKENS: usize = 96_000;
+pub const DEEP_SESSION_UNIQUE_SKILL_TOKENS: usize = 160_000;
+pub const STANDARD_ASSISTANT_BRIEF_TOTAL_TOKENS: usize = 6_000;
+pub const STANDARD_ASSISTANT_BRIEF_TOTAL_BYTES: usize = STANDARD_ASSISTANT_BRIEF_TOTAL_TOKENS * 3;
+pub const STANDARD_ASSISTANT_BRIEF_SINGLE_TOKENS: usize = 3_500;
+pub const STANDARD_ASSISTANT_BRIEF_SINGLE_BYTES: usize = STANDARD_ASSISTANT_BRIEF_SINGLE_TOKENS * 3;
+pub const DEEP_ASSISTANT_BRIEF_TOTAL_TOKENS: usize = 16_000;
+pub const DEEP_ASSISTANT_BRIEF_TOTAL_BYTES: usize = DEEP_ASSISTANT_BRIEF_TOTAL_TOKENS * 3;
+pub const DEEP_ASSISTANT_BRIEF_SINGLE_TOKENS: usize = 9_000;
+pub const DEEP_ASSISTANT_BRIEF_SINGLE_BYTES: usize = DEEP_ASSISTANT_BRIEF_SINGLE_TOKENS * 3;
 pub(super) const MAX_LIVE_EVENTS_PER_STEP: usize = 128;
 pub(super) const MAX_PERSONA_INSTRUCTIONS_CHARS: usize = 16_000;
 pub(crate) const MAX_DISCUSSION_ASSISTANTS_PER_SEAT: u8 = 3;
@@ -28,6 +48,72 @@ pub const MAX_ACTIVE_DISCUSSION_ISSUES: usize = 5;
 pub const MAX_MODERATOR_PROMPT_CHARS: usize = 32_000;
 pub const MAX_PARTICIPANT_ID_CHARS: usize = 64;
 pub(crate) const ASSISTANT_SKILL_SCOPE_SUFFIX: &str = ":assistant";
+
+/// Canonical UTF-8 token estimator shared identically across Rust, Python, and TypeScript:
+/// `ceil(utf8_bytes / 3)`.
+#[must_use]
+pub const fn estimate_tokens_utf8(text: &str) -> usize {
+    text.len().div_ceil(3)
+}
+
+/// Session context and skill budget tier (`"standard"` or `"deep"`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DiscussionContextPreset {
+    #[default]
+    Standard,
+    Deep,
+}
+
+impl DiscussionContextPreset {
+    #[must_use]
+    pub const fn max_prompt_tokens(self) -> usize {
+        match self {
+            Self::Standard => STANDARD_PROMPT_TOKENS,
+            Self::Deep => DEEP_PROMPT_TOKENS,
+        }
+    }
+
+    #[must_use]
+    pub const fn max_prompt_bytes(self) -> usize {
+        match self {
+            Self::Standard => STANDARD_PROMPT_BYTES,
+            Self::Deep => DEEP_PROMPT_BYTES,
+        }
+    }
+
+    #[must_use]
+    pub const fn max_seat_skill_tokens(self) -> usize {
+        match self {
+            Self::Standard => STANDARD_SEAT_SKILL_TOKENS,
+            Self::Deep => DEEP_SEAT_SKILL_TOKENS,
+        }
+    }
+
+    #[must_use]
+    pub const fn max_session_unique_skill_tokens(self) -> usize {
+        match self {
+            Self::Standard => STANDARD_SESSION_UNIQUE_SKILL_TOKENS,
+            Self::Deep => DEEP_SESSION_UNIQUE_SKILL_TOKENS,
+        }
+    }
+
+    #[must_use]
+    pub const fn max_assistant_brief_total_bytes(self) -> usize {
+        match self {
+            Self::Standard => STANDARD_ASSISTANT_BRIEF_TOTAL_BYTES,
+            Self::Deep => DEEP_ASSISTANT_BRIEF_TOTAL_BYTES,
+        }
+    }
+
+    #[must_use]
+    pub const fn max_assistant_brief_single_bytes(self) -> usize {
+        match self {
+            Self::Standard => STANDARD_ASSISTANT_BRIEF_SINGLE_BYTES,
+            Self::Deep => DEEP_ASSISTANT_BRIEF_SINGLE_BYTES,
+        }
+    }
+}
 
 /// Compute lowercase hex SHA-256 digest for arbitrary bytes (e.g. verified local evidence files).
 #[must_use]
@@ -46,13 +132,21 @@ pub fn sha256_hex(input: &str) -> String {
     sha256_bytes_hex(input.as_bytes())
 }
 
-/// Returns `true` iff `(provider, model_id)` belongs to the frozen 6-model
-/// backstage Discussion assistant pool (provider-independent of parent seat):
-/// - Codex: `gpt-6.1-terra`, `gpt-6-luna`
-/// - AGY: `gemini-4-hydrogen`, `gemini-4-neon`
-/// - Claude: `claude-sonnet-5-5`, `claude-haiku-5-5`
+fn strip_baked_assistant_suffix(raw: &str) -> &str {
+    ["-low", "-medium", "-high", "-xhigh", "-extra", "-max"]
+        .into_iter()
+        .find_map(|suffix| raw.strip_suffix(suffix))
+        .unwrap_or(raw)
+}
+
+/// Returns `true` iff `(provider, model_id)` belongs to `catalog`'s backstage Discussion
+/// assistant pool (provider-independent of parent seat).
 #[must_use]
-pub fn is_allowed_discussion_assistant_model(provider: RunnerProvider, model_id: &str) -> bool {
+pub fn is_allowed_discussion_assistant_model_in(
+    catalog: &ModelCatalog,
+    provider: RunnerProvider,
+    model_id: &str,
+) -> bool {
     if heterarchy_orchestration_sessions::is_retired_model_id(model_id) {
         return false;
     }
@@ -60,21 +154,47 @@ pub fn is_allowed_discussion_assistant_model(provider: RunnerProvider, model_id:
     if trimmed.is_empty() {
         return false;
     }
+    let full_without_colon = trimmed
+        .split_once(':')
+        .map_or(trimmed, |(head, _)| head)
+        .trim()
+        .to_ascii_lowercase();
+
     let without_provider = trimmed.rsplit('/').next().unwrap_or(trimmed);
-    let without_colon = without_provider
+    let leaf_without_colon = without_provider
         .split_once(':')
         .map_or(without_provider, |(head, _)| head)
-        .trim();
-    let lower = without_colon.to_ascii_lowercase();
-    let base = ["-low", "-medium", "-high", "-xhigh", "-extra", "-max"]
-        .into_iter()
-        .find_map(|suffix| lower.strip_suffix(suffix))
-        .unwrap_or(lower.as_str());
-    match provider {
-        RunnerProvider::Codex => matches!(base, "gpt-6.1-terra" | "gpt-6-luna"),
-        RunnerProvider::Agy => matches!(base, "gemini-4-hydrogen" | "gemini-4-neon"),
-        RunnerProvider::Claude => matches!(base, "claude-sonnet-5-5" | "claude-haiku-5-5"),
+        .trim()
+        .to_ascii_lowercase();
+
+    let expected_engine = match provider {
+        RunnerProvider::Codex => CliEngine::Codex,
+        RunnerProvider::Agy => CliEngine::Agy,
+        RunnerProvider::Claude => CliEngine::Claude,
+    };
+    let matches_candidate = |candidate: &str| {
+        catalog
+            .discussion_assistant_model_ids
+            .iter()
+            .any(|id| id.eq_ignore_ascii_case(candidate))
+            && catalog.models.iter().any(|spec| {
+                spec.id.eq_ignore_ascii_case(candidate) && spec.provider == expected_engine
+            })
+    };
+    if matches_candidate(&full_without_colon) || matches_candidate(&leaf_without_colon) {
+        return true;
     }
+    let full_base = strip_baked_assistant_suffix(&full_without_colon);
+    let leaf_base = strip_baked_assistant_suffix(&leaf_without_colon);
+    matches_candidate(full_base) || matches_candidate(leaf_base)
+}
+
+/// Returns `true` iff `(provider, model_id)` belongs to the active model catalog's
+/// backstage Discussion assistant pool (provider-independent of parent seat).
+#[must_use]
+pub fn is_allowed_discussion_assistant_model(provider: RunnerProvider, model_id: &str) -> bool {
+    let catalog = active_model_catalog();
+    is_allowed_discussion_assistant_model_in(&catalog, provider, model_id)
 }
 
 /// Error returned when validating Discussion API input payloads.
@@ -434,6 +554,8 @@ pub struct DiscussionSeatSpecWire {
     pub provider: RunnerProvider,
     pub model_id: String,
     pub effect: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attached_skills: Vec<String>,
     #[serde(default)]
     pub assistant_count: u8,
     #[serde(default)]
@@ -748,6 +870,8 @@ pub struct DiscussionSpecWire {
     pub reference_scope: Option<DiscussionReferenceScopeWire>,
     #[serde(default = "default_max_concurrency")]
     pub max_concurrency: u32,
+    #[serde(default)]
+    pub context_preset: DiscussionContextPreset,
     pub frozen_at_ms: i64,
     pub spec_sha256: String,
 }
@@ -838,6 +962,15 @@ pub struct DiscussionBudgetStateWire {
     pub required_extra_calls_min: Option<u32>,
     #[serde(default)]
     pub required_extra_calls_max: Option<u32>,
+    /// Optional phase the current top-up wait is for (`None` when not waiting, or when the wait
+    /// is not tied to one optional phase). A resume that still cannot afford this phase is the
+    /// user's decision to skip it.
+    #[serde(default)]
+    pub waiting_phase_id: Option<String>,
+    /// Optional phases the user chose not to fund (resumed without a sufficient top-up); never
+    /// asked about again.
+    #[serde(default)]
+    pub top_up_declined_phases: Vec<String>,
 }
 
 const fn default_draft_reserve() -> u32 {
@@ -851,7 +984,7 @@ const fn default_max_extra_review() -> u32 {
 impl DiscussionBudgetStateWire {
     /// Construct a validated budget state for `debater_count` (`N` in `2..=8`).
     ///
-    /// Recommended default is `3N + 6`; minimum closing-safe floor is `2N + 3`
+    /// Recommended default is `4N + 6`; minimum closing-safe floor is `2N + 3`
     /// (Phase 1 `N` + Phase 2 `1` + Phase 3.5 `1` + Closing `N + 1`).
     pub(crate) fn for_debater_count(
         debater_count: usize,
@@ -862,6 +995,10 @@ impl DiscussionBudgetStateWire {
 
     /// Construct a validated budget state for `debater_count` (`N` in `2..=8`) and configured
     /// total backstage assistants across debaters (`AC10`, `AC13`, `AC23`).
+    ///
+    /// Recommended default `4N + 6 + 2A` funds Phase 1 (`N`), Phase 2 (`1`), Phase 3 cross review
+    /// (`N`), the Phase 3 rebuttal round (`N`), the Phase 3.5 draft (`1`), Closing (`N + 1`) and
+    /// headroom for repairs/re-ask, plus two calls per configured assistant (`A`).
     pub(crate) fn for_roster(
         debater_count: usize,
         total_assistants: u32,
@@ -875,7 +1012,7 @@ impl DiscussionBudgetStateWire {
         let n = u32::try_from(debater_count).unwrap_or(8);
         let closing_reserve = n + 1; // Phase 4 (N) + Phase 5 (1)
         let min_floor = 2 * n + 3; // Phase 1 (N) + Phase 2 (1) + Phase 3.5 (1) + Closing (N + 1)
-        let recommended_default = (3 * n + 6)
+        let recommended_default = (4 * n + 6)
             .saturating_add(total_assistants.saturating_mul(2))
             .min(256);
         let total = requested_total.unwrap_or(recommended_default);
@@ -902,6 +1039,8 @@ impl DiscussionBudgetStateWire {
             budget_exhausted_waiting: false,
             required_extra_calls_min: None,
             required_extra_calls_max: None,
+            waiting_phase_id: None,
+            top_up_declined_phases: Vec::new(),
         })
     }
 
@@ -1013,6 +1152,16 @@ impl DiscussionBudgetStateWire {
         true
     }
 
+    /// Refund one pre-deducted closing call proven never to have registered a Runner attempt.
+    pub const fn refund_closing_call(&mut self) {
+        self.closing_calls_used = self.closing_calls_used.saturating_sub(1);
+    }
+
+    /// Refund one pre-deducted general call proven never to have registered a Runner attempt.
+    pub const fn refund_general_call(&mut self) {
+        self.general_calls_used = self.general_calls_used.saturating_sub(1);
+    }
+
     /// Distinct debater seats a plan proposed by the next moderator call may assign without
     /// invading Closing Reserve or the protected draft slot: optional headroom left after the
     /// moderator call itself and `follow_up_reserved` later calls are charged.
@@ -1064,11 +1213,95 @@ impl DiscussionBudgetStateWire {
         self.required_extra_calls_max = Some(required_max);
     }
 
-    /// Drop the waiting-for-top-up marker (the session runs again).
-    pub const fn clear_top_up_wait(&mut self) {
+    /// Park this budget as waiting for a top-up that funds the optional phase `phase_id`; resuming
+    /// without enough budget for it declines that phase (see [`Self::decline_top_up`]).
+    pub fn mark_waiting_for_phase_top_up(
+        &mut self,
+        phase_id: &str,
+        required_min: u32,
+        required_max: u32,
+    ) {
+        self.mark_waiting_for_top_up(required_min, required_max);
+        self.waiting_phase_id = Some(phase_id.to_owned());
+    }
+
+    /// Drop the waiting-for-top-up marker, including the phase it was for (the session runs again).
+    pub fn clear_top_up_wait(&mut self) {
         self.budget_exhausted_waiting = false;
         self.required_extra_calls_min = None;
         self.required_extra_calls_max = None;
+        self.waiting_phase_id = None;
+    }
+
+    /// The user declined to fund the optional phase `phase_id`; it is skipped from now on.
+    pub fn decline_top_up(&mut self, phase_id: &str) {
+        if !self.top_up_declined(phase_id) {
+            self.top_up_declined_phases.push(phase_id.to_owned());
+        }
+    }
+
+    #[must_use]
+    pub fn top_up_declined(&self, phase_id: &str) -> bool {
+        self.top_up_declined_phases.iter().any(|p| p == phase_id)
+    }
+
+    /// Calls a continuation epoch needs at minimum: Phase 2 (`1`) + Phase 3.5 draft (`1`) +
+    /// a fully funded Closing Reserve (`N + 1`).
+    #[must_use]
+    pub const fn epoch_start_min_calls(&self) -> u32 {
+        self.debater_count.saturating_add(3)
+    }
+
+    /// Calls a continuation epoch can spend at most: Phase 2 (`1`) + cross review (`N`) +
+    /// rebuttal (`N`) + draft (`1`) + re-ask (`N`) + refreshed draft (`1`) + Closing (`N + 1`)
+    /// = `4N + 4`, plus one call per configured assistant in each of the three debater question
+    /// rounds (`3A`).
+    #[must_use]
+    pub const fn epoch_full_calls(&self, total_assistants: u32) -> u32 {
+        self.debater_count
+            .saturating_mul(4)
+            .saturating_add(4)
+            .saturating_add(total_assistants.saturating_mul(3))
+    }
+
+    /// Calls still available under the total limit.
+    #[must_use]
+    pub const fn remaining_total_calls(&self) -> u32 {
+        self.total_call_limit
+            .saturating_sub(self.total_calls_used())
+    }
+
+    /// A continuation epoch is startable when the remaining calls fund its minimum.
+    #[must_use]
+    pub const fn can_start_epoch(&self) -> bool {
+        self.remaining_total_calls() >= self.epoch_start_min_calls()
+    }
+
+    /// Top-up range `(min, max)` that makes a continuation epoch startable (min) or fully
+    /// fundable (max).
+    #[must_use]
+    pub const fn epoch_start_shortfall(&self, total_assistants: u32) -> (u32, u32) {
+        let remaining = self.remaining_total_calls();
+        (
+            self.epoch_start_min_calls().saturating_sub(remaining),
+            self.epoch_full_calls(total_assistants)
+                .saturating_sub(remaining),
+        )
+    }
+
+    /// Re-arm the pools for a continuation epoch: a fresh Closing Reserve (`N + 1`) on top of
+    /// the closing calls already spent, the rest of the total as general pool, a protected draft
+    /// slot again and a fresh re-ask allowance. Spent counters are kept (they are cumulative).
+    pub fn begin_epoch(&mut self) {
+        self.closing_reserve_calls = self
+            .closing_calls_used
+            .saturating_add(self.debater_count.saturating_add(1));
+        self.general_pool_limit = self
+            .total_call_limit
+            .saturating_sub(self.closing_reserve_calls);
+        self.draft_published = false;
+        self.extra_review_cycles_used = 0;
+        self.clear_top_up_wait();
     }
 
     /// Add explicit user-authorized budget for follow-up epochs (`AC19`: never auto-increased).
@@ -1080,6 +1313,26 @@ impl DiscussionBudgetStateWire {
         self.general_pool_limit = self.general_pool_limit.saturating_add(extra_calls);
         self.clear_top_up_wait();
     }
+}
+
+/// Working state of a finished multi-party epoch, archived when a continuation epoch starts
+/// (the session's `issues`/`phasePlans`/`resolutionDrafts`/`finalStances`/`outcomeAxes` then
+/// restart for the new epoch).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscussionEpochArchiveWire {
+    pub epoch_number: u32,
+    pub archived_at_ms: i64,
+    #[serde(default)]
+    pub issues: Vec<DiscussionIssueWire>,
+    #[serde(default)]
+    pub phase_plans: Vec<DiscussionPhasePlanWire>,
+    #[serde(default)]
+    pub resolution_drafts: Vec<DiscussionResolutionDraftWire>,
+    #[serde(default)]
+    pub final_stances: Vec<DiscussionFinalStanceWire>,
+    #[serde(default)]
+    pub outcome_axes: Option<DiscussionOutcomeAxesWire>,
 }
 
 /// One structured deliberation issue tracked from Phase 2 through Phase 5.
@@ -1117,6 +1370,11 @@ pub struct DiscussionPhasePlanAssignmentWire {
     pub parallelizable: bool,
     #[serde(default)]
     pub max_response_chars: Option<u32>,
+    /// Seat that asked this question, set authoritatively by the engine when it stores a plan
+    /// (the moderator for Phase 2 / re-ask plans, the critic for rebuttal plans); a value a model
+    /// emits is overwritten.
+    #[serde(default)]
+    pub asked_by_participant_id: Option<String>,
 }
 
 /// Validated Phase 3 (or 2nd cross-review cycle) execution plan proposed by the Moderator.
@@ -1556,6 +1814,10 @@ pub struct CreateDiscussionRequest {
     #[serde(default)]
     pub enable_web_search: Option<bool>,
     #[serde(default)]
+    pub enable_ui_mockups: Option<bool>,
+    #[serde(default)]
+    pub context_preset: Option<DiscussionContextPreset>,
+    #[serde(default)]
     pub attached_skills: Vec<String>,
     #[serde(default)]
     pub skill_instructions: Vec<DiscussionSkillInstructionWire>,
@@ -1638,6 +1900,9 @@ pub struct ForkDiscussionRequest {
     /// Explicitly opt into upgrading the forked branch onto the current bundled prompt assets.
     #[serde(default)]
     pub apply_current_prompt_bundle: Option<bool>,
+    /// Optional context/skill preset override; inherits parent preset when omitted.
+    #[serde(default)]
+    pub context_preset: Option<DiscussionContextPreset>,
 }
 
 /// Request body for `POST /v1/discussions/{session_id}/plan-handoff`.
@@ -1871,6 +2136,7 @@ impl From<RunnerLiveEvent> for DiscussionLiveEventWire {
 /// Complete durable Discussion session projection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[allow(clippy::struct_excessive_bools)]
 pub struct DiscussionSessionResponse {
     pub session_id: String,
     pub request_id: String,
@@ -1891,6 +2157,10 @@ pub struct DiscussionSessionResponse {
     #[serde(default)]
     pub image_paths: Vec<String>,
     pub enable_web_search: bool,
+    #[serde(default)]
+    pub enable_ui_mockups: bool,
+    #[serde(default)]
+    pub context_preset: DiscussionContextPreset,
     pub round_counter: u32,
     pub max_rounds: u32,
     pub steps: Vec<DiscussionStepWire>,
@@ -1938,6 +2208,10 @@ pub struct DiscussionSessionResponse {
     pub step_attributions: Vec<DiscussionStepAttributionWire>,
     #[serde(default)]
     pub assistant_receipts: Vec<DiscussionAssistantReceiptWire>,
+    /// Archived working state of finished multi-party epochs (oldest first); the working epoch
+    /// is `epochArchives.len() + 1`.
+    #[serde(default)]
+    pub epoch_archives: Vec<DiscussionEpochArchiveWire>,
     #[serde(default)]
     pub adr_receipt: Option<DiscussionAdrReceiptWire>,
     #[serde(default)]
@@ -2015,6 +2289,8 @@ pub struct DiscussionSessionSummaryWire {
     pub pause_reason: Option<String>,
     #[serde(default)]
     pub protocol_id: Option<String>,
+    #[serde(default)]
+    pub context_preset: DiscussionContextPreset,
     pub revision: u64,
     pub started_at_ms: i64,
     #[serde(default)]
@@ -2088,6 +2364,7 @@ pub(crate) struct NormalizedCreateDiscussion {
     pub models: DiscussionModelsWire,
     pub participants: Vec<DiscussionParticipantSpecWire>,
     pub budget: DiscussionBudgetStateWire,
+    pub context_preset: DiscussionContextPreset,
     pub max_concurrency: u32,
     pub max_rounds: u32,
     pub multi_party_explicit: bool,
@@ -2134,7 +2411,7 @@ pub(crate) fn participants_from_legacy_models(
             persona_snapshot: a_persona.map(to_snapshot),
             moderator_system_prompt_id: None,
             moderator_system_prompt_snapshot: None,
-            attached_skills: Vec::new(),
+            attached_skills: models.a.attached_skills.clone(),
             reference_scope: None,
             assistant_count: models.a.assistant_count,
             assistant: models.a.assistant.clone(),
@@ -2155,7 +2432,7 @@ pub(crate) fn participants_from_legacy_models(
             persona_snapshot: b_persona.map(to_snapshot),
             moderator_system_prompt_id: None,
             moderator_system_prompt_snapshot: None,
-            attached_skills: Vec::new(),
+            attached_skills: models.b.attached_skills.clone(),
             reference_scope: None,
             assistant_count: models.b.assistant_count,
             assistant: models.b.assistant.clone(),
@@ -2176,7 +2453,7 @@ pub(crate) fn participants_from_legacy_models(
             persona_snapshot: mod_persona.map(to_snapshot),
             moderator_system_prompt_id: None,
             moderator_system_prompt_snapshot: None,
-            attached_skills: Vec::new(),
+            attached_skills: models.moderator.attached_skills.clone(),
             reference_scope: None,
             assistant_count: 0,
             assistant: None,
@@ -2212,6 +2489,7 @@ pub(crate) fn legacy_models_from_participants(
         provider: p.provider,
         model_id: p.model_id.clone(),
         effect: p.effect.clone(),
+        attached_skills: p.attached_skills.clone(),
         assistant_count: if p.role == DiscussionSeatRole::Moderator {
             0
         } else {
@@ -2240,7 +2518,7 @@ pub(crate) fn compute_spec_sha256(spec: &DiscussionSpecWire) -> String {
 pub(crate) const PROMPT_BUNDLE_ENCODING_VERSION: u32 = 1;
 pub(crate) const SUPPORTED_PROMPT_ASSEMBLER_VERSION: u32 = 1;
 pub(crate) const SUPPORTED_OUTPUT_SCHEMA_VERSION: u32 = 1;
-pub(crate) const CURRENT_PROMPT_BUNDLE_VERSION: &str = "2026.12.v1";
+pub(crate) const CURRENT_PROMPT_BUNDLE_VERSION: &str = "2026.12.v2";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -2445,6 +2723,7 @@ impl DiscussionFrozenPromptBundle {
 pub(crate) fn validate_participants(
     participants: &mut [DiscussionParticipantSpecWire],
 ) -> Result<(), DiscussionValidationError> {
+    let catalog = active_model_catalog();
     let mut moderator_count = 0usize;
     let mut debater_count = 0usize;
     let mut seen_ids = HashSet::new();
@@ -2516,10 +2795,11 @@ pub(crate) fn validate_participants(
                     provider: seat.provider,
                     model_id: seat.model_id.clone(),
                     effect: seat.effect.clone(),
+                    attached_skills: Vec::new(),
                     assistant_count: seat.assistant_count,
                     assistant: seat.assistant.clone(),
                 };
-                validate_seat_assistants(&mut temp, DiscussionParticipantRole::A)?;
+                validate_seat_assistants(&catalog, &mut temp, DiscussionParticipantRole::A)?;
                 seat.assistant = temp.assistant;
             }
         }
@@ -2539,6 +2819,7 @@ pub(crate) fn validate_participants(
 }
 
 pub(crate) fn participants_contain_retired(participants: &[DiscussionParticipantSpecWire]) -> bool {
+    let catalog = active_model_catalog();
     participants.iter().any(|seat| {
         (seat.role == DiscussionSeatRole::Moderator
             && (seat.assistant_count > 0 || seat.assistant.is_some()))
@@ -2547,7 +2828,8 @@ pub(crate) fn participants_contain_retired(participants: &[DiscussionParticipant
                 heterarchy_orchestration_sessions::is_retired_model_id(&assistant.model_id)
                     || heterarchy_orchestration_sessions::is_retired_model_id(&assistant.id)
                     || (seat.assistant_count > 0
-                        && !is_allowed_discussion_assistant_model(
+                        && !is_allowed_discussion_assistant_model_in(
+                            &catalog,
                             assistant.provider,
                             &assistant.model_id,
                         ))
@@ -2604,6 +2886,10 @@ pub(crate) fn validate_moderator_prompt_upsert(
 /// - duplicate assignments for the same `(participantId, issueId)`
 /// - nonexistent or future `sourceTurnSeq` (`> max_committed_turn_seq`)
 /// - unknown `issueId`
+/// - self-directed assignments: `participantId` equal to the debater who authored
+///   `sourceTurnSeq` (`turn_authors`: committed `turnSeq -> participantId`). Cross review asks a
+///   debater to verify/rebut ANOTHER debater's claim; the author answers in the engine-derived
+///   rebuttal round. A `null` source or a moderator/human source turn stays valid.
 ///
 /// Budget is deliberately not checked here: a structurally valid plan that exceeds the budget is
 /// not a format error (repair cannot fix it), see [`phase_plan_budget_shortfall`].
@@ -2611,6 +2897,7 @@ pub(crate) fn validate_phase_plan_before_dispatch(
     spec: &DiscussionSpecWire,
     plan: &ModeratorPhasePlanEnvelope,
     max_committed_turn_seq: u32,
+    turn_authors: &HashMap<u32, &str>,
 ) -> Result<(), DiscussionValidationError> {
     if plan.issues.is_empty() {
         return Err(DiscussionValidationError::InvalidInput(
@@ -2661,6 +2948,15 @@ pub(crate) fn validate_phase_plan_before_dispatch(
         {
             return Err(DiscussionValidationError::InvalidInput(
                 "PhasePlan assignment references nonexistent or future sourceTurnSeq.",
+            ));
+        }
+        if let Some(src_seq) = assignment.source_turn_seq
+            && let Some(&author) = turn_authors.get(&src_seq)
+            && valid_debaters.contains(author)
+            && author == assignment.participant_id
+        {
+            return Err(DiscussionValidationError::InvalidInput(
+                "PhasePlan assignment is self-directed: its participantId authored the sourceTurnSeq turn. Assign each question to a DIFFERENT debater who must verify or rebut that claim (name the opponent's specific premise, number or evidence in question); never ask a debater about their own claim, the author's answer is scheduled automatically in the rebuttal round.",
             ));
         }
     }
@@ -2731,17 +3027,25 @@ pub(crate) fn normalize_skill_id_list(
 
 /// Validate resolved bodies without trimming or truncating the frozen instructions.
 /// Fork persistence must also call this on the effective inherited/replaced collection.
+///
+/// Enforces:
+/// 1. Max 32 skill bindings (`MAX_ATTACHED_SKILLS`).
+/// 2. Per single skill cap: `<= 16_000` UTF-8 tokens (`48_000` bytes).
+/// 3. Session unique cap (deduplicated by `(id, sha256(content))`): `96_000` (`Standard`) / `160_000` (`Deep`).
+/// 4. Per-seat injected cap (room `None` + target scope `Some(pid)` or `Some("{pid}:assistant")`,
+///    deduplicated by `(id, sha256(content))`): `24_000` (`Standard`) / `48_000` (`Deep`).
 pub(crate) fn validate_skill_instructions(
     skills: &mut [DiscussionSkillInstructionWire],
+    preset: DiscussionContextPreset,
 ) -> Result<(), DiscussionValidationError> {
     if skills.len() > MAX_ATTACHED_SKILLS {
         return Err(DiscussionValidationError::InvalidInput(
             "Too many skill instructions supplied (maximum 32).",
         ));
     }
-    let mut total_skill_chars = 0usize;
     let mut seen_keys = HashSet::new();
-    for skill in skills {
+    let mut analyzed: Vec<(Option<&str>, String, String, usize)> = Vec::with_capacity(skills.len());
+    for skill in skills.iter_mut() {
         let trimmed_id = skill.id.trim();
         skill.id = trimmed_id
             .strip_prefix('$')
@@ -2764,14 +3068,15 @@ pub(crate) fn validate_skill_instructions(
                 ));
             }
         }
-        let content_chars = skill.content.chars().count();
-        if skill.id.is_empty()
-            || skill.name.is_empty()
-            || skill.content.trim().is_empty()
-            || content_chars > MAX_SKILL_INSTRUCTION_CHARS
-        {
+        if skill.id.is_empty() || skill.name.is_empty() || skill.content.trim().is_empty() {
             return Err(DiscussionValidationError::InvalidInput(
-                "Skill instruction payload is invalid or exceeds bounds.",
+                "Skill instruction payload is invalid or empty.",
+            ));
+        }
+        let tokens = estimate_tokens_utf8(&skill.content);
+        if tokens > MAX_SKILL_INSTRUCTION_TOKENS {
+            return Err(DiscussionValidationError::InvalidInput(
+                "Skill instruction exceeds the 16000-token per-skill limit.",
             ));
         }
         if !seen_keys.insert((skill.participant_id.clone(), skill.id.clone())) {
@@ -2779,11 +3084,82 @@ pub(crate) fn validate_skill_instructions(
                 "Duplicate skill instruction (participantId, id).",
             ));
         }
-        total_skill_chars += content_chars;
-        if total_skill_chars > MAX_TOTAL_SKILL_CHARS {
-            return Err(DiscussionValidationError::InvalidInput(
-                "Combined skill instructions exceed maximum budget.",
-            ));
+        let content_hash = sha256_hex(&skill.content);
+        analyzed.push((
+            skill.participant_id.as_deref(),
+            skill.id.clone(),
+            content_hash,
+            tokens,
+        ));
+    }
+
+    enforce_skill_token_budgets(&analyzed, preset)
+}
+
+fn enforce_skill_token_budgets(
+    analyzed: &[(Option<&str>, String, String, usize)],
+    preset: DiscussionContextPreset,
+) -> Result<(), DiscussionValidationError> {
+    // 1. Session-wide unique skill cap deduplicated by (id, sha256(content)).
+    let mut session_unique: HashMap<(&str, &str), usize> = HashMap::new();
+    for (_, id, hash, tokens) in analyzed {
+        session_unique
+            .entry((id.as_str(), hash.as_str()))
+            .or_insert(*tokens);
+    }
+    let session_unique_tokens: usize = session_unique.values().sum();
+    if session_unique_tokens > preset.max_session_unique_skill_tokens() {
+        return Err(DiscussionValidationError::InvalidInput(match preset {
+            DiscussionContextPreset::Standard => {
+                "Combined unique skill instructions exceed the 96000-token session limit for standard preset."
+            }
+            DiscussionContextPreset::Deep => {
+                "Combined unique skill instructions exceed the 160000-token session limit for deep preset."
+            }
+        }));
+    }
+
+    // 2. Per-seat / per-assistant injected skill cap: room (None) union scope, deduped by (id, sha256).
+    let seat_cap = preset.max_seat_skill_tokens();
+    let seat_exceeded_err = match preset {
+        DiscussionContextPreset::Standard => {
+            "Injected skill instructions for a seat or assistant exceed the 24000-token per-seat limit for standard preset."
+        }
+        DiscussionContextPreset::Deep => {
+            "Injected skill instructions for a seat or assistant exceed the 48000-token per-seat limit for deep preset."
+        }
+    };
+    let mut room_unique: HashMap<(&str, &str), usize> = HashMap::new();
+    let mut distinct_scopes: Vec<&str> = Vec::new();
+    let mut seen_scopes: HashSet<&str> = HashSet::new();
+    for (scope, id, hash, tokens) in analyzed {
+        match scope {
+            None => {
+                room_unique
+                    .entry((id.as_str(), hash.as_str()))
+                    .or_insert(*tokens);
+            }
+            Some(pid) => {
+                if seen_scopes.insert(*pid) {
+                    distinct_scopes.push(*pid);
+                }
+            }
+        }
+    }
+    if room_unique.values().sum::<usize>() > seat_cap {
+        return Err(DiscussionValidationError::InvalidInput(seat_exceeded_err));
+    }
+    for scope_id in distinct_scopes {
+        let mut scope_unique = room_unique.clone();
+        for (scope, id, hash, tokens) in analyzed {
+            if *scope == Some(scope_id) {
+                scope_unique
+                    .entry((id.as_str(), hash.as_str()))
+                    .or_insert(*tokens);
+            }
+        }
+        if scope_unique.values().sum::<usize>() > seat_cap {
+            return Err(DiscussionValidationError::InvalidInput(seat_exceeded_err));
         }
     }
     Ok(())
@@ -2917,7 +3293,8 @@ pub(crate) fn normalize_create_request(
             "Too many attached skills supplied across room, seats, and assistants.",
         ));
     }
-    validate_skill_instructions(&mut request.skill_instructions)?;
+    let context_preset = request.context_preset.unwrap_or_default();
+    validate_skill_instructions(&mut request.skill_instructions, context_preset)?;
     validate_skill_participants(&request.skill_instructions, &participants)?;
     request.image_paths = validate_attached_image_paths(&request.image_paths)
         .map_err(DiscussionValidationError::InvalidInput)?;
@@ -2949,6 +3326,7 @@ pub(crate) fn normalize_create_request(
         models,
         participants,
         budget,
+        context_preset,
         max_concurrency,
         max_rounds,
         multi_party_explicit,
@@ -3219,8 +3597,17 @@ pub(crate) fn validate_resume_request(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn validate_fork_request(
+    request: ForkDiscussionRequest,
+) -> Result<ForkDiscussionRequest, DiscussionValidationError> {
+    let effective_preset = request.context_preset.unwrap_or_default();
+    validate_fork_request_with_preset(request, effective_preset)
+}
+
+pub(crate) fn validate_fork_request_with_preset(
     mut request: ForkDiscussionRequest,
+    effective_preset: DiscussionContextPreset,
 ) -> Result<ForkDiscussionRequest, DiscussionValidationError> {
     if request.up_to_turn_seq == 0
         && request
@@ -3266,7 +3653,7 @@ pub(crate) fn validate_fork_request(
     if let Some(ref mut models) = request.models {
         validate_models(models)?;
     }
-    validate_skill_instructions(&mut request.skill_instructions)?;
+    validate_skill_instructions(&mut request.skill_instructions, effective_preset)?;
     if let Some(ref mut participants) = request.participants {
         validate_participants(participants)?;
         validate_skill_participants(&request.skill_instructions, participants)?;
@@ -3304,6 +3691,7 @@ pub(super) fn models_contain_retired(models: &DiscussionModelsWire) -> bool {
     if models.moderator.assistant_count > 0 || models.moderator.assistant.is_some() {
         return true;
     }
+    let catalog = active_model_catalog();
     [&models.a, &models.moderator, &models.b]
         .into_iter()
         .any(|seat| {
@@ -3313,7 +3701,8 @@ pub(super) fn models_contain_retired(models: &DiscussionModelsWire) -> bool {
                     heterarchy_orchestration_sessions::is_retired_model_id(&assistant.model_id)
                         || heterarchy_orchestration_sessions::is_retired_model_id(&assistant.id)
                         || (seat.assistant_count > 0
-                            && !is_allowed_discussion_assistant_model(
+                            && !is_allowed_discussion_assistant_model_in(
+                                &catalog,
                                 assistant.provider,
                                 &assistant.model_id,
                             ))
@@ -3324,13 +3713,19 @@ pub(super) fn models_contain_retired(models: &DiscussionModelsWire) -> bool {
 pub(super) fn validate_models(
     models: &mut DiscussionModelsWire,
 ) -> Result<(), DiscussionValidationError> {
-    validate_seat(&mut models.a, DiscussionParticipantRole::A)?;
-    validate_seat(&mut models.moderator, DiscussionParticipantRole::Moderator)?;
-    validate_seat(&mut models.b, DiscussionParticipantRole::B)?;
+    let catalog = active_model_catalog();
+    validate_seat(&catalog, &mut models.a, DiscussionParticipantRole::A)?;
+    validate_seat(
+        &catalog,
+        &mut models.moderator,
+        DiscussionParticipantRole::Moderator,
+    )?;
+    validate_seat(&catalog, &mut models.b, DiscussionParticipantRole::B)?;
     Ok(())
 }
 
 fn validate_seat(
+    catalog: &ModelCatalog,
     seat: &mut DiscussionSeatSpecWire,
     role: DiscussionParticipantRole,
 ) -> Result<(), DiscussionValidationError> {
@@ -3359,10 +3754,12 @@ fn validate_seat(
             "Discussion seat model is retired and cannot be executed.",
         ));
     }
-    validate_seat_assistants(seat, role)
+    normalize_skill_id_list(&mut seat.attached_skills)?;
+    validate_seat_assistants(catalog, seat, role)
 }
 
 fn validate_seat_assistants(
+    catalog: &ModelCatalog,
     seat: &mut DiscussionSeatSpecWire,
     role: DiscussionParticipantRole,
 ) -> Result<(), DiscussionValidationError> {
@@ -3413,9 +3810,9 @@ fn validate_seat_assistants(
             "Discussion assistant model is retired and cannot be executed.",
         ));
     }
-    if !is_allowed_discussion_assistant_model(assistant.provider, &assistant.model_id) {
+    if !is_allowed_discussion_assistant_model_in(catalog, assistant.provider, &assistant.model_id) {
         return Err(DiscussionValidationError::InvalidInput(
-            "Discussion assistant model is not in the allowed 6-model assistant pool (gpt-6.1-terra, gpt-6-luna, gemini-4-hydrogen, gemini-4-neon, claude-sonnet-5-5, claude-haiku-5-5).",
+            "Discussion assistant model is not in the active model catalog's allowed assistant pool.",
         ));
     }
     normalize_skill_id_list(&mut assistant.attached_skills)?;
@@ -3487,28 +3884,112 @@ mod boundary_tests {
     }
 
     #[test]
+    fn estimate_tokens_utf8_matches_cross_repo_golden_vectors() {
+        assert_eq!(estimate_tokens_utf8(""), 0);
+        assert_eq!(estimate_tokens_utf8("a"), 1);
+        assert_eq!(estimate_tokens_utf8("abcd"), 2);
+        assert_eq!(estimate_tokens_utf8("가나다"), 3);
+        assert_eq!(estimate_tokens_utf8("Hello 토론 123"), 6);
+        assert_eq!(
+            serde_json::to_string(&DiscussionContextPreset::Standard)
+                .ok()
+                .as_deref(),
+            Some("\"standard\"")
+        );
+        assert_eq!(
+            serde_json::to_string(&DiscussionContextPreset::Deep)
+                .ok()
+                .as_deref(),
+            Some("\"deep\"")
+        );
+    }
+
+    #[test]
     fn create_and_fork_enforce_skill_limits_without_trimming() -> TestResult {
         let harness = crate::discussion_harness::load_default_preset(None)?;
-        let exact_total_body = "한".repeat(16_000);
-        let exact_total: Vec<_> = (0..3)
-            .map(|index| skill(&format!("s{index}"), &exact_total_body, None))
+        // Exact per-seat Standard limit: 2 room skills * 12,000 tok (36,000 UTF-8 bytes) = 24,000 tok.
+        let half_seat_body = "한".repeat(12_000);
+        let exact_standard_room: Vec<_> = (0..2)
+            .map(|index| skill(&format!("s{index}"), &half_seat_body, None))
             .collect();
         let exact_count: Vec<_> = (0..32)
             .map(|index| skill(&format!("s{index}"), "x", None))
             .collect();
-        for accepted in [&exact_total, &exact_count] {
+        for accepted in [&exact_standard_room, &exact_count] {
             assert!(normalize_create_request(create_request(accepted)?, &harness).is_ok());
             assert!(validate_fork_request(fork_request(accepted)?).is_ok());
         }
+
+        // Deduplication contract: attaching the SAME ~14k-tok skill across Room, Seat A, Seat B,
+        // and Assistants counts ONCE toward both session unique cap and each seat's injected cap.
+        let shared_14k = "한".repeat(14_000);
+        let shared_across_scopes = vec![
+            skill("dev-pack", &shared_14k, None),
+            skill("dev-pack", &shared_14k, Some("seat-1")),
+            skill("dev-pack", &shared_14k, Some("seat-2")),
+            skill("dev-pack", &shared_14k, Some("seat-1:assistant")),
+            skill("dev-pack", &shared_14k, Some("seat-2:assistant")),
+        ];
+        assert!(normalize_create_request(create_request(&shared_across_scopes)?, &harness).is_ok());
+
+        // Per-seat overflow in Standard (24,001 tok) fails, while Deep (48,000 tok) succeeds.
+        let mut seat_overflow_standard = exact_standard_room;
+        seat_overflow_standard.push(skill("overflow", "x", Some("seat-1")));
+        assert!(
+            normalize_create_request(create_request(&seat_overflow_standard)?, &harness).is_err()
+        );
+        let mut deep_req = create_request(&seat_overflow_standard)?;
+        deep_req.context_preset = Some(DiscussionContextPreset::Deep);
+        assert!(normalize_create_request(deep_req, &harness).is_ok());
+
+        // Session-wide unique skill cap: 6 distinct 16k-tok skills across 6 scopes = 96k fits Standard,
+        // 7th distinct scope skill (112k > 96k) fails Standard and succeeds under Deep (160k).
+        let max_single = "한".repeat(16_000);
+        let mut unique_96k = vec![
+            skill("u0", &max_single, Some("seat-1")),
+            skill("u1", &max_single, Some("seat-2")),
+            skill("u2", &max_single, Some("moderator")),
+            skill("u3", &max_single, Some("seat-1:assistant")),
+            skill("u4", &max_single, Some("seat-2:assistant")),
+            skill("u5", &"한".repeat(8_000), Some("seat-1")),
+            skill("u6", &"한".repeat(8_000), Some("seat-2")),
+        ];
+        assert!(
+            validate_skill_instructions(
+                &mut serde_json::from_value::<Vec<DiscussionSkillInstructionWire>>(json!(
+                    unique_96k
+                ))?,
+                DiscussionContextPreset::Standard
+            )
+            .is_ok()
+        );
+        unique_96k.push(skill("u7", &"한".repeat(8_000), Some("moderator")));
+        assert!(
+            validate_skill_instructions(
+                &mut serde_json::from_value::<Vec<DiscussionSkillInstructionWire>>(json!(
+                    unique_96k
+                ))?,
+                DiscussionContextPreset::Standard
+            )
+            .is_err()
+        );
+        assert!(
+            validate_skill_instructions(
+                &mut serde_json::from_value::<Vec<DiscussionSkillInstructionWire>>(json!(
+                    unique_96k
+                ))?,
+                DiscussionContextPreset::Deep
+            )
+            .is_ok()
+        );
+
         let mut too_many = exact_count;
         too_many.push(skill("overflow", "x", None));
-        let mut too_much_total = exact_total;
-        too_much_total.push(skill("overflow", "x", None));
         let long_body = "한".repeat(16_001);
-        let padded_body = format!(" {}", "x".repeat(16_000));
+        let padded_body = format!(" {}", "x".repeat(48_000));
         for rejected in [
             too_many,
-            too_much_total,
+            seat_overflow_standard,
             vec![skill("long", &long_body, None)],
             vec![skill("padded", &padded_body, None)],
         ] {
@@ -3651,6 +4132,30 @@ mod boundary_tests {
             RunnerProvider::Agy,
             "agy/claude-sonnet-5-5"
         ));
+        assert!(is_allowed_discussion_assistant_model(
+            RunnerProvider::Codex,
+            "gpt-6-luna-max"
+        ));
+        assert!(is_allowed_discussion_assistant_model(
+            RunnerProvider::Codex,
+            "gpt-6-luna-extra"
+        ));
+        assert!(is_allowed_discussion_assistant_model(
+            RunnerProvider::Claude,
+            "agy/claude-sonnet-5-5"
+        ));
+        assert!(is_allowed_discussion_assistant_model(
+            RunnerProvider::Agy,
+            "gemini-4-hydrogen:extra"
+        ));
+        assert!(!is_allowed_discussion_assistant_model(
+            RunnerProvider::Claude,
+            "Claude Sonnet 5.5"
+        ));
+        assert!(!is_allowed_discussion_assistant_model(
+            RunnerProvider::Codex,
+            "gpt-5.6-terra"
+        ));
 
         let mut models = DiscussionModelsWire {
             a: DiscussionSeatSpecWire {
@@ -3659,6 +4164,7 @@ mod boundary_tests {
                 provider: RunnerProvider::Claude,
                 model_id: "claude-fable-5-2".to_owned(),
                 effect: "xhigh".to_owned(),
+                attached_skills: vec!["analyze".to_owned()],
                 assistant_count: 1,
                 assistant: Some(DiscussionSeatAssistantSpecWire {
                     id: "claude-haiku-5-5".to_owned(),
@@ -3675,6 +4181,7 @@ mod boundary_tests {
                 provider: RunnerProvider::Agy,
                 model_id: "agy/claude-opus-5-5".to_owned(),
                 effect: "high".to_owned(),
+                attached_skills: vec!["discussion-neutral-moderator".to_owned()],
                 assistant_count: 0,
                 assistant: None,
             },
@@ -3684,11 +4191,19 @@ mod boundary_tests {
                 provider: RunnerProvider::Agy,
                 model_id: "agy/claude-sonnet-5-5".to_owned(),
                 effect: "high".to_owned(),
+                attached_skills: vec!["code-review".to_owned()],
                 assistant_count: 0,
                 assistant: None,
             },
         };
         assert!(validate_models(&mut models).is_ok());
+        let derived = participants_from_legacy_models(&models, None, 0);
+        assert_eq!(derived[0].attached_skills, vec!["analyze"]);
+        assert_eq!(derived[1].attached_skills, vec!["code-review"]);
+        assert_eq!(
+            derived[2].attached_skills,
+            vec!["discussion-neutral-moderator"]
+        );
 
         models.a.assistant = Some(DiscussionSeatAssistantSpecWire {
             id: "claude-opus-5-5".to_owned(),
@@ -3699,6 +4214,60 @@ mod boundary_tests {
             attached_skills: Vec::new(),
         });
         assert!(validate_models(&mut models).is_err());
+    }
+
+    #[test]
+    fn discussion_assistant_matches_exact_id_ending_in_max_before_stripping_suffix() -> TestResult {
+        use heterarchy_orchestration_runtime::swarm_autonomous::model_catalog::{
+            BUNDLED_MODEL_CATALOG_TOML, parse_and_validate_model_catalog,
+        };
+
+        let mut fixture_toml = BUNDLED_MODEL_CATALOG_TOML.replace(
+            "  \"claude-haiku-5-5\",\n]",
+            "  \"claude-haiku-5-5\",\n  \"gpt-7-max\",\n]",
+        );
+        fixture_toml.push_str(
+            r#"
+
+[[models]]
+id = "gpt-7-max"
+provider = "codex"
+display_name = "GPT-7 Max"
+supports_fast_mode = true
+strength_label = "차세대 고속 구현"
+effects = ["high", "xhigh"]
+default_effect = "high"
+
+[models.role_affinity]
+coordinator = 85
+leader_candidate = 85
+worker = 98
+verifier = 85
+
+[models.recommended_effects]
+coordinator = "high"
+leader_candidate = "xhigh"
+worker = "high"
+verifier = "xhigh"
+"#,
+        );
+        let fixture_catalog = parse_and_validate_model_catalog(&fixture_toml)?;
+        assert!(is_allowed_discussion_assistant_model_in(
+            &fixture_catalog,
+            RunnerProvider::Codex,
+            "gpt-7-max"
+        ));
+        assert!(is_allowed_discussion_assistant_model_in(
+            &fixture_catalog,
+            RunnerProvider::Codex,
+            "gpt-7-max:xhigh"
+        ));
+        assert!(!is_allowed_discussion_assistant_model_in(
+            &fixture_catalog,
+            RunnerProvider::Agy,
+            "gpt-7-max"
+        ));
+        Ok(())
     }
 
     #[test]

@@ -6,12 +6,12 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::discussion::prompt::{
-    MAX_PROMPT_BYTES, MAX_PROMPT_CHARS, inspect_prompt_compaction_metrics,
-    synthesize_auto_compactions,
+    MAX_PROMPT_BYTES, MAX_PROMPT_TOKENS, inspect_prompt_compaction_metrics,
+    inspect_prompt_compaction_metrics_for_preset, synthesize_auto_compactions,
 };
 use crate::discussion::wire::{
-    DiscussionAppliedPersonasWire, DiscussionCompactionSource, DiscussionRole, DiscussionStatus,
-    DiscussionStepStatus, DiscussionTurnWire,
+    DiscussionAppliedPersonasWire, DiscussionCompactionSource, DiscussionContextPreset,
+    DiscussionRole, DiscussionStatus, DiscussionStepStatus, DiscussionTurnWire,
 };
 
 fn make_turn(
@@ -192,7 +192,7 @@ fn seed_v2_schema_and_rows(db_path: &Path) -> TestResult {
 #[test]
 fn prompt_compaction_metrics_reflects_budgets_anchors_and_synthesizes_rounds() {
     let empty_metrics = inspect_prompt_compaction_metrics("빈 토론", &[]);
-    assert_eq!(empty_metrics.budget_chars, MAX_PROMPT_CHARS);
+    assert_eq!(empty_metrics.budget_chars, MAX_PROMPT_TOKENS);
     assert_eq!(empty_metrics.budget_bytes, MAX_PROMPT_BYTES);
     assert!(empty_metrics.anchored_turn_seqs.is_empty());
     assert!(empty_metrics.omitted_turn_seqs.is_empty());
@@ -285,25 +285,41 @@ fn assert_byte_and_char_budget_omissions() {
     }
     let byte_metrics = inspect_prompt_compaction_metrics("바이트 예산 테스트", &byte_heavy);
     assert!(byte_metrics.prompt_bytes <= MAX_PROMPT_BYTES);
-    assert!(byte_metrics.prompt_chars <= MAX_PROMPT_CHARS);
+    assert_eq!(byte_metrics.budget_chars, MAX_PROMPT_TOKENS);
     assert_eq!(byte_metrics.anchored_turn_seqs, vec![1, 3, 5]);
     assert!(byte_metrics.omitted_turn_seqs.contains(&2));
     assert!(byte_metrics.omitted_turn_seqs.contains(&4));
     assert!(!byte_metrics.omitted_turn_seqs.contains(&9));
 
+    // Deep preset (600,000 B / 200,000 tok) retains all of byte_heavy (~576 KB? Wait: 6*96KB=576KB <= 600KB) without omitting!
+    let deep_metrics = inspect_prompt_compaction_metrics_for_preset(
+        "심층 바이트 예산 테스트",
+        &byte_heavy,
+        DiscussionContextPreset::Deep,
+    );
+    assert_eq!(
+        deep_metrics.budget_bytes,
+        DiscussionContextPreset::Deep.max_prompt_bytes()
+    );
+    assert_eq!(
+        deep_metrics.budget_chars,
+        DiscussionContextPreset::Deep.max_prompt_tokens()
+    );
+    assert!(deep_metrics.prompt_bytes <= DiscussionContextPreset::Deep.max_prompt_bytes());
+    assert!(deep_metrics.omitted_turn_seqs.is_empty());
+
     let ascii_turns = vec![
         make_turn(1, DiscussionRole::A, 1, "A1".to_owned(), 1_000),
-        make_turn(2, DiscussionRole::B, 1, "B".repeat(50_000), 2_000),
+        make_turn(2, DiscussionRole::B, 1, "B".repeat(70_000), 2_000),
         make_turn(3, DiscussionRole::Moderator, 1, "M3".to_owned(), 3_000),
-        make_turn(4, DiscussionRole::A, 2, "A".repeat(50_000), 4_000),
-        make_turn(5, DiscussionRole::B, 2, "B".repeat(50_000), 5_000),
-        make_turn(6, DiscussionRole::A, 2, "A".repeat(50_000), 6_000),
+        make_turn(4, DiscussionRole::A, 2, "A".repeat(70_000), 4_000),
+        make_turn(5, DiscussionRole::B, 2, "B".repeat(70_000), 5_000),
+        make_turn(6, DiscussionRole::A, 2, "A".repeat(70_000), 6_000),
     ];
-    let char_metrics = inspect_prompt_compaction_metrics("문자 예산 테스트", &ascii_turns);
-    assert!(char_metrics.prompt_chars <= MAX_PROMPT_CHARS);
-    assert!(char_metrics.prompt_bytes <= MAX_PROMPT_BYTES);
-    assert_eq!(char_metrics.anchored_turn_seqs, vec![1, 3]);
-    assert_eq!(char_metrics.omitted_turn_seqs, vec![2]);
+    let ascii_metrics = inspect_prompt_compaction_metrics("ASCII 예산 테스트", &ascii_turns);
+    assert!(ascii_metrics.prompt_bytes <= MAX_PROMPT_BYTES);
+    assert_eq!(ascii_metrics.anchored_turn_seqs, vec![1, 3]);
+    assert_eq!(ascii_metrics.omitted_turn_seqs, vec![2]);
 }
 
 #[test]
@@ -327,7 +343,7 @@ fn schema_v2_migrates_in_place_to_v3_and_synthesizes_compactions_on_load() -> Te
     assert_eq!(compact.source, DiscussionCompactionSource::Auto);
     assert_eq!(compact.round_index, 1);
     assert_eq!(compact.up_to_turn_seq, 3);
-    assert_eq!(compact.budget_chars, MAX_PROMPT_CHARS);
+    assert_eq!(compact.budget_chars, MAX_PROMPT_TOKENS);
     assert_eq!(compact.budget_bytes, MAX_PROMPT_BYTES);
     assert_eq!(compact.anchored_turn_seqs, vec![1, 3]);
     assert!(compact.omitted_turn_seqs.is_empty());
@@ -476,6 +492,7 @@ async fn assert_fork_and_empty_compaction_rejection(
             image_paths: &[],
             personas: &DiscussionAppliedPersonasWire::default(),
             enable_web_search: false,
+            enable_ui_mockups: false,
             round_counter: 1,
             max_rounds: 2,
             steps: &[],
@@ -596,5 +613,239 @@ async fn compaction_auto_append_manual_endpoint_and_fork_slicing_contracts() -> 
     server.await??;
     state.stop_admission();
     state.drain().await;
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn trailing_partial_round_projects_on_read_without_freezing_into_forks() -> TestResult {
+    use crate::discussion::prompt::build_initial_steps;
+    use crate::discussion::store::{AttemptIdentity, FencedTurnCommit, NewTurnRecord};
+
+    let dir = TempDir::create("discussion-trailing-compaction-fork")?;
+    let mut store = DiscussionStore::open(dir.path(), 1_700_100_000_000)?;
+    let harness = load_default_preset(None)?;
+    let models: crate::discussion::wire::DiscussionModelsWire =
+        serde_json::from_value(sample_create_payload("trailing")["models"].clone())?;
+    let goal = "Verify trailing partial-round projection and fork isolation";
+    let steps = build_initial_steps(&harness, goal);
+
+    let parent_sid = "disc-trailing-parent";
+    let created = store.create_session(&NewSessionRecord {
+        session_id: parent_sid,
+        request_id: "req-trailing-parent",
+        title: "Trailing Compaction Parent",
+        goal,
+        preset_id: &harness.active_preset_id,
+        harness_version: &harness.version,
+        workspace_id: None,
+        workspace_name: None,
+        workspace_path: None,
+        models: &models,
+        attached_skills: &[],
+        skill_instructions: &[],
+        image_paths: &[],
+        personas: &DiscussionAppliedPersonasWire::default(),
+        enable_web_search: false,
+        enable_ui_mockups: false,
+        round_counter: 1,
+        max_rounds: 4,
+        steps: &steps,
+        now_ms: 1_700_100_000_000,
+    })?;
+    let fence = created.run_fence();
+
+    let scripted_turns = [
+        (0_usize, DiscussionRole::A, 1_u32, "Round 1 A proposal"),
+        (1_usize, DiscussionRole::B, 1_u32, "Round 1 B critique"),
+        (
+            2_usize,
+            DiscussionRole::Moderator,
+            1_u32,
+            "Round 1 Moderator synthesis",
+        ),
+        (
+            3_usize,
+            DiscussionRole::A,
+            2_u32,
+            "Round 2 partial A thesis before moderator",
+        ),
+    ];
+    for (step_idx, role, round_index, text) in scripted_turns {
+        let attempt = AttemptIdentity {
+            step_id: created.step_ids[step_idx].clone(),
+            run_id: format!("run-step-{step_idx}"),
+            runner_instance_id: "runner-1".to_owned(),
+        };
+        let ts = 1_700_100_001_000 + i64::try_from(step_idx).unwrap_or(0) * 1_000;
+        store.register_attempt(&fence, &attempt, None, ts)?;
+        store.commit_step_attempts(
+            &fence,
+            &[FencedTurnCommit {
+                attempt: &attempt,
+                turn: NewTurnRecord {
+                    role,
+                    model: "gpt-6.2-astra",
+                    text,
+                    reasoning_summary: None,
+                    job_id: &attempt.run_id,
+                    round_index,
+                    step_label: Some(&steps[step_idx].short_label),
+                    is_steering: false,
+                    events: &[],
+                    latency_ms: Some(15),
+                    created_at_ms: ts + 10,
+                },
+            }],
+            ts + 10,
+        )?;
+    }
+    store.finish_fenced_run(
+        &fence,
+        DiscussionStatus::Partial,
+        None,
+        None,
+        false,
+        1_700_100_010_000,
+    )?;
+
+    let db_path = dir.path().join("discussions.sqlite3");
+
+    // 1) Read-time projection appends a single trailing partial-round Auto slice at turn 4
+    //    without persisting it to parent's compactions_json.
+    let loaded_parent = store
+        .get_session(parent_sid)?
+        .ok_or("missing seeded parent")?;
+    assert_eq!(loaded_parent.response.compactions.len(), 2);
+    assert_eq!(loaded_parent.response.compactions[0].up_to_turn_seq, 3);
+    assert_eq!(
+        loaded_parent.response.compactions[0].source,
+        DiscussionCompactionSource::Auto
+    );
+    assert_eq!(loaded_parent.response.compactions[1].up_to_turn_seq, 4);
+    assert_eq!(
+        loaded_parent.response.compactions[1].source,
+        DiscussionCompactionSource::Auto
+    );
+    assert!(
+        loaded_parent.response.compactions[1]
+            .summary_markdown
+            .contains("Round 2 partial A thesis")
+    );
+    {
+        let conn = Connection::open(&db_path)?;
+        let raw_parent_json: String = conn.query_row(
+            "SELECT compactions_json FROM discussion_sessions WHERE session_id = ?1",
+            rusqlite::params![parent_sid],
+            |row| row.get(0),
+        )?;
+        let raw_parent: Vec<crate::discussion::wire::DiscussionCompactionItemWire> =
+            serde_json::from_str(&raw_parent_json)?;
+        assert_eq!(
+            raw_parent.len(),
+            1,
+            "trailing slice must remain read-time only"
+        );
+    }
+
+    // 2) Forking at turn 4 must NOT freeze the read-time trailing Auto item into child's DB row,
+    //    while preserving Moderator-anchored Auto(3) and Moderator-source compactions.
+    let child_sid = "disc-trailing-child";
+    let persisted_round1_auto = loaded_parent.response.compactions[0].clone();
+    let mut parent_compactions_with_manual = loaded_parent.response.compactions.clone();
+    let mut manual_item = persisted_round1_auto.clone();
+    manual_item.compaction_id = "compact-manual-r1-t2".to_owned();
+    manual_item.up_to_turn_seq = 2;
+    manual_item.source = DiscussionCompactionSource::Moderator;
+    parent_compactions_with_manual.push(manual_item);
+
+    let child = store.create_fork_session(&crate::discussion::store::ForkSessionRecord {
+        session_id: child_sid,
+        request_id: "req-trailing-child",
+        parent_session_id: parent_sid,
+        forked_from_turn_seq: 4,
+        branch_label: "partial-round-fork",
+        title: "Forked Child",
+        goal: &loaded_parent.response.goal,
+        preset_id: &loaded_parent.response.preset_id,
+        harness_version: &loaded_parent.response.harness_version,
+        status: DiscussionStatus::Partial,
+        workspace_id: None,
+        workspace_name: None,
+        workspace_path: None,
+        models: &models,
+        attached_skills: &[],
+        skill_instructions: &[],
+        personas: &DiscussionAppliedPersonasWire::default(),
+        enable_web_search: false,
+        enable_ui_mockups: false,
+        round_counter: 2,
+        max_rounds: 4,
+        steps: &loaded_parent.response.steps[..4],
+        copied_turns: &loaded_parent.response.turns,
+        compactions: &parent_compactions_with_manual,
+        now_ms: 1_700_100_011_000,
+    })?;
+
+    {
+        let conn = Connection::open(&db_path)?;
+        let raw_child_json: String = conn.query_row(
+            "SELECT compactions_json FROM discussion_sessions WHERE session_id = ?1",
+            rusqlite::params![child_sid],
+            |row| row.get(0),
+        )?;
+        let raw_child: Vec<crate::discussion::wire::DiscussionCompactionItemWire> =
+            serde_json::from_str(&raw_child_json)?;
+        assert_eq!(
+            raw_child.len(),
+            2,
+            "child DB must keep Moderator-anchored Auto(3) + Moderator(2), excluding trailing Auto(4)"
+        );
+        assert!(
+            !raw_child
+                .iter()
+                .any(|c| c.up_to_turn_seq == 4 && c.source == DiscussionCompactionSource::Auto),
+            "non-Moderator-anchored Auto(4) must never persist into fork"
+        );
+        assert!(
+            raw_child
+                .iter()
+                .any(|c| c.up_to_turn_seq == 3 && c.source == DiscussionCompactionSource::Auto)
+        );
+        assert!(raw_child.iter().any(|c| c.up_to_turn_seq == 2 && c.source == DiscussionCompactionSource::Moderator));
+    }
+    // Live read of child still dynamically projects the trailing partial slice at turn 4.
+    assert!(
+        child
+            .response
+            .compactions
+            .iter()
+            .any(|c| c.up_to_turn_seq == 4 && c.source == DiscussionCompactionSource::Auto)
+    );
+
+    // 3) If a manual Moderator compaction already covers turn 4, no duplicate trailing Auto slice is appended.
+    {
+        let conn = Connection::open(&db_path)?;
+        let mut manual_tail = persisted_round1_auto.clone();
+        manual_tail.compaction_id = "compact-manual-r2-t4".to_owned();
+        manual_tail.round_index = 2;
+        manual_tail.up_to_turn_seq = 4;
+        manual_tail.source = DiscussionCompactionSource::Moderator;
+        conn.execute(
+            "UPDATE discussion_sessions SET compactions_json = ?1 WHERE session_id = ?2",
+            rusqlite::params![
+                serde_json::to_string(&vec![&persisted_round1_auto, &manual_tail])?,
+                parent_sid
+            ],
+        )?;
+    }
+    let parent_with_manual_tail = store
+        .get_session(parent_sid)?
+        .ok_or("missing parent after manual tail")?;
+    assert_eq!(parent_with_manual_tail.response.compactions.len(), 2);
+    assert_eq!(
+        parent_with_manual_tail.response.compactions[1].source,
+        DiscussionCompactionSource::Moderator
+    );
     Ok(())
 }

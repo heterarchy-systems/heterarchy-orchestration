@@ -19,10 +19,11 @@ injected_steering_prefix = "사용자가 중재자에게 보낸 직접 개입을
 concluded_tag = "CONCLUDED"
 continue_tag = "CONTINUE_ROUND"
 gate_instruction_template = """[MODERATOR CONVERGENCE & SYNTHESIS GATE — ROUND {current_round}/{max_rounds}]
-[판정 마커 — 필수] 응답의 맨 앞(첫 줄 또는 짧은 도입 한 줄 바로 뒤)에 아래 두 마커를 각각 독립된 한 줄로 적어라. 코드 블록·인용문·굵게 표시로 감싸지 말고, 괄호 안 값은 아래 선택지 중 정확히 하나를 그대로 적어라.
+[판정 마커 — 필수] 응답의 맨 앞(첫 줄 또는 짧은 도입 한 줄 바로 뒤)에 아래 세 마커를 각각 독립된 한 줄로 적어라. 코드 블록·인용문·굵게 표시로 감싸지 말고, 괄호 안 값은 아래 선택지 중 정확히 하나를 그대로 적어라.
   - 진행 판정: `[DEBATE_STATUS: CONCLUDED]` 또는 `[DEBATE_STATUS: CONTINUE_ROUND]`
   - 합의 판정: `[CONSENSUS_OUTCOME: EXPLICIT_CONSENSUS]`, `[CONSENSUS_OUTCOME: REMAINING_DISAGREEMENT]`, `[CONSENSUS_OUTCOME: INSUFFICIENT_EVIDENCE]` 중 하나
-엔진은 이 두 마커 줄만 읽는다. 마커가 없거나 철자가 다르거나 선택지 밖의 값이면 토론은 종결되지 않고 연장되며, 합의 판정은 본문 추정에 의존하게 된다.
+  - 사실 검증 필요 대상: `[FACT_CHECK_NEEDED: NONE]`, `[FACT_CHECK_NEEDED: A]`, `[FACT_CHECK_NEEDED: B]`, `[FACT_CHECK_NEEDED: BOTH]` 중 하나 (`CONCLUDED`이면 `NONE`, `CONTINUE_ROUND`에서 다음 라운드 외부 자료·수치·원문 사실 확인이 필요한 참가자를 지정)
+엔진은 이 마커 줄만 읽는다. 마커가 없거나 철자가 다르거나 선택지 밖의 값이면 토론은 종결되지 않고 연장되며, 합의 판정은 본문 추정에 의존하게 된다.
 
 진행 판정 기준:
 1. CONCLUDED: 핵심 사실 관계가 확인되었고 양측의 주장·대안·적용 경계가 충분히 검증되었다면 종결한다. 최종 권고안·합의 사항·검증 필요 전제·남은 이견을 완성된 마크다운 구조로 정리하라.
@@ -33,13 +34,20 @@ gate_instruction_template = """[MODERATOR CONVERGENCE & SYNTHESIS GATE — ROUND
 - REMAINING_DISAGREEMENT: 구체적인 이견이 남아 있다. CONCLUDED와 함께 쓸 수 있으며, 이견을 구현 단계나 사용자 결정으로 이관하며 종결하는 경우가 이에 해당한다.
 - INSUFFICIENT_EVIDENCE: 증거가 부족해 판단을 보류한다.
 본문의 `남은 이견` 절에는 실제로 남은 이견만 적고, 없으면 `없음`이라고만 적어라."""
-final_synthesis_instruction = """[FINAL SYNTHESIS — 최대 라운드 도달, 추가 라운드 없음]
-[판정 마커 — 필수] 응답의 맨 앞(첫 줄 또는 짧은 도입 한 줄 바로 뒤)에 아래 두 마커를 각각 독립된 한 줄로 적어라. 코드 블록·인용문·굵게 표시로 감싸지 말고, 괄호 안 값은 아래 선택지 중 정확히 하나를 그대로 적어라.
-  - 진행 판정: `[DEBATE_STATUS: CONCLUDED]` (이번이 마지막이므로 CONTINUE_ROUND는 효력이 없다)
+final_synthesis_instruction = """[FINAL SYNTHESIS — 기본 최대 라운드 도달, 종결 또는 연장 요청 판정]
+[판정 마커 — 필수] 응답의 맨 앞(첫 줄 또는 짧은 도입 한 줄 바로 뒤)에 아래 세 마커를 각각 독립된 한 줄로 적어라. 코드 블록·인용문·굵게 표시로 감싸지 말고, 괄호 안 값은 아래 선택지 중 정확히 하나를 그대로 적어라.
+  - 진행 판정: `[DEBATE_STATUS: CONCLUDED]` 또는 `[DEBATE_STATUS: CONTINUE_ROUND]`
   - 합의 판정: `[CONSENSUS_OUTCOME: EXPLICIT_CONSENSUS]`, `[CONSENSUS_OUTCOME: REMAINING_DISAGREEMENT]`, `[CONSENSUS_OUTCOME: INSUFFICIENT_EVIDENCE]` 중 하나
-엔진은 이 두 마커 줄만 읽는다. 마커가 없거나 철자가 다르거나 선택지 밖의 값이면 합의 판정이 본문 문장 추정에 의존하게 되어 부정확해진다.
+  - 사실 검증 필요 대상: `[FACT_CHECK_NEEDED: NONE]`, `[FACT_CHECK_NEEDED: A]`, `[FACT_CHECK_NEEDED: B]`, `[FACT_CHECK_NEEDED: BOTH]` 중 하나 (`CONCLUDED`이면 `NONE`, 연장 시 외부 자료·수치·원문 사실 확인이 필요한 참가자를 지정)
+엔진은 이 마커 줄만 읽는다. 마커가 없거나 철자가 다르거나 선택지 밖의 값이면 합의 판정이 본문 문장 추정에 의존하게 되어 부정확해진다.
 
-지금까지의 모든 라운드 주장·반론·검증 근거를 종합해 최종 권고안, 근거가 확인된 합의 사항, 추가 검증이 필요한 전제, 끝까지 남은 이견을 명료한 마크다운 구조로 최종 정리하라. 이견이 남은 채 종결하는 경우에도 `[DEBATE_STATUS: CONCLUDED]`와 `[CONSENSUS_OUTCOME: REMAINING_DISAGREEMENT]`를 함께 적고, 남은 이견은 구현 단계 또는 사용자 결정으로 이관하라. 본문의 `남은 이견` 절에는 실제로 남은 이견만 적고, 없으면 `없음`이라고만 적어라."""
+진행 판정 기준:
+1. CONCLUDED: 핵심 사실 관계와 양측 논거가 충분히 검증되어 결론을 확정할 수 있거나, 남은 이견이 추가 토론으로 좁혀질 성질이 아니어서(구현 단계·사용자 결정 이관) 현시점 종결이 타당할 때 선택한다. 이견이 남은 채 종결하는 경우에도 `[DEBATE_STATUS: CONCLUDED]`와 `[CONSENSUS_OUTCOME: REMAINING_DISAGREEMENT]`를 함께 적고, 남은 이견은 구현 단계 또는 사용자 결정으로 이관하라.
+2. CONTINUE_ROUND: 설정된 기본 최대 라운드에 도달했으나, 핵심 전제 충돌이나 결정적 사실·수치 미확인이 남아 추가 라운드 진행 시 결론이 실질적으로 개선될 때 선택한다(엔진이 일시정지 후 사용자에게 라운드 연장 여부를 물어본다).
+
+작성 규칙:
+- 사용자가 연장을 거절하고 현시점에서 바로 확정할 수도 있으므로, `CONTINUE_ROUND`를 선택하더라도 반드시 지금까지의 모든 라운드 주장·반론·검증 근거를 종합해 **최종(잠정) 권고안, 확인된 합의 사항, 추가 검증이 필요한 전제, 남은 이견**을 완결된 마크다운 구조로 작성하라. 본문의 `남은 이견` 절에는 실제로 남은 이견만 적고, 없으면 `없음`이라고만 적어라.
+- `CONTINUE_ROUND`를 선택한 경우에는 마지막에 **연장 승인 시 다음 라운드에서 참가자 A와 참가자 B가 각각 답해야 할 표적 검증 질문**을 함께 명시하라."""
 
 [[initial_steps]]
 round = 1
@@ -56,8 +64,8 @@ short_label = "B 다른 관점"
 title = "참가자 B 앞선 의견 검증 및 다른 관점·대안 제시"
 instruction = """[COUNTER-PERSPECTIVE & PREMISE-AUDIT HARNESS]
 1. 단순 동조·요약 반복 금지: previousTurns에 전달된 참가자 A의 첫 의견을 확정된 정답이 아니라 검증 대상 주장(Claim)으로 취급하라.
-2. 전제 및 맹점 검증: 실제 프로젝트 코드·문서·웹 근거와 대조해 참가자 A가 전제한 사실 관계의 오류, 과도한 일반화, 숨은 구현·운영 비용, 또는 누락된 엣지 케이스를 구체적으로 짚어라.
-3. 다른 관점 및 독자 대안 제시: 참가자 A와 구별되는 시각, 트레이드오프 우선순위, 또는 더 단순·견고한 대안 설계를 근거와 함께 제시하라. 일부 동의하는 지점이 있더라도 반드시 적용 경계 조건과 반론 가설을 함께 밝혀라."""
+2. 전제 및 맹점 검증: 실제 1차 자료·문서·웹 근거와 대조해 참가자 A가 전제한 사실 관계의 오류, 과도한 일반화, 숨은 실행·운영 비용, 또는 누락된 예외 상황을 구체적으로 짚어라.
+3. 다른 관점 및 독자 대안 제시: 참가자 A와 구별되는 시각, 트레이드오프 우선순위, 또는 더 단순·견고한 대안을 근거와 함께 제시하라. 일부 동의하는 지점이 있더라도 반드시 적용 경계 조건과 반론 가설을 함께 밝혀라."""
 
 [[initial_steps]]
 round = 1
@@ -92,14 +100,14 @@ instruction = "중재자로서 2라운드까지의 주장·반론·검증 근거
 role = "a"
 short_label = "A {round}차 검증"
 title = "참가자 A {round}라운드 표적 쟁점 심화 검증"
-instruction = "중재자가 연장 라운드에서 지목한 미해결 쟁점과 전제 충돌에 대해 실제 코드·문서·웹 근거를 보강해 답하고, 수용 가능한 수정안과 고수할 핵심 근거를 구분해 제시하라."
+instruction = "중재자가 연장 라운드에서 지목한 미해결 쟁점과 전제 충돌에 대해 실제 1차 자료·문서·웹 근거를 보강해 답하고, 수용 가능한 수정안과 고수할 핵심 근거를 구분해 제시하라."
 
 [[adaptive_round_steps]]
 role = "b"
 short_label = "B {round}차 반론"
 title = "참가자 B {round}라운드 심화 교차 검증 및 대안 수렴"
 instruction = """[COUNTER-PERSPECTIVE & PREMISE-AUDIT HARNESS]
-중재자의 표적 쟁점과 참가자 A의 심화 검증이 실제 리스크와 전제 충돌을 해소했는지 엄격히 대조하라. 해소된 지점은 명시적으로 수렴하고, 여전히 남는 구조적 한계나 대안 설계는 근거와 함께 좁혀 제시하라."""
+중재자의 표적 쟁점과 참가자 A의 심화 검증이 실제 리스크와 전제 충돌을 해소했는지 엄격히 대조하라. 해소된 지점은 명시적으로 수렴하고, 여전히 남는 구조적 한계나 대안은 근거와 함께 좁혀 제시하라."""
 
 [[adaptive_round_steps]]
 role = "moderator"

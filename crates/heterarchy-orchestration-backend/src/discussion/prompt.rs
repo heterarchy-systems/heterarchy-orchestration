@@ -10,32 +10,37 @@ use crate::discussion_harness::{DiscussionHarnessResponse, DiscussionParticipant
 
 use super::wire::{
     ASSISTANT_SKILL_SCOPE_SUFFIX, DiscussionAppliedPersonasWire, DiscussionCompactionItemWire,
-    DiscussionCompactionSource, DiscussionConsensusOutcome, DiscussionEvidenceReceiptWire,
-    DiscussionEvidenceRelation, DiscussionEvidenceStatus, DiscussionFinalStanceWire,
-    DiscussionFrozenPromptBundle, DiscussionInputBaselineWire, DiscussionIssueConsensusGrade,
-    DiscussionIssueOutcomeWire, DiscussionIssueWire, DiscussionMechanicalEvidenceStatus,
+    DiscussionCompactionSource, DiscussionConsensusOutcome, DiscussionContextPreset,
+    DiscussionEpochArchiveWire, DiscussionEvidenceReceiptWire, DiscussionEvidenceRelation,
+    DiscussionEvidenceStatus, DiscussionFinalStanceWire, DiscussionFrozenPromptBundle,
+    DiscussionInputBaselineWire, DiscussionIssueConsensusGrade, DiscussionIssueOutcomeWire,
+    DiscussionIssueStatus, DiscussionIssueWire, DiscussionMechanicalEvidenceStatus,
     DiscussionOutcomeAxesWire, DiscussionParticipantFailureWire, DiscussionParticipantSpecWire,
     DiscussionParticipationCompletenessWire, DiscussionParticipationMissingWire,
     DiscussionPhaseKind, DiscussionPhasePlanAssignmentWire, DiscussionPhasePlanWire,
     DiscussionQuestionStatus, DiscussionResolutionDraftWire, DiscussionRole, DiscussionSeatRole,
-    DiscussionSessionResponse, DiscussionSkillInstructionWire, DiscussionSpecWire,
-    DiscussionStanceKind, DiscussionStepStatus, DiscussionStepWire, DiscussionTerminationReason,
-    DiscussionTurnAttributionWire, DiscussionTurnWire, DiscussionUnresolvedQuestionWire,
-    ModeratorPhasePlanEnvelope, ModeratorResolutionDraftEnvelope, ModeratorSynthesisEnvelope,
-    ParticipantFinalStanceEnvelope, ParticipantTurnEnvelope, sha256_bytes_hex, sha256_hex,
+    DiscussionSeatSpecWire, DiscussionSessionResponse, DiscussionSkillInstructionWire,
+    DiscussionSpecWire, DiscussionStanceKind, DiscussionStepStatus, DiscussionStepWire,
+    DiscussionTerminationReason, DiscussionTurnAttributionWire, DiscussionTurnWire,
+    DiscussionUnresolvedQuestionWire, ModeratorPhasePlanEnvelope, ModeratorResolutionDraftEnvelope,
+    ModeratorSynthesisEnvelope, ParticipantFinalStanceEnvelope, ParticipantTurnEnvelope,
+    sha256_bytes_hex, sha256_hex,
 };
 
 pub(crate) const DISCUSSION_JSON_FENCE_OPEN: &str = "```heterarchy-discussion-json";
 
-pub(super) const MAX_PROMPT_CHARS: usize = 160_000;
-pub(super) const MAX_PROMPT_BYTES: usize = 200 * 1024;
+#[cfg(test)]
+pub(super) const MAX_PROMPT_TOKENS: usize = super::wire::STANDARD_PROMPT_TOKENS;
+#[cfg(test)]
+pub(super) const MAX_PROMPT_BYTES: usize = super::wire::STANDARD_PROMPT_BYTES;
 const OMITTED_MIDDLE_NOTICE: &str =
-    "[... 중간 토론 발언은 컨텍스트 예산(160,000자 / 200KiB) 준수를 위해 생략되었습니다 ...]";
+    "[... 중간 토론 발언은 컨텍스트 예산 준수를 위해 생략되었습니다 ...]";
 const MAX_CITED_PATHS: usize = 64;
 const MAX_HEADLINE_CHARS: usize = 96;
 const MAX_THESIS_CHARS: usize = 160;
 const MAX_MODERATOR_EXCERPT_CHARS: usize = 600;
-const MAX_ASSISTANT_BRIEF_CHARS: usize = 4_000;
+const MAX_SCOUT_LINE_CHARS: usize = 240;
+const MAX_DELEGATION_TASK_CHARS: usize = 400;
 
 pub(crate) const BUNDLED_COMMON_MD: &str = include_str!("prompts/common.md");
 pub(crate) const BUNDLED_DEBATER_MD: &str = include_str!("prompts/debater.md");
@@ -163,12 +168,12 @@ pub(crate) struct AssistantScoutBrief {
 #[must_use]
 pub(crate) const fn assistant_focus_slice(index: u8, total: u8) -> &'static str {
     match (total, index) {
-        (1, _) => "핵심 코드·설정·공식 근거의 사실관계 및 [파일#L라인]·심볼 1차 검증",
-        (2, 1) => "현재 구현·계약·호출 경로 및 정확한 [파일#L라인]·심볼 사실 조사",
-        (2, _) => "엣지 케이스·실패 모드·회귀 위험 및 상대 주장/전제의 반증 근거 조사",
-        (_, 1) => "현재 구현·아키텍처 소유권·호출 경로 및 정확한 [파일#L라인]·심볼 사실 조사",
-        (_, 2) => "동시성·상태 전이·오류 처리·테스트 커버리지 및 반례/맹점 사실 조사",
-        _ => "외부 의존성·하위 호환성·운영/성능 제약 및 공식 문서·최신 근거 조사",
+        (1, _) => "핵심 주장·수치·공식 출처의 1차 사실관계 및 근거 확인",
+        (2, 1) => "핵심 사실·수치·기준 정의 및 1차 출처 검증",
+        (2, _) => "예외 조건·리스크·실패 사례 및 상대 전제의 반증 근거 조사",
+        (_, 1) => "핵심 사실·기준 조건·1차 출처 원문 확인",
+        (_, 2) => "예외 상황·반례·리스크 및 누락된 전제 조건 사실 조사",
+        _ => "외부 제약·비용/운영 영향·최신 공식 자료 및 비교 근거 조사",
     }
 }
 
@@ -515,17 +520,558 @@ fn marker_candidate_lines(reply: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-/// Inner text of a line that is exactly one `[...]` bracket group.
+/// Parsed `[FACT_CHECK_NEEDED: NONE | A | B | BOTH]` Moderator convergence-gate signal.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum FactCheckNeed {
+    #[default]
+    None,
+    A,
+    B,
+    Both,
+}
+
+impl FactCheckNeed {
+    #[must_use]
+    pub(crate) const fn targets_role(self, role: DiscussionParticipantRole) -> bool {
+        matches!(
+            (self, role),
+            (
+                Self::Both,
+                DiscussionParticipantRole::A | DiscussionParticipantRole::B
+            ) | (Self::A, DiscussionParticipantRole::A)
+                | (Self::B, DiscussionParticipantRole::B)
+        )
+    }
+}
+
+/// Parse `[FACT_CHECK_NEEDED: NONE | A | B | BOTH]` order-independently from a Moderator reply.
+/// Unknown or missing markers default to [`FactCheckNeed::None`].
+#[must_use]
+pub(crate) fn parse_fact_check_needed(reply: &str) -> FactCheckNeed {
+    for value in marker_values(reply, "FACT_CHECK_NEEDED") {
+        let compact = value.replace(' ', "");
+        match compact.as_str() {
+            "NONE" | "없음" => return FactCheckNeed::None,
+            "BOTH" | "양측" | "ALL" | "A,B" | "A,_B" | "B,A" | "B,_A" | "A_B" | "B_A"
+            | "A_AND_B" | "B_AND_A" | "A/B" | "B/A" | "A+B" | "B+A" | "A&B" | "B&A" | "A_&_B"
+            | "B_&_A" => return FactCheckNeed::Both,
+            "A" | "PARTICIPANT_A" | "참가자_A" | "참가자A" => return FactCheckNeed::A,
+            "B" | "PARTICIPANT_B" | "참가자_B" | "참가자B" => return FactCheckNeed::B,
+            _ => {}
+        }
+    }
+    FactCheckNeed::None
+}
+
+/// Pure deterministic Smart Gate deciding whether a 3-Party Triad turn may open Pass 1
+/// Boss→Assistant delegation.
+#[must_use]
+pub(crate) fn should_open_triad_assistant_gate(
+    step: &DiscussionStepWire,
+    seat: &DiscussionSeatSpecWire,
+    workspace_path: Option<&str>,
+    enable_web_search: bool,
+    scout_skills: &[DiscussionSkillInstructionWire],
+    previous_turns: &[DiscussionTurnWire],
+) -> bool {
+    if step.role == DiscussionParticipantRole::Moderator
+        || seat.assistant_count == 0
+        || seat.assistant.is_none()
+    {
+        return false;
+    }
+    let has_workspace = workspace_path.is_some_and(|path| !path.trim().is_empty());
+    if !has_workspace && !enable_web_search && scout_skills.is_empty() {
+        return false;
+    }
+    if step.round <= 2 || step.is_steering {
+        return true;
+    }
+    let my_role = DiscussionRole::from(step.role);
+    let since_last_idx = previous_turns
+        .iter()
+        .rposition(|turn| turn.role == my_role)
+        .map_or(0, |idx| idx + 1);
+    if previous_turns[since_last_idx..].iter().any(|turn| {
+        turn.role == DiscussionRole::Human
+            || (turn.role == DiscussionRole::Moderator && turn.is_steering)
+    }) {
+        return true;
+    }
+    let prev_round = step.round.saturating_sub(1);
+    previous_turns
+        .iter()
+        .rev()
+        .find(|turn| {
+            turn.role == DiscussionRole::Moderator
+                && !turn.is_steering
+                && turn.round_index == prev_round
+        })
+        .is_some_and(|turn| parse_fact_check_needed(&turn.text).targets_role(step.role))
+}
+
+/// One fact-check task delegated from a debater (Pass 1) to a single backstage assistant scout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AssistantDelegationTask {
+    pub task: String,
+    pub hint: Option<String>,
+}
+
+/// Deterministic parse result of a debater's Pass 1 delegation reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DelegationDecision {
+    DirectFinalTurn(String),
+    RequestScouts(Vec<AssistantDelegationTask>),
+    FallbackToPass2,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DispatchMarker {
+    None,
+    Request,
+}
+
+fn parse_dispatch_marker_line(line: &str) -> Option<DispatchMarker> {
+    let stripped = line.trim_matches(|ch: char| {
+        ch.is_whitespace() || matches!(ch, '>' | '*' | '_' | '`' | '#' | '-')
+    });
+    let inner = bracket_inner(stripped)?;
+    let (key, value) = inner.split_once(':').or_else(|| inner.split_once('：'))?;
+    if normalize_marker_token(key) != "ASSISTANT_DISPATCH" {
+        return None;
+    }
+    match normalize_marker_token(value).as_str() {
+        "NONE" => Some(DispatchMarker::None),
+        "REQUEST" => Some(DispatchMarker::Request),
+        _ => None,
+    }
+}
+
+fn parse_delegation_task_line(raw_line: &str) -> Option<AssistantDelegationTask> {
+    let stripped = strip_markdown_line_prefix(raw_line.trim())
+        .trim_matches(|ch: char| ch.is_whitespace() || matches!(ch, '*' | '_' | '`'));
+    let rest = stripped
+        .strip_prefix("TASK:")
+        .or_else(|| stripped.strip_prefix("task:"))
+        .or_else(|| stripped.strip_prefix("Task:"))
+        .or_else(|| stripped.strip_prefix("TASK："))
+        .or_else(|| stripped.strip_prefix("task："))
+        .or_else(|| stripped.strip_prefix("Task："))
+        .or_else(|| {
+            let colon_pos = stripped.find([':', '：'])?;
+            let prefix = stripped[..colon_pos].trim();
+            if prefix.eq_ignore_ascii_case("task") {
+                Some(&stripped[colon_pos + stripped[colon_pos..].chars().next()?.len_utf8()..])
+            } else {
+                None
+            }
+        })?;
+    let (raw_task, raw_hint) = match rest.split_once("||") {
+        Some((t, h)) => (t.trim(), Some(h.trim())),
+        None => (rest.trim(), None),
+    };
+    let clean_task = truncate_chars(raw_task, MAX_DELEGATION_TASK_CHARS);
+    if clean_task.is_empty() {
+        return None;
+    }
+    let hint = raw_hint.and_then(|h| {
+        let stripped_hint = h
+            .split_once([':', '：'])
+            .filter(|(k, _)| k.trim().eq_ignore_ascii_case("hint"))
+            .map_or(h, |(_, v)| v)
+            .trim();
+        let lower = stripped_hint.to_ascii_lowercase();
+        if stripped_hint.is_empty() || matches!(lower.as_str(), "-" | "none" | "n/a" | "없음") {
+            None
+        } else {
+            Some(truncate_chars(stripped_hint, MAX_SCOUT_LINE_CHARS))
+        }
+    });
+    Some(AssistantDelegationTask {
+        task: clean_task,
+        hint,
+    })
+}
+
+fn strip_outer_code_fence(trimmed: &str) -> &str {
+    let Some((first_line, rest)) = trimmed.split_once('\n') else {
+        return trimmed;
+    };
+    let opener = first_line.trim();
+    let fence = if opener.starts_with("```") {
+        "```"
+    } else if opener.starts_with("~~~") {
+        "~~~"
+    } else {
+        return trimmed;
+    };
+    if opener[fence.len()..].contains(fence) {
+        return trimmed;
+    }
+    if let Some((body, last_line)) = rest.rsplit_once('\n') {
+        if last_line.trim() == fence {
+            return body.trim();
+        }
+    } else if rest.trim() == fence {
+        return "";
+    }
+    rest.trim()
+}
+
+/// Deterministically parse a debater's Pass 1 delegation reply.
+#[must_use]
+pub(crate) fn parse_delegation_reply(reply: &str, max_tasks: usize) -> DelegationDecision {
+    let no_bom = reply.strip_prefix('\u{FEFF}').unwrap_or(reply).trim();
+    if no_bom.is_empty() {
+        return DelegationDecision::FallbackToPass2;
+    }
+    let working = strip_outer_code_fence(no_bom);
+    if working.is_empty() {
+        return DelegationDecision::FallbackToPass2;
+    }
+
+    let lines: Vec<&str> = working.lines().collect();
+    let mut found_marker: Option<(usize, DispatchMarker)> = None;
+    let mut non_empty_seen = 0_usize;
+    for (idx, line) in lines.iter().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        non_empty_seen += 1;
+        if let Some(marker) = parse_dispatch_marker_line(line) {
+            found_marker = Some((idx, marker));
+            break;
+        }
+        if non_empty_seen >= 3 {
+            break;
+        }
+    }
+
+    let mut tasks = Vec::new();
+    let mut seen_tasks = HashSet::new();
+    let mut in_fence = false;
+    for line in &lines {
+        let opener = line.trim_start();
+        for fence in ["```", "~~~"] {
+            if let Some(rest) = opener.strip_prefix(fence)
+                && !rest.contains(fence)
+            {
+                in_fence = !in_fence;
+                break;
+            }
+        }
+        if in_fence {
+            continue;
+        }
+        if let Some(task) = parse_delegation_task_line(line)
+            && seen_tasks.insert(task.task.to_ascii_lowercase())
+        {
+            tasks.push(task);
+            if tasks.len() >= max_tasks {
+                break;
+            }
+        }
+    }
+
+    match found_marker {
+        Some((marker_idx, DispatchMarker::None)) => {
+            let body = lines
+                .iter()
+                .enumerate()
+                .filter(|(idx, _)| *idx != marker_idx)
+                .map(|(_, line)| *line)
+                .collect::<Vec<_>>()
+                .join("\n");
+            let trimmed_body = body.trim();
+            if trimmed_body.is_empty() {
+                DelegationDecision::FallbackToPass2
+            } else {
+                DelegationDecision::DirectFinalTurn(trimmed_body.to_owned())
+            }
+        }
+        Some((_, DispatchMarker::Request)) => {
+            if max_tasks > 0 && !tasks.is_empty() {
+                DelegationDecision::RequestScouts(tasks)
+            } else {
+                DelegationDecision::FallbackToPass2
+            }
+        }
+        None => {
+            if max_tasks > 0 && !tasks.is_empty() {
+                DelegationDecision::RequestScouts(tasks)
+            } else {
+                DelegationDecision::DirectFinalTurn(no_bom.to_owned())
+            }
+        }
+    }
+}
+
+fn extract_source_locator(raw_src: &str) -> &str {
+    let trimmed = raw_src
+        .trim()
+        .trim_matches(|ch: char| ch.is_whitespace() || matches!(ch, '`' | '*' | '_'));
+    if let Some(open_paren) = trimmed.find("](")
+        && trimmed.starts_with('[')
+        && let Some(close_paren) = trimmed[open_paren + 2..].find(')')
+    {
+        return trimmed[open_paren + 2..open_paren + 2 + close_paren].trim();
+    }
+    trimmed
+}
+
+fn is_valid_assistant_source(
+    raw_src: &str,
+    has_workspace: bool,
+    enable_web_search: bool,
+    allowed_skill_ids: &[&str],
+) -> bool {
+    let locator = extract_source_locator(raw_src);
+    let lower = locator.to_ascii_lowercase();
+    if locator.is_empty()
+        || matches!(
+            lower.as_str(),
+            "-" | "none" | "n/a" | "unknown" | "없음" | "추정" | "미확인"
+        )
+        || is_forbidden_source_locator(locator, None)
+    {
+        return false;
+    }
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return enable_web_search;
+    }
+    if let Some(skill_rest) = locator
+        .strip_prefix("skill:")
+        .or_else(|| locator.strip_prefix("SKILL:"))
+        .or_else(|| {
+            locator
+                .split_once(':')
+                .filter(|(k, _)| k.eq_ignore_ascii_case("skill"))
+                .map(|(_, v)| v)
+        })
+    {
+        let skill_id = skill_rest
+            .trim()
+            .strip_prefix('$')
+            .map_or(skill_rest.trim(), str::trim);
+        return !skill_id.is_empty()
+            && allowed_skill_ids
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(skill_id));
+    }
+    if !has_workspace {
+        return false;
+    }
+    is_plausible_local_workspace_ref(locator)
+}
+
+fn is_bare_web_domain_segment(segment: &str) -> bool {
+    let host = segment
+        .split(':')
+        .next()
+        .unwrap_or(segment)
+        .trim_end_matches('.');
+    let Some((head, tld)) = host.rsplit_once('.') else {
+        return false;
+    };
+    if head.is_empty() {
+        return false;
+    }
+    matches!(
+        tld.to_ascii_lowercase().as_str(),
+        "com"
+            | "org"
+            | "net"
+            | "io"
+            | "dev"
+            | "gov"
+            | "edu"
+            | "ai"
+            | "co"
+            | "kr"
+            | "jp"
+            | "uk"
+            | "de"
+            | "fr"
+            | "cn"
+            | "app"
+            | "xyz"
+            | "me"
+            | "info"
+            | "biz"
+            | "gg"
+            | "tv"
+            | "site"
+            | "online"
+            | "tech"
+    )
+}
+
+fn is_plausible_local_workspace_ref(locator: &str) -> bool {
+    if locator.contains(char::is_whitespace) {
+        return false;
+    }
+    let path_part = locator.split('#').next().unwrap_or(locator);
+    if path_part.is_empty() {
+        return false;
+    }
+    let explicit_relative = path_part.starts_with("./");
+    if !explicit_relative {
+        let first_segment = path_part.split('/').next().unwrap_or(path_part);
+        if is_bare_web_domain_segment(first_segment) {
+            return false;
+        }
+    }
+    path_part.contains('/') || path_part.contains('.') || locator.contains("#L")
+}
+
+/// Mechanical anti-overstepping sanitizer for backstage assistant fact reports.
+///
+/// Keeps ONLY `FACT:` and `GAP:` lines (dropping all free-form opinions, recommendations, and
+/// commentary). Any `FACT:` lacking a valid, capability-permitted `SRC:` is deterministically
+/// converted into a `GAP:` line.
+#[must_use]
+pub(crate) fn sanitize_assistant_fact_report(
+    raw: &str,
+    has_workspace: bool,
+    enable_web_search: bool,
+    allowed_skill_ids: &[&str],
+) -> String {
+    let mut kept = Vec::new();
+    for raw_line in raw.lines() {
+        let stripped = strip_markdown_line_prefix(raw_line.trim())
+            .trim_matches(|ch: char| ch.is_whitespace() || matches!(ch, '*' | '_' | '`'));
+        let Some(colon_pos) = stripped.find([':', '：']) else {
+            continue;
+        };
+        let label = stripped[..colon_pos].trim();
+        let rest_offset = colon_pos
+            + stripped[colon_pos..]
+                .chars()
+                .next()
+                .map_or(1, char::len_utf8);
+        let rest = stripped[rest_offset..].trim();
+        if label.eq_ignore_ascii_case("gap") {
+            let safe = sanitize_scoped_evidence_text(rest);
+            let clean = truncate_chars(safe.trim(), MAX_SCOUT_LINE_CHARS);
+            if !clean.is_empty() {
+                kept.push(format!("GAP: {clean}"));
+            }
+            continue;
+        }
+        if !label.eq_ignore_ascii_case("fact") {
+            continue;
+        }
+        let (raw_fact, raw_src_part) = match rest.split_once("||") {
+            Some((f, s)) => (f.trim(), Some(s.trim())),
+            None => (rest.trim(), None),
+        };
+        let safe_fact = sanitize_scoped_evidence_text(raw_fact);
+        let clean_fact = truncate_chars(safe_fact.trim(), MAX_SCOUT_LINE_CHARS);
+        if clean_fact.is_empty() {
+            continue;
+        }
+        let parsed_src = raw_src_part.and_then(|part| {
+            let src_colon = part.find([':', '：'])?;
+            let key = part[..src_colon].trim();
+            if !key.eq_ignore_ascii_case("src") {
+                return None;
+            }
+            let val_offset = src_colon + part[src_colon..].chars().next().map_or(1, char::len_utf8);
+            let val = part[val_offset..].trim();
+            (!val.is_empty()).then_some(val)
+        });
+        if let Some(src_val) = parsed_src
+            && is_valid_assistant_source(
+                src_val,
+                has_workspace,
+                enable_web_search,
+                allowed_skill_ids,
+            )
+        {
+            let safe_src = sanitize_scoped_evidence_text(src_val);
+            kept.push(format!("FACT: {clean_fact} || SRC: {}", safe_src.trim()));
+        } else {
+            let gap_body =
+                truncate_chars(&format!("[출처 미검증] {clean_fact}"), MAX_SCOUT_LINE_CHARS);
+            kept.push(format!("GAP: {gap_body}"));
+        }
+    }
+    if kept.is_empty() {
+        "GAP: 조수 응답에서 검증 가능한 FACT/GAP 항목을 확인하지 못했습니다.".to_owned()
+    } else {
+        kept.join("\n")
+    }
+}
+
+/// Water-filling UTF-8 byte budget allocator across active backstage scout briefs.
+#[must_use]
+pub(crate) fn allocate_water_filling_brief_bytes(
+    lengths: &[usize],
+    preset: DiscussionContextPreset,
+) -> Vec<usize> {
+    let n = lengths.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let total_budget = preset.max_assistant_brief_total_bytes();
+    let single_max = preset.max_assistant_brief_single_bytes();
+    let needs: Vec<usize> = lengths.iter().map(|len| (*len).min(single_max)).collect();
+    if needs.iter().sum::<usize>() <= total_budget {
+        return needs;
+    }
+    let mut alloc = vec![0_usize; n];
+    let mut active: Vec<usize> = (0..n).collect();
+    let mut remaining = total_budget;
+    loop {
+        if active.is_empty() || remaining == 0 {
+            break;
+        }
+        let fair_share = remaining / active.len();
+        let mut settled_any = false;
+        let mut next_active = Vec::with_capacity(active.len());
+        for idx in active {
+            if needs[idx] <= fair_share {
+                alloc[idx] = needs[idx];
+                remaining = remaining.saturating_sub(needs[idx]);
+                settled_any = true;
+            } else {
+                next_active.push(idx);
+            }
+        }
+        active = next_active;
+        if !settled_any {
+            let count = active.len();
+            if let Some(base) = remaining.checked_div(count) {
+                let extra = remaining % count;
+                for (pos, idx) in active.into_iter().enumerate() {
+                    let share = base + usize::from(pos < extra);
+                    alloc[idx] = share.min(single_max);
+                }
+            }
+            break;
+        }
+    }
+    alloc
+}
+
+/// Inner text of a line that is exactly one `[...]` or `［...］` bracket group.
 fn bracket_inner(line: &str) -> Option<&str> {
-    let inner = line.strip_prefix('[')?.strip_suffix(']')?;
-    (!inner.contains(['[', ']'])).then_some(inner.trim())
+    let inner = line
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .or_else(|| {
+            line.strip_prefix('［')
+                .and_then(|rest| rest.strip_suffix('］'))
+        })?;
+    (!inner.contains(['[', ']', '［', '］'])).then_some(inner.trim())
 }
 
 /// Normalised values of every `[<key>: <value>]` marker line, in reply order.
 fn marker_values<'a>(reply: &'a str, key: &'a str) -> impl Iterator<Item = String> + 'a {
     let key = normalize_marker_token(key);
     marker_candidate_lines(reply).filter_map(move |line| {
-        let (candidate_key, value) = bracket_inner(line)?.split_once(':')?;
+        let inner = bracket_inner(line)?;
+        let (candidate_key, value) = inner.split_once(':').or_else(|| inner.split_once('：'))?;
         (normalize_marker_token(candidate_key) == key).then(|| normalize_marker_token(value))
     })
 }
@@ -615,6 +1161,76 @@ pub(crate) fn build_epoch_summary_headline(
         DiscussionTerminationReason::Failed => {
             format!("토론 중단 — ‘{title}’의 {epoch_number}회차 토론 실행이 중단되었습니다.")
         }
+    }
+}
+
+/// Epoch completion of a multi-party session derived from its structured 4-axis outcome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MultiPartyCompletion {
+    pub termination_reason: DiscussionTerminationReason,
+    pub consensus_outcome: DiscussionConsensusOutcome,
+    pub has_concrete_disagreement: bool,
+    pub summary_headline: String,
+}
+
+/// A moderator `terminationReason` naming an execution limit (call budget, rounds, time) rather
+/// than the end of the deliberation itself.
+fn is_limit_termination_axis(axis: &str) -> bool {
+    let normalized = axis.trim().to_ascii_lowercase().replace(['-', ' '], "_");
+    ["budget", "max_round", "limit", "timeout", "exhaust"]
+        .iter()
+        .any(|marker| normalized.contains(marker))
+}
+
+/// Classify a finished multi-party epoch from the persisted outcome axes (never from synthesis
+/// text heuristics): the moderator's `terminationAxis` decides the termination reason (an
+/// execution-limit axis maps to `MaxRoundsReached`, every other completed synthesis — including
+/// `goal_met` — to `Converged`), and the per-issue grades decide consensus/disagreement.
+#[must_use]
+pub(crate) fn classify_multi_party_completion(
+    title: &str,
+    epoch_number: u32,
+    outcome: Option<&DiscussionOutcomeAxesWire>,
+) -> MultiPartyCompletion {
+    let termination_reason =
+        if outcome.is_some_and(|o| is_limit_termination_axis(&o.termination_axis)) {
+            DiscussionTerminationReason::MaxRoundsReached
+        } else {
+            DiscussionTerminationReason::Converged
+        };
+    let grades: Vec<DiscussionIssueConsensusGrade> = outcome
+        .map(|o| o.issue_outcomes.iter().map(|i| i.grade).collect())
+        .unwrap_or_default();
+    let has_concrete_disagreement =
+        grades.contains(&DiscussionIssueConsensusGrade::RemainingDisagreement);
+    let consensus_outcome = if has_concrete_disagreement {
+        DiscussionConsensusOutcome::RemainingDisagreement
+    } else if grades.is_empty()
+        || grades.contains(&DiscussionIssueConsensusGrade::InsufficientEvidence)
+    {
+        DiscussionConsensusOutcome::InsufficientEvidence
+    } else {
+        DiscussionConsensusOutcome::ExplicitConsensus
+    };
+    let summary_headline = match (termination_reason, has_concrete_disagreement) {
+        (DiscussionTerminationReason::MaxRoundsReached, _) => format!(
+            "한도 종료 — ‘{title}’의 {epoch_number}회차 토론이 실행 한도에 도달해 종료되었습니다. 최종 종합에서 합의한 사항과 남은 핵심 이견을 확인하세요."
+        ),
+        (_, true) => format!(
+            "토론 종료 — ‘{title}’의 {epoch_number}회차 최종 종합이 확정되었습니다. 남은 핵심 이견을 확인하세요."
+        ),
+        _ => build_epoch_summary_headline(
+            title,
+            epoch_number,
+            DiscussionTerminationReason::Converged,
+            false,
+        ),
+    };
+    MultiPartyCompletion {
+        termination_reason,
+        consensus_outcome,
+        has_concrete_disagreement,
+        summary_headline,
     }
 }
 
@@ -858,8 +1474,13 @@ pub(crate) struct PromptBuildInput<'a> {
     pub participant_id: Option<&'a str>,
     pub skill_instructions: &'a [DiscussionSkillInstructionWire],
     pub personas: &'a DiscussionAppliedPersonasWire,
+    pub moderator_system_prompt: Option<&'a super::wire::DiscussionFrozenInstructionSnapshotWire>,
+    pub fallback_persona: Option<&'a super::wire::DiscussionFrozenInstructionSnapshotWire>,
     pub previous_turns: &'a [DiscussionTurnWire],
     pub assistant_briefs: &'a [AssistantScoutBrief],
+    pub enable_ui_mockups: bool,
+    pub context_preset: DiscussionContextPreset,
+    pub delegation_max_tasks: Option<usize>,
     pub round_counter: u32,
     pub max_rounds: u32,
 }
@@ -867,15 +1488,15 @@ pub(crate) struct PromptBuildInput<'a> {
 pub(crate) struct AssistantScoutPromptInput<'a> {
     pub harness: &'a DiscussionHarnessResponse,
     pub owner_role: DiscussionParticipantRole,
-    pub step: &'a DiscussionStepWire,
     pub assistant_index: u8,
     pub assistant_total: u8,
     pub focus_slice: &'a str,
+    pub hint: Option<&'a str>,
     pub goal: &'a str,
     pub workspace_name: Option<&'a str>,
     pub workspace_path: Option<&'a str>,
     pub skill_instructions: &'a [DiscussionSkillInstructionWire],
-    pub previous_turns: &'a [DiscussionTurnWire],
+    pub context_preset: DiscussionContextPreset,
     pub round_counter: u32,
     pub max_rounds: u32,
 }
@@ -884,7 +1505,8 @@ pub(crate) struct AssistantScoutPromptInput<'a> {
 ///
 /// Includes room-level skills (`participant_id: None`) and this seat's own `participant_id`
 /// skills while excluding assistant-only skills (`"{pid}:assistant"`, or assistant-only IDs
-/// not explicitly attached to the room or parent seat) and other seats' skills.
+/// not explicitly attached to the room or parent seat) and other seats' skills, deduplicated by
+/// `(id, sha256(content))` so identical room+seat bindings are never injected twice.
 #[must_use]
 pub(crate) fn resolve_skills_for_speaking_seat<'a>(
     all_skills: &'a [DiscussionSkillInstructionWire],
@@ -894,6 +1516,7 @@ pub(crate) fn resolve_skills_for_speaking_seat<'a>(
     seat_assistant_attached_skills: &[String],
     all_assistant_attached_skills: &[&str],
 ) -> Vec<&'a DiscussionSkillInstructionWire> {
+    let mut seen_dedup = HashSet::new();
     all_skills
         .iter()
         .filter(|skill| match skill.participant_id.as_deref() {
@@ -915,6 +1538,7 @@ pub(crate) fn resolve_skills_for_speaking_seat<'a>(
                 !is_assistant_only_on_parent
             }
         })
+        .filter(|skill| seen_dedup.insert((skill.id.as_str(), sha256_hex(&skill.content))))
         .collect()
 }
 
@@ -1247,7 +1871,12 @@ pub(crate) fn build_multiparty_assistant_scout_prompt_with_bundle(
             cloned
         })
         .collect();
-    assemble_with_turns(&header, &footer, &attributed_turns)
+    assemble_with_turns_for_preset(
+        &header,
+        &footer,
+        &attributed_turns,
+        DiscussionContextPreset::Standard,
+    )
 }
 
 #[must_use]
@@ -1294,19 +1923,19 @@ pub(crate) fn build_assistant_scout_prompt_with_bundle(
         common_guard.to_owned(),
         input.harness.system.citation_harness.clone(),
     ];
-    if input.workspace_name.is_some()
-        || input.workspace_path.is_some()
-        || !input.skill_instructions.is_empty()
-    {
-        header_parts.push("[READ-ONLY WORKSPACE & ATTACHED SKILLS]".to_owned());
+    if let Some(path) = input.workspace_path {
+        let mut ws_block = String::from("[READ-ONLY WORKSPACE]\n");
         if let Some(name) = input.workspace_name {
-            header_parts.push(format!("연결 프로젝트 이름: {name}"));
+            let _ = writeln!(ws_block, "연결 프로젝트 이름: {name}");
         }
-        if let Some(path) = input.workspace_path {
-            header_parts.push(format!(
-                "읽기 전용 프로젝트 경로: {path} (수정/코드 작성 금지; target/dist/node_modules/.git 광범위 스캔 금지; 동기 열람과 범위 지정 검색만 수행)"
-            ));
-        }
+        let _ = write!(
+            ws_block,
+            "읽기 전용 프로젝트 경로: {path} (파일 수정·코드 구현 금지; target/dist/node_modules/.git 광범위 grep/find 금지; 동기 열람과 범위 지정 검색만 수행; 로컬 파일 출처는 `[파일명](경로#L시작-L끝)` 또는 `SRC: 경로#L시작-L끝` 형식으로 기재하라)"
+        );
+        header_parts.push(ws_block);
+    }
+    if !input.skill_instructions.is_empty() {
+        header_parts.push("[ATTACHED SKILLS — CITE AS skill:<ID>]".to_owned());
         for skill in input.skill_instructions {
             header_parts.push(format!(
                 "[ATTACHED SKILL: {} ({}) — SCOPED]\n{}",
@@ -1321,18 +1950,28 @@ pub(crate) fn build_assistant_scout_prompt_with_bundle(
         sanitize_scoped_evidence_text(input.goal)
     ));
     let header = header_parts.join("\n\n");
+    let hint_line = input
+        .hint
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .map(|h| format!("\nHINT: {}", sanitize_scoped_evidence_text(h)))
+        .unwrap_or_default();
     let footer = format!(
-        "[SCOUT ASSIGNMENT — 조수 #{}/{} for {owner_label}]\n라운드: {} / {}\n본체 예정 단계: {} ({})\n배정 분담 범위: {}\n\n{}",
+        "[ASSIGNED FACT-CHECK TASK — 조수 #{}/{} for {owner_label}]\n라운드: {} / {}\nTASK: {}{}\n\n{}",
         input.assistant_index,
         input.assistant_total,
         input.round_counter,
         input.max_rounds,
-        input.step.title,
-        input.step.short_label,
         sanitize_scoped_evidence_text(input.focus_slice),
+        hint_line,
         out_fmt,
     );
-    assemble_with_turns(&header, &footer, input.previous_turns)
+    // Triad scouts receive ONLY [TOPIC / GOAL], allowed workspace/skills, and their single assigned
+    // TASK (+ HINT) — never full previous_turns debate prose.
+    clamp_prompt_budget_for_preset(
+        join_prompt_sections(&header, None, &footer),
+        input.context_preset,
+    )
 }
 
 #[cfg(test)]
@@ -1348,31 +1987,51 @@ pub(crate) fn assemble_step_prompt_with_bundle(
 ) -> String {
     let header = build_prompt_header(input, bundle);
     let footer = build_prompt_footer(input);
-    assemble_with_turns(&header, &footer, input.previous_turns)
+    assemble_with_turns_for_preset(&header, &footer, input.previous_turns, input.context_preset)
 }
 
 /// Inspect exact prompt character/byte usage, preserved anchors, and omitted turns
 /// for `goal` and `turns` under `Turn 1` + `Moderator`/`Human` compaction rules.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn inspect_prompt_compaction_metrics(
     goal: &str,
     turns: &[DiscussionTurnWire],
 ) -> PromptCompactionMetrics {
+    inspect_prompt_compaction_metrics_for_preset(goal, turns, DiscussionContextPreset::Standard)
+}
+
+#[must_use]
+pub(crate) fn inspect_prompt_compaction_metrics_for_preset(
+    goal: &str,
+    turns: &[DiscussionTurnWire],
+    preset: DiscussionContextPreset,
+) -> PromptCompactionMetrics {
     let header = format!("[TOPIC / GOAL]\n{goal}");
-    assemble_with_turns_and_metrics(&header, "", turns).1
+    assemble_with_turns_and_metrics_for_preset(&header, "", turns, preset).1
 }
 
 /// Synthesize one `"auto"` compaction item per `Moderator` turn plus a trailing
 /// partial-round snapshot if newer turns exist without a `Moderator` turn yet.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn synthesize_auto_compactions(
     goal: &str,
     turns: &[DiscussionTurnWire],
 ) -> Vec<DiscussionCompactionItemWire> {
+    synthesize_auto_compactions_for_preset(goal, turns, DiscussionContextPreset::Standard)
+}
+
+#[must_use]
+pub(crate) fn synthesize_auto_compactions_for_preset(
+    goal: &str,
+    turns: &[DiscussionTurnWire],
+    preset: DiscussionContextPreset,
+) -> Vec<DiscussionCompactionItemWire> {
     if turns.is_empty() {
         return Vec::new();
     }
-    let mut out = synthesize_moderator_auto_compactions(goal, turns);
+    let mut out = synthesize_moderator_auto_compactions_for_preset(goal, turns, preset);
     let trailing_start = turns
         .iter()
         .rposition(|turn| turn.role == DiscussionRole::Moderator)
@@ -1383,6 +2042,7 @@ pub(crate) fn synthesize_auto_compactions(
             turns,
             trailing_start,
             turns.len() - 1,
+            preset,
         ));
     }
     out
@@ -1390,15 +2050,22 @@ pub(crate) fn synthesize_auto_compactions(
 
 /// Synthesize `"auto"` compaction items for completed `Moderator` turns only.
 #[must_use]
-pub(crate) fn synthesize_moderator_auto_compactions(
+pub(crate) fn synthesize_moderator_auto_compactions_for_preset(
     goal: &str,
     turns: &[DiscussionTurnWire],
+    preset: DiscussionContextPreset,
 ) -> Vec<DiscussionCompactionItemWire> {
     let mut out = Vec::new();
     let mut slice_start = 0_usize;
     for (idx, turn) in turns.iter().enumerate() {
         if turn.role == DiscussionRole::Moderator {
-            out.push(build_auto_compaction_slice(goal, turns, slice_start, idx));
+            out.push(build_auto_compaction_slice(
+                goal,
+                turns,
+                slice_start,
+                idx,
+                preset,
+            ));
             slice_start = idx + 1;
         }
     }
@@ -1407,34 +2074,44 @@ pub(crate) fn synthesize_moderator_auto_compactions(
 
 /// Build the `"auto"` compaction entry for the `Moderator` turn at `mod_idx`.
 #[must_use]
-pub(crate) fn build_moderator_auto_compaction(
+pub(crate) fn build_moderator_auto_compaction_for_preset(
     goal: &str,
     turns: &[DiscussionTurnWire],
     mod_idx: usize,
+    preset: DiscussionContextPreset,
 ) -> DiscussionCompactionItemWire {
     let slice_start = turns[..mod_idx]
         .iter()
         .rposition(|turn| turn.role == DiscussionRole::Moderator)
         .map_or(0, |prev| prev + 1);
-    build_auto_compaction_slice(goal, turns, slice_start, mod_idx)
+    build_auto_compaction_slice(goal, turns, slice_start, mod_idx, preset)
 }
 
-fn assemble_with_turns(header: &str, footer: &str, turns: &[DiscussionTurnWire]) -> String {
-    assemble_with_turns_and_metrics(header, footer, turns).0
-}
-
-fn assemble_with_turns_and_metrics(
+fn assemble_with_turns_for_preset(
     header: &str,
     footer: &str,
     turns: &[DiscussionTurnWire],
+    preset: DiscussionContextPreset,
+) -> String {
+    assemble_with_turns_and_metrics_for_preset(header, footer, turns, preset).0
+}
+
+fn assemble_with_turns_and_metrics_for_preset(
+    header: &str,
+    footer: &str,
+    turns: &[DiscussionTurnWire],
+    preset: DiscussionContextPreset,
 ) -> (String, PromptCompactionMetrics) {
+    let budget_tokens = preset.max_prompt_tokens();
+    let budget_bytes = preset.max_prompt_bytes();
     if turns.is_empty() {
-        let prompt = clamp_prompt_budget(join_prompt_sections(header, None, footer));
+        let prompt =
+            clamp_prompt_budget_for_preset(join_prompt_sections(header, None, footer), preset);
         let metrics = PromptCompactionMetrics {
             prompt_chars: prompt.chars().count(),
             prompt_bytes: prompt.len(),
-            budget_chars: MAX_PROMPT_CHARS,
-            budget_bytes: MAX_PROMPT_BYTES,
+            budget_chars: budget_tokens,
+            budget_bytes,
             anchored_turn_seqs: Vec::new(),
             omitted_turn_seqs: Vec::new(),
         };
@@ -1447,7 +2124,7 @@ fn assemble_with_turns_and_metrics(
         .map(|(_, _, formatted)| formatted.as_str())
         .collect();
     let candidate = join_prompt_sections(header, Some(&full_history.join("\n\n---\n\n")), footer);
-    if fits_budget(&candidate) {
+    if fits_budget_for_preset(&candidate, preset) {
         let anchored_turn_seqs = entries
             .iter()
             .filter(|(_, is_anchor, _)| *is_anchor)
@@ -1456,15 +2133,15 @@ fn assemble_with_turns_and_metrics(
         let metrics = PromptCompactionMetrics {
             prompt_chars: candidate.chars().count(),
             prompt_bytes: candidate.len(),
-            budget_chars: MAX_PROMPT_CHARS,
-            budget_bytes: MAX_PROMPT_BYTES,
+            budget_chars: budget_tokens,
+            budget_bytes,
             anchored_turn_seqs,
             omitted_turn_seqs: Vec::new(),
         };
         return (candidate, metrics);
     }
 
-    let selected = select_entries_within_budget(header, footer, &entries);
+    let selected = select_entries_within_budget_for_preset(header, footer, &entries, preset);
     let mut anchored_turn_seqs = Vec::new();
     let mut omitted_turn_seqs = Vec::new();
     for (idx, (seq, is_anchor, _)) in entries.iter().enumerate() {
@@ -1477,12 +2154,15 @@ fn assemble_with_turns_and_metrics(
         }
     }
     let rendered = render_selected_entries(&entries, &selected);
-    let prompt = clamp_prompt_budget(join_prompt_sections(header, Some(&rendered), footer));
+    let prompt = clamp_prompt_budget_for_preset(
+        join_prompt_sections(header, Some(&rendered), footer),
+        preset,
+    );
     let metrics = PromptCompactionMetrics {
         prompt_chars: prompt.chars().count(),
         prompt_bytes: prompt.len(),
-        budget_chars: MAX_PROMPT_CHARS,
-        budget_bytes: MAX_PROMPT_BYTES,
+        budget_chars: budget_tokens,
+        budget_bytes,
         anchored_turn_seqs,
         omitted_turn_seqs,
     };
@@ -1516,6 +2196,14 @@ fn build_prompt_header(
             "[MODERATOR NEUTRALITY & STEERING CONSTITUTION]\n{}",
             input.harness.system.moderator_constitution
         ));
+        if let Some(mod_prompt) = input.moderator_system_prompt {
+            parts.push(format!(
+                "[MODERATOR FACILITATION PROTOCOL — {} ({})]\n{}",
+                mod_prompt.display_name,
+                mod_prompt.id,
+                sanitize_scoped_evidence_text(&mod_prompt.content),
+            ));
+        }
     } else {
         parts.push(input.harness.system.participant_preamble.clone());
         parts.push(format!(
@@ -1528,18 +2216,25 @@ fn build_prompt_header(
     if input.step.is_steering {
         parts.push(input.harness.system.injected_steering_prefix.clone());
     }
+    if input.enable_ui_mockups {
+        parts.push(build_ui_mockup_contract(input.step.role).to_owned());
+    }
 
-    if input.workspace_name.is_some()
-        || input.workspace_path.is_some()
+    if input.workspace_path.is_some()
+        || input.workspace_name.is_some()
         || !input.skill_instructions.is_empty()
     {
-        parts.push("[WORKSPACE & ATTACHED SKILLS]".to_owned());
+        if input.workspace_path.is_some() || input.workspace_name.is_some() {
+            parts.push("[WORKSPACE & ATTACHED SKILLS]".to_owned());
+        } else {
+            parts.push("[ATTACHED SKILLS]".to_owned());
+        }
         if let Some(name) = input.workspace_name {
             parts.push(format!("연결 프로젝트 이름: {name}"));
         }
         if let Some(path) = input.workspace_path {
             parts.push(format!(
-                "읽기 전용 프로젝트 경로: {path} (수정/코드 작성 금지, 확인 필요 시 읽기 전용 근거 열람만 허용; 검증 명령을 제안할 때는 수정 대상 크레이트·파일과 영향 테스트 필터에만 한정된 Scoped Minimal Verification만 제안하고, 전체 저장소 `make test`/`make ci`/`cargo test --workspace`/`--all-targets`는 명시적 요청이 없는 한 제안하지 마라)"
+                "읽기 전용 프로젝트 경로: {path} (파일을 수정하거나 코드를 구현하지 말고 읽기 전용 근거 열람·범위 지정 검색만 허용; target/dist/node_modules/.git 광범위 grep/find 금지; 로컬 파일 인용 시 `[표시 이름](파일 경로#L시작-L끝)` 마크다운 링크 형식 사용; 검증 명령을 제안할 때는 수정 대상 크레이트·파일과 영향 테스트 필터에만 한정된 Scoped Minimal Verification만 제안하고, 전체 저장소 `make test`/`make ci`/`cargo test --workspace`/`--all-targets`는 명시적 요청이 없는 한 제안하지 마라)"
             ));
         }
         for skill in input.skill_instructions.iter().filter(|s| {
@@ -1561,6 +2256,13 @@ fn build_prompt_header(
             persona.display_name,
             sanitize_scoped_evidence_text(&persona.instructions),
         ));
+    } else if let Some(snapshot) = input.fallback_persona {
+        parts.push(format!(
+            "[ROLE PERSONA — {}: {}]\n{}",
+            participant_role_label(input.step.role),
+            snapshot.display_name,
+            sanitize_scoped_evidence_text(&snapshot.content),
+        ));
     }
 
     parts.push(format!(
@@ -1570,40 +2272,92 @@ fn build_prompt_header(
 
     if input.step.role != DiscussionParticipantRole::Moderator && !input.assistant_briefs.is_empty()
     {
-        let owner_label = participant_role_label(input.step.role);
-        let mut section = format!(
-            "[BACKSTAGE ASSISTANT RESEARCH BRIEFS — PRIVATE TO {owner_label}, NO FLOOR VOICE]\n{}\n",
-            input.harness.system.assistant_constitution
-        );
-        for brief in input.assistant_briefs {
-            let sanitized = sanitize_scoped_evidence_text(brief.report.trim());
-            let body = clamp_brief_chars(&sanitized, MAX_ASSISTANT_BRIEF_CHARS);
-            let _ = write!(
-                section,
-                "\n### [조수 #{} · {}] 담당 범위: {}\n{}\n",
-                brief.index, brief.model, brief.focus_slice, body
-            );
-        }
-        parts.push(section);
+        parts.push(render_triad_assistant_fact_results(
+            input.step.role,
+            &input.harness.system.assistant_constitution,
+            input.assistant_briefs,
+            input.context_preset,
+        ));
     }
 
     parts.join("\n\n")
 }
 
-fn clamp_brief_chars(text: &str, max_chars: usize) -> String {
-    let mut chars = text.chars();
-    let prefix: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{prefix}\n[... 브리프 길이 상한({max_chars}자)으로 생략됨 ...]")
-    } else {
-        prefix
+fn render_triad_assistant_fact_results(
+    role: DiscussionParticipantRole,
+    assistant_constitution: &str,
+    briefs: &[AssistantScoutBrief],
+    preset: DiscussionContextPreset,
+) -> String {
+    let owner_label = participant_role_label(role);
+    let mut section = format!(
+        "[BACKSTAGE ASSISTANT FACT RESULTS — PRIVATE TO {owner_label}, NO FLOOR VOICE]\n{assistant_constitution}\n"
+    );
+    let sanitized_reports: Vec<String> = briefs
+        .iter()
+        .map(|brief| sanitize_scoped_evidence_text(brief.report.trim()))
+        .collect();
+    let lengths: Vec<usize> = sanitized_reports.iter().map(String::len).collect();
+    let byte_caps = allocate_water_filling_brief_bytes(&lengths, preset);
+    for ((brief, sanitized), byte_cap) in briefs.iter().zip(sanitized_reports.iter()).zip(byte_caps)
+    {
+        let body = clamp_brief_bytes(sanitized, byte_cap);
+        let _ = write!(
+            section,
+            "\n### [조수 #{} · {}] 위임 과제: {}\n{}\n",
+            brief.index, brief.model, brief.focus_slice, body
+        );
+    }
+    section
+}
+
+fn clamp_brief_bytes(text: &str, max_bytes: usize) -> String {
+    const NOTICE: &str = "\n[... 브리프 예산 상한으로 생략됨 ...]";
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    if max_bytes <= NOTICE.len() {
+        let mut cut = max_bytes;
+        while cut > 0 && !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        return text[..cut].to_owned();
+    }
+    let mut cut = max_bytes - NOTICE.len();
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    if let Some(nl) = text[..cut].rfind('\n')
+        && nl >= cut / 2
+    {
+        cut = nl;
+    }
+    format!("{}{NOTICE}", &text[..cut])
+}
+
+fn build_ui_mockup_contract(role: DiscussionParticipantRole) -> &'static str {
+    match role {
+        DiscussionParticipantRole::Moderator => {
+            "[UI MOCKUP GENERATION CONTRACT — ACTIVE]\n\
+- 이 토론은 인라인 UI 시안 생성 모드가 활성화되어 있다.\n\
+- 교차 질문·쟁점 대조 단계에서는 참가자 A와 참가자 B가 제출한 ```html-mockup 시안의 정보 위계, 레이아웃 구조, 정보 밀도, 상태 피드백, 접근성 트레이드오프를 구체적으로 비교하라.\n\
+- 수렴 판정 또는 최종(잠정) 종합 결론을 작성할 때(`CONCLUDED` 또는 최대 라운드 잠정 종합 포함)는 텍스트 요약만으로 끝내지 말고, 양측의 장점을 통합한 **최종 권고 UI 시안**을 반드시 완결된 단일 ```html-mockup 펜스 코드 블록으로 최종 결론 마크다운 본문에 직접 포함하라.\n\
+- 마크업 제약: 순수 HTML5 + 인라인 `<style>` CSS + 인라인 `<svg>`만 허용한다(`<script>`, 인라인 `on*=` JS 이벤트 핸들러, 외부 CDN/웹폰트/이미지 URL 금지; 탭·아코디언 등 인터랙션은 CSS `:hover`, `<details>/<summary>`, `input[type=\"radio\"]:checked`로 구현하고, 실제 한국어 UI 카피와 명시적 컨테이너 스타일을 포함하라)."
+        }
+        DiscussionParticipantRole::A | DiscussionParticipantRole::B => {
+            "[UI MOCKUP GENERATION CONTRACT — ACTIVE]\n\
+- 이 토론은 인라인 UI 시안 생성 모드가 활성화되어 있다.\n\
+- 당신은 주장·근거와 함께 제안하는 UI/UX 레이아웃을 보여주는 완결된 단일 ```html-mockup 펜스 코드 블록을 최소 1개 반드시 포함하라.\n\
+- 이전 턴(`previousTurns`)에 상대 시안이 있는 경우, 상대 마크업의 구체적인 레이아웃·정보 위계·밀도·접근성 결함을 근거 있게 감사하고 이를 개선한 대안 시안을 새로운 ```html-mockup 블록으로 제시하라.\n\
+- 마크업 제약: 순수 HTML5 + 인라인 `<style>` CSS + 인라인 `<svg>`만 허용한다(`<script>`, 인라인 `on*=` JS 이벤트 핸들러, 외부 CDN/웹폰트/이미지 URL 금지; 탭·아코디언 등 인터랙션은 CSS `:hover`, `<details>/<summary>`, `input[type=\"radio\"]:checked`로 구현하고, 실제 한국어 UI 카피와 명시적 컨테이너 스타일을 포함하라)."
+        }
     }
 }
 
 fn build_prompt_footer(input: &PromptBuildInput<'_>) -> String {
     let round_str = input.round_counter.to_string();
     let max_rounds_str = input.max_rounds.to_string();
-    let gate_suffix = if input.step.convergence_gate {
+    let mut gate_suffix = if input.step.convergence_gate {
         if input.round_counter < input.max_rounds {
             render_template(
                 &input.harness.convergence_gate.gate_instruction_template,
@@ -1624,20 +2378,45 @@ fn build_prompt_footer(input: &PromptBuildInput<'_>) -> String {
     } else {
         String::new()
     };
+    if !gate_suffix.is_empty() && input.enable_ui_mockups {
+        gate_suffix.push_str(
+            "\n\n[UI 시안 최종 종합 필수] 수렴 결론(`CONCLUDED`) 또는 최대 라운드 잠정 종합 본문에는 양측 시안의 장점을 통합한 최종 권고 UI 시안을 반드시 ```html-mockup 코드 블록으로 직접 포함하라(텍스트 요약 단독 금지).\n마크업은 순수 HTML5 + 인라인 `<style>` + 인라인 `<svg>`만 사용하며 `<script>`·`on*=`·외부 URL을 금지한다.",
+        );
+    }
+
+    let delegation_suffix = match input.delegation_max_tasks {
+        Some(max_tasks)
+            if max_tasks > 0 && input.step.role != DiscussionParticipantRole::Moderator =>
+        {
+            format!(
+                "\n\n[BACKSTAGE ASSISTANT DELEGATION — OPTIONAL 1-STEP DISPATCH]\n\
+당신에게는 사실·수치·원문 근거 확인만 담당하는 비공개 백스테이지 조수가 최대 {max_tasks}명 배정되어 있다.\n\
+현재 맥락만으로 완결된 발언이 가능하면 조수를 부르지 말고 즉시 최종 발언을 작성하라. 반드시 아래 두 선택지 중 하나만 첫 줄에 적어라:\n\
+1) 조수 불필요(1회 호출로 즉시 최종 발언 확정):\n\
+[ASSISTANT_DISPATCH: NONE]\n\
+<토론장에 공개될 최종 발언 마크다운 전문>\n\
+2) 사실·수치·근거 확인 위임(최대 {max_tasks}건, 가치 판단·결론·의견 작성 위임 금지):\n\
+[ASSISTANT_DISPATCH: REQUEST]\n\
+TASK: <구체적 사실·수치·근거 확인 질문 1문장> || HINT: <조사 대상 힌트 또는 ->"
+            )
+        }
+        _ => String::new(),
+    };
 
     if gate_suffix.is_empty() {
         format!(
-            "[CURRENT TURN ASSIGNMENT]\n역할: {}\n라운드: {} / {}\n단계: {} ({})\n지침: {}",
+            "[CURRENT TURN ASSIGNMENT]\n역할: {}\n라운드: {} / {}\n단계: {} ({})\n지침: {}{}",
             participant_role_label(input.step.role),
             input.round_counter,
             input.max_rounds,
             input.step.title,
             input.step.short_label,
             input.step.instruction,
+            delegation_suffix,
         )
     } else {
         format!(
-            "[CURRENT TURN ASSIGNMENT]\n역할: {}\n라운드: {} / {}\n단계: {} ({})\n지침: {}\n\n[CONVERGENCE GATE]\n{}",
+            "[CURRENT TURN ASSIGNMENT]\n역할: {}\n라운드: {} / {}\n단계: {} ({})\n지침: {}\n\n[CONVERGENCE GATE]\n{}{}",
             participant_role_label(input.step.role),
             input.round_counter,
             input.max_rounds,
@@ -1645,6 +2424,7 @@ fn build_prompt_footer(input: &PromptBuildInput<'_>) -> String {
             input.step.short_label,
             input.step.instruction,
             gate_suffix,
+            delegation_suffix,
         )
     }
 }
@@ -1688,7 +2468,7 @@ pub(crate) fn build_plan_handoff_prompt(
   "citedPaths": ["실제 인용된 상대/절대 경로 목록"],
   "planPrompt": "대상 파일, 아키텍처 불변식, 단계별 작업, 검증 게이트(테스트/체크)를 포함한 실행용 마크다운 프롬프트"
 }"#;
-    assemble_with_turns(&header, footer, &session.turns)
+    assemble_with_turns_for_preset(&header, footer, &session.turns, session.context_preset)
 }
 
 #[must_use]
@@ -1727,7 +2507,7 @@ pub(crate) fn build_adr_draft_prompt(
   "tags": ["adr", "architecture"],
   "markdownBody": "# 1. 배경 및 문제 정의\n...\n# 2. 합의된 아키텍처 결정\n...\n# 3. 대안 비교 및 잔여 트레이드오프\n...\n# 4. 검증 근거 및 인용 출처\n..."
 }"##;
-    assemble_with_turns(&header, footer, &session.turns)
+    assemble_with_turns_for_preset(&header, footer, &session.turns, session.context_preset)
 }
 
 #[must_use]
@@ -1779,7 +2559,7 @@ pub(crate) fn build_compaction_prompt(
   "headline": "토론 압축 핵심 한 줄 제목",
   "summaryMarkdown": "## 합의된 핵심 결정\n...\n\n## 핵심 쟁점 및 기각된 대안\n...\n\n## 남은 검증 전제\n..."
 }"###;
-    assemble_with_turns(&header, footer, &session.turns)
+    assemble_with_turns_for_preset(&header, footer, &session.turns, session.context_preset)
 }
 
 #[must_use]
@@ -1962,10 +2742,11 @@ fn build_compaction_entries(turns: &[DiscussionTurnWire]) -> Vec<(u32, bool, Str
         .collect()
 }
 
-fn select_entries_within_budget(
+fn select_entries_within_budget_for_preset(
     header: &str,
     footer: &str,
     entries: &[(u32, bool, String)],
+    preset: DiscussionContextPreset,
 ) -> Vec<bool> {
     let mut selected = vec![false; entries.len()];
 
@@ -1974,7 +2755,7 @@ fn select_entries_within_budget(
     for idx in 0..entries.len() {
         if entries[idx].1 {
             selected[idx] = true;
-            if !compacted_fits(header, footer, entries, &selected) {
+            if !compacted_fits_for_preset(header, footer, entries, &selected, preset) {
                 selected[idx] = false;
             }
         }
@@ -1984,7 +2765,7 @@ fn select_entries_within_budget(
     for idx in (1..entries.len()).rev() {
         if !selected[idx] {
             selected[idx] = true;
-            if !compacted_fits(header, footer, entries, &selected) {
+            if !compacted_fits_for_preset(header, footer, entries, &selected, preset) {
                 selected[idx] = false;
                 break;
             }
@@ -1994,20 +2775,16 @@ fn select_entries_within_budget(
     selected
 }
 
-fn compacted_fits(
+fn compacted_fits_for_preset(
     header: &str,
     footer: &str,
     entries: &[(u32, bool, String)],
     selected: &[bool],
+    preset: DiscussionContextPreset,
 ) -> bool {
     let rendered = render_selected_entries(entries, selected);
     let total_bytes = header.len() + footer.len() + rendered.len() + 32;
-    if total_bytes > MAX_PROMPT_BYTES {
-        return false;
-    }
-    let total_chars =
-        header.chars().count() + footer.chars().count() + rendered.chars().count() + 32;
-    total_chars <= MAX_PROMPT_CHARS
+    total_bytes <= preset.max_prompt_bytes()
 }
 
 fn render_selected_entries(entries: &[(u32, bool, String)], selected: &[bool]) -> String {
@@ -2031,17 +2808,19 @@ fn render_selected_entries(entries: &[(u32, bool, String)], selected: &[bool]) -
     blocks.join("\n\n---\n\n")
 }
 
-fn build_auto_compaction_slice(
+#[must_use]
+pub(crate) fn build_auto_compaction_slice(
     goal: &str,
     turns: &[DiscussionTurnWire],
     slice_start: usize,
     end_idx: usize,
+    preset: DiscussionContextPreset,
 ) -> DiscussionCompactionItemWire {
     let slice = &turns[slice_start..=end_idx];
     let anchor_turn = &turns[end_idx];
     let round_index = anchor_turn.round_index.max(1);
     let up_to_turn_seq = anchor_turn.turn_seq.max(1);
-    let metrics = inspect_prompt_compaction_metrics(goal, &turns[..=end_idx]);
+    let metrics = inspect_prompt_compaction_metrics_for_preset(goal, &turns[..=end_idx], preset);
 
     let participant_lines: Vec<String> = slice
         .iter()
@@ -2174,11 +2953,27 @@ fn extract_synthesis_excerpt(text: &str, max_chars: usize) -> String {
 
 fn strip_debate_status_prefix(line: &str) -> &str {
     let mut rest = line.trim();
-    for prefix in ["[DEBATE_STATUS:", "[CONSENSUS_OUTCOME:"] {
-        if let Some(after) = rest.strip_prefix(prefix)
-            && let Some(end_bracket) = after.find(']')
+    loop {
+        let mut stripped_any = false;
+        if let Some((after_open, close_bracket)) = rest
+            .strip_prefix('[')
+            .map(|s| (s, ']'))
+            .or_else(|| rest.strip_prefix('［').map(|s| (s, '］')))
+            && let Some(end_idx) = after_open.find(close_bracket)
         {
-            rest = after[end_bracket + 1..].trim();
+            let inner = &after_open[..end_idx];
+            if let Some((key, _)) = inner.split_once(':').or_else(|| inner.split_once('：'))
+                && matches!(
+                    normalize_marker_token(key).as_str(),
+                    "DEBATE_STATUS" | "CONSENSUS_OUTCOME" | "FACT_CHECK_NEEDED"
+                )
+            {
+                rest = after_open[end_idx + close_bracket.len_utf8()..].trim();
+                stripped_any = true;
+            }
+        }
+        if !stripped_any {
+            break;
         }
     }
     rest
@@ -2208,20 +3003,15 @@ pub(super) fn truncate_chars(text: &str, max_chars: usize) -> String {
     }
 }
 
-fn fits_budget(text: &str) -> bool {
-    text.len() <= MAX_PROMPT_BYTES && text.chars().count() <= MAX_PROMPT_CHARS
+#[must_use]
+pub(crate) const fn fits_budget_for_preset(text: &str, preset: DiscussionContextPreset) -> bool {
+    text.len() <= preset.max_prompt_bytes()
 }
 
-fn clamp_prompt_budget(mut text: String) -> String {
-    if text.chars().count() > MAX_PROMPT_CHARS {
-        let cut_byte = text
-            .char_indices()
-            .nth(MAX_PROMPT_CHARS)
-            .map_or(text.len(), |(idx, _)| idx);
-        text.truncate(cut_byte);
-    }
-    if text.len() > MAX_PROMPT_BYTES {
-        let mut cut = MAX_PROMPT_BYTES;
+fn clamp_prompt_budget_for_preset(mut text: String, preset: DiscussionContextPreset) -> String {
+    let max_bytes = preset.max_prompt_bytes();
+    if text.len() > max_bytes {
+        let mut cut = max_bytes;
         while cut > 0 && !text.is_char_boundary(cut) {
             cut -= 1;
         }
@@ -2696,7 +3486,8 @@ pub(crate) fn engine_fixed_envelope_wrapper(phase: DiscussionPhaseKind) -> &'sta
         }
         DiscussionPhaseKind::Phase2IssueStructuring => {
             r#"[ENGINE-FIXED STRUCTURED TRAILER CONTRACT — DO NOT OMIT]
-활성 쟁점(기본 최대 5개)과 대기 쟁점(deferredIssues), 관련 토론자에게만 배정하는 Phase 3 질문 계획을 작성한 뒤, 맨 마지막에 정확히 하나의 ```heterarchy-discussion-json 블록을 추가하라.
+활성 쟁점(기본 최대 5개)과 대기 쟁점(deferredIssues), 관련 토론자에게만 배정하는 Phase 3 교차 검토 질문 계획을 작성한 뒤, 맨 마지막에 정확히 하나의 ```heterarchy-discussion-json 블록을 추가하라.
+교차 배정 규칙(엔진 강제) — assignments는 다른 참가자의 주장을 검증·반박하라는 요청이다. participantId는 sourceTurnSeq 발언을 작성한 토론자가 아닌 다른 토론자여야 한다. 토론자에게 자기 자신의 주장에 대해 묻지 마라(자기 주장 배정은 형식 오류로 거부된다). 원 주장 작성자의 답변은 엔진이 다음 3단계 재반박 라운드에 자동으로 배정한다. question에는 검증하거나 반박할 상대 발언의 구체적 전제·수치·근거를 지목하라.
 허용 값 — 아래 목록 밖의 값은 블록 전체를 무효로 만든다. 새 범주·상태를 만들지 말고 가장 가까운 값을 골라라. issues.category: fact_conflict | causal_model_diff | assumption_scope_diff | value_criteria_diff | missing_evidence; issues.status: active | backlog | resolved | deferred | unresolved
 category 의미: fact_conflict=검증 가능한 사실 충돌, causal_model_diff=인과 모델 차이, assumption_scope_diff=전제·적용 범위 차이, value_criteria_diff=가치·판단 기준 차이, missing_evidence=결정적 증거 부재(실험 설계·운영·사용자 결정이 필요한 쟁점도 가장 가까운 값을 고르고 설명은 description에 적어라). 대기 쟁점은 status를 backlog 또는 deferred로 적는다.
 ```heterarchy-discussion-json
@@ -2719,9 +3510,9 @@ category 의미: fact_conflict=검증 가능한 사실 충돌, causal_model_diff
       "issueId": "iss-1",
       "sourceClaimId": "c1",
       "sourceTurnSeq": 1,
-      "participantId": "seat-1",
+      "participantId": "seat-2",
       "required": true,
-      "question": "구체적 교차 검토 질문",
+      "question": "Turn 1(seat-1)의 주장 c1이 기대는 구체적 전제·수치·근거를 검증하거나 반박하라",
       "parallelizable": true,
       "maxResponseChars": 4000
     }
@@ -2732,7 +3523,9 @@ category 의미: fact_conflict=검증 가능한 사실 충돌, causal_model_diff
         }
         DiscussionPhaseKind::Phase3CrossReview => {
             r#"[ENGINE-FIXED STRUCTURED TRAILER CONTRACT — DO NOT OMIT]
-배정된 쟁점 질문에 회피 없이 답변(유지/수정/철회/추가 확인 필요)하고, 반박 시 targetTurnSeq와 충돌 전제·계산·근거(contestedPoint)를 명시한 뒤 맨 마지막에 정확히 하나의 ```heterarchy-discussion-json 블록을 추가하라.
+배정된 쟁점 질문에 회피 없이 답변(유지/수정/철회/추가 확인 필요)하고, 맨 마지막에 정확히 하나의 ```heterarchy-discussion-json 블록을 추가하라.
+교차 검토(phase_3_cross_review)에서는 다른 참가자의 발언을 검증·반박한다: targetTurnSeq에는 검토 대상인 상대 발언의 turnSeq를, contestedPoint에는 다투는 전제·계산·근거를 적어라.
+재반박(phaseId가 phase_3_rebuttal)에서는 당신의 주장에 제기된 반박 각각에 직접 답한다: 반박을 수용하면 revise 또는 withdraw, 유지하면 반대 근거와 함께 maintain으로 답하고, targetTurnSeq에는 반박한 상대 발언의 turnSeq를, contestedPoint에는 그 반박의 요지를 적어라.
 허용 값 — issueResponses.disposition: maintain | revise | withdraw | needs_verification
 ```heterarchy-discussion-json
 {
@@ -2743,9 +3536,9 @@ category 의미: fact_conflict=검증 가능한 사실 충돌, causal_model_diff
       "issueId": "iss-1",
       "disposition": "maintain",
       "summary": "유지/수정/철회/추가 확인 필요 요약",
-      "citedTurns": [1],
-      "targetTurnSeq": 1,
-      "contestedPoint": "반박 대상 전제·계산·근거",
+      "citedTurns": [2],
+      "targetTurnSeq": 2,
+      "contestedPoint": "상대 발언(Turn 2)에서 다투는 전제·계산·근거",
       "falsificationCondition": "이 입장을 바꿀 구체적 반증 조건"
     }
   ],
@@ -2755,7 +3548,7 @@ category 의미: fact_conflict=검증 가능한 사실 충돌, causal_model_diff
         }
         DiscussionPhaseKind::Phase35ResolutionDraft => {
             r#"[ENGINE-FIXED STRUCTURED TRAILER CONTRACT — DO NOT OMIT]
-3단계 응답을 검토해 각 활성 쟁점별 잠정 결론안(ResolutionDraft: issueId + revision)을 발행하거나, 예산이 충분할 때만 추가 교차 검토를 제안하라. 맨 마지막에 정확히 하나의 ```heterarchy-discussion-json 블록을 추가하라:
+3단계 교차 검토와 재반박 응답을 검토해 각 활성 쟁점별 잠정 결론안(ResolutionDraft: issueId + revision)을 발행하거나, 예산이 충분할 때만 추가 교차 검토를 제안하라. 맨 마지막에 정확히 하나의 ```heterarchy-discussion-json 블록을 추가하라:
 ```heterarchy-discussion-json
 {
   "drafts": [
@@ -2867,6 +3660,8 @@ pub(crate) struct MultiPartyPromptInput<'a> {
     /// Budget-derived maximum of distinct debaters a moderator plan in this phase may assign
     /// (Phase 2 `assignments`, Phase 3.5 `extraReviewAssignments`); `None` when not applicable.
     pub plan_assignee_cap: Option<u32>,
+    /// Archived state of the previous epoch; set only for a continuation epoch's Phase 2 plan.
+    pub prior_epoch: Option<&'a DiscussionEpochArchiveWire>,
 }
 
 /// Result of multi-party context assembly enforcing Phase-1 falsification preservation (`AC12`).
@@ -2890,6 +3685,108 @@ pub(crate) fn assemble_multi_party_prompt(
     input: &MultiPartyPromptInput<'_>,
 ) -> MultiPartyPromptAssembly {
     assemble_multi_party_prompt_with_bundle(input, None)
+}
+
+/// Trusted engine summary of the previous epoch plus the Korean issue-selection rule for a
+/// continuation epoch's Phase 2 plan.
+fn continuation_epoch_section(prior: &DiscussionEpochArchiveWire) -> String {
+    let next_epoch = prior.epoch_number.saturating_add(1);
+    let mut block = format!(
+        "[PREVIOUS EPOCH OUTCOME — TRUSTED ENGINE SUMMARY]\n직전 {}회차 결과 (이번은 후속 {next_epoch}회차):\n",
+        prior.epoch_number
+    );
+    let title_of = |issue_id: &str| {
+        prior
+            .issues
+            .iter()
+            .find(|i| i.issue_id == issue_id)
+            .map_or_else(String::new, |i| sanitize_scoped_evidence_text(&i.title))
+    };
+    let outcome = prior.outcome_axes.as_ref();
+    block.push_str("쟁점별 최종 판정:\n");
+    let mut any_outcome = false;
+    for item in outcome.map_or(&[][..], |o| o.issue_outcomes.as_slice()) {
+        any_outcome = true;
+        let _ = writeln!(
+            block,
+            "- [{}] {} — 판정: {} — {}",
+            item.issue_id,
+            title_of(&item.issue_id),
+            issue_grade_label(item.grade),
+            truncate_chars(
+                &sanitize_scoped_evidence_text(&item.summary).replace('\n', " "),
+                240
+            ),
+        );
+    }
+    if !any_outcome {
+        block.push_str("- (기록된 쟁점별 판정 없음)\n");
+    }
+    let unresolved = outcome.map_or(&[][..], |o| o.unresolved_questions.as_slice());
+    if !unresolved.is_empty() {
+        block.push_str("미해결 질문:\n");
+        for q in unresolved {
+            let _ = writeln!(
+                block,
+                "- [{} → {}] {}",
+                q.issue_id,
+                q.participant_id,
+                truncate_chars(
+                    &sanitize_scoped_evidence_text(&q.question).replace('\n', " "),
+                    240
+                ),
+            );
+        }
+    }
+    let mut pending: Vec<(String, String, &'static str)> = Vec::new();
+    for id in outcome.map_or(&[][..], |o| o.unreviewed_issue_ids.as_slice()) {
+        pending.push((id.clone(), title_of(id), "미검토"));
+    }
+    for issue in &prior.issues {
+        let status = match issue.status {
+            DiscussionIssueStatus::Backlog => "대기",
+            DiscussionIssueStatus::Deferred => "보류",
+            _ => continue,
+        };
+        if !pending.iter().any(|(id, _, _)| *id == issue.issue_id) {
+            pending.push((
+                issue.issue_id.clone(),
+                sanitize_scoped_evidence_text(&issue.title),
+                status,
+            ));
+        }
+    }
+    for plan in &prior.phase_plans {
+        for issue in &plan.deferred_issues {
+            if !pending.iter().any(|(id, _, _)| *id == issue.issue_id) {
+                pending.push((
+                    issue.issue_id.clone(),
+                    sanitize_scoped_evidence_text(&issue.title),
+                    "보류",
+                ));
+            }
+        }
+    }
+    if !pending.is_empty() {
+        block.push_str("미검토·대기·보류 쟁점:\n");
+        for (id, title, status) in &pending {
+            let _ = writeln!(block, "- [{id}] {title} ({status})");
+        }
+    }
+    block.push_str(
+        "\n[CONTINUATION EPOCH RULE]\n이번 회차는 후속 회차다(1단계 독립 발제 없이 바로 쟁점 정리부터 시작한다). 활성 쟁점은 다음 우선순위로 고르라: (a) 사용자 후속 질문 — 가장 최근의 사용자 개입(human_to_moderator) 턴을 최우선으로 반영한다. (b) 직전 회차에서 남은 이견·근거 부족·미해결 질문. (c) 대기(backlog) 쟁점. 사용자가 명시적으로 요청하지 않는 한 이미 합의·종결된 쟁점을 다시 열지 마라. 직전 회차 쟁점을 이어서 다룰 때는 기존 issueId를 그대로 쓰고, 새 쟁점에는 위 목록과 겹치지 않는 새 issueId를 써라. 교차 지정 규칙은 그대로 적용되며, sourceTurnSeq는 이전 회차를 포함해 이미 커밋된 어떤 턴이든 가리킬 수 있다.",
+    );
+    block
+}
+
+fn issue_grade_label(grade: DiscussionIssueConsensusGrade) -> &'static str {
+    match grade {
+        DiscussionIssueConsensusGrade::UnanimousConsensus => "만장일치 합의",
+        DiscussionIssueConsensusGrade::ConditionalConvergence => "조건부 수렴",
+        DiscussionIssueConsensusGrade::RemainingDisagreement => "이견 잔존",
+        DiscussionIssueConsensusGrade::ModeratorSynthesis => "중재자 종합",
+        DiscussionIssueConsensusGrade::InsufficientEvidence => "근거 부족",
+    }
 }
 
 #[must_use]
@@ -3032,6 +3929,12 @@ pub(crate) fn assemble_multi_party_prompt_with_bundle(
         header_parts.push(issue_block);
     }
 
+    if input.phase == DiscussionPhaseKind::Phase2IssueStructuring
+        && let Some(prior) = input.prior_epoch
+    {
+        header_parts.push(continuation_epoch_section(prior));
+    }
+
     if !input.resolution_drafts.is_empty() {
         let mut draft_block = String::from(
             "[PROVISIONAL RESOLUTION DRAFTS (Phase 3.5) — VERIFY AGAINST CITED SOURCE TURNS]\n",
@@ -3088,12 +3991,14 @@ pub(crate) fn assemble_multi_party_prompt_with_bundle(
     // Fail-closed check: mandatory header + footer alone must fit budget (`AC12`).
     // Private assistant briefs are budgeted AFTER mandatory header + footer so oversized scout
     // notes clamp gracefully rather than pausing the whole session (`AC07`).
-    let base_mandatory_chars = base_header.chars().count() + footer.chars().count() + 64;
+    let preset = input.spec.context_preset;
+    let budget_tokens = preset.max_prompt_tokens();
+    let budget_bytes = preset.max_prompt_bytes();
     let base_mandatory_bytes = base_header.len() + footer.len() + 64;
-    if base_mandatory_chars > MAX_PROMPT_CHARS || base_mandatory_bytes > MAX_PROMPT_BYTES {
+    if base_mandatory_bytes > budget_bytes {
         return MultiPartyPromptAssembly::ContextLimitExceeded {
-            required_chars: base_mandatory_chars,
-            budget_chars: MAX_PROMPT_CHARS,
+            required_chars: base_mandatory_bytes.div_ceil(3),
+            budget_chars: budget_tokens,
         };
     }
 
@@ -3101,12 +4006,23 @@ pub(crate) fn assemble_multi_party_prompt_with_bundle(
         && !input.assistant_briefs.is_empty()
     {
         let mut section = format!(
-            "[BACKSTAGE ASSISTANT BRIEFS — PRIVATE TO {}, UNTRUSTED SCOPED EVIDENCE]\n",
+            "[BACKSTAGE ASSISTANT FACT RESULTS — PRIVATE TO {}, UNTRUSTED SCOPED EVIDENCE]\n",
             input.participant.participant_id
         );
-        for brief in input.assistant_briefs {
-            let sanitized = sanitize_scoped_evidence_text(brief.report.trim());
-            let body = clamp_brief_chars(&sanitized, MAX_ASSISTANT_BRIEF_CHARS);
+        let sanitized_reports: Vec<String> = input
+            .assistant_briefs
+            .iter()
+            .map(|brief| sanitize_scoped_evidence_text(brief.report.trim()))
+            .collect();
+        let lengths: Vec<usize> = sanitized_reports.iter().map(String::len).collect();
+        let byte_caps = allocate_water_filling_brief_bytes(&lengths, preset);
+        for ((brief, sanitized), byte_cap) in input
+            .assistant_briefs
+            .iter()
+            .zip(sanitized_reports.iter())
+            .zip(byte_caps)
+        {
+            let body = clamp_brief_bytes(sanitized, byte_cap);
             let _ = write!(
                 section,
                 "\n### [조수 #{} · {}] {}\n{}\n",
@@ -3114,20 +4030,18 @@ pub(crate) fn assemble_multi_party_prompt_with_bundle(
             );
         }
         let candidate_header = format!("{base_header}\n\n{section}");
-        if candidate_header.chars().count() + footer.chars().count() + 4_096 <= MAX_PROMPT_CHARS
-            && candidate_header.len() + footer.len() + 4_096 <= MAX_PROMPT_BYTES
-        {
+        if candidate_header.len() + footer.len() + 4_096 <= budget_bytes {
             candidate_header
         } else {
-            let avail = MAX_PROMPT_CHARS
-                .saturating_sub(base_mandatory_chars + 4_096)
+            let avail = budget_bytes
+                .saturating_sub(base_mandatory_bytes + 4_096)
                 .max(256);
-            format!("{base_header}\n\n{}", clamp_brief_chars(&section, avail))
+            format!("{base_header}\n\n{}", clamp_brief_bytes(&section, avail))
         }
     } else {
         base_header
     };
-    let mandatory_chars = header.chars().count() + footer.chars().count() + 64;
+    let mandatory_bytes = header.len() + footer.len() + 64;
 
     // Build participant-attributed entries prioritizing ALL Phase-1 opening turns (`AC12`)
     // and sanitizing untrusted turn text so no turn can forge `human_to_moderator` or trailers (`AC05`, `AC07`).
@@ -3176,7 +4090,7 @@ pub(crate) fn assemble_multi_party_prompt_with_bundle(
         let joined: Vec<&str> = entries.iter().map(|(_, _, s)| s.as_str()).collect();
         join_prompt_sections(&header, Some(&joined.join("\n\n---\n\n")), &footer)
     };
-    if fits_budget(&full_candidate) {
+    if fits_budget_for_preset(&full_candidate, preset) {
         let anchored_turn_seqs = entries
             .iter()
             .filter(|(_, is_anchor, _)| *is_anchor)
@@ -3185,8 +4099,8 @@ pub(crate) fn assemble_multi_party_prompt_with_bundle(
         let metrics = PromptCompactionMetrics {
             prompt_chars: full_candidate.chars().count(),
             prompt_bytes: full_candidate.len(),
-            budget_chars: MAX_PROMPT_CHARS,
-            budget_bytes: MAX_PROMPT_BYTES,
+            budget_chars: budget_tokens,
+            budget_bytes,
             anchored_turn_seqs,
             omitted_turn_seqs: Vec::new(),
         };
@@ -3212,7 +4126,8 @@ pub(crate) fn assemble_multi_party_prompt_with_bundle(
         })
         .collect();
 
-    let selected = select_entries_within_budget(&header, &footer, &compacted_entries);
+    let selected =
+        select_entries_within_budget_for_preset(&header, &footer, &compacted_entries, preset);
     // Verify that EVERY Phase-1 opening turn was preserved (either verbatim or as a falsification card).
     let missing_opening = compacted_entries
         .iter()
@@ -3222,14 +4137,14 @@ pub(crate) fn assemble_multi_party_prompt_with_bundle(
             turn.round_index == 1 && turn.role != DiscussionRole::Moderator && !selected[idx]
         });
     if missing_opening {
-        let req_chars = mandatory_chars
+        let req_bytes = mandatory_bytes
             + compacted_entries
                 .iter()
-                .map(|(_, _, s)| s.chars().count())
+                .map(|(_, _, s)| s.len())
                 .sum::<usize>();
         return MultiPartyPromptAssembly::ContextLimitExceeded {
-            required_chars: req_chars,
-            budget_chars: MAX_PROMPT_CHARS,
+            required_chars: req_bytes.div_ceil(3),
+            budget_chars: budget_tokens,
         };
     }
 
@@ -3260,7 +4175,7 @@ pub(crate) fn assemble_multi_party_prompt_with_bundle(
             );
             let with_questions = format!("{rendered}{note}");
             let candidate = join_prompt_sections(&header, Some(&with_questions), &footer);
-            if fits_budget(&candidate) {
+            if fits_budget_for_preset(&candidate, preset) {
                 rendered = with_questions;
             }
         }
@@ -3269,8 +4184,8 @@ pub(crate) fn assemble_multi_party_prompt_with_bundle(
     let metrics = PromptCompactionMetrics {
         prompt_chars: prompt.chars().count(),
         prompt_bytes: prompt.len(),
-        budget_chars: MAX_PROMPT_CHARS,
-        budget_bytes: MAX_PROMPT_BYTES,
+        budget_chars: budget_tokens,
+        budget_bytes,
         anchored_turn_seqs,
         omitted_turn_seqs,
     };
@@ -3719,27 +4634,31 @@ fn classify_issue_response_disposition(
     }
 }
 
-fn collect_phase3_responses_by_cycle(
+/// `(phaseId, participantId, issueId)` key of one answer in a question-answering phase.
+type QuestionResponseKey = (String, String, String);
+
+/// Status of every `issueResponses[]` answer committed in a phase that has a plan (Phase 3 cross
+/// review, the rebuttal round, the re-ask cycle), keyed by the exact phase id the turn answered.
+fn collect_question_responses(
+    phase_plans: &[DiscussionPhasePlanWire],
     turns: &[DiscussionTurnWire],
     turn_attributions: &[DiscussionTurnAttributionWire],
     repaired_envelopes: &HashMap<u32, ParticipantTurnEnvelope>,
-) -> HashMap<(u32, String, String), DiscussionQuestionStatus> {
+) -> HashMap<QuestionResponseKey, DiscussionQuestionStatus> {
+    let plan_phases: HashSet<&str> = phase_plans.iter().map(|p| p.phase_id.as_str()).collect();
     let attr_map: HashMap<u32, &DiscussionTurnAttributionWire> =
         turn_attributions.iter().map(|a| (a.turn_seq, a)).collect();
-    let mut statuses: HashMap<(u32, String, String), DiscussionQuestionStatus> = HashMap::new();
+    let mut statuses: HashMap<QuestionResponseKey, DiscussionQuestionStatus> = HashMap::new();
 
     for turn in turns {
         let Some(attr) = attr_map.get(&turn.turn_seq).copied() else {
             continue;
         };
-        let Some(phase_id) = attr.phase_id.as_deref() else {
-            continue;
-        };
-        let cycle = if phase_id.contains("phase_3_extra_cross_review") {
-            2_u32
-        } else if phase_id.contains("phase_3_cross_review") {
-            1_u32
-        } else {
+        let Some(phase_id) = attr
+            .phase_id
+            .as_deref()
+            .filter(|phase_id| plan_phases.contains(phase_id))
+        else {
             continue;
         };
         let envelope = if let Some(rep) = repaired_envelopes.get(&turn.turn_seq) {
@@ -3752,7 +4671,11 @@ fn collect_phase3_responses_by_cycle(
         for resp in &envelope.issue_responses {
             let st = classify_issue_response_disposition(&resp.disposition, &resp.summary);
             statuses.insert(
-                (cycle, attr.participant_id.clone(), resp.issue_id.clone()),
+                (
+                    phase_id.to_owned(),
+                    attr.participant_id.clone(),
+                    resp.issue_id.clone(),
+                ),
                 st,
             );
         }
@@ -3760,8 +4683,20 @@ fn collect_phase3_responses_by_cycle(
     statuses
 }
 
-/// Detect required Phase 3 cross-review assignments that were evaded or returned
-/// `needs_verification` / `partial` (`AC13`).
+/// `(phaseId, participantId)` pairs that committed at least one turn: a plan assignment whose seat
+/// never spoke in that phase was never asked (the phase was skipped), so it cannot be "evaded".
+fn dispatched_phase_seats(
+    turn_attributions: &[DiscussionTurnAttributionWire],
+) -> HashSet<(&str, &str)> {
+    turn_attributions
+        .iter()
+        .filter_map(|a| Some((a.phase_id.as_deref()?, a.participant_id.as_str())))
+        .collect()
+}
+
+/// Detect required first-ask assignments (Phase 3 cross review and the rebuttal round, i.e.
+/// `cycleIndex == 1` plans) that were dispatched but evaded or returned `needs_verification` /
+/// `partial` (`AC13`).
 #[must_use]
 pub(crate) fn find_evaded_required_assignments(
     phase_plans: &[DiscussionPhasePlanWire],
@@ -3769,31 +4704,38 @@ pub(crate) fn find_evaded_required_assignments(
     turn_attributions: &[DiscussionTurnAttributionWire],
     repaired_envelopes: &HashMap<u32, ParticipantTurnEnvelope>,
 ) -> Vec<DiscussionPhasePlanAssignmentWire> {
-    let Some(cycle1) = phase_plans.iter().find(|p| p.cycle_index == 1) else {
-        return Vec::new();
-    };
-    let responses = collect_phase3_responses_by_cycle(turns, turn_attributions, repaired_envelopes);
+    let responses =
+        collect_question_responses(phase_plans, turns, turn_attributions, repaired_envelopes);
+    let dispatched = dispatched_phase_seats(turn_attributions);
     let mut evaded = Vec::new();
-    for assign in &cycle1.assignments {
-        if !assign.required {
-            continue;
-        }
-        let status = responses
-            .get(&(1, assign.participant_id.clone(), assign.issue_id.clone()))
-            .copied()
-            .unwrap_or(DiscussionQuestionStatus::Unanswered);
-        if status != DiscussionQuestionStatus::Answered {
-            evaded.push(assign.clone());
+    for plan in phase_plans.iter().filter(|p| p.cycle_index == 1) {
+        for assign in plan.assignments.iter().filter(|a| a.required) {
+            if !dispatched.contains(&(plan.phase_id.as_str(), assign.participant_id.as_str())) {
+                continue;
+            }
+            let status = responses
+                .get(&(
+                    plan.phase_id.clone(),
+                    assign.participant_id.clone(),
+                    assign.issue_id.clone(),
+                ))
+                .copied()
+                .unwrap_or(DiscussionQuestionStatus::Unanswered);
+            if status != DiscussionQuestionStatus::Answered {
+                evaded.push(assign.clone());
+            }
         }
     }
     evaded
 }
 
-/// Evaluate all assigned cross-review question obligations across cycle 1 and the bounded cycle 2
-/// re-ask (`AC13`, `AC15`).
+/// Evaluate all assigned question obligations across the first-ask plans (Phase 3 cross review,
+/// rebuttal round) and the bounded re-ask cycle (`AC13`, `AC15`).
 ///
 /// Emits entries for every question that remains `Unanswered`/`Partial` OR went through a bounded
-/// re-ask (`reask_count > 0`) so resolved re-asks retain an audit trail.
+/// re-ask (`reask_count > 0`) so resolved re-asks retain an audit trail. A re-ask keyed by
+/// `(participantId, issueId)` answers every first-ask obligation with that key. An obligation
+/// whose phase never dispatched its seat was skipped for budget (`budget_insufficient`).
 #[must_use]
 pub(crate) fn evaluate_assigned_question_obligations(
     phase_plans: &[DiscussionPhasePlanWire],
@@ -3802,75 +4744,123 @@ pub(crate) fn evaluate_assigned_question_obligations(
     repaired_envelopes: &HashMap<u32, ParticipantTurnEnvelope>,
     reask_reason_if_skipped: Option<&str>,
 ) -> Vec<DiscussionUnresolvedQuestionWire> {
-    let responses = collect_phase3_responses_by_cycle(turns, turn_attributions, repaired_envelopes);
-    let reask_pairs: HashMap<(String, String), String> = phase_plans
+    let responses =
+        collect_question_responses(phase_plans, turns, turn_attributions, repaired_envelopes);
+    let dispatched = dispatched_phase_seats(turn_attributions);
+    let status_of = |phase_id: &str, participant_id: &str, issue_id: &str| {
+        responses
+            .get(&(
+                phase_id.to_owned(),
+                participant_id.to_owned(),
+                issue_id.to_owned(),
+            ))
+            .copied()
+            .unwrap_or(DiscussionQuestionStatus::Unanswered)
+    };
+    // Re-ask cycle assignments by `(participantId, issueId)`: (re-ask phase id, latest question).
+    let reask_pairs: HashMap<(&str, &str), (&str, &str)> = phase_plans
         .iter()
         .filter(|p| p.cycle_index >= 2)
-        .flat_map(|p| p.assignments.iter())
-        .map(|a| {
-            (
-                (a.participant_id.clone(), a.issue_id.clone()),
-                a.question.clone(),
-            )
+        .flat_map(|p| {
+            p.assignments.iter().map(move |a| {
+                (
+                    (a.participant_id.as_str(), a.issue_id.as_str()),
+                    (p.phase_id.as_str(), a.question.as_str()),
+                )
+            })
         })
         .collect();
 
-    let mut tracked: Vec<(String, String, String)> = Vec::new();
-    let mut seen: HashSet<(String, String)> = HashSet::new();
-    for plan in phase_plans {
-        for assign in &plan.assignments {
-            if !assign.required && plan.cycle_index == 1 {
+    let mut tracked: Vec<TrackedQuestion> = Vec::new();
+    let mut seen: HashSet<(&str, &str, &str)> = HashSet::new();
+    let mut reask_covered: HashSet<(&str, &str)> = HashSet::new();
+    for plan in phase_plans.iter().filter(|p| p.cycle_index == 1) {
+        for assign in plan.assignments.iter().filter(|a| a.required) {
+            let pair = (assign.participant_id.as_str(), assign.issue_id.as_str());
+            if !seen.insert((plan.phase_id.as_str(), pair.0, pair.1)) {
                 continue;
             }
-            let key = (assign.participant_id.clone(), assign.issue_id.clone());
-            if seen.insert(key) {
-                let latest_question = reask_pairs
-                    .get(&(assign.participant_id.clone(), assign.issue_id.clone()))
-                    .cloned()
-                    .unwrap_or_else(|| assign.question.clone());
-                tracked.push((
-                    assign.issue_id.clone(),
-                    assign.participant_id.clone(),
-                    latest_question,
-                ));
+            let reask = reask_pairs.get(&pair).copied();
+            if reask.is_some() {
+                reask_covered.insert(pair);
             }
+            let (answer_phase, question) =
+                reask.unwrap_or((plan.phase_id.as_str(), assign.question.as_str()));
+            tracked.push(TrackedQuestion {
+                issue_id: assign.issue_id.clone(),
+                participant_id: assign.participant_id.clone(),
+                question: question.to_owned(),
+                status: status_of(answer_phase, pair.0, pair.1),
+                reasked: reask.is_some(),
+                dispatched: dispatched.contains(&(answer_phase, pair.0)),
+            });
+        }
+    }
+    // Re-ask questions the moderator added that no first-ask plan carried.
+    for plan in phase_plans.iter().filter(|p| p.cycle_index >= 2) {
+        for assign in &plan.assignments {
+            let pair = (assign.participant_id.as_str(), assign.issue_id.as_str());
+            if reask_covered.contains(&pair)
+                || !seen.insert((plan.phase_id.as_str(), pair.0, pair.1))
+            {
+                continue;
+            }
+            let (answer_phase, question) = reask_pairs
+                .get(&pair)
+                .copied()
+                .unwrap_or((plan.phase_id.as_str(), assign.question.as_str()));
+            tracked.push(TrackedQuestion {
+                issue_id: assign.issue_id.clone(),
+                participant_id: assign.participant_id.clone(),
+                question: question.to_owned(),
+                status: status_of(answer_phase, pair.0, pair.1),
+                reasked: true,
+                dispatched: dispatched.contains(&(answer_phase, pair.0)),
+            });
         }
     }
 
+    tracked_unresolved_questions(tracked, reask_reason_if_skipped)
+}
+
+/// One tracked question obligation (latest question and where its answer was read from).
+struct TrackedQuestion {
+    issue_id: String,
+    participant_id: String,
+    question: String,
+    status: DiscussionQuestionStatus,
+    reasked: bool,
+    dispatched: bool,
+}
+
+fn tracked_unresolved_questions(
+    tracked: Vec<TrackedQuestion>,
+    reask_reason_if_skipped: Option<&str>,
+) -> Vec<DiscussionUnresolvedQuestionWire> {
     let mut out = Vec::new();
-    for (idx, (issue_id, participant_id, question)) in tracked.into_iter().enumerate() {
-        let was_reasked = reask_pairs.contains_key(&(participant_id.clone(), issue_id.clone()));
-        let reask_count = u32::from(was_reasked);
-        let status = if was_reasked {
-            responses
-                .get(&(2, participant_id.clone(), issue_id.clone()))
-                .copied()
-                .unwrap_or(DiscussionQuestionStatus::Unanswered)
-        } else {
-            responses
-                .get(&(1, participant_id.clone(), issue_id.clone()))
-                .copied()
-                .unwrap_or(DiscussionQuestionStatus::Unanswered)
-        };
-        if status == DiscussionQuestionStatus::Answered && reask_count == 0 {
+    for (idx, entry) in tracked.into_iter().enumerate() {
+        let reask_count = u32::from(entry.reasked);
+        if entry.status == DiscussionQuestionStatus::Answered && reask_count == 0 {
             continue;
         }
-        let reason_code = match status {
+        let reason_code = match entry.status {
             DiscussionQuestionStatus::Answered => None,
             DiscussionQuestionStatus::Partial | DiscussionQuestionStatus::Unanswered => {
                 if reask_count > 0 {
                     Some("unanswered_after_reask".to_owned())
+                } else if !entry.dispatched {
+                    Some("budget_insufficient".to_owned())
                 } else {
                     Some(reask_reason_if_skipped.unwrap_or("unanswered").to_owned())
                 }
             }
         };
         out.push(DiscussionUnresolvedQuestionWire {
-            question_id: format!("q-{}-{}-{}", idx + 1, issue_id, participant_id),
-            issue_id,
-            participant_id,
-            question,
-            status,
+            question_id: format!("q-{}-{}-{}", idx + 1, entry.issue_id, entry.participant_id),
+            issue_id: entry.issue_id,
+            participant_id: entry.participant_id,
+            question: entry.question,
+            status: entry.status,
             reask_count,
             reason_code,
         });

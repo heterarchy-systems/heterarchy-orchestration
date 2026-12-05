@@ -13,7 +13,8 @@ use crate::discussion_harness::DiscussionTurnTimeouts;
 use super::engine::DiscussionError;
 use super::prompt::{
     build_adr_draft_prompt, build_compaction_prompt, build_plan_handoff_prompt,
-    extract_cited_paths, extract_key_headline, inspect_prompt_compaction_metrics, truncate_chars,
+    extract_cited_paths, extract_key_headline, inspect_prompt_compaction_metrics_for_preset,
+    truncate_chars,
 };
 use super::wire::{
     DiscussionAdrDraftResponse, DiscussionCompactionItemWire, DiscussionCompactionSource,
@@ -138,7 +139,11 @@ pub(super) async fn run_moderator_compaction(
     let round_index = last_turn.round_index.max(1);
     let up_to_turn_seq = last_turn.turn_seq.max(1);
     let (headline, summary_markdown) = parse_compaction_reply(&reply, round_index);
-    let metrics = inspect_prompt_compaction_metrics(&session.goal, &session.turns);
+    let metrics = inspect_prompt_compaction_metrics_for_preset(
+        &session.goal,
+        &session.turns,
+        session.context_preset,
+    );
     Ok(DiscussionCompactionItemWire {
         compaction_id: format!("compact-mod-r{round_index}-t{up_to_turn_seq}"),
         round_index,

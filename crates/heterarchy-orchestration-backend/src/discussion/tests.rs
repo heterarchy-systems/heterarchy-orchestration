@@ -1,5 +1,6 @@
 mod compaction_contracts;
 mod gate_contracts;
+mod recovery_contracts;
 mod upgrade_contracts;
 mod v2_contracts;
 
@@ -51,6 +52,26 @@ impl TempDir {
 }
 
 impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct NonSsdWorkspaceDir(PathBuf);
+
+impl NonSsdWorkspaceDir {
+    fn create(label: &str) -> TestResult<Self> {
+        let path = PathBuf::from("/tmp").join(format!("heterarchy-ws-{label}-{}", Uuid::now_v7()));
+        std::fs::create_dir_all(&path)?;
+        Ok(Self(path))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for NonSsdWorkspaceDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
@@ -644,6 +665,11 @@ async fn collect_sse_until_done(
     Ok(frames)
 }
 
+struct DiscussionBackendGuard {
+    _worker: McpTokenWorker<McpTokenCatalog>,
+    _pg_schema: heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema,
+}
+
 async fn start_backend(
     dir: &Path,
     runner_addr: Option<SocketAddr>,
@@ -651,11 +677,14 @@ async fn start_backend(
     SocketAddr,
     String,
     BackendState,
-    McpTokenWorker<McpTokenCatalog>,
+    DiscussionBackendGuard,
     CancellationToken,
     tokio::task::JoinHandle<std::io::Result<()>>,
 )> {
-    let catalog = McpTokenCatalog::open(dir.join("tokens.sqlite3"))?;
+    let pg_schema = heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema::create()?;
+    let database_url =
+        heterarchy_orchestration_auth::PostgresDatabaseUrl::parse(pg_schema.database_url())?;
+    let catalog = McpTokenCatalog::open(&database_url)?;
     let (tokens, worker) = McpTokenWorker::start(McpTokenService::new([0x24; 32], catalog))?;
     let issued = tokens.issue(McpTokenIssueRequest::new(
         McpTokenLabel::new("discussion-tester".to_owned())?,
@@ -664,7 +693,7 @@ async fn start_backend(
     let principal = AuthenticatedPrincipal::DirectToken(DirectTokenId::from_uuid(
         issued.metadata().id().into_uuid(),
     ));
-    let runtime = OrchestrationRuntime::open(dir)?
+    let runtime = OrchestrationRuntime::open(dir, pg_schema.database_url())?
         .with_operator_policy(OperatorPolicy::new(vec![principal])?);
     let mut state = BackendState::new(runtime, Arc::new(RealtimeHub::new()));
     if let Some(addr) = runner_addr {
@@ -690,7 +719,10 @@ async fn start_backend(
         addr,
         issued.reveal().as_str().to_owned(),
         state,
-        worker,
+        DiscussionBackendGuard {
+            _worker: worker,
+            _pg_schema: pg_schema,
+        },
         shutdown,
         server,
     ))
@@ -969,6 +1001,7 @@ fn assert_orphaned_running_session_recovers(dir: &Path) -> TestResult {
                     heterarchy_orchestration_runtime::execution_supervisor::RunnerProvider::Codex,
                 model_id: "gpt-6.2-sol".to_owned(),
                 effect: "high".to_owned(),
+                attached_skills: Vec::new(),
                 assistant_count: 0,
                 assistant: None,
             },
@@ -979,6 +1012,7 @@ fn assert_orphaned_running_session_recovers(dir: &Path) -> TestResult {
                     heterarchy_orchestration_runtime::execution_supervisor::RunnerProvider::Codex,
                 model_id: "gpt-6.2-astra".to_owned(),
                 effect: "high".to_owned(),
+                attached_skills: Vec::new(),
                 assistant_count: 0,
                 assistant: None,
             },
@@ -989,6 +1023,7 @@ fn assert_orphaned_running_session_recovers(dir: &Path) -> TestResult {
                     heterarchy_orchestration_runtime::execution_supervisor::RunnerProvider::Agy,
                 model_id: "gemini-4-hydrogen".to_owned(),
                 effect: "high".to_owned(),
+                attached_skills: Vec::new(),
                 assistant_count: 0,
                 assistant: None,
             },
@@ -998,6 +1033,7 @@ fn assert_orphaned_running_session_recovers(dir: &Path) -> TestResult {
         image_paths: &[],
         personas: &super::wire::DiscussionAppliedPersonasWire::default(),
         enable_web_search: false,
+        enable_ui_mockups: false,
         round_counter: 1,
         max_rounds: 2,
         steps: &[DiscussionStepWire {
@@ -1083,8 +1119,13 @@ async fn discussion_prompt_compaction_and_unconfigured_runner_boundary() -> Test
             participant_id: None,
         }],
         personas: &super::wire::DiscussionAppliedPersonasWire::default(),
+        moderator_system_prompt: None,
+        fallback_persona: None,
         previous_turns: &large_turns,
         assistant_briefs: &[],
+        enable_ui_mockups: false,
+        context_preset: super::wire::DiscussionContextPreset::Standard,
+        delegation_max_tasks: None,
         round_counter: 2,
         max_rounds: 4,
     });
@@ -1264,8 +1305,9 @@ async fn discussion_preserves_streamed_partial_turn_and_prompt_blocks_detached_t
     {
         let recorded = runner.calls.lock().map_err(|_| "lock poisoned")?;
         let prompt0 = &recorded.first().ok_or("missing call 0")?.prompt;
-        assert!(prompt0.contains("동기 파일 열람"));
-        assert!(prompt0.contains("백그라운드 데몬"));
+        assert!(prompt0.contains("턴을 넘어 잔류하는 장기 작업"));
+        assert!(prompt0.contains("하위 에이전트 생성"));
+        // sample_create_payload binds workspacePath="/tmp/ws-alpha", so conditional local rules apply.
         assert!(prompt0.contains("target/dist/node_modules/.git"));
     }
 
@@ -1327,6 +1369,7 @@ async fn stop_finalizes_orphaned_running_db_session_and_resume_resets_epoch_time
                         heterarchy_orchestration_runtime::execution_supervisor::RunnerProvider::Codex,
                     model_id: "gpt-6.2-sol".to_owned(),
                     effect: "high".to_owned(),
+                    attached_skills: Vec::new(),
                     assistant_count: 0,
                     assistant: None,
                 },
@@ -1337,6 +1380,7 @@ async fn stop_finalizes_orphaned_running_db_session_and_resume_resets_epoch_time
                         heterarchy_orchestration_runtime::execution_supervisor::RunnerProvider::Codex,
                     model_id: "gpt-6.2-astra".to_owned(),
                     effect: "high".to_owned(),
+                    attached_skills: Vec::new(),
                     assistant_count: 0,
                     assistant: None,
                 },
@@ -1347,6 +1391,7 @@ async fn stop_finalizes_orphaned_running_db_session_and_resume_resets_epoch_time
                         heterarchy_orchestration_runtime::execution_supervisor::RunnerProvider::Agy,
                     model_id: "gemini-4-hydrogen".to_owned(),
                     effect: "high".to_owned(),
+                    attached_skills: Vec::new(),
                     assistant_count: 0,
                     assistant: None,
                 },
@@ -1356,6 +1401,7 @@ async fn stop_finalizes_orphaned_running_db_session_and_resume_resets_epoch_time
             image_paths: &[],
             personas: &super::wire::DiscussionAppliedPersonasWire::default(),
             enable_web_search: false,
+        enable_ui_mockups: false,
             round_counter: 1,
             max_rounds: 2,
             steps: &[DiscussionStepWire {
@@ -1489,6 +1535,7 @@ async fn discussion_rejects_retired_models_on_write_while_reading_historical_row
                         heterarchy_orchestration_runtime::execution_supervisor::RunnerProvider::Codex,
                     model_id: "gpt-6-sol".to_owned(),
                     effect: "high".to_owned(),
+                    attached_skills: Vec::new(),
                     assistant_count: 0,
                     assistant: None,
                 },
@@ -1499,6 +1546,7 @@ async fn discussion_rejects_retired_models_on_write_while_reading_historical_row
                         heterarchy_orchestration_runtime::execution_supervisor::RunnerProvider::Codex,
                     model_id: "gpt-6.2-astra".to_owned(),
                     effect: "high".to_owned(),
+                    attached_skills: Vec::new(),
                     assistant_count: 0,
                     assistant: None,
                 },
@@ -1509,6 +1557,7 @@ async fn discussion_rejects_retired_models_on_write_while_reading_historical_row
                         heterarchy_orchestration_runtime::execution_supervisor::RunnerProvider::Agy,
                     model_id: "gemini-3.8-flash".to_owned(),
                     effect: "high".to_owned(),
+                    attached_skills: Vec::new(),
                     assistant_count: 0,
                     assistant: None,
                 },
@@ -1518,6 +1567,7 @@ async fn discussion_rejects_retired_models_on_write_while_reading_historical_row
             image_paths: &[],
             personas: &super::wire::DiscussionAppliedPersonasWire::default(),
             enable_web_search: false,
+        enable_ui_mockups: false,
             round_counter: 1,
             max_rounds: 2,
             steps: &[DiscussionStepWire {
@@ -1613,21 +1663,33 @@ async fn discussion_assistant_allowlist_constitutions_private_scouts_and_legacy_
 {
     let dir = TempDir::create("discussion-backstage-assistants")?;
     let runner = MockRunnerServer::start(|_call_idx, call| {
+        if call.run_id.starts_with("disc-delegate-") && call.model_id == "claude-opus-5-5" {
+            return MockRunnerReply::Immediate {
+                reply: "[ASSISTANT_DISPATCH: REQUEST]\nTASK: A 근거 1 확인 || HINT: -\nTASK: A 근거 2 확인 || HINT: -".to_owned(),
+                emit_live_thinking: false,
+            };
+        }
+        if call.run_id.starts_with("disc-delegate-") && call.model_id == "gpt-6.2-sol" {
+            return MockRunnerReply::Immediate {
+                reply: "[ASSISTANT_DISPATCH: REQUEST]\nTASK: B 근거 1 확인 || HINT: skill:b-facts".to_owned(),
+                emit_live_thinking: false,
+            };
+        }
         if call.run_id.starts_with("disc-assist-1-") && call.model_id == "gpt-6-luna" {
             return MockRunnerReply::Immediate {
-                reply: "- **확인된 사실**: SECRET_BRIEF_A_1_ONLY".to_owned(),
+                reply: "FACT: SECRET_BRIEF_A_1_ONLY || SRC: https://example.com/a1".to_owned(),
                 emit_live_thinking: true,
             };
         }
         if call.run_id.starts_with("disc-assist-2-") && call.model_id == "gpt-6-luna" {
             return MockRunnerReply::Immediate {
-                reply: "- **확인된 사실**: SECRET_BRIEF_A_2_ONLY".to_owned(),
+                reply: "FACT: SECRET_BRIEF_A_2_ONLY || SRC: https://example.com/a2".to_owned(),
                 emit_live_thinking: false,
             };
         }
         if call.run_id.starts_with("disc-assist-1-") && call.model_id == "gemini-4-neon" {
             return MockRunnerReply::Immediate {
-                reply: "- **확인된 사실**: SECRET_BRIEF_B_1_ONLY".to_owned(),
+                reply: "FACT: SECRET_BRIEF_B_1_ONLY || SRC: skill:b-facts".to_owned(),
                 emit_live_thinking: false,
             };
         }
@@ -1755,7 +1817,9 @@ async fn discussion_assistant_allowlist_constitutions_private_scouts_and_legacy_
 
     // 3. Cross-provider assistants succeed: A(claude-opus-5-5/agy) + 2x gpt-6-luna(codex),
     //    B(gpt-6.2-sol/codex) + 1x gemini-4-neon(agy), Moderator(gpt-6.2-astra/codex) solo.
+    let ws_dir = NonSsdWorkspaceDir::create("assistant-allowlist")?;
     let mut valid_payload = sample_create_payload("크로스 프로바이더 조수 및 3계층 헌법 검증");
+    valid_payload["workspacePath"] = json!(ws_dir.path().to_string_lossy());
     valid_payload["models"] = json!({
         "a": {
             "id": "claude-opus-5-5",
@@ -1793,10 +1857,17 @@ async fn discussion_assistant_allowlist_constitutions_private_scouts_and_legacy_
                 "label": "Gemini 4 Neon",
                 "provider": "agy",
                 "modelId": "gemini-4-neon",
-                "effect": "high"
+                "effect": "high",
+                "attachedSkills": ["b-facts"]
             }
         }
     });
+    valid_payload["skillInstructions"] = json!([{
+        "id": "b-facts",
+        "name": "B Facts",
+        "participantId": "seat-2:assistant",
+        "content": "B 조수 전용 근거 데이터"
+    }]);
     let (create_status, created) = http_json(
         addr,
         "POST",
@@ -1855,11 +1926,14 @@ async fn discussion_assistant_allowlist_constitutions_private_scouts_and_legacy_
 
         let a_calls: Vec<&RecordedRunnerCall> = recorded
             .iter()
-            .filter(|call| call.model_id == "claude-opus-5-5")
+            .filter(|call| {
+                call.model_id == "claude-opus-5-5" && call.run_id.starts_with("disc-turn-")
+            })
             .collect();
         assert_eq!(a_calls.len(), 2);
         for call in &a_calls {
             assert!(call.prompt.contains("[DEBATER DELIBERATION CONSTITUTION]"));
+            assert!(call.prompt.contains("[BACKSTAGE ASSISTANT FACT RESULTS"));
             assert!(call.prompt.contains("PRIVATE TO 참가자 A, NO FLOOR VOICE"));
             assert!(call.prompt.contains("SECRET_BRIEF_A_1_ONLY"));
             assert!(call.prompt.contains("SECRET_BRIEF_A_2_ONLY"));
@@ -1868,11 +1942,12 @@ async fn discussion_assistant_allowlist_constitutions_private_scouts_and_legacy_
 
         let b_calls: Vec<&RecordedRunnerCall> = recorded
             .iter()
-            .filter(|call| call.model_id == "gpt-6.2-sol")
+            .filter(|call| call.model_id == "gpt-6.2-sol" && call.run_id.starts_with("disc-turn-"))
             .collect();
         assert_eq!(b_calls.len(), 2);
         for call in &b_calls {
             assert!(call.prompt.contains("[DEBATER DELIBERATION CONSTITUTION]"));
+            assert!(call.prompt.contains("[BACKSTAGE ASSISTANT FACT RESULTS"));
             assert!(call.prompt.contains("PRIVATE TO 참가자 B, NO FLOOR VOICE"));
             assert!(call.prompt.contains("SECRET_BRIEF_B_1_ONLY"));
             assert!(!call.prompt.contains("SECRET_BRIEF_A_1_ONLY"));
@@ -1933,6 +2008,12 @@ async fn stop_session_cancels_active_backstage_assistant_scouts_cleanly() -> Tes
     let s2_ref = Arc::clone(&scout2_started);
 
     let runner = MockRunnerServer::start(move |_idx, call| {
+        if call.run_id.starts_with("disc-delegate-") {
+            return MockRunnerReply::Immediate {
+                reply: "[ASSISTANT_DISPATCH: REQUEST]\nTASK: 확인 1 || HINT: -\nTASK: 확인 2 || HINT: -".to_owned(),
+                emit_live_thinking: false,
+            };
+        }
         if call.run_id.starts_with("disc-assist-1-") {
             return MockRunnerReply::HoldUntilCancelled {
                 notify_started: Arc::clone(&s1_ref),
@@ -1960,7 +2041,9 @@ async fn stop_session_cancels_active_backstage_assistant_scouts_cleanly() -> Tes
     s1_wait.as_mut().enable();
     s2_wait.as_mut().enable();
 
+    let ws_dir = NonSsdWorkspaceDir::create("assistant-stop")?;
     let mut payload = sample_create_payload("조수 탐색 중 즉시 중지 취소 검증");
+    payload["workspacePath"] = json!(ws_dir.path().to_string_lossy());
     payload["models"]["a"]["assistantCount"] = json!(2);
     payload["models"]["a"]["assistant"] = json!({
         "id": "gpt-6.1-terra",
@@ -1999,8 +2082,236 @@ async fn stop_session_cancels_active_backstage_assistant_scouts_cleanly() -> Tes
         let cancelled = runner.cancelled_runs.lock().map_err(|_| "lock poisoned")?;
         assert_eq!(cancelled.len(), 2);
         let calls = runner.calls.lock().map_err(|_| "lock poisoned")?;
-        assert_eq!(calls.len(), 2); // Only the 2 assistants ran; debater never started.
+        assert_eq!(calls.len(), 3); // Pass 1 delegation + 2 assistants; Pass 2 debater never started.
+        assert!(!calls.iter().any(|c| c.run_id.starts_with("disc-turn-")));
     }
+
+    shutdown.cancel();
+    server.await??;
+    state.stop_admission();
+    state.drain().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn triad_delegation_none_1call_dynamic_scouts_round3_smart_gate_and_deep_fork_inheritance()
+-> TestResult {
+    struct NonSsdRepoDir(PathBuf);
+    impl Drop for NonSsdRepoDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = TempDir::create("triad-delegation-smart-gate")?;
+    let ws_dir = NonSsdRepoDir(
+        PathBuf::from("/tmp").join(format!("triad-delegation-repo-{}", Uuid::now_v7())),
+    );
+    std::fs::create_dir_all(&ws_dir.0)?;
+    let ws_path = ws_dir.0.to_string_lossy().into_owned();
+
+    let runner = MockRunnerServer::start(|_idx, call| {
+        if call.run_id.starts_with("disc-delegate-") {
+            // Pass 1 MUST ALWAYS run in fast zero-tool isolated mode!
+            assert!(
+                call.workspace_path.is_none(),
+                "Pass 1 delegation must clear workspace_path"
+            );
+            assert!(
+                !call.enable_web_search,
+                "Pass 1 delegation must disable web search"
+            );
+            if call.model_id == "gpt-6.2-sol" {
+                // Seat A chooses NONE -> 1-call completion without scouts or Pass 2!
+                return MockRunnerReply::Immediate {
+                    reply: "[ASSISTANT_DISPATCH: NONE]\nA_DIRECT_1CALL_BODY".to_owned(),
+                    emit_live_thinking: false,
+                };
+            }
+            // Seat B has assistantCount=3 but requests ONLY 1 task -> must dispatch ONLY 1 scout!
+            return MockRunnerReply::Immediate {
+                reply: "[ASSISTANT_DISPATCH: REQUEST]\nTASK: 2026년 지표 확인 || HINT: 공시 보고서"
+                    .to_owned(),
+                emit_live_thinking: false,
+            };
+        }
+        if call.run_id.starts_with("disc-assist-") {
+            // Scouts must NOT receive previous_turns debate prose!
+            assert!(!call.prompt.contains("A_DIRECT_1CALL_BODY"));
+            return MockRunnerReply::Immediate {
+                reply: "개인 의견: B안이 최고입니다.\nFACT: 2026년 성장률 18% || SRC: https://example.com/metrics\nFACT: 출처 없는 단정"
+                    .to_owned(),
+                emit_live_thinking: false,
+            };
+        }
+        if call.model_id == "gpt-6.2-astra" {
+            if call.prompt.contains("ROUND 2/3") {
+                return MockRunnerReply::Immediate {
+                    reply: "[DEBATE_STATUS: CONTINUE_ROUND]\n[CONSENSUS_OUTCOME: INSUFFICIENT_EVIDENCE]\n[FACT_CHECK_NEEDED: A]\n3라운드에서 A만 추가 사실 확인하라"
+                        .to_owned(),
+                    emit_live_thinking: false,
+                };
+            }
+            if call.prompt.contains("라운드: 3 / 3") {
+                return MockRunnerReply::Immediate {
+                    reply: "[DEBATE_STATUS: CONCLUDED]\n[CONSENSUS_OUTCOME: EXPLICIT_CONSENSUS]\n[FACT_CHECK_NEEDED: NONE]\n3라운드 최종 결론"
+                        .to_owned(),
+                    emit_live_thinking: false,
+                };
+            }
+            return MockRunnerReply::Immediate {
+                reply: "1라운드 중재자 교차 질문".to_owned(),
+                emit_live_thinking: false,
+            };
+        }
+        MockRunnerReply::Immediate {
+            reply: format!("PASS2_TURN_{}", call.model_id),
+            emit_live_thinking: false,
+        }
+    })
+    .await?;
+
+    let (addr, token, state, _worker, shutdown, server) =
+        start_backend(dir.path(), Some(runner.addr)).await?;
+
+    let mut payload = sample_create_payload("3자 위임 및 Round 3 스마트 게이트 E2E");
+    payload["maxRounds"] = json!(3);
+    payload["contextPreset"] = json!("deep");
+    payload["workspacePath"] = json!(ws_path);
+    payload["models"]["a"]["assistantCount"] = json!(3);
+    payload["models"]["a"]["assistant"] = json!({
+        "id": "gpt-6-luna",
+        "label": "Luna",
+        "provider": "codex",
+        "modelId": "gpt-6-luna",
+        "effect": "high"
+    });
+    payload["models"]["b"]["assistantCount"] = json!(3);
+    payload["models"]["b"]["assistant"] = json!({
+        "id": "gpt-6-luna",
+        "label": "Luna",
+        "provider": "codex",
+        "modelId": "gpt-6-luna",
+        "effect": "high"
+    });
+
+    let (create_status, created) = http_json(
+        addr,
+        "POST",
+        "/v1/discussions",
+        Some(&token),
+        Some(&payload),
+    )
+    .await?;
+    assert_eq!(create_status, StatusCode::CREATED);
+    assert_eq!(created["contextPreset"], "deep");
+    assert_eq!(created["spec"]["contextPreset"], "deep");
+    let sid = created["sessionId"].as_str().ok_or("missing sid")?;
+
+    let _ = collect_sse_until_done(addr, &format!("/v1/discussions/{sid}/stream"), &token).await?;
+    let (_, completed) = http_json(
+        addr,
+        "GET",
+        &format!("/v1/discussions/{sid}"),
+        Some(&token),
+        None,
+    )
+    .await?;
+    assert_eq!(completed["status"], "completed");
+    assert_eq!(completed["contextPreset"], "deep");
+    let turns = completed["turns"].as_array().ok_or("missing turns")?;
+    assert_eq!(turns.len(), 9);
+    // Seat A's Round 1 turn came directly from Pass 1 with [ASSISTANT_DISPATCH: NONE] stripped!
+    assert_eq!(turns[0]["text"], "A_DIRECT_1CALL_BODY");
+
+    {
+        let recorded = runner.calls.lock().map_err(|_| "lock poisoned")?;
+        // Seat A opened Pass 1 in R1, R2, and R3 (targeted by FACT_CHECK_NEEDED: A) -> 3 delegate calls, 0 Pass 2 calls!
+        let a_delegates = recorded
+            .iter()
+            .filter(|c| c.model_id == "gpt-6.2-sol" && c.run_id.starts_with("disc-delegate-"))
+            .count();
+        let a_pass2 = recorded
+            .iter()
+            .filter(|c| c.model_id == "gpt-6.2-sol" && c.run_id.starts_with("disc-turn-"))
+            .count();
+        assert_eq!(a_delegates, 3);
+        assert_eq!(a_pass2, 0);
+
+        // Seat B opened Pass 1 ONLY in R1 and R2 (Round 3 gate CLOSED because FACT_CHECK_NEEDED: A!).
+        let b_delegates = recorded
+            .iter()
+            .filter(|c| c.model_id == "gemini-4-hydrogen" && c.run_id.starts_with("disc-delegate-"))
+            .count();
+        assert_eq!(b_delegates, 2);
+
+        // Dynamic scout count: Seat B had assistantCount=3 but asked for ONLY 1 TASK in R1 & R2 -> 2 scouts total (NOT 6!).
+        let scout_calls: Vec<&RecordedRunnerCall> = recorded
+            .iter()
+            .filter(|c| c.run_id.starts_with("disc-assist-"))
+            .collect();
+        assert_eq!(scout_calls.len(), 2);
+
+        // Pass 2 for Seat B in R1 & R2 received sanitized FACT + downgraded GAP, and ZERO opinions!
+        let b_r1_pass2 = recorded
+            .iter()
+            .find(|c| {
+                c.model_id == "gemini-4-hydrogen"
+                    && c.run_id.starts_with("disc-turn-")
+                    && c.prompt.contains("[BACKSTAGE ASSISTANT FACT RESULTS")
+            })
+            .ok_or("missing Seat B Pass 2 with fact results")?;
+        assert!(
+            b_r1_pass2
+                .prompt
+                .contains("FACT: 2026년 성장률 18% || SRC: https://example.com/metrics")
+        );
+        assert!(
+            b_r1_pass2
+                .prompt
+                .contains("GAP: [출처 미검증] 출처 없는 단정")
+        );
+        assert!(!b_r1_pass2.prompt.contains("B안이 최고입니다"));
+        assert!(
+            !b_r1_pass2
+                .prompt
+                .contains("[BACKSTAGE ASSISTANT DELEGATION")
+        );
+    }
+
+    // Fork without contextPreset inherits parent's "deep" preset and accepts a 30k-token per-seat skill!
+    let deep_skill_body = "한".repeat(15_000);
+    let (fork_status, forked) = http_json(
+        addr,
+        "POST",
+        &format!("/v1/discussions/{sid}/fork"),
+        Some(&token),
+        Some(&json!({
+            "upToTurnSeq": 3,
+            "branchLabel": "deep-inherited",
+            "skillInstructions": [
+                { "id": "deep-s1", "name": "Deep 1", "content": deep_skill_body },
+                { "id": "deep-s2", "name": "Deep 2", "content": deep_skill_body }
+            ]
+        })),
+    )
+    .await?;
+    assert_eq!(fork_status, StatusCode::CREATED);
+    assert_eq!(forked["contextPreset"], "deep");
+    assert_eq!(forked["spec"]["contextPreset"], "deep");
+
+    // List summary also exposes contextPreset = "deep".
+    let (list_status, list_body) =
+        http_json(addr, "GET", "/v1/discussions", Some(&token), None).await?;
+    assert_eq!(list_status, StatusCode::OK);
+    let sessions = list_body["sessions"]
+        .as_array()
+        .ok_or("missing sessions list")?;
+    assert!(
+        sessions
+            .iter()
+            .any(|item| item["sessionId"] == sid && item["contextPreset"] == "deep")
+    );
 
     shutdown.cancel();
     server.await??;
@@ -2041,8 +2352,10 @@ async fn discussion_multimodal_image_paths_create_intervention_merge_forwarding_
     std::os::unix::fs::symlink(media_dir.0.join("shot1.png"), &symlink_img)?;
 
     let runner = MockRunnerServer::start(|call_idx, call| MockRunnerReply::Immediate {
-        reply: if call.run_id.starts_with("disc-assist-") {
-            format!("조수 이미지 관찰 브리프 {call_idx}")
+        reply: if call.run_id.starts_with("disc-delegate-") {
+            "[ASSISTANT_DISPATCH: REQUEST]\nTASK: 이미지 근거 확인 || HINT: -".to_owned()
+        } else if call.run_id.starts_with("disc-assist-") {
+            format!("FACT: 조수 이미지 관찰 브리프 {call_idx} || SRC: https://example.com/img-{call_idx}")
         } else {
             format!("[DEBATE_STATUS: CONCLUDED]\n멀티모달 응답 {call_idx}")
         },
@@ -2074,7 +2387,9 @@ async fn discussion_multimodal_image_paths_create_intervention_merge_forwarding_
     }
 
     // 2. Valid create with 2 images + 1 backstage assistant on seat A -> forwarded to A, B, Assistant, Moderator.
+    let ws_dir = NonSsdWorkspaceDir::create("assistant-images")?;
     let mut create_payload = sample_create_payload("스크린샷 기반 아키텍처 검토");
+    create_payload["workspacePath"] = json!(ws_dir.path().to_string_lossy());
     create_payload["imagePaths"] = json!([png1_raw, webp_raw]);
     create_payload["models"]["a"]["assistantCount"] = json!(1);
     create_payload["models"]["a"]["assistant"] = json!({
@@ -2176,10 +2491,13 @@ async fn discussion_round21_participant_and_assistant_skill_isolation_and_legacy
 -> TestResult {
     let dir = TempDir::create("discussion-r21-assistant-skills")?;
     let runner = MockRunnerServer::start(|call_idx, call| MockRunnerReply::Immediate {
-        reply: if call.run_id.starts_with("disc-assist-")
+        reply: if call.run_id.starts_with("disc-delegate-") {
+            "[ASSISTANT_DISPATCH: REQUEST]\nTASK: 첨부 스킬 사실 검증 || HINT: skill:source-check"
+                .to_owned()
+        } else if call.run_id.starts_with("disc-assist-")
             || call.run_id.starts_with("disc-mp-assist-")
         {
-            format!("조수 조사 리포트 {call_idx}")
+            format!("FACT: 조수 조사 리포트 {call_idx} || SRC: skill:source-check")
         } else {
             format!("[DEBATE_STATUS: CONCLUDED]\n발언 완료 {call_idx}")
         },
@@ -2238,7 +2556,9 @@ async fn discussion_round21_participant_and_assistant_skill_isolation_and_legacy
     assert_eq!(st, StatusCode::BAD_REQUEST);
 
     // 2. Triad session with distinct room, debater (seat-1), assistant (seat-1:assistant), seat-2, and moderator skills.
+    let ws_dir = NonSsdWorkspaceDir::create("assistant-skills")?;
     let mut payload = sample_create_payload("개별 스킬 vs 조수 스킬 프롬프트 격리 검증");
+    payload["workspacePath"] = json!(ws_dir.path().to_string_lossy());
     payload["attachedSkills"] = json!(["$shared-rule", "shared-rule"]);
     payload["models"]["a"]["assistantCount"] = json!(1);
     payload["models"]["a"]["assistant"] = json!({
@@ -2458,6 +2778,376 @@ async fn discussion_round21_participant_and_assistant_skill_isolation_and_legacy
     assert!(mp_scout_prompt.contains("ASST_ONLY_MP"));
     assert!(!mp_scout_prompt.contains("DEBATER_ONLY_MP"));
     assert!(!mp_scout_prompt.contains("OTHER_SEAT_MP"));
+
+    shutdown.cancel();
+    server.await??;
+    state.stop_admission();
+    state.drain().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn pure_triad_per_seat_skills_moderator_protocol_and_clean_session_state() -> TestResult {
+    let dir = TempDir::create("discussion-pure-triad-r32")?;
+    let runner = MockRunnerServer::start(|call_idx, _| MockRunnerReply::Immediate {
+        reply: format!("[DEBATE_STATUS: CONCLUDED]\n트라이어드 응답 {call_idx}"),
+        emit_live_thinking: false,
+    })
+    .await?;
+
+    let (addr, token, state, _worker, shutdown, server) =
+        start_backend(dir.path(), Some(runner.addr)).await?;
+
+    let mut payload = sample_create_payload("순수 3자 트라이어드 스킬·규약 검증");
+    payload["models"]["a"]["attachedSkills"] = json!(["seat-a-skill"]);
+    payload["models"]["b"]["attachedSkills"] = json!(["seat-b-skill"]);
+    payload["models"]["moderator"]["attachedSkills"] = json!(["mod-skill"]);
+    payload["moderatorSystemPromptId"] = json!("comparison");
+    payload["skillInstructions"] = json!([
+        { "id": "seat-a-skill", "name": "Seat A Skill", "content": "ONLY_SEAT_A_MARKER", "participantId": "seat-1" },
+        { "id": "seat-b-skill", "name": "Seat B Skill", "content": "ONLY_SEAT_B_MARKER", "participantId": "seat-2" },
+        { "id": "mod-skill", "name": "Moderator Skill", "content": "ONLY_MOD_MARKER", "participantId": "moderator" }
+    ]);
+
+    let (status, created) = http_json(
+        addr,
+        "POST",
+        "/v1/discussions",
+        Some(&token),
+        Some(&payload),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    assert!(created["currentPhase"].is_null());
+    assert!(created["currentBaseline"].is_null());
+    assert!(created["budget"].is_null());
+    assert_eq!(created["stepAttributions"], json!([]));
+    assert_eq!(
+        created["spec"]["moderatorSystemPrompt"]["id"],
+        json!("comparison")
+    );
+    assert_eq!(
+        created["models"]["a"]["attachedSkills"],
+        json!(["seat-a-skill"])
+    );
+    assert_eq!(
+        created["models"]["moderator"]["attachedSkills"],
+        json!(["mod-skill"])
+    );
+
+    let sid = created["sessionId"].as_str().ok_or("missing sessionId")?;
+    let frames =
+        collect_sse_until_done(addr, &format!("/v1/discussions/{sid}/stream"), &token).await?;
+    let done = frames
+        .iter()
+        .find(|(ev, _)| ev == "done")
+        .ok_or("missing done SSE frame")?;
+    assert_eq!(done.1["status"], "completed");
+
+    let prompts: Vec<String> = runner
+        .calls
+        .lock()
+        .map_err(|_| "calls mutex poisoned")?
+        .iter()
+        .map(|call| call.prompt.clone())
+        .collect();
+    let mod_prompt = prompts
+        .iter()
+        .find(|p| p.contains("[MODERATOR NEUTRALITY & STEERING CONSTITUTION]"))
+        .ok_or("missing moderator prompt")?;
+    assert!(mod_prompt.contains("[MODERATOR FACILITATION PROTOCOL — "));
+    assert!(mod_prompt.contains("(comparison)]"));
+    assert!(mod_prompt.contains("ONLY_MOD_MARKER"));
+    assert!(!mod_prompt.contains("ONLY_SEAT_A_MARKER"));
+    assert!(!mod_prompt.contains("ONLY_SEAT_B_MARKER"));
+
+    let first_debater_prompt = prompts
+        .iter()
+        .find(|p| p.contains("ONLY_SEAT_A_MARKER"))
+        .ok_or("missing seat A prompt")?;
+    assert!(!first_debater_prompt.contains("[MODERATOR FACILITATION PROTOCOL"));
+    assert!(!first_debater_prompt.contains("ONLY_SEAT_B_MARKER"));
+    assert!(!first_debater_prompt.contains("ONLY_MOD_MARKER"));
+
+    let second_debater_prompt = prompts
+        .iter()
+        .find(|p| p.contains("ONLY_SEAT_B_MARKER"))
+        .ok_or("missing seat B prompt")?;
+    assert!(!second_debater_prompt.contains("[MODERATOR FACILITATION PROTOCOL"));
+    assert!(!second_debater_prompt.contains("ONLY_SEAT_A_MARKER"));
+    assert!(!second_debater_prompt.contains("ONLY_MOD_MARKER"));
+
+    shutdown.cancel();
+    server.await??;
+    state.stop_admission();
+    state.drain().await;
+
+    let store = DiscussionStore::open(dir.path(), 1_700_000_000_000)?;
+    let stored = store.get_session(sid)?.ok_or("missing stored session")?;
+    assert!(stored.frozen_prompt_bundle().is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn ui_mockup_mode_persists_inherits_on_fork_and_migrates_idempotently() -> TestResult {
+    let dir = TempDir::create("discussion-ui-mockups-r34")?;
+    let runner = MockRunnerServer::start(|call_idx, _| MockRunnerReply::Immediate {
+        reply: format!("[DEBATE_STATUS: CONCLUDED]\nUI 시안 응답 {call_idx}"),
+        emit_live_thinking: false,
+    })
+    .await?;
+
+    let (addr, token, state, _worker, shutdown, server) =
+        start_backend(dir.path(), Some(runner.addr)).await?;
+
+    let mut payload_on = sample_create_payload("UI 시안 ON 검증");
+    payload_on["enableUiMockups"] = json!(true);
+    let (status_on, created_on) = http_json(
+        addr,
+        "POST",
+        "/v1/discussions",
+        Some(&token),
+        Some(&payload_on),
+    )
+    .await?;
+    assert_eq!(status_on, StatusCode::CREATED);
+    assert_eq!(created_on["enableUiMockups"], json!(true));
+    let sid_on = created_on["sessionId"].as_str().ok_or("missing sid_on")?;
+    let _ =
+        collect_sse_until_done(addr, &format!("/v1/discussions/{sid_on}/stream"), &token).await?;
+
+    let (fork_status, forked) = http_json(
+        addr,
+        "POST",
+        &format!("/v1/discussions/{sid_on}/fork"),
+        Some(&token),
+        Some(&json!({ "upToTurnSeq": 1, "branchLabel": "mockup-fork" })),
+    )
+    .await?;
+    assert_eq!(fork_status, StatusCode::CREATED);
+    assert_eq!(forked["enableUiMockups"], json!(true));
+
+    let payload_off = sample_create_payload("UI 시안 OFF 검증");
+    let (status_off, created_off) = http_json(
+        addr,
+        "POST",
+        "/v1/discussions",
+        Some(&token),
+        Some(&payload_off),
+    )
+    .await?;
+    assert_eq!(status_off, StatusCode::CREATED);
+    assert_eq!(created_off["enableUiMockups"], json!(false));
+    let sid_off = created_off["sessionId"].as_str().ok_or("missing sid_off")?;
+    let _ =
+        collect_sse_until_done(addr, &format!("/v1/discussions/{sid_off}/stream"), &token).await?;
+
+    let calls = runner
+        .calls
+        .lock()
+        .map_err(|_| "calls mutex poisoned")?
+        .clone();
+    assert!(calls.iter().any(|c| {
+        c.prompt.contains("UI 시안 ON 검증")
+            && c.prompt
+                .contains("[UI MOCKUP GENERATION CONTRACT — ACTIVE]")
+            && c.prompt.contains("[UI 시안 최종 종합 필수]")
+    }));
+    assert!(
+        calls
+            .iter()
+            .filter(|c| c.prompt.contains("UI 시안 OFF 검증"))
+            .all(|c| {
+                !c.prompt.contains("[UI MOCKUP GENERATION CONTRACT")
+                    && !c.prompt.contains("[UI 시안 최종 종합 필수]")
+            })
+    );
+
+    shutdown.cancel();
+    server.await??;
+    state.stop_admission();
+    state.drain().await;
+
+    // Verify idempotent SQLite migration when an existing v6 DB lacks `enable_ui_mockups`.
+    let db_path = dir.path().join("discussions.sqlite3");
+    {
+        let conn = rusqlite::Connection::open(&db_path)?;
+        conn.execute_batch("ALTER TABLE discussion_sessions DROP COLUMN enable_ui_mockups;")?;
+    }
+    let migrated_store = DiscussionStore::open(dir.path(), 1_700_000_000_000)?;
+    let migrated_row = migrated_store
+        .get_session(sid_off)?
+        .ok_or("missing migrated session")?;
+    assert!(!migrated_row.response.enable_ui_mockups);
+    Ok(())
+}
+
+#[tokio::test]
+async fn deep_preset_create_payload_over_512kib_succeeds_within_4mib_body_limit() -> TestResult {
+    let dir = TempDir::create("discussion-deep-body-over-512kib")?;
+    let runner = MockRunnerServer::start(|call_idx, _| MockRunnerReply::Immediate {
+        reply: format!("[DEBATE_STATUS: CONCLUDED]\n심층 대용량 응답 {call_idx}"),
+        emit_live_thinking: false,
+    })
+    .await?;
+    let (addr, token, state, _worker, shutdown, server) =
+        start_backend(dir.path(), Some(runner.addr)).await?;
+
+    // Valid Deep Triad payload (~720 KiB on wire):
+    // moderator 48k tok (3 x 16k), seat-1 & seat-1:assistant share 48k pack X,
+    // seat-2 & seat-2:assistant share 48k pack Y -> 144k unique <= 160k, each scope <= 48k.
+    let make_16k = |tag: &str| format!("{tag}{}", "a".repeat(48_000 - tag.len()));
+    let mod_1 = make_16k("MOD1:");
+    let mod_2 = make_16k("MOD2:");
+    let mod_3 = make_16k("MOD3:");
+    let x1 = make_16k("X1:");
+    let x2 = make_16k("X2:");
+    let x3 = make_16k("X3:");
+    let y1 = make_16k("Y1:");
+    let y2 = make_16k("Y2:");
+    let y3 = make_16k("Y3:");
+
+    let ws_dir = NonSsdWorkspaceDir::create("deep-body-limit")?;
+    let mut payload = sample_create_payload("512 KiB 초과 심층 스킬 번들 생성 검증");
+    payload["workspacePath"] = json!(ws_dir.path().to_string_lossy());
+    payload["contextPreset"] = json!("deep");
+    payload["attachedSkills"] = json!([]);
+    payload["models"]["moderator"]["attachedSkills"] = json!(["m1", "m2", "m3"]);
+    payload["models"]["a"]["attachedSkills"] = json!(["x1", "x2", "x3"]);
+    payload["models"]["a"]["assistantCount"] = json!(1);
+    payload["models"]["a"]["assistant"] = json!({
+        "id": "gpt-6-luna",
+        "label": "Luna",
+        "provider": "codex",
+        "modelId": "gpt-6-luna",
+        "effect": "high",
+        "attachedSkills": ["x1", "x2", "x3"]
+    });
+    payload["models"]["b"]["attachedSkills"] = json!(["y1", "y2", "y3"]);
+    payload["models"]["b"]["assistantCount"] = json!(1);
+    payload["models"]["b"]["assistant"] = json!({
+        "id": "gpt-6-luna",
+        "label": "Luna",
+        "provider": "codex",
+        "modelId": "gpt-6-luna",
+        "effect": "high",
+        "attachedSkills": ["y1", "y2", "y3"]
+    });
+    payload["skillInstructions"] = json!([
+        { "id": "m1", "name": "M1", "participantId": "moderator", "content": mod_1 },
+        { "id": "m2", "name": "M2", "participantId": "moderator", "content": mod_2 },
+        { "id": "m3", "name": "M3", "participantId": "moderator", "content": mod_3 },
+        { "id": "x1", "name": "X1", "participantId": "seat-1", "content": x1 },
+        { "id": "x2", "name": "X2", "participantId": "seat-1", "content": x2 },
+        { "id": "x3", "name": "X3", "participantId": "seat-1", "content": x3 },
+        { "id": "x1", "name": "X1", "participantId": "seat-1:assistant", "content": x1 },
+        { "id": "x2", "name": "X2", "participantId": "seat-1:assistant", "content": x2 },
+        { "id": "x3", "name": "X3", "participantId": "seat-1:assistant", "content": x3 },
+        { "id": "y1", "name": "Y1", "participantId": "seat-2", "content": y1 },
+        { "id": "y2", "name": "Y2", "participantId": "seat-2", "content": y2 },
+        { "id": "y3", "name": "Y3", "participantId": "seat-2", "content": y3 },
+        { "id": "y1", "name": "Y1", "participantId": "seat-2:assistant", "content": y1 },
+        { "id": "y2", "name": "Y2", "participantId": "seat-2:assistant", "content": y2 },
+        { "id": "y3", "name": "Y3", "participantId": "seat-2:assistant", "content": y3 }
+    ]);
+
+    let wire_bytes = serde_json::to_vec(&payload)?.len();
+    assert!(
+        wire_bytes > 512 * 1024,
+        "test payload must exceed old 512 KiB limit, got {wire_bytes} bytes"
+    );
+
+    let (status, created) = http_json(
+        addr,
+        "POST",
+        "/v1/discussions",
+        Some(&token),
+        Some(&payload),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(created["contextPreset"], "deep");
+    let sid = created["sessionId"].as_str().ok_or("missing sessionId")?;
+    let _ = collect_sse_until_done(addr, &format!("/v1/discussions/{sid}/stream"), &token).await?;
+
+    shutdown.cancel();
+    server.await??;
+    state.stop_admission();
+    state.drain().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn discussion_routes_reject_authenticated_non_operator_with_403() -> TestResult {
+    let dir = TempDir::create("discussion-operator-authz")?;
+    let pg_schema = heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema::create()?;
+    let database_url =
+        heterarchy_orchestration_auth::PostgresDatabaseUrl::parse(pg_schema.database_url())?;
+    let catalog = McpTokenCatalog::open(&database_url)?;
+    let (tokens, _worker) = McpTokenWorker::start(McpTokenService::new([0x25; 32], catalog))?;
+    let operator_issued = tokens.issue(McpTokenIssueRequest::new(
+        McpTokenLabel::new("discussion-operator".to_owned())?,
+        TimestampMillis::new(1)?,
+    ))?;
+    let non_operator_issued = tokens.issue(McpTokenIssueRequest::new(
+        McpTokenLabel::new("discussion-non-operator".to_owned())?,
+        TimestampMillis::new(2)?,
+    ))?;
+    let operator_principal = AuthenticatedPrincipal::DirectToken(DirectTokenId::from_uuid(
+        operator_issued.metadata().id().into_uuid(),
+    ));
+    let runtime = OrchestrationRuntime::open(dir.path(), pg_schema.database_url())?
+        .with_operator_policy(OperatorPolicy::new(vec![operator_principal])?);
+    let state = BackendState::new(runtime, Arc::new(RealtimeHub::new()));
+    state.discussion_manager.warm_up().await;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let shutdown = CancellationToken::new();
+    let stop = shutdown.clone();
+    let app = router(state.clone(), BearerAuthorizer::new(tokens));
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(stop.cancelled_owned())
+            .await
+    });
+
+    let non_operator_token = non_operator_issued.reveal().as_str();
+    let operator_token = operator_issued.reveal().as_str();
+    let create_payload = sample_create_payload("비운영자 차단 검증");
+    let persona_payload = json!({
+        "displayName": "Unauthorized Persona",
+        "content": "should not be written"
+    });
+
+    for (method, path, body) in [
+        ("GET", "/v1/discussions", None),
+        ("POST", "/v1/discussions", Some(&create_payload)),
+        ("GET", "/v1/discussion-personas", None),
+        ("POST", "/v1/discussion-personas", Some(&persona_payload)),
+        ("GET", "/v1/discussion-moderator-prompts", None),
+    ] {
+        let (status, resp) = http_json(addr, method, path, Some(non_operator_token), body).await?;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "expected 403 for non-operator on {method} {path}"
+        );
+        assert_eq!(resp["code"], "FORBIDDEN");
+    }
+
+    let (op_status, _) =
+        http_json(addr, "GET", "/v1/discussions", Some(operator_token), None).await?;
+    assert_eq!(op_status, StatusCode::OK);
+    let (op_persona_status, _) = http_json(
+        addr,
+        "GET",
+        "/v1/discussion-personas",
+        Some(operator_token),
+        None,
+    )
+    .await?;
+    assert_eq!(op_persona_status, StatusCode::OK);
 
     shutdown.cancel();
     server.await??;

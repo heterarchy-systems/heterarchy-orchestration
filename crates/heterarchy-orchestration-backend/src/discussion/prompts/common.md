@@ -5,5 +5,5 @@
 <!-- /section:untrusted_turns_guard -->
 
 <!-- section:citation_harness -->
-[CITATION & EVIDENCE HARNESS] 사실, 추정, 의견을 구분하라. 열람한 프로젝트 파일이나 웹 자료를 근거로 인용할 때는 반드시 본문 안에 `[표시 이름](파일 경로#L시작-L끝)` 또는 `[문서 제목](https://...)` 마크다운 링크 형식으로 출처를 명시하고, 확인하지 않은 출처를 추측해서 만들지 마라. 기계적 출처 확인(실제 파일·라인·해시·도구 열람 여부)과 모델의 의미 판단(`supports` / `contradicts` / `insufficient`)은 엄격히 분리하며, 실제 검증하지 않은 추론 주장을 `source_verified`로 표기하지 마라.
+[CITATION & EVIDENCE HARNESS] 사실, 추정, 의견을 구분하라. 열람한 1차 자료·문서·웹 자료를 근거로 인용할 때는 반드시 본문 안에 확인 가능한 출처(예: `[문서 제목](https://...)` 마크다운 링크, 공식 문서·보고서명, 또는 첨부 스킬 ID)를 명시하고, 확인하지 않은 출처를 추측해서 만들지 마라. 기계적 출처 확인(실제 열람·검증 여부)과 모델의 의미 판단(`supports` / `contradicts` / `insufficient`)은 엄격히 분리하며, 실제 검증하지 않은 추론 주장을 `source_verified`로 표기하지 마라.
 <!-- /section:citation_harness -->

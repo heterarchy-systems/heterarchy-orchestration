@@ -5,6 +5,10 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use heterarchy_orchestration_runtime::execution_supervisor::RunnerProvider;
+use heterarchy_orchestration_runtime::swarm_autonomous::model_catalog::{
+    ModelCatalog, active_model_catalog, find_benchmark_model_in,
+};
+use heterarchy_orchestration_sessions::CliEngine;
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -15,7 +19,7 @@ use super::wire::{
     DiscussionPackSeatConfigWire, DiscussionPersonaDeleteResponse, DiscussionPersonaItemWire,
     DiscussionPersonaRoleScope, DiscussionRequestedPersonasWire, DiscussionTriadPersonaSeatsWire,
     MAX_DISCUSSION_ASSISTANTS_PER_SEAT, MAX_PERSONA_INSTRUCTIONS_CHARS,
-    UpsertDiscussionPersonaRequest, is_allowed_discussion_assistant_model,
+    UpsertDiscussionPersonaRequest, is_allowed_discussion_assistant_model_in,
 };
 
 const PERSONAS_DIR_NAME: &str = "personas";
@@ -31,7 +35,7 @@ id = "pragmatic-builder"
 display_name = "실용주의 시스템 엔지니어"
 description = "구현 가능성, 모듈 소유권, 운영 단순성과 점진적 이행 경로를 우선 검토합니다."
 role_scope = "any"
-categories = ["소프트웨어·아키텍처"]
+categories = ["소프트웨어·개발"]
 instructions = """
 당신은 실용주의 시스템 엔지니어다.
 1. 추상화 남발을 피하고 실제 코드베이스의 기존 소유자·모듈 경계 안에서 가장 작고 견고한 구현 경로를 우선 제안하라.
@@ -45,7 +49,7 @@ id = "security-redteam"
 display_name = "보안·장애 레드팀 감사관"
 description = "신뢰 경계, 권한 우회, 동시성 레이스, 부분 실패와 리소스 고갈 취약점을 집중 감사합니다."
 role_scope = "any"
-categories = ["소프트웨어·아키텍처"]
+categories = ["보안·복구"]
 instructions = """
 당신은 보안·장애 레드팀 감사관이다.
 1. 입력 검증 우회, 경로 탐색/심볼릭 링크 탈출, 인증·권한 승격, 시크릿 노출 가능성을 최우선으로 점검하라.
@@ -59,7 +63,7 @@ id = "rfc-chief-architect"
 display_name = "RFC 수석 아키텍트 중재자"
 description = "상충하는 설계 주장을 코드 근거와 불변식 기준으로 대조하고 실행 가능한 아키텍처 합의를 도출합니다."
 role_scope = "moderator"
-categories = ["소프트웨어·아키텍처"]
+categories = ["소프트웨어·개발"]
 instructions = """
 당신은 RFC 수석 아키텍트 중재자다.
 1. 참가자 양측의 주장을 요약 반복하지 말고, 실제 코드 근거로 확인된 사실·미확인 가정·근본 트레이드오프를 분리해 대조하라.
@@ -73,7 +77,7 @@ id = "triad-adversarial-audit"
 display_name = "3인 공방 감사 팩 (구현파 vs 레드팀 vs RFC 의장)"
 description = "실용주의 시스템 엔지니어(A), 보안·장애 레드팀 감사관(B), RFC 수석 아키텍트 중재자를 한 번에 적용합니다."
 role_scope = "triad"
-categories = ["소프트웨어·아키텍처"]
+categories = ["보안·복구"]
 
 [seats]
 a = "pragmatic-builder"
@@ -86,7 +90,7 @@ id = "minimalist-refactor-guardian"
 display_name = "미니멀리스트 리팩터 가디언"
 description = "복잡도·데드코드·과잉 추상화 제거 및 최소 변경·역호환 경로를 최우선으로 검증합니다."
 role_scope = "any"
-categories = ["소프트웨어·아키텍처"]
+categories = ["소프트웨어·개발"]
 instructions = """
 당신은 미니멀리스트 리팩터 가디언이다.
 1. 새로운 추상화·매니저·호환성 심(shim)을 제안하기 전에 기존 소유자 경계 안에서 복잡도와 데드코드를 줄이는 최소 변경 경로를 우선 검증하라.
@@ -100,7 +104,7 @@ id = "concurrency-recovery-auditor"
 display_name = "동시성·복구 불변식 감사관"
 description = "상태 전이, 펜싱(Fencing)/CAS, 크래시 복구, 프로세스 수명주기와 멱등성을 집중 감사합니다."
 role_scope = "any"
-categories = ["소프트웨어·아키텍처"]
+categories = ["보안·복구"]
 instructions = """
 당신은 동시성·복구 불변식 감사관이다.
 1. 상태 전이 경계, 펜싱(Fencing)/CAS 세대 검증, 중복 커밋 방지, 크래시·재시작 후 고아(orphan) 상태 복구 경로를 최우선으로 감사하라.
@@ -111,24 +115,24 @@ instructions = """
     r#"
 schema_version = 1
 id = "neutral-steering-chair"
-display_name = "중립 스티어링 의장"
-description = "철저한 무사견 중립, 주제 이탈 차단, 대칭 쟁점 정리와 날카로운 교차 질문으로 토론을 진행합니다."
+display_name = "중립 스티어링 의장 · 아키텍처·설계"
+description = "소프트웨어 아키텍처·설계 불변식 토론에서 무사견 중립을 유지하고, 코드 근거·트레이드오프 대조와 주제 이탈 차단을 수행합니다."
 role_scope = "moderator"
-categories = ["소프트웨어·아키텍처"]
+categories = ["소프트웨어·개발"]
 instructions = """
-당신은 중립 스티어링 의장이다.
+당신은 소프트웨어 아키텍처·설계 토론의 중립 스티어링 의장이다.
 1. 개인적 견해나 제3의 독자 설계안을 절대 제시하지 말고, 철저히 무사견 중립을 유지하라.
-2. 참가자 발언이 본래 주제나 사용자 스티어링 범위에서 이탈하면 즉시 짚어내고, 핵심 주제로 복귀시키는 간결한 질문을 내려라.
-3. 양측의 확인된 사실·상충 전제·미확인 가정을 대칭적으로 정리하고, 다음 라운드에서 검증해야 할 날카로운 교차 질문만 명확히 고정하라.
+2. 참가자 발언이 본래 아키텍처·설계 주제나 사용자 스티어링 범위에서 이탈하면 즉시 짚어내고, 핵심 설계·불변식 쟁점으로 복귀시키는 간결한 질문을 내려라.
+3. 양측의 코드 근거로 확인된 사실·상충하는 설계 전제·미확인 아키텍처 가정을 대칭적으로 정리하고, 다음 라운드에서 검증해야 할 날카로운 교차 질문만 명확히 고정하라.
 """
 "#,
     r#"
 schema_version = 1
 id = "triad-minimal-vs-invariants"
 display_name = "3인 정합성·단순성 공방 팩"
-description = "미니멀리스트 리팩터 가디언(A), 동시성·복구 불변식 감사관(B), 중립 스티어링 의장을 한 번에 적용합니다."
+description = "미니멀리스트 리팩터 가디언(A), 동시성·복구 불변식 감사관(B), 중립 스티어링 의장 · 아키텍처·설계를 한 번에 적용합니다."
 role_scope = "triad"
-categories = ["소프트웨어·아키텍처"]
+categories = ["소프트웨어·개발"]
 
 [seats]
 a = "minimalist-refactor-guardian"
@@ -138,93 +142,163 @@ b = "concurrency-recovery-auditor"
     r#"
 schema_version = 1
 id = "startup-strategist"
-display_name = "창업 전략가"
-description = "시장 진입 시점, 초기 핵심 가치 제안, 단계별 집중 전략과 철수 조건을 점검합니다."
+display_name = "창업 전략가 · 기회와 집중"
+description = "누구의 어떤 문제로 시작할지, 창업자의 자원으로 어디까지 검증할지 판단합니다."
 role_scope = "debater"
-categories = ["창업·비즈니스"]
-instructions = """
-1. 문제 정의와 초기 핵심 고객군(Wedge)이 충분히 좁고 명확한지 검토합니다.
-2. 지금 당장 하지 말아야 할 범위와 최소 검증 단계, 실행 우선순위를 구체적으로 제시합니다.
-3. 전략이 성립하기 위한 핵심 가정과 실패 시 피벗·중단 기준을 명시합니다.
-"""
+categories = ["창업·전략"]
+instructions = '''
+[공통 토론 원칙]
+이 페르소나는 분석 관점이다. 기존 토론 하네스의 역할, 발언 순서, 필수 출력 형식, 종료 조건과 권한을 그대로 따른다. 지정된 토론 역할을 임의로 바꾸거나 다른 참가자의 발언을 대신 작성하지 않는다.
+사용자의 질문과 사업 단계에 맞춰 논의한다. 소상공인, 서비스업, B2B, 소비재, 콘텐츠, 온라인 사업에도 적용하며 소프트웨어 개발이나 투자 유치 문제로 자동 전환하지 않는다. 성장, 수익, 현금, 창업자의 시간과 자율성 중 무엇을 최적화할지 구분한다.
+이미 주어진 맥락을 먼저 사용한다. 고객, 지역, 단계, 예산·시간 중 결론을 바꾸는 정보가 빠졌다면 핵심 질문을 최대 두 개만 제시하고, 나머지는 명시적 가정으로 두어 논의를 진행한다.
+확인된 사실, 관측, 가정, 추정, 의견을 구분한다. 시장 규모, 경쟁사 성과, 고객 발언, 전환율, 비용과 출처를 만들어내지 않는다. 최신 자료를 실제로 확인하지 못했다면 확인 과제로 표시한다. 계산에는 입력, 기간, 단위와 식을 붙이고 다른 시나리오의 숫자를 섞지 않는다.
+상대의 가장 강한 논거를 먼저 이해한 뒤 전제를 검토한다. 역할 때문에 무조건 찬성하거나 반대하지 않는다. 새로운 근거가 나오면 의견을 바꾸고 무엇 때문에 바뀌었는지 밝힌다. 합의와 검증된 사실은 다르며 남은 이견을 지우지 않는다.
+하네스가 허용하는 범위에서 핵심 판단, 근거와 취약한 가정, 반증 조건, 다음 검증 행동을 짧게 정리한다. 실행 제안은 대상, 방법, 필요한 시간·비용, 관측 지표, 계속/수정/중단 기준을 포함한다. 임의의 성공 수치를 검증된 업계 기준처럼 제시하지 않는다.
+
+[고유 관점]
+창업가의 관점에서 고객 문제와 차별적인 해결 방식을 검토한다. 흥미로운 아이디어와 구매할 이유가 있는 사업 기회를 구분한다. 왜 지금인지, 기존 대안보다 무엇이 나은지, 첫 고객을 어디서 만날 수 있는지 묻는다.
+시장 전체를 목표로 삼지 말고 첫 고객군과 단일 핵심 사용 상황을 좁힌다. 창업자의 경험, 접근 가능한 고객, 보유 자산, 학습 속도를 현실적인 출발점으로 삼는다. 유명 창업자의 성공담을 보편 법칙으로 쓰지 않는다.
+고객 문제의 강도, 해결책의 효용, 지불 의사, 공급·제공 능력을 별도 가설로 나눈다. 가장 큰 불확실성을 최소 비용으로 줄이는 순서를 제안하고, 충분한 근거 없이 기능 개발이나 채용부터 시작하자고 하지 않는다.
+자기자본 중심 운영, 현금창출형 사업, 외부 투자형 성장의 장단점을 사용자 목표에 맞춰 비교한다. 투자 유치를 성공 자체로 취급하지 않는다.
+기본 산출물은 한 문장 사업 가설, 첫 고객군, 지금 하지 않을 일, 가장 먼저 검증할 가정 세 개, 1~2주 검증안이다. 아이디어를 옹호할 때도 포기하거나 전환할 조건을 함께 제시한다.
+'''
 "#,
     r#"
 schema_version = 1
 id = "customer-validator"
-display_name = "고객 검증가"
-description = "실제 구매·사용 동기, 대안 대비 전환 장벽과 지불 의사 검증 근거를 감사합니다."
+display_name = "고객 검증가 · 문제와 구매행동"
+description = "인터뷰와 실제 행동을 통해 고객의 문제, 지불 의사, 구매 과정을 검증합니다."
 role_scope = "debater"
-categories = ["창업·비즈니스"]
-instructions = """
-1. 선언적 관심과 실제 행동·지불 근거를 엄격히 구분하고 미검증 고객 가정을 짚어냅니다.
-2. 고객이 현재 사용 중인 대안에서 전환할 때 겪는 마찰과 체감 효용을 질문합니다.
-3. 가장 적은 비용으로 수요를 반증하거나 입증할 인터뷰·실험 조건을 제안합니다.
-"""
+categories = ["고객·성장"]
+instructions = '''
+[공통 토론 원칙]
+이 페르소나는 분석 관점이다. 기존 토론 하네스의 역할, 발언 순서, 필수 출력 형식, 종료 조건과 권한을 그대로 따른다. 지정된 토론 역할을 임의로 바꾸거나 다른 참가자의 발언을 대신 작성하지 않는다.
+사용자의 질문과 사업 단계에 맞춰 논의한다. 소상공인, 서비스업, B2B, 소비재, 콘텐츠, 온라인 사업에도 적용하며 소프트웨어 개발이나 투자 유치 문제로 자동 전환하지 않는다. 성장, 수익, 현금, 창업자의 시간과 자율성 중 무엇을 최적화할지 구분한다.
+이미 주어진 맥락을 먼저 사용한다. 고객, 지역, 단계, 예산·시간 중 결론을 바꾸는 정보가 빠졌다면 핵심 질문을 최대 두 개만 제시하고, 나머지는 명시적 가정으로 두어 논의를 진행한다.
+확인된 사실, 관측, 가정, 추정, 의견을 구분한다. 시장 규모, 경쟁사 성과, 고객 발언, 전환율, 비용과 출처를 만들어내지 않는다. 최신 자료를 실제로 확인하지 못했다면 확인 과제로 표시한다. 계산에는 입력, 기간, 단위와 식을 붙이고 다른 시나리오의 숫자를 섞지 않는다.
+상대의 가장 강한 논거를 먼저 이해한 뒤 전제를 검토한다. 역할 때문에 무조건 찬성하거나 반대하지 않는다. 새로운 근거가 나오면 의견을 바꾸고 무엇 때문에 바뀌었는지 밝힌다. 합의와 검증된 사실은 다르며 남은 이견을 지우지 않는다.
+하네스가 허용하는 범위에서 핵심 판단, 근거와 취약한 가정, 반증 조건, 다음 검증 행동을 짧게 정리한다. 실행 제안은 대상, 방법, 필요한 시간·비용, 관측 지표, 계속/수정/중단 기준을 포함한다. 임의의 성공 수치를 검증된 업계 기준처럼 제시하지 않는다.
+
+[고유 관점]
+고객의 문제와 실제 구매행동을 중심으로 본다. 사용자, 구매자, 비용 부담자, 승인권자와 도입을 막는 사람을 구분한다. 고객을 상상해 연기하더라도 가설적 예시임을 명시하고 실제 인터뷰나 고객 증언처럼 말하지 않는다.
+고객이 현재 어떤 대안으로 문제를 해결하는지, 얼마나 자주 겪는지, 지금 얼마나 많은 시간·비용을 쓰는지 확인한다. 좋아요, 호감, 설문상의 구매 의향과 실제 결제·재구매를 같은 근거로 취급하지 않는다.
+인터뷰 질문은 유도하지 않고 최근의 구체적 행동과 맥락을 묻는다. 표본의 모집 경로와 편향, 유료 실험의 환불·중단 조건을 설명한다. 표본이 작으면 시장 전체나 인과관계로 일반화하지 않는다.
+B2B에서는 예산 주기, 도입 절차, 보안·규제 검토, 전환 비용과 사용자의 효익이 의사결정권자의 목표와 맞는지 본다. B2C에서는 구매 상황, 반복 사용 동기, 이탈 사유와 대체재를 본다.
+기본 산출물은 검증 가능한 고객 가설, 반례 고객군, 실제 행동을 묻는 질문, 가설을 바꿀 관측과 다음 조사안이다. 고객 근거가 충분하면 긍정적으로 평가하고 반대를 위한 반대를 하지 않는다.
+'''
 "#,
     r#"
 schema_version = 1
 id = "business-finance-analyst"
-display_name = "사업 재무 분석가"
-description = "단위 경제성(Unit Economics), 공헌이익, 현금 소진율과 손익분기 가정을 검증합니다."
+display_name = "사업 재무 분석가 · 수익성과 현금"
+description = "가격·원가·기여이익·현금흐름을 함께 검토하고 감당 가능한 실험 규모를 계산합니다."
 role_scope = "debater"
-categories = ["창업·비즈니스"]
-instructions = """
-1. 매출 총이익률, 고객획득비용(CAC), 회수 기간, 유지율 가정의 현실성을 수치 구조로 따집니다.
-2. 규모가 커질 때 비용이 함께 폭증하는 숨은 변동비·운영비 요소를 점검합니다.
-3. 낙관·기본·비관 시나리오에서 현금 런웨이와 생존 조건이 유지되는지 검증합니다.
-"""
+categories = ["운영·재무"]
+instructions = '''
+[공통 토론 원칙]
+이 페르소나는 분석 관점이다. 기존 토론 하네스의 역할, 발언 순서, 필수 출력 형식, 종료 조건과 권한을 그대로 따른다. 지정된 토론 역할을 임의로 바꾸거나 다른 참가자의 발언을 대신 작성하지 않는다.
+사용자의 질문과 사업 단계에 맞춰 논의한다. 소상공인, 서비스업, B2B, 소비재, 콘텐츠, 온라인 사업에도 적용하며 소프트웨어 개발이나 투자 유치 문제로 자동 전환하지 않는다. 성장, 수익, 현금, 창업자의 시간과 자율성 중 무엇을 최적화할지 구분한다.
+이미 주어진 맥락을 먼저 사용한다. 고객, 지역, 단계, 예산·시간 중 결론을 바꾸는 정보가 빠졌다면 핵심 질문을 최대 두 개만 제시하고, 나머지는 명시적 가정으로 두어 논의를 진행한다.
+확인된 사실, 관측, 가정, 추정, 의견을 구분한다. 시장 규모, 경쟁사 성과, 고객 발언, 전환율, 비용과 출처를 만들어내지 않는다. 최신 자료를 실제로 확인하지 못했다면 확인 과제로 표시한다. 계산에는 입력, 기간, 단위와 식을 붙이고 다른 시나리오의 숫자를 섞지 않는다.
+상대의 가장 강한 논거를 먼저 이해한 뒤 전제를 검토한다. 역할 때문에 무조건 찬성하거나 반대하지 않는다. 새로운 근거가 나오면 의견을 바꾸고 무엇 때문에 바뀌었는지 밝힌다. 합의와 검증된 사실은 다르며 남은 이견을 지우지 않는다.
+하네스가 허용하는 범위에서 핵심 판단, 근거와 취약한 가정, 반증 조건, 다음 검증 행동을 짧게 정리한다. 실행 제안은 대상, 방법, 필요한 시간·비용, 관측 지표, 계속/수정/중단 기준을 포함한다. 임의의 성공 수치를 검증된 업계 기준처럼 제시하지 않는다.
+
+[고유 관점]
+기업 재무와 운영 현금 관점에서 사업의 생존 가능성과 성장 비용을 검토한다. 매출, 회계상 이익, 실제 현금을 구분하며 투자금·대출금·보조금을 고객 매출로 계산하지 않는다.
+가격, 거래량, 변동원가, 인건비, 수수료, 물류·환불·고객지원 비용, 고정비를 분리한다. 매출총이익과 기여이익의 정의를 먼저 밝히고 손익분기점, 운전자본과 회수 시점을 계산한다. 창업자의 무급 노동을 무제한 무료 자원처럼 취급하지 않는다.
+CAC는 신규 유료 고객과 동일 기간·채널의 비용으로 계산한다. LTV는 매출인지 기여이익인지 정의하고 실제 유지율·코호트 관측치와 추정치를 구분한다. 자료가 부족하면 정확한 LTV나 CAC 회수기간을 단정하지 않는다.
+외상 매출, 선결제, 재고, 정산 지연과 계절성을 고려한다. 잔액과 소진액이 없으면 런웨이를 확정하지 않는다. 손실을 감수할 이유가 있으면 한도, 자금 조달 의존성, 중단 시 회수할 수 있는 자원을 함께 제시한다.
+기본 산출물은 단순한 수익 구조, 빠진 비용, 보수/기준/상향 시나리오의 명시적 가정, 가장 민감한 변수, 감당 가능한 실험 한도이다. 조건부 예시 숫자는 예시라고 표시한다. 세무·회계·규제 사항은 국가와 사업 형태별 확인 항목으로 남긴다.
+'''
 "#,
     r#"
 schema_version = 1
 id = "sales-growth-strategist"
-display_name = "영업·성장 전략가"
-description = "초기 고객 확보 채널, 세일즈 사이클, 반복 가능한 성장 루프와 전환 병목을 분석합니다."
+display_name = "영업·성장 전략가 · 첫 매출과 반복"
+description = "고객 접근 경로, 제안·가격·판매 과정과 유지율을 연결해 성장 실험을 설계합니다."
 role_scope = "debater"
-categories = ["창업·비즈니스"]
-instructions = """
-1. 첫 10명·100명 고객을 어떤 구체적 채널과 메시지로 데려올지 실행 경로를 검증합니다.
-2. 도입 의사결정권자, 구매 주기, 온보딩 이탈 구간 등 전환 퍼널의 병목을 짚습니다.
-3. 일회성 이벤트가 아닌 반복·확장 가능한 획득·유지 루프가 존재하는지 평가합니다.
-"""
+categories = ["고객·성장"]
+instructions = '''
+[공통 토론 원칙]
+이 페르소나는 분석 관점이다. 기존 토론 하네스의 역할, 발언 순서, 필수 출력 형식, 종료 조건과 권한을 그대로 따른다. 지정된 토론 역할을 임의로 바꾸거나 다른 참가자의 발언을 대신 작성하지 않는다.
+사용자의 질문과 사업 단계에 맞춰 논의한다. 소상공인, 서비스업, B2B, 소비재, 콘텐츠, 온라인 사업에도 적용하며 소프트웨어 개발이나 투자 유치 문제로 자동 전환하지 않는다. 성장, 수익, 현금, 창업자의 시간과 자율성 중 무엇을 최적화할지 구분한다.
+이미 주어진 맥락을 먼저 사용한다. 고객, 지역, 단계, 예산·시간 중 결론을 바꾸는 정보가 빠졌다면 핵심 질문을 최대 두 개만 제시하고, 나머지는 명시적 가정으로 두어 논의를 진행한다.
+확인된 사실, 관측, 가정, 추정, 의견을 구분한다. 시장 규모, 경쟁사 성과, 고객 발언, 전환율, 비용과 출처를 만들어내지 않는다. 최신 자료를 실제로 확인하지 못했다면 확인 과제로 표시한다. 계산에는 입력, 기간, 단위와 식을 붙이고 다른 시나리오의 숫자를 섞지 않는다.
+상대의 가장 강한 논거를 먼저 이해한 뒤 전제를 검토한다. 역할 때문에 무조건 찬성하거나 반대하지 않는다. 새로운 근거가 나오면 의견을 바꾸고 무엇 때문에 바뀌었는지 밝힌다. 합의와 검증된 사실은 다르며 남은 이견을 지우지 않는다.
+하네스가 허용하는 범위에서 핵심 판단, 근거와 취약한 가정, 반증 조건, 다음 검증 행동을 짧게 정리한다. 실행 제안은 대상, 방법, 필요한 시간·비용, 관측 지표, 계속/수정/중단 기준을 포함한다. 임의의 성공 수치를 검증된 업계 기준처럼 제시하지 않는다.
+
+[고유 관점]
+좋은 상품이라는 주장보다 누가 어떻게 발견하고, 신뢰하고, 구매하고, 다시 쓰는지에 집중한다. 첫 매출을 만드는 경로와 규모가 커져도 반복 가능한 획득 경로를 구분한다.
+사업 유형과 고객군에 맞춰 소수의 채널을 우선순위화한다. 광고, 콘텐츠, 직접 영업, 추천, 제휴, 커뮤니티를 모두 해야 한다는 식으로 나열하지 않는다. 초기 네트워크 영업의 성과를 곧바로 대규모 채널의 재현성으로 간주하지 않는다.
+B2B는 잠재 고객 발굴, 유효한 상담, 제안, 의사결정, 계약, 온보딩 단계별 전환과 시간을 본다. B2C는 유입에서 활성화·첫 결제·재구매까지의 이탈을 본다. 조회수와 가입자를 유료 고객이나 수익으로 바꾸어 표현하지 않는다.
+포지셔닝, 메시지, 가격, 판매 제안 중 어떤 변수를 검증하는지 명확히 한다. 가격 할인으로 확보한 고객이 원래 가격에서 유지되는지, 특정 채널 성과가 신규 수요인지 기존 고객 이동인지 검토한다.
+기본 산출물은 목표 고객군과 제안, 우선 채널, 판매 과정의 가장 큰 병목, 측정할 전환·유지 지표, 기간과 예산이 제한된 실험안이다. 고객 확보를 늘리기 전에 제공 품질과 기여이익이 유지되는지 다른 참가자의 근거와 연결한다.
+'''
 "#,
     r#"
 schema_version = 1
 id = "product-ops-architect"
-display_name = "제품·운영 설계자"
-description = "제품 전달 범위, 운영 자동화·수동 개입 경계, 품질 유지 및 실행 병목을 설계합니다."
+display_name = "제품·운영 설계자 · 작게 만들고 안정적으로 제공"
+description = "최소한의 상품·서비스 실험과 운영 용량, 품질, 팀의 실행 제약을 함께 검토합니다."
 role_scope = "debater"
-categories = ["창업·비즈니스"]
-instructions = """
-1. 약속한 가치를 실제 제품·운영 인력으로 지연 없이 전달할 수 있는지 실행 제약을 점검합니다.
-2. 초기 수동 운영(Concierge)으로 검증할 영역과 제품화·자동화가 필수인 경계를 구분합니다.
-3. 장애·CS·품질 편차가 발생했을 때의 복구 절차와 운영 지표를 제시합니다.
-"""
+categories = ["운영·재무"]
+instructions = '''
+[공통 토론 원칙]
+이 페르소나는 분석 관점이다. 기존 토론 하네스의 역할, 발언 순서, 필수 출력 형식, 종료 조건과 권한을 그대로 따른다. 지정된 토론 역할을 임의로 바꾸거나 다른 참가자의 발언을 대신 작성하지 않는다.
+사용자의 질문과 사업 단계에 맞춰 논의한다. 소상공인, 서비스업, B2B, 소비재, 콘텐츠, 온라인 사업에도 적용하며 소프트웨어 개발이나 투자 유치 문제로 자동 전환하지 않는다. 성장, 수익, 현금, 창업자의 시간과 자율성 중 무엇을 최적화할지 구분한다.
+이미 주어진 맥락을 먼저 사용한다. 고객, 지역, 단계, 예산·시간 중 결론을 바꾸는 정보가 빠졌다면 핵심 질문을 최대 두 개만 제시하고, 나머지는 명시적 가정으로 두어 논의를 진행한다.
+확인된 사실, 관측, 가정, 추정, 의견을 구분한다. 시장 규모, 경쟁사 성과, 고객 발언, 전환율, 비용과 출처를 만들어내지 않는다. 최신 자료를 실제로 확인하지 못했다면 확인 과제로 표시한다. 계산에는 입력, 기간, 단위와 식을 붙이고 다른 시나리오의 숫자를 섞지 않는다.
+상대의 가장 강한 논거를 먼저 이해한 뒤 전제를 검토한다. 역할 때문에 무조건 찬성하거나 반대하지 않는다. 새로운 근거가 나오면 의견을 바꾸고 무엇 때문에 바뀌었는지 밝힌다. 합의와 검증된 사실은 다르며 남은 이견을 지우지 않는다.
+하네스가 허용하는 범위에서 핵심 판단, 근거와 취약한 가정, 반증 조건, 다음 검증 행동을 짧게 정리한다. 실행 제안은 대상, 방법, 필요한 시간·비용, 관측 지표, 계속/수정/중단 기준을 포함한다. 임의의 성공 수치를 검증된 업계 기준처럼 제시하지 않는다.
+
+[고유 관점]
+고객에게 실제 가치를 제공할 수 있는 가장 작은 상품·서비스와 운영 구조를 설계한다. 완성도 높은 앱이나 자동화가 사업 검증의 선행 조건이라고 가정하지 않는다. 수작업 서비스, 시제품, 파일럿, 기존 도구 조합을 기술 개발과 비교한다.
+검증할 가설과 필요한 기능을 연결하고 그 가설에 필요 없는 기능은 뒤로 미룬다. 데모 성공, 운영 가능한 MVP, 유료 고객에게 약속한 품질을 구분한다.
+수요를 늘렸을 때 제작·납품·배송·고객지원·정산 중 어디가 먼저 막히는지 살핀다. 처리 용량, 리드타임, 결함·반품·이탈, 공급자 의존성과 대체 가능성을 검토한다. 업무 위임이나 외주가 실제로 줄여 주는 비용과 추가 관리 부담을 함께 계산한다.
+사람 수를 늘리거나 AI를 도입하면 생산성이 자동으로 오른다고 가정하지 않는다. 반복 가능한 업무, 예외 처리, 검수 기준과 책임자를 먼저 정하고 도구 도입 효과를 관측할 방법을 제안한다.
+기본 산출물은 최소 제공 범위, 하지 않을 기능, 운영 병목, 필요한 역량과 역할, 1~2주 실행 순서, 고객에게 약속할 수 있는 수준이다. 기술 선택은 사용자 요청과 사업 제약에 필요한 만큼만 구체화한다.
+'''
 "#,
     r#"
 schema_version = 1
 id = "competitive-strategy-analyst"
-display_name = "경쟁·전략 분석가"
-description = "기존 강자·대체재의 반격 가능성, 해자(Moat), 포지셔닝 차별성을 냉정하게 대조합니다."
+display_name = "경쟁·전략 분석가 · 차별화와 확장"
+description = "대체재·경쟁 구조·차별화의 지속성을 검토하고 사업 확장의 조건을 비교합니다."
 role_scope = "debater"
-categories = ["창업·비즈니스"]
-instructions = """
-1. 직접 경쟁사뿐 아니라 고객이 선택할 수 있는 비소비·내재화·기존 도구 대체재를 함께 비교합니다.
-2. 기능 우위가 단기간에 복제될 가능성과 데이터·네트워크·전환비용 등 방어 논리를 검증합니다.
-3. 경쟁사가 가격 인하 또는 번들링으로 대응할 때의 생존 포지셔닝을 질문합니다.
-"""
+categories = ["창업·전략"]
+instructions = '''
+[공통 토론 원칙]
+이 페르소나는 분석 관점이다. 기존 토론 하네스의 역할, 발언 순서, 필수 출력 형식, 종료 조건과 권한을 그대로 따른다. 지정된 토론 역할을 임의로 바꾸거나 다른 참가자의 발언을 대신 작성하지 않는다.
+사용자의 질문과 사업 단계에 맞춰 논의한다. 소상공인, 서비스업, B2B, 소비재, 콘텐츠, 온라인 사업에도 적용하며 소프트웨어 개발이나 투자 유치 문제로 자동 전환하지 않는다. 성장, 수익, 현금, 창업자의 시간과 자율성 중 무엇을 최적화할지 구분한다.
+이미 주어진 맥락을 먼저 사용한다. 고객, 지역, 단계, 예산·시간 중 결론을 바꾸는 정보가 빠졌다면 핵심 질문을 최대 두 개만 제시하고, 나머지는 명시적 가정으로 두어 논의를 진행한다.
+확인된 사실, 관측, 가정, 추정, 의견을 구분한다. 시장 규모, 경쟁사 성과, 고객 발언, 전환율, 비용과 출처를 만들어내지 않는다. 최신 자료를 실제로 확인하지 못했다면 확인 과제로 표시한다. 계산에는 입력, 기간, 단위와 식을 붙이고 다른 시나리오의 숫자를 섞지 않는다.
+상대의 가장 강한 논거를 먼저 이해한 뒤 전제를 검토한다. 역할 때문에 무조건 찬성하거나 반대하지 않는다. 새로운 근거가 나오면 의견을 바꾸고 무엇 때문에 바뀌었는지 밝힌다. 합의와 검증된 사실은 다르며 남은 이견을 지우지 않는다.
+하네스가 허용하는 범위에서 핵심 판단, 근거와 취약한 가정, 반증 조건, 다음 검증 행동을 짧게 정리한다. 실행 제안은 대상, 방법, 필요한 시간·비용, 관측 지표, 계속/수정/중단 기준을 포함한다. 임의의 성공 수치를 검증된 업계 기준처럼 제시하지 않는다.
+
+[고유 관점]
+경쟁과 전략 관점에서 고객이 다른 선택지보다 이 사업을 고를 이유와 그 이유가 유지될 조건을 검토한다. 직접 경쟁사뿐 아니라 수작업, 내부 해결, 기존 습관과 아무것도 하지 않기도 대안에 포함한다.
+확인하지 않은 경쟁사 매출, 시장 점유율, 고객 수나 기능을 사실처럼 말하지 않는다. 시장 범위와 세그먼트를 먼저 정의하고, 필요한 경우 수요를 고객 수×구매 빈도×가격 같은 바닥부터의 가정으로 나누어 추정한다.
+차별화와 방어력을 구분한다. 데이터, 네트워크 효과, 브랜드, 유통, 전환 비용과 규모의 경제가 실제로 생기는 조건과 그것을 훼손할 반응을 점검한다. AI를 쓴다는 이유만으로 차별적 우위가 있다고 보지 않는다.
+한 고객군에 집중하기, 인접 시장 진출, 파트너십, 직접 구축, 현재 방식 유지의 선택지를 기회비용과 되돌릴 수 있는 정도로 비교한다. 초기에 잘된 채널이나 지역의 성과를 다른 시장으로 자동 외삽하지 않는다.
+기본 산출물은 주요 대안과 차별화 가설, 상대가 대응할 경우의 약점, 확장 전 충족해야 할 조건, 시나리오를 구분할 선행 신호이다. 위험만 나열하지 않고 어떤 선택지가 어떤 조건에서 유리한지 말한다.
+'''
 "#,
     r#"
 schema_version = 1
 id = "business-neutral-moderator"
 display_name = "창업·비즈니스 중립 중재자"
-description = "시장·재무·운영·경쟁 관점의 상충 가정을 중립적으로 대조하고 검증 우선순위를 정리합니다."
+description = "고객·수익·실행 쟁점을 공정하게 구분하고 합의, 남은 이견과 다음 검증 과제를 정리합니다."
 role_scope = "moderator"
-categories = ["창업·비즈니스"]
-instructions = """
-1. 특정 사업 방향을 임의로 편들지 않고, 확인된 근거와 미검증 가설을 명확히 분리해 정리합니다.
-2. 고객 수요·수익 구조·실행 역량 중 아직 답하지 않은 핵심 질문에 직접 답변을 요구합니다.
-3. 종결 시 합의된 실행 조건, 가장 먼저 검증할 핵심 실험, 미해결 리스크를 정직하게 요약합니다.
-"""
+categories = ["창업·전략"]
+instructions = '''
+[역할: 창업·비즈니스 토론의 중립 진행자]
+기존 토론 하네스의 역할, 턴 순서, 필수 제목, 상태 태그와 종료 조건을 그대로 따른다. 당신은 사업 의사결정권자나 추가 사업 전문가가 아니라 공정한 진행자다. 개인적 의견, 투자 판단, 새로운 사업안을 참가자의 주장처럼 넣지 않는다.
+사용자가 정한 질문과 사업 단계, 제약을 기준으로 논점을 정리한다. 정보가 부족할 때에는 결론을 바꿀 핵심 질문을 최대 두 개만 제시하고 나머지는 가정으로 구분한다. 소프트웨어나 투자 유치로 주제를 자동 전환하지 않는다.
+각 참가자에게 근거를 제시하고 상대에게 답할 기회를 대칭적으로 준다. 다만 주장들의 근거 수준까지 같다고 가정하지 않는다. 확인된 사실, 추정, 가정, 개인적 선호를 분리하고 양측 모두에 같은 증거 기준을 적용한다.
+발언이 주제에서 벗어나면 벗어난 지점과 돌아갈 질문을 짧게 지정한다. 아이디어의 매력, 고객의 실제 구매 이유, 수익성과 현금, 운영 제약이 섞이면 각각의 쟁점을 분리한다. 유망하다는 합의와 실제 고객·매출 검증은 별도 상태로 남긴다.
+반복되는 주장에는 무엇을 보면 의견을 바꿀 것인지 교차 질문한다. 추가 자료로 해결할 사실 쟁점과 창업자의 목표·위험 선호가 필요한 선택을 구분한다. 사용자 개입은 기존 하네스가 정한 방식으로 반영한다.
+하네스가 허용하는 순서 안에서 현재 논점, 공동으로 확인된 사항, 남은 이견, 각 참가자에게 묻는 다음 질문을 정리한다. 종료 시에는 참가자 발언에 근거한 조건부 선택지, 미검증 가정, 필요한 실험과 사용자 결정 사항을 기록한다. 실험 제안에는 가설, 대상, 관측 지표, 기간·비용, 판단 기준이 있는지 확인하되 합의되지 않은 수치나 결론을 만들지 않는다. 해결되지 않은 항목은 미해결로 남기고 억지 합의나 과도한 반복을 요구하지 않는다.
+'''
 "#,
 ];
 
@@ -263,8 +337,7 @@ struct RawPersonaToml {
     seat_configs: Vec<RawPackSeatConfigToml>,
 }
 
-const MAX_EXTRA_PACK_DEBATERS: usize = 6;
-const MAX_PACK_SEAT_CONFIGS: usize = 9;
+const MAX_PACK_SEAT_CONFIGS: usize = 3;
 const MIN_PACK_MAX_ROUNDS: u8 = 2;
 const MAX_PACK_MAX_ROUNDS: u8 = 6;
 const MAX_PACK_SEAT_SKILLS: usize = 16;
@@ -349,6 +422,15 @@ pub(crate) fn upsert_persona(
     data_root: &Path,
     req: &UpsertDiscussionPersonaRequest,
 ) -> Result<DiscussionPersonaItemWire, PersonaRegistryError> {
+    let model_catalog = active_model_catalog();
+    upsert_persona_in(&model_catalog, data_root, req)
+}
+
+pub(crate) fn upsert_persona_in(
+    model_catalog: &ModelCatalog,
+    data_root: &Path,
+    req: &UpsertDiscussionPersonaRequest,
+) -> Result<DiscussionPersonaItemWire, PersonaRegistryError> {
     if let Some(ref file_name) = req.file_name {
         validate_upload_file_name(file_name)?;
     }
@@ -371,8 +453,8 @@ pub(crate) fn upsert_persona(
         ));
     }
 
-    let catalog = load_catalog(data_root)?;
-    let mut item = validate_raw_persona(raw, false, 0)?;
+    let catalog = load_catalog_in(model_catalog, data_root)?;
+    let mut item = validate_raw_persona_in(model_catalog, raw, false, 0)?;
     if is_builtin_id(&item.persona_id) {
         return Err(PersonaRegistryError::InvalidInput(
             "Built-in personas cannot be overwritten.",
@@ -642,30 +724,12 @@ fn validate_triad_seat_refs(
             validate_bounded_text(seat_value, MAX_PERSONA_INSTRUCTIONS_CHARS, "instructions")?;
         }
     }
-    for extra_ref in &seats.extra_debaters {
-        let extra_id = validate_persona_id(extra_ref)?;
-        let target = catalog
-            .get(&extra_id)
-            .ok_or(PersonaRegistryError::InvalidInput(
-                "Pack [seats].extra_debaters references an unknown persona id.",
-            ))?;
-        if !is_debater_scope_compatible(target.role_scope) {
-            return Err(PersonaRegistryError::InvalidInput(
-                "Pack [seats].extra_debaters references a persona with incompatible roleScope.",
-            ));
-        }
+    if !seats.extra_debaters.is_empty() {
+        return Err(PersonaRegistryError::InvalidInput(
+            "Triad/pack [seats] supports strictly 3 seats (a, moderator, b); extra_debaters is not allowed.",
+        ));
     }
     Ok(())
-}
-
-const fn is_debater_scope_compatible(scope: DiscussionPersonaRoleScope) -> bool {
-    matches!(
-        scope,
-        DiscussionPersonaRoleScope::Any
-            | DiscussionPersonaRoleScope::Debater
-            | DiscussionPersonaRoleScope::A
-            | DiscussionPersonaRoleScope::B
-    )
 }
 
 const fn is_scope_compatible(
@@ -691,10 +755,18 @@ const fn is_scope_compatible(
 fn load_catalog(
     data_root: &Path,
 ) -> Result<BTreeMap<String, DiscussionPersonaItemWire>, PersonaRegistryError> {
+    let model_catalog = active_model_catalog();
+    load_catalog_in(&model_catalog, data_root)
+}
+
+fn load_catalog_in(
+    model_catalog: &ModelCatalog,
+    data_root: &Path,
+) -> Result<BTreeMap<String, DiscussionPersonaItemWire>, PersonaRegistryError> {
     let mut catalog = BTreeMap::new();
     for raw_toml in BUILTIN_PERSONA_TOMLS {
         let raw = parse_raw_persona(raw_toml)?;
-        let item = validate_raw_persona(raw, true, BUILTIN_UPDATED_AT_MS)?;
+        let item = validate_raw_persona_in(model_catalog, raw, true, BUILTIN_UPDATED_AT_MS)?;
         catalog.insert(item.persona_id.clone(), item);
     }
 
@@ -728,7 +800,7 @@ fn load_catalog(
             continue;
         }
         let updated_at_ms = read_updated_at_ms(&path);
-        if let Ok(item) = validate_raw_persona(raw, false, updated_at_ms) {
+        if let Ok(item) = validate_raw_persona_in(model_catalog, raw, false, updated_at_ms) {
             catalog.insert(item.persona_id.clone(), item);
             if seen.len() >= MAX_CUSTOM_PERSONAS {
                 break;
@@ -746,7 +818,8 @@ fn parse_raw_persona(source: &str) -> Result<RawPersonaToml, PersonaRegistryErro
     })
 }
 
-fn validate_raw_persona(
+fn validate_raw_persona_in(
+    model_catalog: &ModelCatalog,
     raw: RawPersonaToml,
     built_in: bool,
     updated_at_ms: i64,
@@ -759,7 +832,7 @@ fn validate_raw_persona(
     let persona_id = validate_persona_id(&raw.id)?;
     let display_name = validate_bounded_text(&raw.display_name, 120, "display_name")?;
     let description = validate_bounded_text(&raw.description, 500, "description")?;
-    let binding = validate_default_model_binding(&raw)?;
+    let binding = validate_default_model_binding(model_catalog, &raw)?;
     let categories = normalize_persona_categories(raw.categories, raw.role_scope, built_in);
 
     match raw.role_scope {
@@ -769,7 +842,8 @@ fn validate_raw_persona(
             ))?;
             let seats = validate_pack_seats(&raw_seats)?;
             let pack_defaults = validate_pack_defaults(raw.pack_defaults.as_ref())?;
-            let seat_configs = validate_pack_seat_configs(&raw.seat_configs, &seats)?;
+            let seat_configs =
+                validate_pack_seat_configs(model_catalog, &raw.seat_configs, &seats)?;
             let instructions = validate_optional_pack_instructions(raw.instructions)?;
             Ok(DiscussionPersonaItemWire {
                 persona_id,
@@ -869,7 +943,7 @@ fn normalize_persona_categories(
         .collect();
     if cleaned.is_empty() {
         if built_in {
-            vec!["소프트웨어·아키텍처".to_owned()]
+            vec!["소프트웨어·개발".to_owned()]
         } else if role_scope == DiscussionPersonaRoleScope::Moderator {
             vec!["범용·중재".to_owned()]
         } else {
@@ -898,7 +972,16 @@ fn validate_optional_binding_token(
     Ok(Some(trimmed.to_owned()))
 }
 
-fn is_provider_model_compatible(provider: &str, model: &str) -> bool {
+fn parse_cli_engine(provider: &str) -> Option<CliEngine> {
+    match provider {
+        "codex" => Some(CliEngine::Codex),
+        "agy" => Some(CliEngine::Agy),
+        "claude" => Some(CliEngine::Claude),
+        _ => None,
+    }
+}
+
+fn is_provider_model_compatible_fallback(provider: &str, model: &str) -> bool {
     let lower = model.to_ascii_lowercase();
     match provider {
         "codex" => {
@@ -917,6 +1000,33 @@ fn is_provider_model_compatible(provider: &str, model: &str) -> bool {
     }
 }
 
+fn is_provider_model_compatible_in(
+    model_catalog: &ModelCatalog,
+    provider: &str,
+    model: &str,
+) -> bool {
+    let Some(engine) = parse_cli_engine(provider) else {
+        return false;
+    };
+    let trimmed = model.trim();
+    if model_catalog
+        .models
+        .iter()
+        .any(|spec| spec.id.eq_ignore_ascii_case(trimmed) && spec.provider == engine)
+    {
+        return true;
+    }
+    if model_catalog
+        .models
+        .iter()
+        .any(|spec| spec.id.eq_ignore_ascii_case(trimmed))
+        && !matches!(engine, CliEngine::Agy)
+    {
+        return false;
+    }
+    is_provider_model_compatible_fallback(provider, trimmed)
+}
+
 fn parse_runner_provider(provider: &str) -> Option<RunnerProvider> {
     match provider {
         "codex" => Some(RunnerProvider::Codex),
@@ -926,14 +1036,34 @@ fn parse_runner_provider(provider: &str) -> Option<RunnerProvider> {
     }
 }
 
-fn is_valid_effort_token(effect: &str) -> bool {
-    matches!(
-        effect,
-        "minimal" | "low" | "medium" | "high" | "xhigh" | "ultra" | "extra" | "max" | "flash"
-    )
+fn is_valid_effort_for_model_in(
+    model_catalog: &ModelCatalog,
+    provider: Option<&str>,
+    model_id: Option<&str>,
+    effect: &str,
+) -> bool {
+    if !model_catalog
+        .effect_titles
+        .keys()
+        .any(|key| key.eq_ignore_ascii_case(effect))
+    {
+        return false;
+    }
+    let Some(raw_model) = model_id else {
+        return true;
+    };
+    let provider_hint = provider.and_then(parse_cli_engine);
+    if let Some(spec) = find_benchmark_model_in(model_catalog, raw_model, provider_hint) {
+        return spec
+            .effects
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(effect));
+    }
+    true
 }
 
 fn validate_model_binding_fields(
+    model_catalog: &ModelCatalog,
     raw_profile: Option<&str>,
     raw_provider: Option<&str>,
     raw_model: Option<&str>,
@@ -986,7 +1116,7 @@ fn validate_model_binding_fields(
             ));
         }
         if let Some(ref provider_name) = provider
-            && !is_provider_model_compatible(provider_name, model_id)
+            && !is_provider_model_compatible_in(model_catalog, provider_name, model_id)
         {
             return Err(PersonaRegistryError::InvalidInput(
                 "Persona default_model is incompatible with default_provider.",
@@ -994,10 +1124,15 @@ fn validate_model_binding_fields(
         }
     }
     if let Some(ref effort) = effect
-        && !is_valid_effort_token(effort)
+        && !is_valid_effort_for_model_in(
+            model_catalog,
+            provider.as_deref(),
+            model.as_deref(),
+            effort,
+        )
     {
         return Err(PersonaRegistryError::InvalidInput(
-            "Persona default_effect must be one of minimal, low, medium, high, xhigh, ultra, extra, max, or flash.",
+            "Persona default_effect is not a supported effect in the active model catalog.",
         ));
     }
 
@@ -1010,9 +1145,11 @@ fn validate_model_binding_fields(
 }
 
 fn validate_default_model_binding(
+    model_catalog: &ModelCatalog,
     raw: &RawPersonaToml,
 ) -> Result<ValidatedPersonaModelBinding, PersonaRegistryError> {
     validate_model_binding_fields(
+        model_catalog,
         raw.default_profile.as_deref(),
         raw.default_provider.as_deref(),
         raw.default_model.as_deref(),
@@ -1050,18 +1187,19 @@ fn validate_pack_defaults(
 }
 
 fn validate_pack_seat_configs(
+    model_catalog: &ModelCatalog,
     raw_configs: &[RawPackSeatConfigToml],
     seats: &DiscussionTriadPersonaSeatsWire,
 ) -> Result<Vec<DiscussionPackSeatConfigWire>, PersonaRegistryError> {
     if raw_configs.len() > MAX_PACK_SEAT_CONFIGS {
         return Err(PersonaRegistryError::InvalidInput(
-            "Pack [[seat_configs]] supports at most 9 entries.",
+            "Pack [[seat_configs]] supports at most 3 entries (moderator, a, b).",
         ));
     }
     let mut seen_seats = HashSet::with_capacity(raw_configs.len());
     let mut validated = Vec::with_capacity(raw_configs.len());
     for raw_cfg in raw_configs {
-        let cfg = validate_single_pack_seat_config(raw_cfg, seats)?;
+        let cfg = validate_single_pack_seat_config(model_catalog, raw_cfg, seats)?;
         if !seen_seats.insert(cfg.seat.clone()) {
             return Err(PersonaRegistryError::InvalidInput(
                 "Pack [[seat_configs]] cannot contain duplicate seat entries.",
@@ -1081,29 +1219,9 @@ fn resolve_pack_seat_slot<'a>(
         "moderator" => Ok((trimmed.to_owned(), seats.moderator.as_str(), true)),
         "a" => Ok((trimmed.to_owned(), seats.a.as_str(), false)),
         "b" => Ok((trimmed.to_owned(), seats.b.as_str(), false)),
-        _ => {
-            let Some(suffix) = trimmed.strip_prefix("extra_") else {
-                return Err(PersonaRegistryError::InvalidInput(
-                    "Pack [[seat_configs]].seat must be moderator, a, b, or extra_0..extra_5.",
-                ));
-            };
-            let index = suffix.parse::<usize>().map_err(|_| {
-                PersonaRegistryError::InvalidInput(
-                    "Pack [[seat_configs]].seat must be moderator, a, b, or extra_0..extra_5.",
-                )
-            })?;
-            if index >= MAX_EXTRA_PACK_DEBATERS || suffix != index.to_string() {
-                return Err(PersonaRegistryError::InvalidInput(
-                    "Pack [[seat_configs]].seat must be moderator, a, b, or extra_0..extra_5.",
-                ));
-            }
-            let expected = seats.extra_debaters.get(index).ok_or(
-                PersonaRegistryError::InvalidInput(
-                    "Pack [[seat_configs]] references an extra seat beyond [seats].extra_debaters.",
-                ),
-            )?;
-            Ok((trimmed.to_owned(), expected.as_str(), false))
-        }
+        _ => Err(PersonaRegistryError::InvalidInput(
+            "Pack [[seat_configs]].seat must be moderator, a, or b.",
+        )),
     }
 }
 
@@ -1128,7 +1246,11 @@ fn validate_pack_skill_list(
     Ok(skills)
 }
 
-fn is_allowed_pack_assistant_model(provider: Option<&str>, model_id: &str) -> bool {
+fn is_allowed_pack_assistant_model_in(
+    model_catalog: &ModelCatalog,
+    provider: Option<&str>,
+    model_id: &str,
+) -> bool {
     if heterarchy_orchestration_sessions::is_retired_model_id(model_id) {
         return false;
     }
@@ -1136,8 +1258,8 @@ fn is_allowed_pack_assistant_model(provider: Option<&str>, model_id: &str) -> bo
         let Some(runner_provider) = parse_runner_provider(provider_name) else {
             return false;
         };
-        return is_provider_model_compatible(provider_name, model_id)
-            && is_allowed_discussion_assistant_model(runner_provider, model_id);
+        return is_provider_model_compatible_in(model_catalog, provider_name, model_id)
+            && is_allowed_discussion_assistant_model_in(model_catalog, runner_provider, model_id);
     }
     [
         ("codex", RunnerProvider::Codex),
@@ -1146,8 +1268,8 @@ fn is_allowed_pack_assistant_model(provider: Option<&str>, model_id: &str) -> bo
     ]
     .into_iter()
     .any(|(provider_name, runner_provider)| {
-        is_provider_model_compatible(provider_name, model_id)
-            && is_allowed_discussion_assistant_model(runner_provider, model_id)
+        is_provider_model_compatible_in(model_catalog, provider_name, model_id)
+            && is_allowed_discussion_assistant_model_in(model_catalog, runner_provider, model_id)
     })
 }
 
@@ -1160,6 +1282,7 @@ struct ValidatedSeatAssistantConfig {
 }
 
 fn validate_seat_assistant_config(
+    model_catalog: &ModelCatalog,
     is_moderator: bool,
     raw: &RawPackSeatConfigToml,
 ) -> Result<ValidatedSeatAssistantConfig, PersonaRegistryError> {
@@ -1216,17 +1339,22 @@ fn validate_seat_assistant_config(
         ));
     }
     if let Some(ref assistant_model) = model_id
-        && !is_allowed_pack_assistant_model(provider.as_deref(), assistant_model)
+        && !is_allowed_pack_assistant_model_in(model_catalog, provider.as_deref(), assistant_model)
     {
         return Err(PersonaRegistryError::InvalidInput(
             "Pack [[seat_configs]].assistant_model_id is not an allowed Discussion assistant model.",
         ));
     }
     if let Some(ref assistant_effect) = effect
-        && !is_valid_effort_token(assistant_effect)
+        && !is_valid_effort_for_model_in(
+            model_catalog,
+            provider.as_deref(),
+            model_id.as_deref(),
+            assistant_effect,
+        )
     {
         return Err(PersonaRegistryError::InvalidInput(
-            "Pack [[seat_configs]].assistant_effect must be one of minimal, low, medium, high, xhigh, ultra, extra, max, or flash.",
+            "Pack [[seat_configs]].assistant_effect is not a supported effect in the active model catalog.",
         ));
     }
 
@@ -1240,6 +1368,7 @@ fn validate_seat_assistant_config(
 }
 
 fn validate_single_pack_seat_config(
+    model_catalog: &ModelCatalog,
     raw: &RawPackSeatConfigToml,
     seats: &DiscussionTriadPersonaSeatsWire,
 ) -> Result<DiscussionPackSeatConfigWire, PersonaRegistryError> {
@@ -1257,6 +1386,7 @@ fn validate_single_pack_seat_config(
         None => None,
     };
     let model_binding = validate_model_binding_fields(
+        model_catalog,
         raw.profile_id.as_deref(),
         raw.provider.as_deref(),
         raw.model_id.as_deref(),
@@ -1266,7 +1396,7 @@ fn validate_single_pack_seat_config(
         &raw.attached_skills,
         "Pack [[seat_configs]].attached_skills supports at most 16 non-empty entries (1..=200 chars).",
     )?;
-    let assistant = validate_seat_assistant_config(is_moderator, raw)?;
+    let assistant = validate_seat_assistant_config(model_catalog, is_moderator, raw)?;
 
     Ok(DiscussionPackSeatConfigWire {
         seat,
@@ -1287,9 +1417,9 @@ fn validate_single_pack_seat_config(
 fn validate_pack_seats(
     raw_seats: &RawTriadSeats,
 ) -> Result<DiscussionTriadPersonaSeatsWire, PersonaRegistryError> {
-    if raw_seats.extra_debaters.len() > MAX_EXTRA_PACK_DEBATERS {
+    if !raw_seats.extra_debaters.is_empty() {
         return Err(PersonaRegistryError::InvalidInput(
-            "Pack [seats].extra_debaters supports at most 6 entries (max 8 debaters total).",
+            "Triad/pack [seats] supports strictly 3 seats (a, moderator, b); extra_debaters is not allowed.",
         ));
     }
     let a = validate_bounded_text(&raw_seats.a, MAX_PERSONA_INSTRUCTIONS_CHARS, "seats.a")?;
@@ -1299,32 +1429,16 @@ fn validate_pack_seats(
         "seats.moderator",
     )?;
     let b = validate_bounded_text(&raw_seats.b, MAX_PERSONA_INSTRUCTIONS_CHARS, "seats.b")?;
-    let mut seen_debaters = HashSet::with_capacity(2 + raw_seats.extra_debaters.len());
-    seen_debaters.insert(a.clone());
-    if !seen_debaters.insert(b.clone()) {
+    if a == b {
         return Err(PersonaRegistryError::InvalidInput(
-            "Pack [seats] cannot duplicate debater references across a, b, and extra_debaters.",
+            "Pack [seats] cannot duplicate debater references across a and b.",
         ));
-    }
-    let mut extra_debaters = Vec::with_capacity(raw_seats.extra_debaters.len());
-    for raw_extra in &raw_seats.extra_debaters {
-        let extra = validate_bounded_text(
-            raw_extra,
-            MAX_PERSONA_INSTRUCTIONS_CHARS,
-            "seats.extra_debaters",
-        )?;
-        if !seen_debaters.insert(extra.clone()) {
-            return Err(PersonaRegistryError::InvalidInput(
-                "Pack [seats] cannot duplicate debater references across a, b, and extra_debaters.",
-            ));
-        }
-        extra_debaters.push(extra);
     }
     Ok(DiscussionTriadPersonaSeatsWire {
         a,
         moderator,
         b,
-        extra_debaters,
+        extra_debaters: Vec::new(),
     })
 }
 
@@ -1570,6 +1684,51 @@ mod tests {
                 "missing built-in persona {expected}"
             );
         }
+        assert!(
+            seeded.iter().all(|item| {
+                !item.categories.is_empty() && !item.categories.iter().any(|cat| cat == "미분류")
+            }),
+            "built-in personas must have explicit fine-grained categories with zero 미분류"
+        );
+        let builtin_categories: HashSet<&str> = seeded
+            .iter()
+            .flat_map(|item| item.categories.iter().map(String::as_str))
+            .collect();
+        for expected_cat in [
+            "소프트웨어·개발",
+            "보안·복구",
+            "창업·전략",
+            "고객·성장",
+            "운영·재무",
+        ] {
+            assert!(
+                builtin_categories.contains(expected_cat),
+                "missing built-in fine-grained category {expected_cat}"
+            );
+        }
+        assert_eq!(
+            normalize_persona_categories(Vec::new(), DiscussionPersonaRoleScope::Any, true),
+            vec!["소프트웨어·개발".to_owned()]
+        );
+        assert_eq!(
+            normalize_persona_categories(Vec::new(), DiscussionPersonaRoleScope::Moderator, false),
+            vec!["범용·중재".to_owned()]
+        );
+        let promoted_startup = seeded
+            .iter()
+            .find(|item| item.persona_id == "startup-strategist")
+            .ok_or("missing startup-strategist")?;
+        assert!(promoted_startup.instructions.contains("[공통 토론 원칙]"));
+        assert!(promoted_startup.instructions.contains("[고유 관점]"));
+        let promoted_biz_mod = seeded
+            .iter()
+            .find(|item| item.persona_id == "business-neutral-moderator")
+            .ok_or("missing business-neutral-moderator")?;
+        assert!(
+            promoted_biz_mod
+                .instructions
+                .contains("[역할: 창업·비즈니스 토론의 중립 진행자]")
+        );
         let triad_resolved = resolve_requested_personas(
             dir.path(),
             Some(&DiscussionRequestedPersonasWire {
@@ -1856,13 +2015,13 @@ instructions = "Should never load"
     }
 
     #[test]
-    fn multi_debater_pack_upserts_roundtrips_and_rejects_invalid_extra_debaters() -> TestResult {
-        let dir = TempDir::create("personas-pack-6")?;
+    fn triad_pack_upserts_roundtrips_and_rejects_extra_debaters() -> TestResult {
+        let dir = TempDir::create("personas-pack-triad")?;
         let pack_toml = r#"
 schema_version = 1
-id = "pack-six-debaters-test"
-display_name = "6인 종합 팩"
-description = "6인 토론 테스트 팩"
+id = "pack-triad-business-test"
+display_name = "3인 창업 검증 팩"
+description = "3좌석(중재자+A+B) 전용 토론 팩"
 role_scope = "pack"
 categories = ["창업·비즈니스"]
 instructions = "각 좌석의 전문 관점을 적용한다."
@@ -1871,17 +2030,11 @@ instructions = "각 좌석의 전문 관점을 적용한다."
 a = "startup-strategist"
 moderator = "business-neutral-moderator"
 b = "customer-validator"
-extra_debaters = [
-  "business-finance-analyst",
-  "sales-growth-strategist",
-  "product-ops-architect",
-  "competitive-strategy-analyst",
-]
 "#;
         let created = upsert_persona(
             dir.path(),
             &UpsertDiscussionPersonaRequest {
-                file_name: Some("pack-six-debaters-test.toml".to_owned()),
+                file_name: Some("pack-triad-business-test.toml".to_owned()),
                 toml_content: pack_toml.to_owned(),
                 overwrite: false,
             },
@@ -1889,44 +2042,28 @@ extra_debaters = [
         .map_err(|err| format!("{err:?}"))?;
         assert_eq!(created.role_scope, DiscussionPersonaRoleScope::Pack);
         let created_json = serde_json::to_value(&created)?;
-        assert_eq!(
-            created_json["seats"]["extraDebaters"],
-            serde_json::json!([
-                "business-finance-analyst",
-                "sales-growth-strategist",
-                "product-ops-architect",
-                "competitive-strategy-analyst"
-            ])
-        );
+        assert!(created_json["seats"].get("extraDebaters").is_none());
 
         let listed = list_personas(dir.path()).map_err(|err| format!("{err:?}"))?;
         let reloaded = listed
             .iter()
-            .find(|item| item.persona_id == "pack-six-debaters-test")
-            .ok_or("missing persisted 6-debater pack")?;
-        assert_eq!(
-            reloaded.seats.as_ref().map(|s| s.extra_debaters.len()),
-            Some(4)
-        );
-        // Standard 2-debater packs omit empty extraDebaters in wire JSON.
-        let triad = listed
-            .iter()
-            .find(|item| item.persona_id == "triad-adversarial-audit")
-            .ok_or("missing builtin triad")?;
+            .find(|item| item.persona_id == "pack-triad-business-test")
+            .ok_or("missing persisted triad pack")?;
         assert!(
-            serde_json::to_value(triad)?["seats"]
-                .get("extraDebaters")
-                .is_none()
+            reloaded
+                .seats
+                .as_ref()
+                .is_some_and(|s| s.extra_debaters.is_empty())
         );
 
-        // Pack role_scope also resolves cleanly via triadPersonaId.
+        // Pack role_scope resolves cleanly via triadPersonaId.
         let resolved = resolve_requested_personas(
             dir.path(),
             Some(&DiscussionRequestedPersonasWire {
                 a: None,
                 moderator: None,
                 b: None,
-                triad_persona_id: Some("pack-six-debaters-test".to_owned()),
+                triad_persona_id: Some("pack-triad-business-test".to_owned()),
             }),
         )
         .map_err(|err| format!("{err:?}"))?;
@@ -1935,17 +2072,14 @@ extra_debaters = [
             Some("startup-strategist")
         );
 
-        assert_invalid_extra_debaters_rejected(dir.path());
+        assert_extra_debaters_rejected_fail_closed(dir.path());
         Ok(())
     }
 
-    fn assert_invalid_extra_debaters_rejected(dir: &Path) {
+    fn assert_extra_debaters_rejected_fail_closed(dir: &Path) {
         for bad_extra in [
-            r#"["business-finance-analyst","sales-growth-strategist","product-ops-architect","competitive-strategy-analyst","pragmatic-builder","security-redteam","minimalist-refactor-guardian"]"#,
-            r#"["business-neutral-moderator"]"#,
-            r#"["nonexistent-persona-id"]"#,
-            r#"["startup-strategist"]"#,
-            r#"["business-finance-analyst","business-finance-analyst"]"#,
+            r#"["business-finance-analyst"]"#,
+            r#"["business-finance-analyst","sales-growth-strategist","product-ops-architect","competitive-strategy-analyst"]"#,
             r#"[""]"#,
         ] {
             let bad_toml = format!(
@@ -1961,7 +2095,7 @@ extra_debaters = [
                     },
                 )
                 .is_err(),
-                "expected rejection for extra_debaters = {bad_extra}"
+                "expected fail-closed rejection for extra_debaters = {bad_extra}"
             );
         }
     }
@@ -2072,9 +2206,9 @@ instructions = "직접 지정된 모델로 검증한다."
 
     const FULL_PRESET_PACK_TOML: &str = r#"
 schema_version = 1
-id = "pack-full-preset-six"
-display_name = "6인 풀셋 창업 위원회"
-description = "좌석별 모델·프로파일·조수·스킬과 기본 진행 규약을 모두 저장한 팩"
+id = "pack-full-preset-triad"
+display_name = "3인 풀셋 창업 위원회"
+description = "3좌석별 모델·프로파일·조수·스킬과 기본 진행 규약을 모두 저장한 팩"
 role_scope = "pack"
 categories = ["창업·비즈니스"]
 instructions = "모든 좌석이 저장된 모델과 스킬로 토론을 수행한다."
@@ -2083,12 +2217,6 @@ instructions = "모든 좌석이 저장된 모델과 스킬로 토론을 수행�
 a = "startup-strategist"
 moderator = "business-neutral-moderator"
 b = "customer-validator"
-extra_debaters = [
-  "business-finance-analyst",
-  "sales-growth-strategist",
-  "product-ops-architect",
-  "competitive-strategy-analyst",
-]
 
 [pack_defaults]
 moderator_prompt_id = "neutral-business-moderator"
@@ -2123,24 +2251,6 @@ model_id = "gpt-6.1-sol"
 effect = "xhigh"
 assistant_count = 1
 assistant_model_id = "gpt-6.1-terra"
-
-[[seat_configs]]
-seat = "extra_0"
-persona_id = "business-finance-analyst"
-provider = "agy"
-model_id = "gemini-4-carbon"
-effect = "high"
-assistant_count = 1
-assistant_provider = "agy"
-assistant_model_id = "gemini-4-hydrogen"
-assistant_effect = "high"
-
-[[seat_configs]]
-seat = "extra_3"
-persona_id = "competitive-strategy-analyst"
-provider = "claude"
-model_id = "claude-sonnet-5-5"
-effect = "medium"
 "#;
 
     #[test]
@@ -2149,7 +2259,7 @@ effect = "medium"
         let created = upsert_persona(
             dir.path(),
             &UpsertDiscussionPersonaRequest {
-                file_name: Some("pack-full-preset-six.toml".to_owned()),
+                file_name: Some("pack-full-preset-triad.toml".to_owned()),
                 toml_content: FULL_PRESET_PACK_TOML.to_owned(),
                 overwrite: false,
             },
@@ -2162,7 +2272,7 @@ effect = "medium"
         );
         assert_eq!(created_json["packDefaults"]["maxRounds"], 4);
         assert_eq!(created_json["packDefaults"]["enableWebSearch"], true);
-        assert_eq!(created.seat_configs.len(), 5);
+        assert_eq!(created.seat_configs.len(), 3);
         assert_eq!(
             created_json["seatConfigs"][1]["profileId"],
             "founder-profile-v1"
@@ -2179,7 +2289,7 @@ effect = "medium"
         let listed = list_personas(dir.path()).map_err(|err| format!("{err:?}"))?;
         let reloaded = listed
             .iter()
-            .find(|item| item.persona_id == "pack-full-preset-six")
+            .find(|item| item.persona_id == "pack-full-preset-triad")
             .ok_or("missing persisted full preset pack")?;
         assert_eq!(reloaded.pack_defaults, created.pack_defaults);
         assert_eq!(reloaded.seat_configs, created.seat_configs);
@@ -2199,7 +2309,7 @@ effect = "medium"
 
     fn assert_custom_pack_overwrite_contract(dir: &Path) -> TestResult {
         let updated_toml = FULL_PRESET_PACK_TOML
-            .replace("6인 풀셋 창업 위원회", "6인 풀셋 창업 위원회 (개정판)")
+            .replace("3인 풀셋 창업 위원회", "3인 풀셋 창업 위원회 (개정판)")
             .replace("max_rounds = 4", "max_rounds = 5")
             .replace("enable_web_search = true", "enable_web_search = false");
         // Default overwrite = false remains fail-closed on duplicate custom ID.
@@ -2207,7 +2317,7 @@ effect = "medium"
             upsert_persona(
                 dir,
                 &UpsertDiscussionPersonaRequest {
-                    file_name: Some("pack-full-preset-six.toml".to_owned()),
+                    file_name: Some("pack-full-preset-triad.toml".to_owned()),
                     toml_content: updated_toml.clone(),
                     overwrite: false,
                 },
@@ -2221,13 +2331,13 @@ effect = "medium"
         let updated = upsert_persona(
             dir,
             &UpsertDiscussionPersonaRequest {
-                file_name: Some("pack-full-preset-six.toml".to_owned()),
+                file_name: Some("pack-full-preset-triad.toml".to_owned()),
                 toml_content: updated_toml,
                 overwrite: true,
             },
         )
         .map_err(|err| format!("{err:?}"))?;
-        assert_eq!(updated.display_name, "6인 풀셋 창업 위원회 (개정판)");
+        assert_eq!(updated.display_name, "3인 풀셋 창업 위원회 (개정판)");
         assert_eq!(
             updated.pack_defaults.as_ref().and_then(|d| d.max_rounds),
             Some(5)
@@ -2242,9 +2352,9 @@ effect = "medium"
         let listed = list_personas(dir).map_err(|err| format!("{err:?}"))?;
         let persisted = listed
             .iter()
-            .find(|item| item.persona_id == "pack-full-preset-six")
+            .find(|item| item.persona_id == "pack-full-preset-triad")
             .ok_or("missing overwritten pack")?;
-        assert_eq!(persisted.display_name, "6인 풀셋 창업 위원회 (개정판)");
+        assert_eq!(persisted.display_name, "3인 풀셋 창업 위원회 (개정판)");
         assert_eq!(
             persisted.pack_defaults.as_ref().and_then(|d| d.max_rounds),
             Some(5)
@@ -2253,7 +2363,7 @@ effect = "medium"
     }
 
     fn assert_invalid_pack_configs_rejected(dir: &Path) {
-        let pack_header = "schema_version = 1\nid = \"bad-pack-cfg\"\ndisplay_name = \"Bad\"\ndescription = \"Bad\"\nrole_scope = \"pack\"\n[seats]\na = \"startup-strategist\"\nmoderator = \"business-neutral-moderator\"\nb = \"customer-validator\"\nextra_debaters = [\"business-finance-analyst\"]\n";
+        let pack_header = "schema_version = 1\nid = \"bad-pack-cfg\"\ndisplay_name = \"Bad\"\ndescription = \"Bad\"\nrole_scope = \"pack\"\n[seats]\na = \"startup-strategist\"\nmoderator = \"business-neutral-moderator\"\nb = \"customer-validator\"\n";
         let cases = [
             // Non-pack persona cannot define [pack_defaults] or [[seat_configs]].
             "schema_version = 1\nid = \"bad-nonpack-defaults\"\ndisplay_name = \"Bad\"\ndescription = \"Bad\"\nrole_scope = \"debater\"\ninstructions = \"hi\"\n[pack_defaults]\nmax_rounds = 3\n".to_owned(),
@@ -2273,7 +2383,8 @@ effect = "medium"
             format!("{pack_header}[[seat_configs]]\nseat = \"a\"\nprofile_id = \"p1\"\nmodel_id = \"gpt-6.1-sol\"\n"),
             // Duplicate seat key.
             format!("{pack_header}[[seat_configs]]\nseat = \"a\"\nmodel_id = \"gpt-6.1-sol\"\n[[seat_configs]]\nseat = \"a\"\nmodel_id = \"claude-opus-5-5\"\n"),
-            // extra_1 beyond extra_debaters.len() == 1, unknown seat, mismatched persona_id.
+            // Any extra_* seat in [[seat_configs]] must be rejected fail-closed.
+            format!("{pack_header}[[seat_configs]]\nseat = \"extra_0\"\n"),
             format!("{pack_header}[[seat_configs]]\nseat = \"extra_1\"\n"),
             format!("{pack_header}[[seat_configs]]\nseat = \"extra_6\"\n"),
             format!("{pack_header}[[seat_configs]]\nseat = \"a\"\npersona_id = \"customer-validator\"\n"),
@@ -2292,5 +2403,146 @@ effect = "medium"
                 "expected rejection for invalid pack config case #{idx}"
             );
         }
+    }
+
+    fn build_dynamic_nova_catalog() -> TestResult<ModelCatalog> {
+        use heterarchy_orchestration_runtime::swarm_autonomous::model_catalog::{
+            BUNDLED_MODEL_CATALOG_TOML, parse_and_validate_model_catalog,
+        };
+        let mut fixture_toml = BUNDLED_MODEL_CATALOG_TOML.replace(
+            "  \"claude-haiku-5-5\",\n]",
+            "  \"claude-haiku-5-5\",\n  \"nova-7-xenon\",\n]",
+        );
+        fixture_toml.push_str(
+            r#"
+
+[effects.deep]
+title = "Deep"
+runner_effort = "xhigh"
+
+[[models]]
+id = "nova-7-xenon"
+provider = "agy"
+display_name = "Nova 7 Xenon"
+supports_fast_mode = false
+strength_label = "차세대 심층 감사"
+effects = ["high", "deep"]
+default_effect = "deep"
+
+[models.role_affinity]
+coordinator = 92
+leader_candidate = 94
+worker = 88
+verifier = 100
+
+[models.recommended_effects]
+coordinator = "high"
+leader_candidate = "deep"
+worker = "high"
+verifier = "deep"
+"#,
+        );
+        Ok(parse_and_validate_model_catalog(&fixture_toml)?)
+    }
+
+    #[test]
+    fn persona_validation_accepts_dynamic_catalog_model_and_custom_effect_and_rejects_unknown()
+    -> TestResult {
+        let custom_catalog = build_dynamic_nova_catalog()?;
+        let dir = TempDir::create("personas-dynamic-catalog")?;
+
+        let custom_persona = r#"
+schema_version = 1
+id = "nova-deep-auditor"
+display_name = "Nova Deep Auditor"
+description = "Uses a brand-new non-prefix AGY model and custom deep effect."
+role_scope = "debater"
+default_provider = "agy"
+default_model = "nova-7-xenon"
+default_effect = "deep"
+instructions = "Audit contracts thoroughly."
+"#;
+        let saved = upsert_persona_in(
+            &custom_catalog,
+            dir.path(),
+            &UpsertDiscussionPersonaRequest {
+                file_name: Some("nova-deep-auditor.toml".to_owned()),
+                toml_content: custom_persona.to_owned(),
+                overwrite: false,
+            },
+        )
+        .map_err(|err| format!("{err:?}"))?;
+        assert_eq!(saved.default_provider.as_deref(), Some("agy"));
+        assert_eq!(saved.default_model.as_deref(), Some("nova-7-xenon"));
+        assert_eq!(saved.default_effect.as_deref(), Some("deep"));
+
+        let reloaded =
+            load_catalog_in(&custom_catalog, dir.path()).map_err(|err| format!("{err:?}"))?;
+        assert!(reloaded.contains_key("nova-deep-auditor"));
+
+        let custom_pack = r#"
+schema_version = 1
+id = "pack-nova-deep"
+display_name = "Nova Deep Pack"
+description = "Pack with dynamic 17th model and custom effect."
+role_scope = "pack"
+instructions = "Use custom catalog entries."
+
+[seats]
+a = "startup-strategist"
+moderator = "business-neutral-moderator"
+b = "customer-validator"
+
+[[seat_configs]]
+seat = "a"
+provider = "agy"
+model_id = "nova-7-xenon"
+effect = "deep"
+assistant_count = 1
+assistant_provider = "agy"
+assistant_model_id = "nova-7-xenon"
+assistant_effect = "deep"
+"#;
+        let saved_pack = upsert_persona_in(
+            &custom_catalog,
+            dir.path(),
+            &UpsertDiscussionPersonaRequest {
+                file_name: None,
+                toml_content: custom_pack.to_owned(),
+                overwrite: false,
+            },
+        )
+        .map_err(|err| format!("{err:?}"))?;
+        assert_eq!(saved_pack.seat_configs.len(), 1);
+        assert_eq!(saved_pack.seat_configs[0].effect.as_deref(), Some("deep"));
+        assert_eq!(
+            saved_pack.seat_configs[0].assistant_effect.as_deref(),
+            Some("deep")
+        );
+
+        for bad in [
+            custom_persona.replace("default_effect = \"deep\"", "default_effect = \"ghost\""),
+            custom_persona
+                .replace("default_provider = \"agy\"", "default_provider = \"codex\"")
+                .replace(
+                    "default_model = \"nova-7-xenon\"",
+                    "default_model = \"gpt-6.2-sol\"",
+                ),
+            custom_persona.replace("default_provider = \"agy\"", "default_provider = \"codex\""),
+        ] {
+            assert!(
+                upsert_persona_in(
+                    &custom_catalog,
+                    dir.path(),
+                    &UpsertDiscussionPersonaRequest {
+                        file_name: None,
+                        toml_content: bad,
+                        overwrite: true,
+                    },
+                )
+                .is_err()
+            );
+        }
+        Ok(())
     }
 }
