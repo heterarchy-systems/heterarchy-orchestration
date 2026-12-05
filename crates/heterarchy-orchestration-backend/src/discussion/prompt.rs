@@ -35,6 +35,7 @@ pub(super) const MAX_PROMPT_TOKENS: usize = super::wire::STANDARD_PROMPT_TOKENS;
 pub(super) const MAX_PROMPT_BYTES: usize = super::wire::STANDARD_PROMPT_BYTES;
 const OMITTED_MIDDLE_NOTICE: &str =
     "[... 중간 토론 발언은 컨텍스트 예산 준수를 위해 생략되었습니다 ...]";
+const EMPTY_WORKSPACE_SKIP_NOTICE: &str = "[EMPTY WORKSPACE NOTICE — 로컬 파일 탐색 생략 필수] 연결된 워크스페이스 디렉토리는 현재 소스·문서·설정 파일이 없는 빈 폴더다. `README.md`, `Cargo.toml`, `package.json`, `AGENTS.md`, `CLAUDE.md`, `settings.gradle*`, `ls` 등 로컬 파일 열람·디렉토리 조회 도구를 절대 호출하지 말고, 즉시 주어진 토론 주제·맥락(및 허용된 경우 웹 검색·첨부 스킬)만으로 수행하라.";
 const MAX_CITED_PATHS: usize = 64;
 const MAX_HEADLINE_CHARS: usize = 96;
 const MAX_THESIS_CHARS: usize = 160;
@@ -565,6 +566,31 @@ pub(crate) fn parse_fact_check_needed(reply: &str) -> FactCheckNeed {
 
 /// Pure deterministic Smart Gate deciding whether a 3-Party Triad turn may open Pass 1
 /// Boss→Assistant delegation.
+/// Returns `true` when `path` resolves to an existing directory on disk that contains zero
+/// project/user files or subdirectories (ignoring macOS `.DS_Store` and bare `.git` metadata).
+#[must_use]
+pub(crate) fn is_workspace_directory_effectively_empty(path: &str) -> bool {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(Path::new(trimmed)) else {
+        return false;
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str == ".DS_Store" || name_str == ".git" {
+            continue;
+        }
+        return false;
+    }
+    true
+}
+
 #[must_use]
 pub(crate) fn should_open_triad_assistant_gate(
     step: &DiscussionStepWire,
@@ -580,7 +606,10 @@ pub(crate) fn should_open_triad_assistant_gate(
     {
         return false;
     }
-    let has_workspace = workspace_path.is_some_and(|path| !path.trim().is_empty());
+    let has_workspace = workspace_path
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .is_some_and(|path| !is_workspace_directory_effectively_empty(path));
     if !has_workspace && !enable_web_search && scout_skills.is_empty() {
         return false;
     }
@@ -1798,9 +1827,15 @@ pub(crate) fn build_multiparty_assistant_scout_prompt_with_bundle(
         ),
     ];
     if let Some(path) = input.workspace_path {
-        header_parts.push(format!(
-            "[READ-ONLY REFERENCE SCOPE]\n읽기 전용 프로젝트 경로: {path} (수정/코드 작성 금지; target/dist/node_modules/.git 광범위 스캔 금지; 허용 범위 내 자료 대조·반례 확인만 수행)"
-        ));
+        if is_workspace_directory_effectively_empty(path) {
+            header_parts.push(format!(
+                "[READ-ONLY REFERENCE SCOPE]\n연결 경로: {path}\n{EMPTY_WORKSPACE_SKIP_NOTICE}"
+            ));
+        } else {
+            header_parts.push(format!(
+                "[READ-ONLY REFERENCE SCOPE]\n읽기 전용 프로젝트 경로: {path} (수정/코드 작성 금지; target/dist/node_modules/.git 광범위 스캔 금지; 허용 범위 내 자료 대조·반례 확인만 수행)"
+            ));
+        }
     }
     for skill in input.skill_instructions {
         header_parts.push(format!(
@@ -1929,10 +1964,14 @@ pub(crate) fn build_assistant_scout_prompt_with_bundle(
         if let Some(name) = input.workspace_name {
             let _ = writeln!(ws_block, "연결 프로젝트 이름: {name}");
         }
-        let _ = write!(
-            ws_block,
-            "읽기 전용 프로젝트 경로: {path} (파일 수정·코드 구현 금지; target/dist/node_modules/.git 광범위 grep/find 금지; 동기 열람과 범위 지정 검색만 수행; 로컬 파일 출처는 `[파일명](경로#L시작-L끝)` 또는 `SRC: 경로#L시작-L끝` 형식으로 기재하라)"
-        );
+        if is_workspace_directory_effectively_empty(path) {
+            let _ = write!(ws_block, "연결 경로: {path}\n{EMPTY_WORKSPACE_SKIP_NOTICE}");
+        } else {
+            let _ = write!(
+                ws_block,
+                "읽기 전용 프로젝트 경로: {path} (파일 수정·코드 구현 금지; target/dist/node_modules/.git 광범위 grep/find 금지; 동기 열람과 범위 지정 검색만 수행; 로컬 파일 출처는 `[파일명](경로#L시작-L끝)` 또는 `SRC: 경로#L시작-L끝` 형식으로 기재하라)"
+            );
+        }
         header_parts.push(ws_block);
     }
     if !input.skill_instructions.is_empty() {
@@ -2304,9 +2343,15 @@ fn build_prompt_header(
             parts.push(format!("연결 프로젝트 이름: {name}"));
         }
         if let Some(path) = input.workspace_path {
-            parts.push(format!(
-                "읽기 전용 프로젝트 경로: {path} (파일을 수정하거나 코드를 구현하지 말고 읽기 전용 근거 열람·범위 지정 검색만 허용; target/dist/node_modules/.git 광범위 grep/find 금지; 로컬 파일 인용 시 `[표시 이름](파일 경로#L시작-L끝)` 마크다운 링크 형식 사용; 검증 명령을 제안할 때는 수정 대상 크레이트·파일과 영향 테스트 필터에만 한정된 Scoped Minimal Verification만 제안하고, 전체 저장소 `make test`/`make ci`/`cargo test --workspace`/`--all-targets`는 명시적 요청이 없는 한 제안하지 마라)"
-            ));
+            if is_workspace_directory_effectively_empty(path) {
+                parts.push(format!(
+                    "연결 프로젝트 경로: {path}\n{EMPTY_WORKSPACE_SKIP_NOTICE}"
+                ));
+            } else {
+                parts.push(format!(
+                    "읽기 전용 프로젝트 경로: {path} (파일을 수정하거나 코드를 구현하지 말고 읽기 전용 근거 열람·범위 지정 검색만 허용; target/dist/node_modules/.git 광범위 grep/find 금지; 로컬 파일 인용 시 `[표시 이름](파일 경로#L시작-L끝)` 마크다운 링크 형식 사용; 검증 명령을 제안할 때는 수정 대상 크레이트·파일과 영향 테스트 필터에만 한정된 Scoped Minimal Verification만 제안하고, 전체 저장소 `make test`/`make ci`/`cargo test --workspace`/`--all-targets`는 명시적 요청이 없는 한 제안하지 마라)"
+                ));
+            }
         }
         for skill in input.skill_instructions.iter().filter(|s| {
             s.participant_id.is_none() || s.participant_id.as_deref() == input.participant_id
@@ -2524,7 +2569,13 @@ pub(crate) fn build_plan_handoff_prompt(
         ),
     ];
     if let Some(ws_path) = session.workspace_path.as_deref() {
-        header_parts.push(format!("읽기 전용 프로젝트 경로: {ws_path}"));
+        if is_workspace_directory_effectively_empty(ws_path) {
+            header_parts.push(format!(
+                "연결 프로젝트 경로: {ws_path}\n{EMPTY_WORKSPACE_SKIP_NOTICE}"
+            ));
+        } else {
+            header_parts.push(format!("읽기 전용 프로젝트 경로: {ws_path}"));
+        }
     }
     if !cited_paths.is_empty() {
         header_parts.push(format!("[CITED PATHS]\n{}", cited_paths.join("\n")));
@@ -2623,7 +2674,13 @@ pub(crate) fn build_compaction_prompt(
         ),
     ];
     if let Some(ws_path) = session.workspace_path.as_deref() {
-        header_parts.push(format!("읽기 전용 프로젝트 경로: {ws_path}"));
+        if is_workspace_directory_effectively_empty(ws_path) {
+            header_parts.push(format!(
+                "연결 프로젝트 경로: {ws_path}\n{EMPTY_WORKSPACE_SKIP_NOTICE}"
+            ));
+        } else {
+            header_parts.push(format!("읽기 전용 프로젝트 경로: {ws_path}"));
+        }
     }
     if let Some(note) = focus_note {
         header_parts.push(format!(
@@ -4349,9 +4406,15 @@ pub(crate) fn assemble_multi_party_prompt_with_bundle(
     if !input.baseline.isolated_cwd
         && let Some(ref ws_path) = input.baseline.workspace_path
     {
-        header_parts.push(format!(
-            "[READ-ONLY REFERENCE SCOPE]\n연결 경로: {ws_path} (읽기 전용; 파일 수정 금지)"
-        ));
+        if is_workspace_directory_effectively_empty(ws_path) {
+            header_parts.push(format!(
+                "[READ-ONLY REFERENCE SCOPE]\n연결 경로: {ws_path}\n{EMPTY_WORKSPACE_SKIP_NOTICE}"
+            ));
+        } else {
+            header_parts.push(format!(
+                "[READ-ONLY REFERENCE SCOPE]\n연결 경로: {ws_path} (읽기 전용; 파일 수정 금지)"
+            ));
+        }
     }
     if !input.skill_instructions.is_empty() {
         let seat_assistant_skills: &[String] = input

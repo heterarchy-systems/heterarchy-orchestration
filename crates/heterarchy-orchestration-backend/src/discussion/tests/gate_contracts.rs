@@ -972,3 +972,94 @@ fn smart_gate_enforces_capability_rounds_steering_and_fact_check_targeting() {
         &r2_with_human
     ));
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn empty_workspace_directory_injects_skip_notice_and_suppresses_local_only_scout_gate() -> TestResult
+{
+    use crate::discussion::prompt::{
+        PromptBuildInput, assemble_step_prompt, build_initial_steps,
+        is_workspace_directory_effectively_empty,
+    };
+    use crate::discussion::wire::DiscussionAppliedPersonasWire;
+
+    let empty_dir = TempDir::create("discussion-empty-ws")?;
+    let ws_str = empty_dir.path().to_string_lossy().into_owned();
+    assert!(is_workspace_directory_effectively_empty(&ws_str));
+
+    std::fs::write(empty_dir.path().join(".DS_Store"), b"")?;
+    std::fs::create_dir(empty_dir.path().join(".git"))?;
+    assert!(is_workspace_directory_effectively_empty(&ws_str));
+
+    let harness = crate::discussion_harness::load_default_preset(None)?;
+    let initial_steps = build_initial_steps(&harness, "신규 B2B SaaS 가격 전략 검증");
+    let step = &initial_steps[0];
+    let debater_seat = DiscussionSeatSpecWire {
+        id: "gemini-4-hydrogen".to_owned(),
+        label: Some("Hydrogen".to_owned()),
+        provider: heterarchy_orchestration_runtime::execution_supervisor::RunnerProvider::Agy,
+        model_id: "gemini-4-hydrogen".to_owned(),
+        effect: "high".to_owned(),
+        attached_skills: Vec::new(),
+        assistant_count: 1,
+        assistant: Some(DiscussionSeatAssistantSpecWire {
+            id: "gemini-4-argon".to_owned(),
+            label: Some("Argon".to_owned()),
+            provider: heterarchy_orchestration_runtime::execution_supervisor::RunnerProvider::Agy,
+            model_id: "gemini-4-argon".to_owned(),
+            effect: "medium".to_owned(),
+            attached_skills: Vec::new(),
+        }),
+    };
+
+    assert!(!should_open_triad_assistant_gate(
+        step,
+        &debater_seat,
+        Some(&ws_str),
+        false,
+        &[],
+        &[],
+    ));
+    assert!(should_open_triad_assistant_gate(
+        step,
+        &debater_seat,
+        Some(&ws_str),
+        true,
+        &[],
+        &[],
+    ));
+
+    let personas = DiscussionAppliedPersonasWire::default();
+    let build_for = |ws: &str| {
+        assemble_step_prompt(&PromptBuildInput {
+            harness: &harness,
+            step,
+            goal: "신규 B2B SaaS 가격 전략 검증",
+            workspace_name: Some("sky-apk-lib-system"),
+            workspace_path: Some(ws),
+            participant_id: Some("a"),
+            skill_instructions: &[],
+            personas: &personas,
+            moderator_system_prompt: None,
+            fallback_persona: None,
+            previous_turns: &[],
+            compactions: &[],
+            assistant_briefs: &[],
+            enable_ui_mockups: false,
+            context_preset: DiscussionContextPreset::Standard,
+            delegation_max_tasks: None,
+            round_counter: 1,
+            max_rounds: 4,
+        })
+    };
+    let empty_prompt = build_for(&ws_str);
+    assert!(empty_prompt.contains("[EMPTY WORKSPACE NOTICE — 로컬 파일 탐색 생략 필수]"));
+    assert!(!empty_prompt.contains("target/dist/node_modules/.git 광범위 grep/find 금지"));
+
+    std::fs::write(empty_dir.path().join("README.md"), "# Spec\n")?;
+    assert!(!is_workspace_directory_effectively_empty(&ws_str));
+    let populated_prompt = build_for(&ws_str);
+    assert!(!populated_prompt.contains("[EMPTY WORKSPACE NOTICE"));
+    assert!(populated_prompt.contains("target/dist/node_modules/.git 광범위 grep/find 금지"));
+    Ok(())
+}
