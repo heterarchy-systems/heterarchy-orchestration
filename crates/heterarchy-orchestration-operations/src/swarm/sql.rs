@@ -324,6 +324,11 @@ pub(super) const SELECT_SWARM_BOARD_SINCE_CHANNEL_SQL: &str = StaticSql::dml(
 )
 .as_str();
 
+pub(super) const SELECT_SWARM_BOARD_RECENT_CHANNEL_SQL: &str = StaticSql::dml(
+    "SELECT substr(wm.message_id,1,17),substr(wm.workspace_id,1,17),wm.sequence,substr(cm.swarm_run_id,1,17),substr(cm.channel_id,1,17),substr(CAST(ch.name AS BLOB),1,65),substr(cm.author_member_id,1,17),substr(CAST(wm.author_display_name AS BLOB),1,129),cm.author_epoch,substr(CAST(wm.body AS BLOB),1,16385),wm.submitted_at_ms FROM ops_swarm_channel_messages AS cm JOIN ops_workspace_messages AS wm ON wm.workspace_id=cm.workspace_id AND wm.sequence=cm.sequence JOIN ops_swarm_channels AS ch ON ch.swarm_run_id=cm.swarm_run_id AND ch.channel_id=cm.channel_id WHERE cm.workspace_id=?1 AND cm.swarm_run_id=?2 AND cm.channel_id=?3 ORDER BY cm.sequence DESC LIMIT ?4",
+)
+.as_str();
+
 pub(super) const SELECT_SWARM_WAKEUP_MESSAGES_SQL: &str = StaticSql::dml(
     "SELECT substr(wm.message_id,1,17),substr(wm.workspace_id,1,17),wm.sequence,substr(cm.swarm_run_id,1,17),substr(cm.channel_id,1,17),substr(CAST(ch.name AS BLOB),1,65),substr(cm.author_member_id,1,17),substr(CAST(wm.author_display_name AS BLOB),1,129),cm.author_epoch,substr(CAST(wm.body AS BLOB),1,16385),wm.submitted_at_ms FROM ops_swarm_channel_messages AS cm JOIN ops_workspace_messages AS wm ON wm.workspace_id=cm.workspace_id AND wm.sequence=cm.sequence JOIN ops_swarm_channels AS ch ON ch.swarm_run_id=cm.swarm_run_id AND ch.channel_id=cm.channel_id WHERE cm.swarm_run_id=?1 AND cm.sequence>?2 AND (EXISTS(SELECT 1 FROM ops_swarm_channel_subscriptions AS sub WHERE sub.swarm_run_id=cm.swarm_run_id AND sub.channel_id=cm.channel_id AND sub.member_id=?3) OR EXISTS(SELECT 1 FROM ops_swarm_doorbells AS db WHERE db.swarm_run_id=cm.swarm_run_id AND db.target_member_id=?3 AND db.sequence=cm.sequence)) ORDER BY cm.sequence ASC LIMIT ?4",
 )

@@ -21,7 +21,8 @@ use super::super::{
 use super::codecs::{
     load_active_channel_subscriber_ids, load_channel_by_name, load_member_by_roster,
     load_members_by_run, load_swarm_message_by_id, query_board_messages_since,
-    require_channel_by_id, require_member_by_id, require_run_by_id,
+    query_recent_board_messages_in_channel, require_channel_by_id, require_member_by_id,
+    require_run_by_id,
 };
 use super::convergence::abort_run_in_tx;
 use super::{
@@ -171,6 +172,44 @@ impl OperationsCatalog {
             next_after_sequence,
             has_more,
         })
+    }
+
+    /// Read the most recent `limit` Swarm board messages in a specific channel, returned in
+    /// ascending sequence order.
+    ///
+    /// # Errors
+    /// Rejects invalid identities/limits, missing runs/channels, or corrupt rows.
+    pub fn read_recent_swarm_board_messages(
+        &self,
+        workspace_id: WorkspaceId,
+        swarm_run_id: Uuid,
+        channel_id: Uuid,
+        limit: usize,
+    ) -> Result<Vec<SwarmBoardMessage>, SwarmError> {
+        validate_workspace_id(workspace_id)?;
+        validate_non_nil_uuid(swarm_run_id, "swarm_run_id")?;
+        validate_non_nil_uuid(channel_id, "swarm channel_id")?;
+        if !(1..=MAX_SWARM_BOARD_PAGE_SIZE).contains(&limit) {
+            return Err(OperationsError::Bounds("swarm board page limit").into());
+        }
+        let sql_limit =
+            i64::try_from(limit).map_err(|_| OperationsError::Bounds("swarm board page limit"))?;
+        let tx = self
+            .connection
+            .unchecked_transaction()
+            .map_err(OperationsError::from)?;
+        let _run = require_run_by_id(&tx, workspace_id, swarm_run_id)?;
+        let _channel = require_channel_by_id(&tx, swarm_run_id, channel_id)?;
+        let mut messages = query_recent_board_messages_in_channel(
+            &tx,
+            workspace_id,
+            swarm_run_id,
+            channel_id,
+            sql_limit,
+        )?;
+        messages.reverse();
+        crate::catalog::commit_read(tx, self.destination)?;
+        Ok(messages)
     }
 
     /// Record a deterministic system stall or livelock nudge doorbell, escalating to `Aborted`

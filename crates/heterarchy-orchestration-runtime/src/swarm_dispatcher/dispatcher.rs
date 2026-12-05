@@ -174,6 +174,12 @@ pub struct SwarmDispatchedTurnOutcome {
     pub used_parent_spawner_slot: bool,
 }
 
+/// Optional callback invoked immediately after a `WakeQueued -> Working`
+/// wakeup batch and [`AssignmentExecutionSnapshot`] are durably committed,
+/// strictly before child process supervision blocks.
+pub type SnapshotCommittedHook =
+    Arc<dyn Fn(&SwarmWakeupBatch, &AssignmentExecutionSnapshot) + Send + Sync>;
+
 /// Single-flight on-demand Swarm doorbell dispatcher enforcing `6/8` parent-slot
 /// headroom, lazy pre-spawn [`AssignmentExecutionSnapshot`] freezing, and lossless
 /// quota failover.
@@ -188,6 +194,7 @@ pub struct SwarmRuntimeDispatcher<R = LocalProcessRunner> {
     exit_policy: SwarmExitPolicy,
     orchestration_backend_addr: Option<SocketAddr>,
     worker_bearer_file: Option<PathBuf>,
+    on_snapshot_committed: Option<SnapshotCommittedHook>,
     total_slot_capacity: usize,
     parent_slot_capacity: usize,
 }
@@ -205,6 +212,7 @@ impl<R> Clone for SwarmRuntimeDispatcher<R> {
             exit_policy: self.exit_policy.clone(),
             orchestration_backend_addr: self.orchestration_backend_addr,
             worker_bearer_file: self.worker_bearer_file.clone(),
+            on_snapshot_committed: self.on_snapshot_committed.as_ref().map(Arc::clone),
             total_slot_capacity: self.total_slot_capacity,
             parent_slot_capacity: self.parent_slot_capacity,
         }
@@ -258,6 +266,7 @@ impl<R: ExecutionRunner + 'static> SwarmRuntimeDispatcher<R> {
             exit_policy: SwarmExitPolicy::default(),
             orchestration_backend_addr: None,
             worker_bearer_file: None,
+            on_snapshot_committed: None,
             total_slot_capacity: DEFAULT_SWARM_SUPERVISION_SLOTS,
             parent_slot_capacity: MAX_SPAWNING_PARENT_SLOTS,
         }
@@ -283,6 +292,7 @@ impl<R: ExecutionRunner + 'static> SwarmRuntimeDispatcher<R> {
             exit_policy: SwarmExitPolicy::default(),
             orchestration_backend_addr: None,
             worker_bearer_file: None,
+            on_snapshot_committed: None,
             total_slot_capacity: DEFAULT_SWARM_SUPERVISION_SLOTS,
             parent_slot_capacity: MAX_SPAWNING_PARENT_SLOTS,
         }
@@ -300,6 +310,18 @@ impl<R: ExecutionRunner + 'static> SwarmRuntimeDispatcher<R> {
     #[must_use]
     pub fn with_exit_policy(mut self, exit_policy: SwarmExitPolicy) -> Self {
         self.exit_policy = exit_policy;
+        self
+    }
+
+    /// Register a non-blocking callback invoked immediately after a wakeup claim
+    /// and [`AssignmentExecutionSnapshot`] commit succeed (with zero catalog locks held)
+    /// and before child process supervision blocks.
+    #[must_use]
+    pub fn with_snapshot_committed_hook<F>(mut self, hook: F) -> Self
+    where
+        F: Fn(&SwarmWakeupBatch, &AssignmentExecutionSnapshot) + Send + Sync + 'static,
+    {
+        self.on_snapshot_committed = Some(Arc::new(hook));
         self
     }
 
@@ -444,6 +466,28 @@ impl<R: ExecutionRunner + 'static> SwarmRuntimeDispatcher<R> {
         swarm_run_id: Uuid,
         wait_budget: Duration,
     ) -> usize {
+        self.terminate_and_wait_inflight_run(swarm_run_id, wait_budget, false)
+            .await
+    }
+
+    /// Signal cooperative pause for all in-flight turns of `swarm_run_id`, terminating
+    /// active child process groups while returning each paused member from `WORKING`
+    /// back to `WAKE_QUEUED` (preserving `committed_seen_seq` without consuming a turn).
+    pub async fn pause_and_wait_inflight_run(
+        &self,
+        swarm_run_id: Uuid,
+        wait_budget: Duration,
+    ) -> usize {
+        self.terminate_and_wait_inflight_run(swarm_run_id, wait_budget, true)
+            .await
+    }
+
+    async fn terminate_and_wait_inflight_run(
+        &self,
+        swarm_run_id: Uuid,
+        wait_budget: Duration,
+        requeue_on_cancel: bool,
+    ) -> usize {
         let targets: Vec<((Uuid, Uuid), InflightTurnEntry)> = self
             .inflight_members
             .lock()
@@ -457,6 +501,9 @@ impl<R: ExecutionRunner + 'static> SwarmRuntimeDispatcher<R> {
             .unwrap_or_default();
         let count = targets.len();
         for (_, entry) in &targets {
+            if requeue_on_cancel {
+                entry.mark_requeue_on_cancel();
+            }
             entry.cancellation.cancel();
         }
         if targets.is_empty() || wait_budget.is_zero() {
@@ -686,7 +733,9 @@ impl<R: ExecutionRunner + 'static> SwarmRuntimeDispatcher<R> {
         guards
             .inflight_guard
             .record_prepared_snapshot_id(committed_snapshot.snapshot_id());
-        let _keep_guards = guards;
+        if let Some(hook) = &self.on_snapshot_committed {
+            hook(&wakeup_batch, &committed_snapshot);
+        }
         let turn_policy = self.load_turn_policy_context(
             request.workspace_id,
             request.swarm_run_id,
@@ -727,9 +776,15 @@ impl<R: ExecutionRunner + 'static> SwarmRuntimeDispatcher<R> {
         {
             request.clean_exit_output = on_clean_exit(&request, &committed_snapshot).await?;
         }
-        let (supervision, disposition) =
-            self.finalize_supervised_turn(&request, &committed_snapshot, supervision_result)?;
+        let requeue_on_cancel = guards.inflight_guard.requeue_on_cancel();
+        let (supervision, disposition) = self.finalize_supervised_turn(
+            &request,
+            &committed_snapshot,
+            supervision_result,
+            requeue_on_cancel,
+        )?;
         working_guard.disarm();
+        drop(guards);
 
         Ok(SwarmDispatchedTurnOutcome {
             wakeup_batch,
@@ -976,6 +1031,7 @@ impl<R: ExecutionRunner + 'static> SwarmRuntimeDispatcher<R> {
         request: &SwarmDispatchTurnRequest,
         snapshot: &AssignmentExecutionSnapshot,
         supervision_result: Result<SupervisionOutcome, ExecutionSupervisorError>,
+        requeue_on_cancel: bool,
     ) -> Result<(SupervisionOutcome, SwarmTurnDisposition), SwarmDispatchError> {
         match supervision_result {
             Ok(outcome) => {
@@ -1001,11 +1057,18 @@ impl<R: ExecutionRunner + 'static> SwarmRuntimeDispatcher<R> {
                     snapshot.snapshot_id(),
                     &outcome,
                     observed_at_ms,
+                    requeue_on_cancel,
                 )?;
                 Ok((outcome, disposition))
             }
             Err(supervisor_err) => {
                 let failure_disposition = if matches!(
+                    supervisor_err,
+                    ExecutionSupervisorError::CancelledBeforeSpawn
+                ) && requeue_on_cancel
+                {
+                    SwarmTurnFailureDisposition::TransientRetry
+                } else if matches!(
                     supervisor_err,
                     ExecutionSupervisorError::OwnershipMismatch { .. }
                         | ExecutionSupervisorError::CancelledBeforeSpawn
@@ -1038,6 +1101,7 @@ impl<R: ExecutionRunner + 'static> SwarmRuntimeDispatcher<R> {
         snapshot_id: Uuid,
         outcome: &SupervisionOutcome,
         observed_at_ms: i64,
+        requeue_on_cancel: bool,
     ) -> Result<SwarmTurnDisposition, SwarmDispatchError> {
         match outcome {
             SupervisionOutcome::Exited { exit_code, .. } => self.apply_exited_outcome_to_catalog(
@@ -1046,6 +1110,7 @@ impl<R: ExecutionRunner + 'static> SwarmRuntimeDispatcher<R> {
                 snapshot_id,
                 *exit_code,
                 observed_at_ms,
+                requeue_on_cancel,
             ),
             SupervisionOutcome::TimedOut { .. } => {
                 let member =
@@ -1069,6 +1134,9 @@ impl<R: ExecutionRunner + 'static> SwarmRuntimeDispatcher<R> {
                     LaunchUnknownReason::ExecutionTimedOut => {
                         SwarmTurnFailureDisposition::TransientRetry
                     }
+                    LaunchUnknownReason::ForcedTermination if requeue_on_cancel => {
+                        SwarmTurnFailureDisposition::TransientRetry
+                    }
                     LaunchUnknownReason::BootRecoveryAfterSpawn
                     | LaunchUnknownReason::OwnershipMismatch
                     | LaunchUnknownReason::ForcedTermination => {
@@ -1089,7 +1157,7 @@ impl<R: ExecutionRunner + 'static> SwarmRuntimeDispatcher<R> {
                     Ok(SwarmTurnDisposition::TransientFailed {
                         member,
                         exit_code: None,
-                        timed_out: true,
+                        timed_out: matches!(reason, LaunchUnknownReason::ExecutionTimedOut),
                     })
                 } else {
                     Ok(SwarmTurnDisposition::Stopped {
@@ -1108,8 +1176,27 @@ impl<R: ExecutionRunner + 'static> SwarmRuntimeDispatcher<R> {
         snapshot_id: Uuid,
         exit_code: i32,
         observed_at_ms: i64,
+        requeue_on_cancel: bool,
     ) -> Result<SwarmTurnDisposition, SwarmDispatchError> {
-        match self.exit_policy.classify_exit_code(exit_code) {
+        let classification = self.exit_policy.classify_exit_code(exit_code);
+        if requeue_on_cancel && classification != SwarmExitClassification::CleanSuccess {
+            let member =
+                catalog.fail_or_suspend_swarm_member_turn(FailOrSuspendSwarmTurnCommand {
+                    workspace_id: request.workspace_id,
+                    swarm_run_id: request.swarm_run_id,
+                    member_id: request.member_id,
+                    expected_snapshot_id: snapshot_id,
+                    disposition: SwarmTurnFailureDisposition::TransientRetry,
+                    consume_turn: false,
+                    observed_at_ms,
+                })?;
+            return Ok(SwarmTurnDisposition::TransientFailed {
+                member,
+                exit_code: Some(exit_code),
+                timed_out: false,
+            });
+        }
+        match classification {
             SwarmExitClassification::CleanSuccess => {
                 let member = catalog.complete_swarm_member_turn(&CompleteSwarmTurnCommand {
                     workspace_id: request.workspace_id,

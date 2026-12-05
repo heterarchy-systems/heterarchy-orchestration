@@ -514,8 +514,8 @@ fn agy_model_and_effort_normalization_prevents_conflicts_and_clamps_unsupported_
         );
     }
 
-    // Reasoning clamping: only gemini-4-hydrogen & gemini-4-neon accept xhigh; all other
-    // active AGY models cap at high and never emit --effort max.
+    // Reasoning clamping: denylisted AGY families (claude-*, gemini-4-carbon*, gemini-4-argon*)
+    // cap at high while new/non-denylisted AGY models accept xhigh and never emit --effort max.
     for (tier, base_model, expected) in [
         ("low", "claude-opus-5-5", "low"),
         ("medium", "claude-opus-5-5", "medium"),
@@ -523,13 +523,18 @@ fn agy_model_and_effort_normalization_prevents_conflicts_and_clamps_unsupported_
         ("max", "claude-opus-5-5", "high"),
         ("xhigh", "claude-opus-5-5", "high"),
         ("ultra", "claude-sonnet-5-5", "high"),
+        ("extra", "agy/claude-future-6", "high"),
         ("extra", "gemini-4-carbon", "high"),
+        ("xhigh", "agy/gemini-4-carbon-preview", "high"),
+        ("xhigh", "agy/gemini-4-carbonate", "xhigh"),
         ("max", "gemini-4-argon", "high"),
         ("extra", "gemini-4-hydrogen", "xhigh"),
         ("ultra", "gemini-4-hydrogen", "xhigh"),
         ("max", "gemini-4-hydrogen", "xhigh"),
         ("xhigh", "gemini-4-neon", "xhigh"),
         ("max", "gemini-4-neon", "xhigh"),
+        ("extra", "gemini-5-xenon", "xhigh"),
+        ("xhigh", "gemini-5-xenon", "xhigh"),
     ] {
         assert_eq!(
             super::normalize_agy_reasoning_tier(tier, base_model),
@@ -987,4 +992,26 @@ fn claude_argv_permissions_effort_and_agy_prefix_normalization() -> TestResult {
         "claude-sonnet-5-5"
     );
     Ok(())
+}
+
+#[test]
+fn validate_model_token_rejects_flag_injection_after_provider_prefix() {
+    for bad in [
+        "-model",
+        "--danger",
+        "agy/-flag",
+        "AGY/--settings",
+        "claude/-p",
+        "CLAUDE/--dangerously-skip-permissions",
+        "agy/",
+        "claude/",
+    ] {
+        assert!(
+            matches!(
+                super::validate_model_token(bad),
+                Err(ExecutionSupervisorError::InvalidCliArgument { field: "model" })
+            ),
+            "expected InvalidCliArgument for {bad:?}"
+        );
+    }
 }

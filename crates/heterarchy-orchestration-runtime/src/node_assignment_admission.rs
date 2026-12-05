@@ -254,7 +254,9 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let root = std::env::temp_dir().join(format!("assignment-admit-{}", Uuid::now_v7()));
         std::fs::create_dir_all(&root)?;
-        let runtime = OrchestrationRuntime::open(&root)?;
+        let pg_schema =
+            heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema::create()?;
+        let runtime = OrchestrationRuntime::open(&root, pg_schema.database_url())?;
         let principal =
             AuthenticatedPrincipal::DirectToken(DirectTokenId::from_uuid(Uuid::from_u128(1)));
         let requester_session = runtime

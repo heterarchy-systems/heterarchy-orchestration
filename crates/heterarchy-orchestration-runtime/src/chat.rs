@@ -38,7 +38,9 @@ mod auth_tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let root = std::env::temp_dir().join(format!("chat-authority-{}", Uuid::now_v7()));
         std::fs::create_dir_all(&root)?;
-        let runtime = OrchestrationRuntime::open(&root)?;
+        let pg_schema =
+            heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema::create()?;
+        let runtime = OrchestrationRuntime::open(&root, pg_schema.database_url())?;
         let principal = AuthenticatedPrincipal::DirectToken(
             forge_domain::DirectTokenId::from_uuid(Uuid::from_u128(10)),
         );
@@ -135,10 +137,12 @@ mod auth_tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let root = std::env::temp_dir().join(format!("chat-history-{}", Uuid::now_v7()));
         std::fs::create_dir_all(&root)?;
+        let pg_schema =
+            heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema::create()?;
         let principal = AuthenticatedPrincipal::DirectToken(
             forge_domain::DirectTokenId::from_uuid(Uuid::from_u128(10)),
         );
-        let runtime = OrchestrationRuntime::open(&root)?
+        let runtime = OrchestrationRuntime::open(&root, pg_schema.database_url())?
             .with_operator_policy(OperatorPolicy::new(vec![principal])?);
         let workspace = WorkspaceId::from_uuid(Uuid::from_u128(12));
         let seed = Connection::open(root.join("agent-operations.sqlite3"))?;

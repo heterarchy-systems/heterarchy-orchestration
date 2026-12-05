@@ -7,11 +7,11 @@ use heterarchy_orchestration_operations::{
     FailOrSuspendSwarmTurnCommand, ForgeSwarmRunCreatePreflight, ForgeSwarmRunCreateSpec,
     KillSwarmMemberCommand, LatestExecutionSnapshot, PostSwarmMessageCommand, ReadSwarmBoardQuery,
     RecordSwarmConvergenceCommand, RecordSwarmVerdictCommand, ReplaceWorkspaceModelPolicyCommand,
-    SettleStandaloneSwarmCommand, SubscribeSwarmChannelCommand, SwarmBoardPage, SwarmChannelRecord,
-    SwarmCommitOid, SwarmConvergenceGateOutcome, SwarmError, SwarmMemberRecord, SwarmMemberState,
-    SwarmPostMessageOutcome, SwarmRunRecord, SwarmRunSnapshot, SwarmVerdictRecord,
-    SwarmVerificationPanelRecord, SwarmWakeupBatch, SwitchSwarmMemberProfileCommand,
-    WorkspaceModelPolicyMutation, WorkspaceModelPolicySnapshot,
+    SettleStandaloneSwarmCommand, SubscribeSwarmChannelCommand, SwarmBoardMessage, SwarmBoardPage,
+    SwarmChannelRecord, SwarmCommitOid, SwarmConvergenceGateOutcome, SwarmError, SwarmMemberRecord,
+    SwarmMemberState, SwarmPostMessageOutcome, SwarmRunRecord, SwarmRunSnapshot,
+    SwarmVerdictRecord, SwarmVerificationPanelRecord, SwarmWakeupBatch,
+    SwitchSwarmMemberProfileCommand, WorkspaceModelPolicyMutation, WorkspaceModelPolicySnapshot,
 };
 use heterarchy_orchestration_sessions::{AgentProfileId, ExecutionPreference};
 use uuid::Uuid;
@@ -170,7 +170,7 @@ impl OrchestrationRuntime {
             .get_workspace_excluded_models(workspace_id)?)
     }
 
-    /// Resolve authoritative [`ExecutionPreference`] records from SQLite `AgentProfileCatalog`
+    /// Resolve authoritative [`ExecutionPreference`] records from PostgreSQL `AgentProfileCatalog`
     /// for a batch of profile IDs in a single catalog lock acquisition.
     ///
     /// Profiles that do not exist or have no `ExecutionPreference` are omitted from the
@@ -337,6 +337,25 @@ impl OrchestrationRuntime {
         query: ReadSwarmBoardQuery,
     ) -> Result<Result<SwarmBoardPage, SwarmError>, RuntimeError> {
         split_swarm_result(self.catalog()?.read_swarm_board_since(query))
+    }
+
+    /// Read the most recent `limit` Swarm board messages in `channel_id` (ascending sequence order).
+    ///
+    /// # Errors
+    /// Lifts [`SwarmError::Operations`] into [`RuntimeError`].
+    pub fn read_recent_swarm_board_messages(
+        &self,
+        workspace_id: WorkspaceId,
+        swarm_run_id: Uuid,
+        channel_id: Uuid,
+        limit: usize,
+    ) -> Result<Result<Vec<SwarmBoardMessage>, SwarmError>, RuntimeError> {
+        split_swarm_result(self.catalog()?.read_recent_swarm_board_messages(
+            workspace_id,
+            swarm_run_id,
+            channel_id,
+            limit,
+        ))
     }
 
     /// List `WakeQueued` members ready for dispatch in `(workspace_id, swarm_run_id)`.

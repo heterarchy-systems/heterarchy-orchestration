@@ -42,7 +42,9 @@ mod tests {
     fn request_lookup_returns_only_the_exact_workspace_owner() -> Result<(), Box<dyn Error>> {
         let root = std::env::temp_dir().join(format!("agent-request-namespace-{}", Uuid::now_v7()));
         std::fs::create_dir(&root)?;
-        let runtime = OrchestrationRuntime::open(&root)?;
+        let pg_schema =
+            heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema::create()?;
+        let runtime = OrchestrationRuntime::open(&root, pg_schema.database_url())?;
         let workspace_id = Uuid::from_u128(0xA101);
         let request_id = Uuid::from_u128(0xA105);
         runtime.submit_agent_request(AgentRequestSubmit {

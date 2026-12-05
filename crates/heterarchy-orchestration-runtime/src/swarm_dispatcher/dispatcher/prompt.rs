@@ -15,6 +15,7 @@ use super::SwarmDispatchTurnRequest;
 use crate::execution_supervisor::{
     CliExecutionContext, ExecutionSupervisorError, MAX_CLI_PROMPT_BYTES, SubagentExecutionPolicy,
 };
+use crate::swarm_autonomous::model_catalog::{ModelCatalog, active_model_catalog};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct AllowedSwarmProfileSummary {
@@ -45,88 +46,6 @@ pub(super) struct SwarmTurnPolicyContext {
     pub(super) converged_diff_digest_hex: Option<String>,
     pub(super) upstream_turn_outputs: Vec<CompletedUpstreamTurnSummary>,
 }
-
-struct SwarmBenchmarkModelSpec {
-    engine: &'static str,
-    model_id: &'static str,
-    strength: &'static str,
-    effects: &'static str,
-}
-
-const SWARM_BENCHMARK_MODELS: &[SwarmBenchmarkModelSpec] = &[
-    SwarmBenchmarkModelSpec {
-        engine: "codex",
-        model_id: "gpt-6.2-sol",
-        strength: "deep contract & formal verification",
-        effects: "low|medium|high|xhigh|ultra",
-    },
-    SwarmBenchmarkModelSpec {
-        engine: "codex",
-        model_id: "gpt-6.2-astra",
-        strength: "orchestration & architecture decomposition",
-        effects: "low|medium|high|xhigh|ultra",
-    },
-    SwarmBenchmarkModelSpec {
-        engine: "codex",
-        model_id: "gpt-6.1-terra",
-        strength: "large-codebase systems refactoring",
-        effects: "low|medium|high|xhigh",
-    },
-    SwarmBenchmarkModelSpec {
-        engine: "codex",
-        model_id: "gpt-6.1-sol",
-        strength: "precision bug analysis & verification",
-        effects: "low|medium|high|xhigh",
-    },
-    SwarmBenchmarkModelSpec {
-        engine: "codex",
-        model_id: "gpt-6-astra",
-        strength: "structural planning & coordination",
-        effects: "low|medium|high|xhigh",
-    },
-    SwarmBenchmarkModelSpec {
-        engine: "codex",
-        model_id: "gpt-6-luna",
-        strength: "isolated slice implementation & execution",
-        effects: "low|medium|high|max",
-    },
-    SwarmBenchmarkModelSpec {
-        engine: "agy",
-        model_id: "claude-opus-5-5",
-        strength: "deep design & code review",
-        effects: "low|medium|high",
-    },
-    SwarmBenchmarkModelSpec {
-        engine: "agy",
-        model_id: "claude-sonnet-5-5",
-        strength: "balanced implementation & review",
-        effects: "low|medium|high",
-    },
-    SwarmBenchmarkModelSpec {
-        engine: "agy",
-        model_id: "gemini-4-hydrogen",
-        strength: "cross-provider deep synthesis & verification",
-        effects: "low|medium|high|extra",
-    },
-    SwarmBenchmarkModelSpec {
-        engine: "agy",
-        model_id: "gemini-4-neon",
-        strength: "tactical lead & frontend/UX synthesis",
-        effects: "low|medium|high|extra",
-    },
-    SwarmBenchmarkModelSpec {
-        engine: "agy",
-        model_id: "gemini-4-carbon",
-        strength: "balanced full-stack implementation & exploration",
-        effects: "low|medium|high",
-    },
-    SwarmBenchmarkModelSpec {
-        engine: "agy",
-        model_id: "gemini-4-argon",
-        strength: "high-speed parallel exploration",
-        effects: "low|medium|high",
-    },
-];
 
 const SWARM_BOARD_CLI_INSTRUCTIONS: &str = include_str!("swarm_board_cli.md");
 
@@ -404,7 +323,14 @@ pub(super) fn format_swarm_wakeup_prompt(
 
     append_wakeup_message_lines(&mut prompt, &relevant_messages, has_worker_bearer);
     if let Some(policy_ctx) = policy {
-        append_swarm_policy_section(&mut prompt, role_kind, policy_ctx, has_worker_bearer);
+        let catalog = active_model_catalog();
+        append_swarm_policy_section(
+            &mut prompt,
+            role_kind,
+            policy_ctx,
+            has_worker_bearer,
+            &catalog,
+        );
     }
     append_swarm_workspace_authority_section(&mut prompt, role_kind, self_name);
     append_node_subagent_policy_section(&mut prompt, role_kind, subagent_policy);
@@ -449,16 +375,23 @@ fn append_upstream_turn_outputs_section(
     }
 }
 
-fn append_allowed_model_catalog(prompt: &mut String, excluded_models: &BTreeSet<String>) {
+fn append_allowed_model_catalog(
+    prompt: &mut String,
+    catalog: &ModelCatalog,
+    excluded_models: &BTreeSet<String>,
+) {
     prompt.push_str("### Allowed Model Catalog (pick per sub-task strength)\n");
-    for spec in SWARM_BENCHMARK_MODELS {
-        if is_model_excluded_in_set(spec.model_id, excluded_models) {
+    for spec in &catalog.models {
+        if is_model_excluded_in_set(&spec.id, excluded_models) {
             continue;
         }
         let _ = writeln!(
             prompt,
             "- `{}:{}` — {} (effects: `{}`)",
-            spec.engine, spec.model_id, spec.strength, spec.effects,
+            spec.provider.as_str(),
+            spec.id,
+            spec.strength_label,
+            spec.effects.join("|"),
         );
     }
 }
@@ -549,6 +482,7 @@ fn append_direct_turn_coordinator_policy(
     policy: &SwarmTurnPolicyContext,
     remaining_slots: usize,
     excluded_summary: &str,
+    catalog: &ModelCatalog,
 ) {
     if policy.active_member_count <= 1 && remaining_slots > 0 {
         let _ = writeln!(
@@ -591,7 +525,7 @@ fn append_direct_turn_coordinator_policy(
             quorum = policy.required_verifier_quorum,
             excluded = excluded_summary,
         );
-        append_allowed_model_catalog(prompt, &policy.excluded_models);
+        append_allowed_model_catalog(prompt, catalog, &policy.excluded_models);
         return;
     }
 
@@ -616,7 +550,7 @@ fn append_direct_turn_coordinator_policy(
             prompt,
             "- Optional specialist recruitment: if `remaining_recruit_slots={remaining_slots}` and a new specialist is genuinely needed for follow-up work, you may append a fenced ```swarm-recruit JSON block (`members[].{{rosterName, role, model, effect, allowSubagents, brief}}`) selecting strictly from the Allowed Model Catalog below; otherwise do NOT emit a recruitment block."
         );
-        append_allowed_model_catalog(prompt, &policy.excluded_models);
+        append_allowed_model_catalog(prompt, catalog, &policy.excluded_models);
     } else {
         prompt.push_str(
             "- Roster capacity is full (`remaining_recruit_slots=0`); do NOT recruit additional members or emit a recruitment JSON fence.\n",
@@ -629,6 +563,7 @@ fn append_swarm_policy_section(
     role_kind: SwarmRoleKind,
     policy: &SwarmTurnPolicyContext,
     has_worker_bearer: bool,
+    catalog: &ModelCatalog,
 ) {
     let excluded_summary = if policy.excluded_models.is_empty() {
         "NONE".to_owned()
@@ -671,7 +606,13 @@ fn append_swarm_policy_section(
         return;
     }
     if !has_worker_bearer {
-        append_direct_turn_coordinator_policy(prompt, policy, remaining_slots, &excluded_summary);
+        append_direct_turn_coordinator_policy(
+            prompt,
+            policy,
+            remaining_slots,
+            &excluded_summary,
+            catalog,
+        );
         return;
     }
     append_upstream_turn_outputs_section(prompt, &policy.upstream_turn_outputs);
@@ -691,7 +632,7 @@ fn append_swarm_policy_section(
         excluded = excluded_summary,
     );
 
-    append_allowed_model_catalog(prompt, &policy.excluded_models);
+    append_allowed_model_catalog(prompt, catalog, &policy.excluded_models);
 
     if !policy.allowed_profiles.is_empty() {
         prompt.push_str("### Registered Active AgentProfiles Available for `swarm member-add`\n");

@@ -18,11 +18,12 @@ use heterarchy_orchestration_operations::{
     BrokerClusterConfig, BrokerClusterProbe, BrokerOwnerAuthority, BrokerOwnerAuthorityError,
     BrokerOwnerLease, BrokerOwnerObservation, BrokerOwnerRecoveryApproval,
     BrokerOwnerRecoveryError, ConfigureAdmissionIssuerCommand, OperationsCatalog, OperationsError,
-    TeamRecord, TeamState, TrustedLegacyBindingRejectionDeployment,
+    TeamRecord, TeamState,
 };
 use heterarchy_orchestration_sessions::{
     AgentProfile, AgentProfileCatalog, AgentProfileCreationOrigin, AgentProfileError,
     AgentProfileId, AgentProfileLifecycleState, AgentProfileProviderFamily, AgentProfileRevision,
+    AgentSessionCatalog,
 };
 use thiserror::Error;
 use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
@@ -51,6 +52,7 @@ pub mod provisioning;
 pub mod reviewer_participation;
 pub mod reviewer_qualification_rule;
 pub mod sessions;
+pub mod swarm_autonomous;
 pub mod swarm_dispatcher;
 pub mod team_expansion;
 pub mod team_permanent_transfer;
@@ -66,17 +68,16 @@ pub use swarm_dispatcher::{
     AutonomySettlementOutboxFact, DAG_SETTLED_KIND, DEFAULT_MAX_MEMBER_TURNS,
     DEFAULT_MAX_PING_PONG_STREAK, DEFAULT_MAX_STALL_NUDGES, DEFAULT_QUOTA_EXIT_CODE,
     DEFAULT_STALL_GRACE_MS, DEFAULT_SWARM_SUPERVISION_SLOTS, MAX_SPAWNING_PARENT_SLOTS,
-    MIN_LEAF_HEADROOM_SLOTS, SWARM_SETTLED_KIND, SwarmBootRecoveryReport, SwarmBottleneckReason,
-    SwarmDispatchError, SwarmDispatchTurnRequest, SwarmDispatchedTurnOutcome,
-    SwarmExitClassification, SwarmExitPolicy, SwarmLivelockReason, SwarmModelSwitchOutcome,
-    SwarmModelSwitchTarget, SwarmMonitorActionReport, SwarmMonitorDiagnosis,
-    SwarmRuntimeDispatcher, SwarmSettledFact, SwarmSettledProjectionReceipt, SwarmStallMonitor,
-    SwarmStallMonitorPolicy, SwarmTurnDisposition, SwitchSwarmMemberModelCommand,
-    member_requires_parent_spawner_slot,
+    MIN_LEAF_HEADROOM_SLOTS, SWARM_SETTLED_KIND, SnapshotCommittedHook, SwarmBootRecoveryReport,
+    SwarmBottleneckReason, SwarmDispatchError, SwarmDispatchTurnRequest,
+    SwarmDispatchedTurnOutcome, SwarmExitClassification, SwarmExitPolicy, SwarmLivelockReason,
+    SwarmModelSwitchOutcome, SwarmModelSwitchTarget, SwarmMonitorActionReport,
+    SwarmMonitorDiagnosis, SwarmRuntimeDispatcher, SwarmSettledFact, SwarmSettledProjectionReceipt,
+    SwarmStallMonitor, SwarmStallMonitorPolicy, SwarmTurnDisposition,
+    SwitchSwarmMemberModelCommand, member_requires_parent_spawner_slot,
 };
 
 const OPERATIONS_CATALOG_FILE_NAME: &str = "agent-operations.sqlite3";
-const PROFILE_CATALOG_FILE_NAME: &str = "agent-profiles.sqlite3";
 const DESTINATION_FILE_NAME: &str = "agent-operations-destination";
 const BROKER_OWNER_FILE_NAME: &str = "broker-command-session.json";
 const BROKER_CONFIG_FILE_NAME: &str = "broker-config.json";
@@ -121,6 +122,7 @@ pub struct OrchestrationRuntime {
     process_instance_id: Uuid,
     operations: Arc<Mutex<OperationsCatalog>>,
     profiles: Arc<Mutex<AgentProfileCatalog>>,
+    sessions: Arc<Mutex<AgentSessionCatalog>>,
     broker_cluster: RwLock<BrokerClusterConfig>,
     broker_owner: AsyncMutex<BrokerOwnerAuthority>,
     governance_tick: Arc<Semaphore>,
@@ -130,7 +132,6 @@ pub struct OrchestrationRuntime {
     owner_lock: Arc<Mutex<rusqlite::Connection>>,
     catalog_bridge_slots: Arc<Semaphore>,
     operator_policy: access::OperatorPolicy,
-    trusted_binding_rejection_legacy_deployments: Vec<TrustedLegacyBindingRejectionDeployment>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -223,26 +224,28 @@ pub struct AgentProfileSummary {
 }
 
 impl OrchestrationRuntime {
-    /// Open the canonical Orchestration durable state rooted at the supplied directory.
+    /// Open the canonical Orchestration durable state rooted at the supplied directory
+    /// with authoritative PostgreSQL persistence for Agent Profiles and Logical Sessions.
     ///
     /// # Errors
     /// Rejects relative, missing, symlinked, corrupt or otherwise unavailable
-    /// roots and catalog identities.
-    pub fn open(data_root: &Path) -> Result<Self, RuntimeError> {
+    /// roots, database URLs, and catalog identities.
+    pub fn open(data_root: &Path, database_url: &str) -> Result<Self, RuntimeError> {
         validate_data_root(data_root)?;
         let broker_cluster =
             load_persisted_broker_cluster(data_root)?.unwrap_or_else(BrokerClusterConfig::default);
-        Self::open_with_broker_cluster(data_root, broker_cluster)
+        Self::open_with_broker_cluster(data_root, database_url, broker_cluster)
     }
 
     /// Open the canonical Orchestration durable state with one explicit Broker
-    /// topology.
+    /// topology and PostgreSQL connection URL.
     ///
     /// # Errors
-    /// Rejects invalid storage roots, damaged catalogs, or an unavailable
-    /// Broker owner authority.
+    /// Rejects invalid storage roots, invalid PostgreSQL URLs, damaged catalogs,
+    /// or an unavailable Broker owner authority.
     pub fn open_with_broker_cluster(
         data_root: &Path,
+        database_url: &str,
         broker_cluster: BrokerClusterConfig,
     ) -> Result<Self, RuntimeError> {
         validate_data_root(data_root)?;
@@ -253,8 +256,10 @@ impl OrchestrationRuntime {
             &data_root.join(OPERATIONS_CATALOG_FILE_NAME),
             destination_id,
         )?;
-        let profiles = AgentProfileCatalog::open(data_root.join(PROFILE_CATALOG_FILE_NAME))
-            .map_err(RuntimeError::ProfileCatalog)?;
+        let profiles =
+            AgentProfileCatalog::open(database_url).map_err(RuntimeError::ProfileCatalog)?;
+        let sessions =
+            AgentSessionCatalog::open(database_url).map_err(RuntimeError::SessionCatalog)?;
         let broker_owner = BrokerOwnerAuthority::new_with_cluster(
             data_root.join(BROKER_OWNER_FILE_NAME),
             destination_id,
@@ -268,23 +273,14 @@ impl OrchestrationRuntime {
             process_instance_id,
             operations: Arc::new(Mutex::new(operations)),
             profiles: Arc::new(Mutex::new(profiles)),
+            sessions: Arc::new(Mutex::new(sessions)),
             broker_cluster: RwLock::new(broker_cluster),
             broker_owner: AsyncMutex::new(broker_owner),
             governance_tick: Arc::new(Semaphore::new(1)),
             owner_lock: Arc::new(Mutex::new(owner_lock)),
             catalog_bridge_slots: Arc::new(Semaphore::new(1)),
             operator_policy: access::OperatorPolicy::default(),
-            trusted_binding_rejection_legacy_deployments: Vec::new(),
         })
-    }
-
-    #[must_use]
-    pub fn with_trusted_binding_rejection_legacy_deployments(
-        mut self,
-        deployments: Vec<TrustedLegacyBindingRejectionDeployment>,
-    ) -> Self {
-        self.trusted_binding_rejection_legacy_deployments = deployments;
-        self
     }
 
     #[must_use]
@@ -1030,29 +1026,31 @@ fn persist_broker_cluster(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema;
 
     #[test]
     fn exported_catalog_handles_retain_single_owner_after_runtime_drop()
     -> Result<(), Box<dyn std::error::Error>> {
         let root = std::env::temp_dir().join(format!("catalog-owner-pin-{}", Uuid::now_v7()));
         std::fs::create_dir(&root)?;
-        let runtime = OrchestrationRuntime::open(&root)?;
+        let pg_schema = TestPostgresSchema::create()?;
+        let runtime = OrchestrationRuntime::open(&root, pg_schema.database_url())?;
         let operations = runtime.operations_catalog();
         let profiles = runtime.profile_catalog();
         let operations_clone = operations.clone();
         drop(runtime);
         assert!(matches!(
-            OrchestrationRuntime::open(&root),
+            OrchestrationRuntime::open(&root, pg_schema.database_url()),
             Err(RuntimeError::OwnerAlreadyActive(_))
         ));
         drop(operations);
         drop(profiles);
         assert!(matches!(
-            OrchestrationRuntime::open(&root),
+            OrchestrationRuntime::open(&root, pg_schema.database_url()),
             Err(RuntimeError::OwnerAlreadyActive(_))
         ));
         drop(operations_clone);
-        let reopened = OrchestrationRuntime::open(&root)?;
+        let reopened = OrchestrationRuntime::open(&root, pg_schema.database_url())?;
         reopened.probe()?;
         drop(reopened);
         std::fs::remove_dir_all(root)?;
@@ -1065,7 +1063,8 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("orchestration-broker-reconfig-{}", Uuid::now_v7()));
         std::fs::create_dir(&root)?;
-        let runtime = OrchestrationRuntime::open(&root)?;
+        let pg_schema = TestPostgresSchema::create()?;
+        let runtime = OrchestrationRuntime::open(&root, pg_schema.database_url())?;
         assert!(!runtime.broker_cluster_config().is_single_node());
 
         let single_addr: SocketAddr = "127.0.0.1:18899".parse()?;
@@ -1076,7 +1075,7 @@ mod tests {
         assert_eq!(runtime.broker_cluster_config(), single_config);
         drop(runtime);
 
-        let reopened = OrchestrationRuntime::open(&root)?;
+        let reopened = OrchestrationRuntime::open(&root, pg_schema.database_url())?;
         assert_eq!(reopened.broker_cluster_config(), single_config);
         assert!(reopened.broker_cluster_config().is_single_node());
         drop(reopened);
@@ -1089,11 +1088,12 @@ mod tests {
     fn destination_identity_survives_runtime_reopen() -> Result<(), Box<dyn std::error::Error>> {
         let root = std::env::temp_dir().join(format!("orchestration-runtime-{}", Uuid::now_v7()));
         std::fs::create_dir(&root)?;
-        let first = OrchestrationRuntime::open(&root)?;
+        let pg_schema = TestPostgresSchema::create()?;
+        let first = OrchestrationRuntime::open(&root, pg_schema.database_url())?;
         let destination = first.destination_id();
         drop(first);
 
-        let reopened = OrchestrationRuntime::open(&root)?;
+        let reopened = OrchestrationRuntime::open(&root, pg_schema.database_url())?;
         assert_eq!(reopened.destination_id(), destination);
         reopened.probe()?;
 
@@ -1107,9 +1107,10 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let root = std::env::temp_dir().join(format!("orchestration-owner-{}", Uuid::now_v7()));
         std::fs::create_dir(&root)?;
-        let first = OrchestrationRuntime::open(&root)?;
+        let pg_schema = TestPostgresSchema::create()?;
+        let first = OrchestrationRuntime::open(&root, pg_schema.database_url())?;
 
-        let Err(second_error) = OrchestrationRuntime::open(&root) else {
+        let Err(second_error) = OrchestrationRuntime::open(&root, pg_schema.database_url()) else {
             return Err("expected the second owner to be refused".into());
         };
         assert!(
@@ -1121,7 +1122,7 @@ mod tests {
 
         // Crash/restart semantics: dropping the owner releases the lock.
         drop(first);
-        let reopened = OrchestrationRuntime::open(&root)?;
+        let reopened = OrchestrationRuntime::open(&root, pg_schema.database_url())?;
         reopened.probe()?;
         drop(reopened);
 
@@ -1140,7 +1141,8 @@ mod tests {
             Uuid::now_v7()
         ));
         std::fs::create_dir(&root)?;
-        let runtime = OrchestrationRuntime::open(&root)?;
+        let pg_schema = TestPostgresSchema::create()?;
+        let runtime = OrchestrationRuntime::open(&root, pg_schema.database_url())?;
         let destination = runtime.destination_id();
         drop(runtime);
 

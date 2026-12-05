@@ -62,7 +62,7 @@ pub use runner_client::{
     DEFAULT_RUNNER_ADDR, MAX_RUNNER_PROMPT_BYTES, RunnerActionKind, RunnerApprovalMode,
     RunnerCliConfig, RunnerClientError, RunnerDaemonClient, RunnerEnvContext, RunnerHealthResponse,
     RunnerHttpClient, RunnerLiveEvent, RunnerProvider, RunnerRunStarted, RunnerStreamEvent,
-    default_runner_addr, validate_runner_addr,
+    default_runner_addr, prepare_wire_run_request_in, validate_runner_addr,
 };
 pub use snapshot_output::{
     CliJsonStreamEvent, SnapshotCliEvents, SnapshotOutputChunk, SnapshotOutputError,

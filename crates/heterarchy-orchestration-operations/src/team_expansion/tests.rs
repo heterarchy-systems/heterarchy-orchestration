@@ -488,34 +488,19 @@ impl Drop for TemporaryDatabase {
     }
 }
 
-struct TemporarySessionCatalogDirectory {
-    path: PathBuf,
-}
+struct TemporarySessionCatalogSchema(
+    heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema,
+);
 
-impl TemporarySessionCatalogDirectory {
-    fn new() -> Result<Self, IoError> {
-        for _ in 0..64 {
-            let sequence = DATABASE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "team-expansion-session-catalog-{}-{sequence}",
-                std::process::id()
-            ));
-            match std::fs::create_dir(&path) {
-                Ok(()) => return Ok(Self { path }),
-                Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(error),
-            }
-        }
-        Err(IoError::new(
-            ErrorKind::AlreadyExists,
-            "no unique test Session catalog directory",
+impl TemporarySessionCatalogSchema {
+    fn new() -> Result<Self, Box<dyn Error>> {
+        Ok(Self(
+            heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema::create()?,
         ))
     }
-}
 
-impl Drop for TemporarySessionCatalogDirectory {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
+    fn database_url(&self) -> &str {
+        self.0.database_url()
     }
 }
 
@@ -787,11 +772,9 @@ fn assert_rebound_join_source_is_immutable_and_legacy_source_absent(
     role: &str,
     counts_before_replay: [i64; 5],
 ) -> TestResult {
-    let session_directory = TemporarySessionCatalogDirectory::new()?;
-    let mut profiles =
-        AgentProfileCatalog::open(session_directory.path.join("agent-profiles.sqlite3"))?;
-    let mut sessions =
-        AgentSessionCatalog::open(session_directory.path.join("agent-sessions.sqlite3"))?;
+    let session_schema = TemporarySessionCatalogSchema::new()?;
+    let mut profiles = AgentProfileCatalog::open(session_schema.database_url())?;
+    let mut sessions = AgentSessionCatalog::open(session_schema.database_url())?;
     let profile_sessions = create_synthetic_profile_session_pair(
         &mut profiles,
         &mut sessions,
@@ -828,11 +811,9 @@ fn assert_rebound_profile_consumes_assigned_slot_with_new_request(
     catalog: &mut OperationsCatalog,
     slot: TeamExpansionSlotRef,
 ) -> TestResult {
-    let session_directory = TemporarySessionCatalogDirectory::new()?;
-    let mut profiles =
-        AgentProfileCatalog::open(session_directory.path.join("agent-profiles.sqlite3"))?;
-    let mut sessions =
-        AgentSessionCatalog::open(session_directory.path.join("agent-sessions.sqlite3"))?;
+    let session_schema = TemporarySessionCatalogSchema::new()?;
+    let mut profiles = AgentProfileCatalog::open(session_schema.database_url())?;
+    let mut sessions = AgentSessionCatalog::open(session_schema.database_url())?;
     let profile_sessions = create_synthetic_profile_session_pair(
         &mut profiles,
         &mut sessions,
@@ -1769,11 +1750,9 @@ fn capped_create_owner_digest_uses_original_roster_after_rebind_and_cap_change()
         .ok_or("current Orchestrator cannot read capped CREATE")?;
     assert_capped_create_source(&initial_readback, expected_digest, 4)?;
 
-    let session_directory = TemporarySessionCatalogDirectory::new()?;
-    let mut profiles =
-        AgentProfileCatalog::open(session_directory.path.join("agent-profiles.sqlite3"))?;
-    let mut sessions =
-        AgentSessionCatalog::open(session_directory.path.join("agent-sessions.sqlite3"))?;
+    let session_schema = TemporarySessionCatalogSchema::new()?;
+    let mut profiles = AgentProfileCatalog::open(session_schema.database_url())?;
+    let mut sessions = AgentSessionCatalog::open(session_schema.database_url())?;
     let profile_sessions = create_synthetic_profile_session_pair(
         &mut profiles,
         &mut sessions,
@@ -5209,11 +5188,9 @@ fn assert_permanent_transfer_consent_readback(
     );
     replace_team_leader(&catalog.connection, TEAM_ID, MEMBER_FOUR_PARTICIPANT)?;
     prepare_session_rebind_test_columns(&catalog.connection)?;
-    let session_directory = TemporarySessionCatalogDirectory::new()?;
-    let mut profiles =
-        AgentProfileCatalog::open(session_directory.path.join("agent-profiles.sqlite3"))?;
-    let mut sessions =
-        AgentSessionCatalog::open(session_directory.path.join("agent-sessions.sqlite3"))?;
+    let session_schema = TemporarySessionCatalogSchema::new()?;
+    let mut profiles = AgentProfileCatalog::open(session_schema.database_url())?;
+    let mut sessions = AgentSessionCatalog::open(session_schema.database_url())?;
     let session_pair = create_synthetic_profile_session_pair(
         &mut profiles,
         &mut sessions,

@@ -5,7 +5,7 @@ use heterarchy_orchestration_sessions::{
 };
 
 pub(super) fn create(
-    root: &Path,
+    database_url: &str,
     operations: &SourceDispatchFixture,
 ) -> SourceDispatchResult<(
     AgentProfileCatalog,
@@ -13,8 +13,8 @@ pub(super) fn create(
     AgentProfile,
     RegisteredAgentSession,
 )> {
-    let mut profiles = AgentProfileCatalog::open(root.join("profiles.sqlite3"))?;
-    let mut sessions = AgentSessionCatalog::open(root.join("sessions.sqlite3"))?;
+    let mut profiles = AgentProfileCatalog::open(database_url)?;
+    let mut sessions = AgentSessionCatalog::open(database_url)?;
     let profile = profiles
         .create_profile(&CreateAgentProfile::new(
             AgentProfileId::from_uuid(MEMBER_FOUR_PROFILE)?,

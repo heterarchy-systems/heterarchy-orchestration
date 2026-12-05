@@ -793,6 +793,7 @@ mod tests {
     use forge_domain::{
         AgentSessionOpenRequestId, AuthenticatedPrincipal, OpenAgentSession, TimestampMillis,
     };
+    use heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema;
     use heterarchy_orchestration_sessions::{
         AgentProfileCatalog, AgentProfileCreationOrigin, AgentSessionCatalog, CreateAgentProfile,
         link_existing_logical_session,
@@ -803,6 +804,7 @@ mod tests {
         root: std::path::PathBuf,
         profiles: AgentProfileCatalog,
         sessions: AgentSessionCatalog,
+        _pg_schema: TestPostgresSchema,
         operations: OperationsCatalog,
         workspace_id: WorkspaceId,
         profile_id: AgentProfileId,
@@ -815,8 +817,9 @@ mod tests {
             Uuid::now_v7()
         ));
         std::fs::create_dir(&root)?;
-        let mut profiles = AgentProfileCatalog::open(root.join("agent-profiles.sqlite3"))?;
-        let sessions = AgentSessionCatalog::open(root.join("agent-sessions.sqlite3"))?;
+        let pg_schema = TestPostgresSchema::create()?;
+        let mut profiles = AgentProfileCatalog::open(pg_schema.database_url())?;
+        let sessions = AgentSessionCatalog::open(pg_schema.database_url())?;
         let profile_id = AgentProfileId::from_uuid(Uuid::from_u128(0xF101))?;
         let profile = CreateAgentProfile::new(
             profile_id,
@@ -837,6 +840,7 @@ mod tests {
             root,
             profiles,
             sessions,
+            _pg_schema: pg_schema,
             operations,
             workspace_id,
             profile_id,

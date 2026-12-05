@@ -4,12 +4,10 @@ use forge_domain::{
     AgentSessionId, AgentSessionOpenRequestId, AgentSessionRevision, AgentSessionState,
     AuthenticatedPrincipal, OpenAgentSession, RegisteredAgentSession, TimestampMillis,
 };
-use heterarchy_orchestration_sessions::{AgentSessionCatalog, AgentSessionCatalogError};
+use heterarchy_orchestration_sessions::AgentSessionCatalogError;
 use uuid::Uuid;
 
 use crate::{OrchestrationRuntime, RuntimeError};
-
-const SESSION_CATALOG_FILE_NAME: &str = "agent-sessions.sqlite3";
 
 /// Principal-owned lifecycle projection; identifiers confer no permission.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,16 +42,17 @@ impl OrchestrationRuntime {
             return Err(RuntimeError::InvalidInput);
         }
         let observed_at = TimestampMillis::new(now_ms).map_err(|_| RuntimeError::InvalidInput)?;
-        let mut catalog =
-            AgentSessionCatalog::open(self.data_root().join(SESSION_CATALOG_FILE_NAME))
-                .map_err(session_error)?;
-        let outcome = catalog
-            .open_session(&OpenAgentSession::new(
-                AgentSessionId::from_uuid(Uuid::now_v7()),
-                AgentSessionOpenRequestId::from_uuid(request_id),
-                principal,
-                observed_at,
-            ))
+        let command = OpenAgentSession::new(
+            AgentSessionId::from_uuid(Uuid::now_v7()),
+            AgentSessionOpenRequestId::from_uuid(request_id),
+            principal,
+            observed_at,
+        );
+        let outcome = self
+            .sessions
+            .lock()
+            .map_err(|_| RuntimeError::CatalogOwnerPoisoned)?
+            .open_session(&command)
             .map_err(session_error)?;
         Ok(SessionOpenSummary {
             session: session_summary(outcome.session()),
@@ -88,15 +87,11 @@ impl OrchestrationRuntime {
         if request_id.is_nil() {
             return Err(RuntimeError::InvalidInput);
         }
-        let Some(catalog) = AgentSessionCatalog::open_existing_read_only(
-            self.data_root().join(SESSION_CATALOG_FILE_NAME),
-        )
-        .map_err(session_error)?
-        else {
-            return Ok(None);
-        };
-        catalog
-            .resolve_open_request(AgentSessionOpenRequestId::from_uuid(request_id), principal)
+        let open_request_id = AgentSessionOpenRequestId::from_uuid(request_id);
+        self.sessions
+            .lock()
+            .map_err(|_| RuntimeError::CatalogOwnerPoisoned)?
+            .resolve_open_request(open_request_id, principal)
             .map(|session| session.as_ref().map(session_summary))
             .map_err(session_error)
     }
@@ -132,18 +127,14 @@ impl OrchestrationRuntime {
         if session_id.is_nil() {
             return Err(RuntimeError::InvalidInput);
         }
-        let mut catalog =
-            AgentSessionCatalog::open_existing(self.data_root().join(SESSION_CATALOG_FILE_NAME))
-                .map_err(session_error)?
-                .ok_or(RuntimeError::Forbidden)?;
-        catalog
-            .close(
-                AgentSessionId::from_uuid(session_id),
-                principal,
-                AgentSessionRevision::new(expected_revision)
-                    .map_err(|_| RuntimeError::InvalidInput)?,
-                TimestampMillis::new(now_ms).map_err(|_| RuntimeError::InvalidInput)?,
-            )
+        let session_id = AgentSessionId::from_uuid(session_id);
+        let expected_revision =
+            AgentSessionRevision::new(expected_revision).map_err(|_| RuntimeError::InvalidInput)?;
+        let observed_at = TimestampMillis::new(now_ms).map_err(|_| RuntimeError::InvalidInput)?;
+        self.sessions
+            .lock()
+            .map_err(|_| RuntimeError::CatalogOwnerPoisoned)?
+            .close(session_id, principal, expected_revision, observed_at)
             .map(|session| session_summary(&session))
             .map_err(session_error)
     }
@@ -156,13 +147,11 @@ impl OrchestrationRuntime {
         if session_id.is_nil() {
             return Err(RuntimeError::InvalidInput);
         }
-        let catalog = AgentSessionCatalog::open_existing_read_only(
-            self.data_root().join(SESSION_CATALOG_FILE_NAME),
-        )
-        .map_err(session_error)?
-        .ok_or(RuntimeError::Forbidden)?;
-        catalog
-            .resolve(AgentSessionId::from_uuid(session_id), principal)
+        let session_id = AgentSessionId::from_uuid(session_id);
+        self.sessions
+            .lock()
+            .map_err(|_| RuntimeError::CatalogOwnerPoisoned)?
+            .resolve(session_id, principal)
             .map_err(session_error)?
             .ok_or(RuntimeError::Forbidden)
     }

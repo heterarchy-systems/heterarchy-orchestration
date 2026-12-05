@@ -403,7 +403,7 @@ mod tests {
     use forge_domain::{AgentSessionOpenRequestId, AuthenticatedPrincipal, OpenAgentSession};
     use heterarchy_orchestration_sessions::{
         AgentProfileCreationOrigin, AgentSessionCatalog, CreateAgentProfile,
-        link_existing_logical_session,
+        link_existing_logical_session, test_postgres::TestPostgresSchema,
     };
     use rusqlite::params;
     use std::error::Error;
@@ -412,6 +412,7 @@ mod tests {
         root: std::path::PathBuf,
         profiles: AgentProfileCatalog,
         sessions: AgentSessionCatalog,
+        _pg_schema: TestPostgresSchema,
         operations: OperationsCatalog,
         profile_id: AgentProfileId,
         workspace_id: WorkspaceId,
@@ -424,6 +425,7 @@ mod tests {
     struct ProfileSessionSetup {
         profiles: AgentProfileCatalog,
         sessions: AgentSessionCatalog,
+        pg_schema: TestPostgresSchema,
         profile_id: AgentProfileId,
         principal: AuthenticatedPrincipal,
         historical_session: RegisteredAgentSession,
@@ -432,11 +434,10 @@ mod tests {
         current_link: AgentProfileLogicalSessionLink,
     }
 
-    fn prepare_profile_sessions(
-        root: &std::path::Path,
-    ) -> Result<ProfileSessionSetup, Box<dyn Error>> {
-        let mut profiles = AgentProfileCatalog::open(root.join("agent-profiles.sqlite3"))?;
-        let mut sessions = AgentSessionCatalog::open(root.join("agent-sessions.sqlite3"))?;
+    fn prepare_profile_sessions() -> Result<ProfileSessionSetup, Box<dyn Error>> {
+        let pg_schema = TestPostgresSchema::create()?;
+        let mut profiles = AgentProfileCatalog::open(pg_schema.database_url())?;
+        let mut sessions = AgentSessionCatalog::open(pg_schema.database_url())?;
         let profile_id = AgentProfileId::from_uuid(Uuid::from_u128(0xC002))?;
         let profile = CreateAgentProfile::new(
             profile_id,
@@ -494,6 +495,7 @@ mod tests {
         Ok(ProfileSessionSetup {
             profiles,
             sessions,
+            pg_schema,
             profile_id,
             principal,
             historical_session,
@@ -580,12 +582,13 @@ mod tests {
             Uuid::now_v7()
         ));
         std::fs::create_dir(&root)?;
-        let setup = prepare_profile_sessions(&root)?;
+        let setup = prepare_profile_sessions()?;
         let (operations, workspace_id, participation_id) = prepare_workspace(&root, &setup)?;
         Ok(Fixture {
             root,
             profiles: setup.profiles,
             sessions: setup.sessions,
+            _pg_schema: setup.pg_schema,
             operations,
             profile_id: setup.profile_id,
             workspace_id,

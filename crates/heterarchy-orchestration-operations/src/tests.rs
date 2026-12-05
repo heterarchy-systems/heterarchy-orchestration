@@ -3525,9 +3525,10 @@ struct ReplacementIdentitySeed {
     new_link: AgentProfileLogicalSessionLink,
 }
 
-fn replacement_identity_seed(root: &Path) -> Result<ReplacementIdentitySeed, Box<dyn Error>> {
-    let mut profiles = AgentProfileCatalog::open(root.join("agent-profiles.sqlite3"))?;
-    let mut sessions = AgentSessionCatalog::open(root.join("agent-sessions.sqlite3"))?;
+fn replacement_identity_seed() -> Result<ReplacementIdentitySeed, Box<dyn Error>> {
+    let pg_schema = heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema::create()?;
+    let mut profiles = AgentProfileCatalog::open(pg_schema.database_url())?;
+    let mut sessions = AgentSessionCatalog::open(pg_schema.database_url())?;
     let profile_id = AgentProfileId::from_uuid(Uuid::from_u128(0xCD01))?;
     let profile = CreateAgentProfile::new(
         profile_id,
@@ -3607,7 +3608,7 @@ fn ready_replacement_fixture() -> Result<ReadyReplacementFixture, Box<dyn Error>
         .map_err(|error| std::io::Error::other(format!("replacement source fixture: {error}")))?;
     let (catalog_root, catalog_path) = catalog_root(seed)
         .map_err(|error| std::io::Error::other(format!("replacement catalog root: {error}")))?;
-    let identity = replacement_identity_seed(&catalog_root)
+    let identity = replacement_identity_seed()
         .map_err(|error| std::io::Error::other(format!("replacement identity seed: {error}")))?;
     let mut catalog = OperationsCatalog::open(&catalog_path, destination)?;
     let _prepared = catalog.prepare(&source.freeze)?;

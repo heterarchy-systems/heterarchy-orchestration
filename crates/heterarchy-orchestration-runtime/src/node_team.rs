@@ -229,7 +229,9 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let root = std::env::temp_dir().join(format!("node-team-owner-{}", Uuid::now_v7()));
         std::fs::create_dir_all(&root)?;
-        let runtime = OrchestrationRuntime::open(&root)?;
+        let pg_schema =
+            heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema::create()?;
+        let runtime = OrchestrationRuntime::open(&root, pg_schema.database_url())?;
         let scope = NodeTeamBindingScope::new(
             WorkspaceId::from_uuid(Uuid::from_u128(1)),
             ActivityId::from_uuid(Uuid::from_u128(2)),
@@ -280,7 +282,9 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let root = std::env::temp_dir().join(format!("node-team-set-auth-{}", Uuid::now_v7()));
         std::fs::create_dir_all(&root)?;
-        let runtime = OrchestrationRuntime::open(&root)?;
+        let pg_schema =
+            heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema::create()?;
+        let runtime = OrchestrationRuntime::open(&root, pg_schema.database_url())?;
         let scope = node_team_scope()?;
         let source = current_node_team_source(scope);
         let token =
@@ -354,7 +358,9 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let root = std::env::temp_dir().join(format!("node-team-set-source-{}", Uuid::now_v7()));
         std::fs::create_dir_all(&root)?;
-        let runtime = OrchestrationRuntime::open(&root)?;
+        let pg_schema =
+            heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema::create()?;
+        let runtime = OrchestrationRuntime::open(&root, pg_schema.database_url())?;
         let scope = node_team_scope()?;
         let command = node_team_set(scope, None, None)?;
 
@@ -415,7 +421,9 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let root = std::env::temp_dir().join(format!("node-team-set-cas-{}", Uuid::now_v7()));
         std::fs::create_dir_all(&root)?;
-        let runtime = OrchestrationRuntime::open(&root)?;
+        let pg_schema =
+            heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema::create()?;
+        let runtime = OrchestrationRuntime::open(&root, pg_schema.database_url())?;
         let scope = node_team_scope()?;
         let source = current_node_team_source(scope);
 

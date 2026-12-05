@@ -472,13 +472,22 @@ mod tests {
 
     type TestResult = Result<(), Box<dyn Error>>;
 
-    struct TestRoot(PathBuf);
+    struct TestRoot(
+        PathBuf,
+        heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema,
+    );
 
     impl TestRoot {
-        fn new(label: &str) -> Result<Self, std::io::Error> {
+        fn new(label: &str) -> Result<Self, Box<dyn Error>> {
             let root = std::env::temp_dir().join(format!("{label}-{}", Uuid::now_v7()));
             std::fs::create_dir(&root)?;
-            Ok(Self(root))
+            let pg_schema =
+                heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema::create()?;
+            Ok(Self(root, pg_schema))
+        }
+
+        fn database_url(&self) -> &str {
+            self.1.database_url()
         }
     }
 
@@ -556,7 +565,7 @@ mod tests {
     #[test]
     fn snapshot_preparation_commits_happy_path_and_rejects_revision_mismatch() -> TestResult {
         let root = TestRoot::new("autonomy-snapshot-happy")?;
-        let runtime = OrchestrationRuntime::open(&root.0)?;
+        let runtime = OrchestrationRuntime::open(&root.0, root.database_url())?;
         let (pref, prompt_digest) = codex_preference()?;
 
         let created = runtime.create_agent_profile_with_execution_preference(
@@ -621,7 +630,7 @@ mod tests {
     #[test]
     fn snapshot_preparation_rejects_missing_preference_and_disabled_profile() -> TestResult {
         let root = TestRoot::new("autonomy-snapshot-rejections")?;
-        let runtime = OrchestrationRuntime::open(&root.0)?;
+        let runtime = OrchestrationRuntime::open(&root.0, root.database_url())?;
         let (pref, prompt_digest) = codex_preference()?;
 
         let unconfigured = runtime
@@ -672,7 +681,7 @@ mod tests {
     #[test]
     fn workspace_scope_registry_resolves_and_fails_closed_through_runtime() -> TestResult {
         let root = TestRoot::new("autonomy-scope-registry")?;
-        let runtime = OrchestrationRuntime::open(&root.0)?;
+        let runtime = OrchestrationRuntime::open(&root.0, root.database_url())?;
 
         let primary_scope = WorkspaceProjectScope::new(
             Uuid::from_u128(0xC101),
@@ -853,7 +862,7 @@ mod tests {
     #[test]
     fn reviewer_assignment_preserves_self_review_and_unqualified_rejections() -> TestResult {
         let root = TestRoot::new("autonomy-reviewer-rejections")?;
-        let runtime = OrchestrationRuntime::open(&root.0)?;
+        let runtime = OrchestrationRuntime::open(&root.0, root.database_url())?;
         let fixture = ReviewerGateFixture::build()?;
 
         let self_review_outcome =
@@ -904,7 +913,7 @@ mod tests {
     #[test]
     fn reviewer_verdict_gate_enforces_diff_digest_invalidation() -> TestResult {
         let root = TestRoot::new("autonomy-reviewer-gate")?;
-        let runtime = OrchestrationRuntime::open(&root.0)?;
+        let runtime = OrchestrationRuntime::open(&root.0, root.database_url())?;
         let fixture = ReviewerGateFixture::build()?;
 
         seed_interested_reviewer(
@@ -966,7 +975,7 @@ mod tests {
     #[test]
     fn excluded_models_block_snapshot_sealing_without_committing_a_launch() -> TestResult {
         let root = TestRoot::new("autonomy-excluded-models")?;
-        let runtime = OrchestrationRuntime::open(&root.0)?;
+        let runtime = OrchestrationRuntime::open(&root.0, root.database_url())?;
         let (pref, prompt_digest) = codex_preference()?;
 
         let created = runtime.create_agent_profile_with_execution_preference(

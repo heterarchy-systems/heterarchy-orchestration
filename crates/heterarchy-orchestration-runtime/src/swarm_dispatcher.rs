@@ -39,8 +39,8 @@ use uuid::Uuid;
 use crate::execution_supervisor::ExecutionSupervisorError;
 
 pub use dispatcher::{
-    SwarmDispatchTurnRequest, SwarmDispatchedTurnOutcome, SwarmExitClassification, SwarmExitPolicy,
-    SwarmRuntimeDispatcher, SwarmTurnDisposition,
+    SnapshotCommittedHook, SwarmDispatchTurnRequest, SwarmDispatchedTurnOutcome,
+    SwarmExitClassification, SwarmExitPolicy, SwarmRuntimeDispatcher, SwarmTurnDisposition,
 };
 pub use outbox_bridge::{
     AutonomyOutboxApplyReport, AutonomyOutboxBridge, AutonomyOutboxFactKind,

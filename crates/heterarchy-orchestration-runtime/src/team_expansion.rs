@@ -11,15 +11,14 @@ use heterarchy_orchestration_operations::team_expansion::{
     TeamExpansionRevisions, TeamExpansionScope,
 };
 use heterarchy_orchestration_operations::{
-    LegacySlotRecoveryCommand, LegacySlotRecoveryIntent,
-    LegacySlotRecoveryReceipt as OperationsLegacySlotRecoveryReceipt, OperationalActor,
-    OperationsError, TeamCapacityReceipt, TeamCapacitySetCommand, TeamCapacitySnapshot,
-    TeamExpansionApprovalSlotPlan, TeamExpansionApprovalSlotPlanV3, TeamExpansionDecision,
-    TeamExpansionDecisionCommand, TeamExpansionDecisionReceipt, TeamExpansionDecisionV2Command,
-    TeamExpansionDecisionV3Command, TeamExpansionDecisionV3Projection, TeamExpansionRequestCommand,
-    TeamExpansionRequestReceipt, TeamExpansionSlotAssignmentCommand,
-    TeamExpansionSlotAssignmentReceipt, TeamExpansionSlotRef, TeamExpansionWorkspaceTarget,
-    TeamExpansionWorkspaceTargetV3, TeamMemberCapacity, WorkspaceParticipationId,
+    OperationalActor, OperationsError, TeamCapacityReceipt, TeamCapacitySetCommand,
+    TeamCapacitySnapshot, TeamExpansionApprovalSlotPlan, TeamExpansionApprovalSlotPlanV3,
+    TeamExpansionDecision, TeamExpansionDecisionCommand, TeamExpansionDecisionReceipt,
+    TeamExpansionDecisionV2Command, TeamExpansionDecisionV3Command,
+    TeamExpansionDecisionV3Projection, TeamExpansionRequestCommand, TeamExpansionRequestReceipt,
+    TeamExpansionSlotAssignmentCommand, TeamExpansionSlotAssignmentReceipt, TeamExpansionSlotRef,
+    TeamExpansionWorkspaceTarget, TeamExpansionWorkspaceTargetV3, TeamMemberCapacity,
+    WorkspaceParticipationId,
 };
 use uuid::Uuid;
 
@@ -172,50 +171,6 @@ pub struct TeamExpansionDecideV3Spec {
     pub decision: TeamExpansionDecideSpec,
     /// Complete ordered Workspace target plan.
     pub slot_plan: Vec<TeamExpansionDecisionV3SlotSpec>,
-}
-
-/// Exact legacy approval target to recover into a current Workspace hold.
-/// `recovery_request_id` is a new idempotency identity; `approval_id` and
-/// `ordinal` continue to refer to the original approved Team slot.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LegacyTeamExpansionSlotRecoveryIntentSpec {
-    pub recovery_request_id: Uuid,
-    pub approval_id: Uuid,
-    pub ordinal: u8,
-    pub workspace_id: Uuid,
-    pub team_id: Uuid,
-    pub expected_team_revision: u64,
-    pub expected_capacity_revision: u64,
-    pub target_profile_id: Uuid,
-    pub target_participation_id: Uuid,
-}
-
-/// Current Orchestrator operation that recovers one exact pre-hold slot.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RecoverLegacyTeamExpansionSlotSpec {
-    pub actor: TeamExpansionActorTarget,
-    pub intent: LegacyTeamExpansionSlotRecoveryIntentSpec,
-    pub expected_leadership_revision: i64,
-}
-
-fn legacy_slot_recovery_intent(
-    spec: LegacyTeamExpansionSlotRecoveryIntentSpec,
-) -> Result<LegacySlotRecoveryIntent, RuntimeError> {
-    let target_participation_id = WorkspaceParticipationId::from_uuid(spec.target_participation_id)
-        .map_err(RuntimeError::persistence)?;
-    let scope = TeamExpansionScope::new(
-        WorkspaceId::from_uuid(require_identity(spec.workspace_id)?),
-        require_identity(spec.team_id)?,
-    );
-    Ok(LegacySlotRecoveryIntent::from_recovery_identity(
-        require_identity(spec.recovery_request_id)?,
-        TeamExpansionSlotRef::new(require_identity(spec.approval_id)?, spec.ordinal),
-        scope,
-        spec.expected_team_revision,
-        spec.expected_capacity_revision,
-        require_identity(spec.target_profile_id)?,
-        target_participation_id,
-    ))
 }
 
 fn team_expansion_v2_command(
@@ -691,60 +646,6 @@ impl OrchestrationRuntime {
         self.require_participation(participation, principal)?;
         self.catalog()?
             .team_expansion_decision_v3_projection(workspace_id, decision_id, reader)
-            .map_err(RuntimeError::persistence)
-    }
-
-    /// Recover one exact pre-hold legacy approval slot as a current Workspace
-    /// reservation. The recovery ID is new; the original decision ID/ordinal
-    /// remains unchanged.
-    ///
-    /// # Errors
-    /// Rejects a non-Orchestrator, nonlegacy/used slot, stale revisions,
-    /// ineligible or already-homed target, or unconfirmed commit.
-    pub fn recover_legacy_team_expansion_slot(
-        &self,
-        spec: RecoverLegacyTeamExpansionSlotSpec,
-        principal: AuthenticatedPrincipal,
-    ) -> Result<OperationsLegacySlotRecoveryReceipt, RuntimeError> {
-        let workspace_id = WorkspaceId::from_uuid(require_identity(spec.actor.workspace_id)?);
-        if workspace_id.into_uuid() != spec.intent.workspace_id {
-            return Err(RuntimeError::InvalidInput);
-        }
-        let (actor, participation) = resolve_actor(spec.actor)?;
-        self.require_participation(participation, principal)?;
-        if spec.expected_leadership_revision <= 0 {
-            return Err(RuntimeError::InvalidInput);
-        }
-        let intent = legacy_slot_recovery_intent(spec.intent)?;
-        let command =
-            LegacySlotRecoveryCommand::new(intent, spec.expected_leadership_revision, actor);
-        self.catalog()?
-            .recover_legacy_team_expansion_slot(&command, trusted_server_time)
-            .map_err(RuntimeError::persistence)
-    }
-
-    /// Read the exact source approval and target intent independently of the
-    /// current reader Session. Operations authorizes the original issuer or a
-    /// current Workspace Orchestrator; this call cannot perform a recovery.
-    ///
-    /// # Errors
-    /// Rejects a foreign Workspace, inaccessible reader, or corrupt recovery
-    /// history.
-    pub fn legacy_team_expansion_slot_recovery(
-        &self,
-        reader: TeamExpansionActorTarget,
-        intent: LegacyTeamExpansionSlotRecoveryIntentSpec,
-        principal: AuthenticatedPrincipal,
-    ) -> Result<Option<OperationsLegacySlotRecoveryReceipt>, RuntimeError> {
-        let workspace_id = WorkspaceId::from_uuid(require_identity(reader.workspace_id)?);
-        if workspace_id.into_uuid() != intent.workspace_id {
-            return Err(RuntimeError::InvalidInput);
-        }
-        let (reader, participation) = resolve_actor(reader)?;
-        self.require_participation(participation, principal)?;
-        let intent = legacy_slot_recovery_intent(intent)?;
-        self.catalog()?
-            .legacy_team_expansion_slot_recovery(&intent, reader)
             .map_err(RuntimeError::persistence)
     }
 

@@ -446,7 +446,9 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let root = std::env::temp_dir().join(format!("agent-request-intent-{}", Uuid::now_v7()));
         std::fs::create_dir_all(&root)?;
-        let runtime = OrchestrationRuntime::open(&root)?;
+        let pg_schema =
+            heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema::create()?;
+        let runtime = OrchestrationRuntime::open(&root, pg_schema.database_url())?;
         let workspace_id = Uuid::from_u128(0xA101);
         let request_id = Uuid::from_u128(0xA105);
         let command = AgentRequestSubmit {

@@ -1,0 +1,387 @@
+# Heterarchy Active Model Catalog (Single Source of Truth)
+#
+# Loaded at Orchestration backend startup (fail-closed) and hot-reloaded on save.
+# Override the runtime path with HETERARCHY_MODEL_CATALOG_PATH.
+# Custom effect keys under [effects.<key>] may specify `runner_effort` from the
+# closed CLI set: minimal, low, medium, high, xhigh, max, extra, ultra, flash.
+
+schema_version = 1
+catalog_version = "2026.12.1"
+default_model_id = "gpt-6.2-astra"
+default_discussion_assistant_model_id = "gpt-6.1-terra"
+discussion_assistant_model_ids = [
+  "gpt-6.1-terra",
+  "gpt-6-luna",
+  "gemini-4-hydrogen",
+  "gemini-4-neon",
+  "claude-sonnet-5-5",
+  "claude-haiku-5-5",
+]
+
+[discussion_seat_defaults]
+a = "gpt-6.2-sol"
+moderator = "gpt-6.2-astra"
+b = "gpt-6.1-terra"
+
+[effects.minimal]
+title = "Minimal"
+
+[effects.low]
+title = "Low"
+
+[effects.medium]
+title = "Medium"
+
+[effects.high]
+title = "High"
+
+[effects.xhigh]
+title = "xhigh"
+
+[effects.ultra]
+title = "Ultra"
+
+[effects.max]
+title = "max"
+
+[effects.extra]
+title = "Extra High"
+
+[effects.flash]
+title = "Flash"
+
+[[models]]
+id = "gpt-6.2-sol"
+provider = "codex"
+display_name = "GPT-6.2 Sol"
+supports_fast_mode = true
+strength_label = "계약·심층 검증"
+effects = ["low", "medium", "high", "xhigh", "ultra"]
+default_effect = "xhigh"
+
+[models.role_affinity]
+coordinator = 82
+leader_candidate = 88
+worker = 76
+verifier = 100
+
+[models.recommended_effects]
+coordinator = "high"
+leader_candidate = "xhigh"
+worker = "high"
+verifier = "xhigh"
+
+[[models]]
+id = "gpt-6.2-astra"
+provider = "codex"
+display_name = "GPT-6.2 Astra"
+supports_fast_mode = true
+strength_label = "총괄·작업 분해"
+effects = ["low", "medium", "high", "xhigh", "ultra"]
+default_effect = "high"
+
+[models.role_affinity]
+coordinator = 100
+leader_candidate = 95
+worker = 84
+verifier = 84
+
+[models.recommended_effects]
+coordinator = "high"
+leader_candidate = "high"
+worker = "high"
+verifier = "xhigh"
+
+[[models]]
+id = "gpt-6.1-terra"
+provider = "codex"
+display_name = "GPT-6.1 Terra"
+supports_fast_mode = true
+strength_label = "고속 구현·리팩터"
+effects = ["low", "medium", "high", "xhigh", "ultra"]
+default_effect = "high"
+
+[models.role_affinity]
+coordinator = 74
+leader_candidate = 76
+worker = 94
+verifier = 72
+
+[models.recommended_effects]
+coordinator = "high"
+leader_candidate = "high"
+worker = "high"
+verifier = "xhigh"
+
+[[models]]
+id = "gpt-6.1-sol"
+provider = "codex"
+display_name = "GPT-6.1 Sol"
+supports_fast_mode = true
+strength_label = "기술 계약 리뷰"
+effects = ["low", "medium", "high", "xhigh", "ultra"]
+default_effect = "xhigh"
+
+[models.role_affinity]
+coordinator = 78
+leader_candidate = 84
+worker = 74
+verifier = 94
+
+[models.recommended_effects]
+coordinator = "high"
+leader_candidate = "xhigh"
+worker = "high"
+verifier = "xhigh"
+
+[[models]]
+id = "gpt-6-astra"
+provider = "codex"
+display_name = "GPT-6 Astra"
+supports_fast_mode = true
+strength_label = "광역 조율·계획"
+effects = ["minimal", "low", "medium", "high", "xhigh", "ultra"]
+default_effect = "high"
+
+[models.role_affinity]
+coordinator = 90
+leader_candidate = 86
+worker = 78
+verifier = 78
+
+[models.recommended_effects]
+coordinator = "high"
+leader_candidate = "high"
+worker = "high"
+verifier = "high"
+
+[[models]]
+id = "gpt-6-luna"
+provider = "codex"
+display_name = "GPT-6 Luna"
+supports_fast_mode = true
+strength_label = "격리 구현·실행"
+effects = ["low", "medium", "high", "xhigh", "max"]
+default_effect = "max"
+
+[models.role_affinity]
+coordinator = 72
+leader_candidate = 82
+worker = 100
+verifier = 78
+
+[models.recommended_effects]
+coordinator = "high"
+leader_candidate = "max"
+worker = "max"
+verifier = "max"
+
+[[models]]
+id = "agy/claude-opus-5-5"
+provider = "agy"
+display_name = "Claude Opus 5.5 (AGY)"
+supports_fast_mode = false
+strength_label = "심층 설계·조율 (AGY)"
+effects = ["low", "medium", "high"]
+default_effect = "high"
+
+[models.role_affinity]
+coordinator = 88
+leader_candidate = 88
+worker = 80
+verifier = 88
+
+[models.recommended_effects]
+coordinator = "high"
+leader_candidate = "high"
+worker = "high"
+verifier = "high"
+
+[[models]]
+id = "agy/claude-sonnet-5-5"
+provider = "agy"
+display_name = "Claude Sonnet 5.5 (AGY)"
+supports_fast_mode = false
+strength_label = "정밀 코드 구현 (AGY)"
+effects = ["low", "medium", "high"]
+default_effect = "high"
+
+[models.role_affinity]
+coordinator = 74
+leader_candidate = 76
+worker = 86
+verifier = 76
+
+[models.recommended_effects]
+coordinator = "high"
+leader_candidate = "high"
+worker = "high"
+verifier = "high"
+
+[[models]]
+id = "gemini-4-hydrogen"
+provider = "agy"
+display_name = "Gemini 4 Hydrogen"
+supports_fast_mode = false
+strength_label = "초심층 추론·감사"
+effects = ["low", "medium", "high", "extra"]
+default_effect = "extra"
+
+[models.role_affinity]
+coordinator = 88
+leader_candidate = 90
+worker = 80
+verifier = 98
+
+[models.recommended_effects]
+coordinator = "high"
+leader_candidate = "extra"
+worker = "high"
+verifier = "extra"
+
+[[models]]
+id = "gemini-4-neon"
+provider = "agy"
+display_name = "Gemini 4 Neon"
+supports_fast_mode = false
+strength_label = "다중모듈 리드·설계"
+effects = ["low", "medium", "high", "extra"]
+default_effect = "extra"
+
+[models.role_affinity]
+coordinator = 96
+leader_candidate = 100
+worker = 90
+verifier = 88
+
+[models.recommended_effects]
+coordinator = "extra"
+leader_candidate = "extra"
+worker = "high"
+verifier = "extra"
+
+[[models]]
+id = "gemini-4-carbon"
+provider = "agy"
+display_name = "Gemini 4 Carbon"
+supports_fast_mode = false
+strength_label = "균형 구현·탐색"
+effects = ["low", "medium", "high"]
+default_effect = "high"
+
+[models.role_affinity]
+coordinator = 80
+leader_candidate = 82
+worker = 96
+verifier = 78
+
+[models.recommended_effects]
+coordinator = "high"
+leader_candidate = "high"
+worker = "high"
+verifier = "high"
+
+[[models]]
+id = "gemini-4-argon"
+provider = "agy"
+display_name = "Gemini 4 Argon"
+supports_fast_mode = false
+strength_label = "고속 병렬 실행"
+effects = ["low", "medium", "high"]
+default_effect = "medium"
+
+[models.role_affinity]
+coordinator = 66
+leader_candidate = 70
+worker = 86
+verifier = 66
+
+[models.recommended_effects]
+coordinator = "high"
+leader_candidate = "high"
+worker = "medium"
+verifier = "high"
+
+[[models]]
+id = "claude-fable-5-2"
+provider = "claude"
+display_name = "Claude Fable 5.2"
+supports_fast_mode = true
+strength_label = "초심층 추론·난제 해결"
+effects = ["low", "medium", "high", "xhigh", "max"]
+default_effect = "high"
+
+[models.role_affinity]
+coordinator = 90
+leader_candidate = 92
+worker = 84
+verifier = 93
+
+[models.recommended_effects]
+coordinator = "high"
+leader_candidate = "xhigh"
+worker = "high"
+verifier = "xhigh"
+
+[[models]]
+id = "claude-opus-5-5"
+provider = "claude"
+display_name = "Claude Opus 5.5"
+supports_fast_mode = true
+strength_label = "심층 설계·조율"
+effects = ["low", "medium", "high", "xhigh", "max"]
+default_effect = "high"
+
+[models.role_affinity]
+coordinator = 95
+leader_candidate = 94
+worker = 82
+verifier = 94
+
+[models.recommended_effects]
+coordinator = "high"
+leader_candidate = "high"
+worker = "high"
+verifier = "high"
+
+[[models]]
+id = "claude-sonnet-5-5"
+provider = "claude"
+display_name = "Claude Sonnet 5.5"
+supports_fast_mode = true
+strength_label = "정밀 코드 구현"
+effects = ["low", "medium", "high", "xhigh", "max"]
+default_effect = "high"
+
+[models.role_affinity]
+coordinator = 78
+leader_candidate = 80
+worker = 94
+verifier = 80
+
+[models.recommended_effects]
+coordinator = "high"
+leader_candidate = "high"
+worker = "high"
+verifier = "high"
+
+[[models]]
+id = "claude-haiku-5-5"
+provider = "claude"
+display_name = "Claude Haiku 5.5"
+supports_fast_mode = true
+strength_label = "고속 탐색·응답"
+effects = ["low", "medium", "high", "xhigh", "max"]
+default_effect = "medium"
+
+[models.role_affinity]
+coordinator = 68
+leader_candidate = 70
+worker = 84
+verifier = 68
+
+[models.recommended_effects]
+coordinator = "high"
+leader_candidate = "high"
+worker = "medium"
+verifier = "high"

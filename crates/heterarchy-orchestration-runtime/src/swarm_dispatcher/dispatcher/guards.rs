@@ -2,6 +2,7 @@
 //! drop-safe `WORKING` turn recovery when caller futures panic or abort.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use forge_domain::WorkspaceId;
@@ -21,6 +22,7 @@ pub(super) struct InflightTurnEntry {
     pub(super) cancellation: ExecutionCancellation,
     pub(super) completed: Arc<Notify>,
     pub(super) prepared_snapshot_id: Arc<Mutex<Option<Uuid>>>,
+    pub(super) requeue_on_cancel: Arc<AtomicBool>,
 }
 
 impl InflightTurnEntry {
@@ -29,6 +31,10 @@ impl InflightTurnEntry {
             .lock()
             .ok()
             .and_then(|guard| *guard)
+    }
+
+    pub(super) fn mark_requeue_on_cancel(&self) {
+        self.requeue_on_cancel.store(true, Ordering::Release);
     }
 }
 
@@ -39,6 +45,7 @@ pub(super) struct InflightMemberGuard {
     key: (Uuid, Uuid),
     completed: Arc<Notify>,
     prepared_snapshot_id: Arc<Mutex<Option<Uuid>>>,
+    requeue_on_cancel: Arc<AtomicBool>,
 }
 
 impl InflightMemberGuard {
@@ -51,6 +58,7 @@ impl InflightMemberGuard {
         let cancellation = ExecutionCancellation::new();
         let completed = Arc::new(Notify::new());
         let prepared_snapshot_id = Arc::new(Mutex::new(None));
+        let requeue_on_cancel = Arc::new(AtomicBool::new(false));
         let mut guard = inflight
             .lock()
             .map_err(|_| SwarmDispatchError::InflightGuardPoisoned)?;
@@ -66,6 +74,7 @@ impl InflightMemberGuard {
                 cancellation: cancellation.clone(),
                 completed: Arc::clone(&completed),
                 prepared_snapshot_id: Arc::clone(&prepared_snapshot_id),
+                requeue_on_cancel: Arc::clone(&requeue_on_cancel),
             },
         );
         drop(guard);
@@ -75,6 +84,7 @@ impl InflightMemberGuard {
                 key,
                 completed,
                 prepared_snapshot_id,
+                requeue_on_cancel,
             },
             cancellation,
         ))
@@ -84,6 +94,10 @@ impl InflightMemberGuard {
         if let Ok(mut guard) = self.prepared_snapshot_id.lock() {
             *guard = Some(snapshot_id);
         }
+    }
+
+    pub(super) fn requeue_on_cancel(&self) -> bool {
+        self.requeue_on_cancel.load(Ordering::Acquire)
     }
 }
 

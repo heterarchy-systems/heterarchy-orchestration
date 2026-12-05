@@ -33,6 +33,7 @@ const MAX_EVENT_LINE_BYTES: usize = 64 * 1024;
 const MAX_OUTPUT_EVENTS: usize = 2_048;
 const MAX_OUTPUT_CHUNK_BYTES: usize = 32 * 1024;
 const MAX_DRAIN_BYTES_PER_STREAM: usize = 256 * 1024;
+const MAX_TERMINAL_DRAIN_PASSES: usize = 8;
 const READ_BUFFER_BYTES: usize = 8 * 1024;
 
 /// Normalized event parsed from a native Codex JSONL or Agy stream-json line.
@@ -2394,14 +2395,28 @@ impl SnapshotOutputCapture {
     }
 
     pub(super) fn drain_available(&mut self) -> Result<(), SnapshotOutputError> {
-        self.drain_stdout()?;
+        let _ = self.drain_stdout()?;
         self.drain_agy_transcript(false)?;
-        self.drain_stderr()?;
+        let _ = self.drain_stderr()?;
+        Ok(())
+    }
+
+    fn drain_available_terminal_bounded(&mut self) -> Result<(), SnapshotOutputError> {
+        for _ in 0..MAX_TERMINAL_DRAIN_PASSES {
+            let stdout_bytes = self.drain_stdout()?;
+            let stderr_bytes = self.drain_stderr()?;
+            if stdout_bytes == 0 && stderr_bytes == 0 {
+                break;
+            }
+            if self.stdout_reader.is_none() && self.stderr_reader.is_none() {
+                break;
+            }
+        }
         Ok(())
     }
 
     pub(super) fn mark_process_completed(&mut self) -> Result<(), SnapshotOutputError> {
-        self.drain_available()?;
+        self.drain_available_terminal_bounded()?;
         self.drain_agy_transcript(true)?;
         // Immediately close any still-open capture sockets so a live child
         // blocked writing to stdout/stderr receives `EPIPE`/`SIGPIPE` and can
@@ -2471,9 +2486,10 @@ impl SnapshotOutputCapture {
         )
     }
 
-    fn drain_stdout(&mut self) -> Result<(), SnapshotOutputError> {
+    fn drain_stdout(&mut self) -> Result<usize, SnapshotOutputError> {
         let mut buffer = [0_u8; READ_BUFFER_BYTES];
         let mut remaining = MAX_DRAIN_BYTES_PER_STREAM;
+        let mut total_read = 0_usize;
         while remaining > 0 {
             let read_result = match self.stdout_reader.as_mut() {
                 Some(reader) => {
@@ -2498,6 +2514,7 @@ impl SnapshotOutputCapture {
                     break;
                 }
                 Ok(read) => {
+                    total_read = total_read.saturating_add(read);
                     remaining = remaining.saturating_sub(read);
                     let events = self.parser.push(&buffer[..read], self.engine);
                     self.append_events(events)?;
@@ -2528,12 +2545,13 @@ impl SnapshotOutputCapture {
                 }
             }
         }
-        Ok(())
+        Ok(total_read)
     }
 
-    fn drain_stderr(&mut self) -> Result<(), SnapshotOutputError> {
+    fn drain_stderr(&mut self) -> Result<usize, SnapshotOutputError> {
         let mut buffer = [0_u8; READ_BUFFER_BYTES];
         let mut remaining = MAX_DRAIN_BYTES_PER_STREAM;
+        let mut total_read = 0_usize;
         while remaining > 0 {
             let read_result = match self.stderr_reader.as_mut() {
                 Some(reader) => {
@@ -2555,6 +2573,7 @@ impl SnapshotOutputCapture {
                     break;
                 }
                 Ok(read) => {
+                    total_read = total_read.saturating_add(read);
                     remaining = remaining.saturating_sub(read);
                     self.state
                         .lock()
@@ -2581,7 +2600,7 @@ impl SnapshotOutputCapture {
                 }
             }
         }
-        Ok(())
+        Ok(total_read)
     }
 
     fn append_events(
@@ -2758,19 +2777,28 @@ impl Drop for SnapshotOutputCapture {
             self.store.remove(self.snapshot_id);
             return;
         }
-        let _ = self.drain_available();
+        let _ = self.drain_available_terminal_bounded();
+        let _ = self.drain_agy_transcript(true);
+        let dropped_stdout = self.stdout_reader.take().is_some();
+        let dropped_stderr = self.stderr_reader.take().is_some();
+        let _ = self.stdout_child.take();
+        let _ = self.stderr_child.take();
+        if dropped_stdout && let Some(events) = self.parser.finish(self.engine) {
+            let _ = self.append_events(events);
+        }
         let persisted = if let Ok(mut state) = self.state.lock() {
-            if self.stdout_reader.is_some() {
+            if dropped_stdout {
                 state.streams.stdout = OutputStreamState::Failed;
                 state.mark_stdout_truncated();
             }
-            if self.stderr_reader.is_some() {
+            if dropped_stderr {
                 state.streams.stderr = OutputStreamState::Failed;
                 state.mark_diagnostic_truncated();
             }
             if state.process == ProcessCaptureState::Running {
                 state.process = ProcessCaptureState::Abandoned;
             }
+            state.append_failure_diagnostics_if_closed(self.engine);
             state.append_truncation_marker_if_finished();
             (!self.persisted && self.store.has_persistence())
                 .then(|| state.to_persisted(self.snapshot_id))
@@ -3142,7 +3170,7 @@ mod tests {
             "beta ".repeat(45),
         );
         let long_command = format!(
-            "find /workspace/herterarchy -maxdepth 4 -name '*.rs' -o -name '*.tsx' | head -n 50 # {}",
+            "find /workspace/heterarchy -maxdepth 4 -name '*.rs' -o -name '*.tsx' | head -n 50 # {}",
             "segment_".repeat(30),
         );
         let line = serde_json::json!({
@@ -3789,6 +3817,52 @@ mod tests {
                 response: Some("auth expired".to_owned()),
                 thinking_tokens: 0,
             }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dropped_capture_flushes_trailing_partial_line_and_failure_diagnostics() -> TestResult {
+        let snapshot_id = Uuid::from_u128(0xA901);
+        let attempt_key = attempt_key()?;
+        let store = SnapshotOutputStore::default();
+        let mut capture = store.begin_capture(snapshot_id, attempt_key, CliEngine::Agy)?;
+        capture.retain();
+        let mut stdout = capture
+            .stdout_child
+            .take()
+            .ok_or("expected stdout fixture writer")?;
+        let mut stderr = capture
+            .stderr_child
+            .take()
+            .ok_or("expected stderr fixture writer")?;
+        // Write a valid JSONL result WITHOUT trailing newline and keep writer sockets open to
+        // simulate an abrupt process abort / handle drop before EOF.
+        stdout.write_all(
+            b"{\"event\":\"result\",\"result\":{\"status\":\"ERROR\",\"error\":\"killed\"}}",
+        )?;
+        stderr.write_all(b"error: process terminated by signal\n")?;
+        drop(capture);
+        drop(stdout);
+        drop(stderr);
+
+        let chunk = store
+            .read(snapshot_id, attempt_key, 0)?
+            .ok_or("expected closed chunk after capture drop")?;
+        assert!(chunk.closed());
+        assert!(
+            chunk
+                .text()
+                .contains("[RESULT:agy] status=ERROR thinking_tokens=0 :: killed"),
+            "trailing unterminated JSONL line was not flushed on drop: {:?}",
+            chunk.text()
+        );
+        assert!(
+            chunk
+                .text()
+                .contains("[STDERR:agy] error: process terminated by signal"),
+            "stderr diagnostics were not surfaced on drop: {:?}",
+            chunk.text()
         );
         Ok(())
     }

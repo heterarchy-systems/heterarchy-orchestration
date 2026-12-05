@@ -217,7 +217,12 @@ async fn runtime_scenarios(cluster: &mut Cluster) -> TestResult {
     // contract, admits only with Broker-confirmed ownership, and fails closed.
     let runtime_root = cluster.root.join("runtime");
     std::fs::create_dir_all(&runtime_root)?;
-    let runtime = OrchestrationRuntime::open_with_broker_cluster(&runtime_root, config)?;
+    let pg_schema = heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema::create()?;
+    let runtime = OrchestrationRuntime::open_with_broker_cluster(
+        &runtime_root,
+        pg_schema.database_url(),
+        config,
+    )?;
     runtime.ensure_broker_owner().await?;
     runtime.ensure_broker_owner().await?;
 
@@ -244,7 +249,11 @@ async fn runtime_scenarios(cluster: &mut Cluster) -> TestResult {
     // Restarted runtime process (new instance) takes over 1 -> 2.
     let runtime_destination = runtime.destination_id();
     drop(runtime);
-    let reopened = OrchestrationRuntime::open_with_broker_cluster(&runtime_root, config)?;
+    let reopened = OrchestrationRuntime::open_with_broker_cluster(
+        &runtime_root,
+        pg_schema.database_url(),
+        config,
+    )?;
     reopened.ensure_broker_owner().await?;
     reopened.ensure_broker_owner().await?;
 

@@ -199,13 +199,22 @@ mod tests {
     use crate::AgentProfileCreateCommand;
     use std::{error::Error, path::PathBuf};
 
-    struct TestRoot(PathBuf);
+    struct TestRoot(
+        PathBuf,
+        heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema,
+    );
 
     impl TestRoot {
-        fn new(label: &str) -> Result<Self, std::io::Error> {
+        fn new(label: &str) -> Result<Self, Box<dyn Error>> {
             let root = std::env::temp_dir().join(format!("{label}-{}", Uuid::now_v7()));
             std::fs::create_dir(&root)?;
-            Ok(Self(root))
+            let pg_schema =
+                heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema::create()?;
+            Ok(Self(root, pg_schema))
+        }
+
+        fn database_url(&self) -> &str {
+            self.1.database_url()
         }
     }
 
@@ -278,7 +287,7 @@ mod tests {
     fn workspace_projection_reads_profile_and_rejects_missing_participation_profile()
     -> Result<(), Box<dyn Error>> {
         let root = TestRoot::new("workspace-profile-projection")?;
-        let runtime = OrchestrationRuntime::open(&root.0)?;
+        let runtime = OrchestrationRuntime::open(&root.0, root.database_url())?;
         let profile = runtime
             .create_agent_profile(AgentProfileCreateCommand {
                 request_id: Uuid::from_u128(0xA201),
@@ -361,7 +370,7 @@ mod tests {
     fn batched_workspace_projection_handles_empty_and_multi_profile_ordering()
     -> Result<(), Box<dyn Error>> {
         let root = TestRoot::new("batched-workspace-projection")?;
-        let runtime = OrchestrationRuntime::open(&root.0)?;
+        let runtime = OrchestrationRuntime::open(&root.0, root.database_url())?;
         let workspace_id = Uuid::from_u128(0xA301);
 
         let empty = runtime.workspace_profile_projection(workspace_id)?;

@@ -755,7 +755,9 @@ mod tests {
         }
         let root = std::env::temp_dir().join(format!("leadership-send-{}", Uuid::now_v7()));
         std::fs::create_dir(&root)?;
-        let runtime = OrchestrationRuntime::open(&root)?;
+        let pg_schema =
+            heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema::create()?;
+        let runtime = OrchestrationRuntime::open(&root, pg_schema.database_url())?;
         require_send(runtime.confirm_elected_leader(
             FencedConfirmCommand {
                 scope: LeadershipScope::workspace(WorkspaceId::from_uuid(Uuid::now_v7())),
@@ -781,7 +783,9 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let root = std::env::temp_dir().join(format!("leadership-source-check-{}", Uuid::now_v7()));
         std::fs::create_dir(&root)?;
-        let runtime = OrchestrationRuntime::open(&root)?;
+        let pg_schema =
+            heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema::create()?;
+        let runtime = OrchestrationRuntime::open(&root, pg_schema.database_url())?;
         let request_id = Uuid::now_v7();
         let executor = tokio::runtime::Builder::new_current_thread().build()?;
         let result = executor.block_on(runtime.confirm_elected_leader(

@@ -959,13 +959,14 @@ mod tests {
     use forge_domain::{AgentSessionOpenRequestId, OpenAgentSession};
     use heterarchy_orchestration_sessions::{
         AgentProfileCatalog, AgentProfileCreationOrigin, AgentSessionCatalog, CreateAgentProfile,
-        link_existing_logical_session,
+        link_existing_logical_session, test_postgres::TestPostgresSchema,
     };
     use std::error::Error;
 
     struct RebindFixture {
         root: std::path::PathBuf,
         profiles: AgentProfileCatalog,
+        _pg_schema: TestPostgresSchema,
         operations: OperationsCatalog,
         profile_id: AgentProfileId,
         workspace_id: WorkspaceId,
@@ -978,6 +979,7 @@ mod tests {
 
     struct ProfileSessionFixture {
         profiles: AgentProfileCatalog,
+        pg_schema: TestPostgresSchema,
         profile_id: AgentProfileId,
         old_session: RegisteredAgentSession,
         new_session: RegisteredAgentSession,
@@ -985,11 +987,10 @@ mod tests {
         new_link: AgentProfileLogicalSessionLink,
     }
 
-    fn create_profile_sessions(
-        root: &std::path::Path,
-    ) -> Result<ProfileSessionFixture, Box<dyn Error>> {
-        let mut profiles = AgentProfileCatalog::open(root.join("agent-profiles.sqlite3"))?;
-        let mut sessions = AgentSessionCatalog::open(root.join("agent-sessions.sqlite3"))?;
+    fn create_profile_sessions() -> Result<ProfileSessionFixture, Box<dyn Error>> {
+        let pg_schema = TestPostgresSchema::create()?;
+        let mut profiles = AgentProfileCatalog::open(pg_schema.database_url())?;
+        let mut sessions = AgentSessionCatalog::open(pg_schema.database_url())?;
         let profile_id = AgentProfileId::from_uuid(Uuid::from_u128(0xD001))?;
         let profile = CreateAgentProfile::new(
             profile_id,
@@ -1044,6 +1045,7 @@ mod tests {
         .link();
         Ok(ProfileSessionFixture {
             profiles,
+            pg_schema,
             profile_id,
             old_session,
             new_session,
@@ -1111,7 +1113,7 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("orchestration-session-rebind-{}", Uuid::now_v7()));
         std::fs::create_dir(&root)?;
-        let profile_sessions = create_profile_sessions(&root)?;
+        let profile_sessions = create_profile_sessions()?;
         let (operations, workspace_id, participant_id, participation_id) =
             create_workspace_participation(
                 &root,
@@ -1122,6 +1124,7 @@ mod tests {
         Ok(RebindFixture {
             root,
             profiles: profile_sessions.profiles,
+            _pg_schema: profile_sessions.pg_schema,
             operations,
             profile_id: profile_sessions.profile_id,
             workspace_id,

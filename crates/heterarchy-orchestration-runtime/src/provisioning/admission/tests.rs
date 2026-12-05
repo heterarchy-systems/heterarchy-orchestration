@@ -10,7 +10,8 @@ use uuid::Uuid;
 fn exact_recovery_requires_owned_session_and_matches_full_intent() -> Result<(), Box<dyn Error>> {
     let root = std::env::temp_dir().join(format!("request-admission-recovery-{}", Uuid::now_v7()));
     std::fs::create_dir(&root)?;
-    let runtime = OrchestrationRuntime::open(&root)?;
+    let pg_schema = heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema::create()?;
+    let runtime = OrchestrationRuntime::open(&root, pg_schema.database_url())?;
     let principal =
         AuthenticatedPrincipal::DirectToken(DirectTokenId::from_uuid(Uuid::from_u128(10)));
     let issued = runtime.open_session(Uuid::from_u128(11), principal, 100)?;

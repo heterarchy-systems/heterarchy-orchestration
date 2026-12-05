@@ -26,12 +26,13 @@ use super::{
     CliExecutableResolver, CliExecutionContext, is_path_under_excluded_root,
     parse_excluded_build_root_spec, validate_attached_image_paths,
 };
+use crate::swarm_autonomous::model_catalog::{ModelCatalog, active_model_catalog};
 
 /// Default loopback socket address for the `heterarchy-runner` daemon.
 pub const DEFAULT_RUNNER_ADDR: &str = "127.0.0.1:8800";
 
-/// Maximum UTF-8 byte length permitted by `heterarchy-runner` for one prompt (`256 KiB`).
-pub const MAX_RUNNER_PROMPT_BYTES: usize = 256 * 1024;
+/// Maximum UTF-8 byte length permitted by `heterarchy-runner` for one prompt (`768 KiB`).
+pub const MAX_RUNNER_PROMPT_BYTES: usize = 768 * 1024;
 
 const DEFAULT_CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_RUN_TIMEOUT: Duration = Duration::from_hours(24);
@@ -41,7 +42,7 @@ const RUN_TIMEOUT_GRACE: Duration = Duration::from_secs(5);
 const CLIENT_CONCURRENCY: usize = 16;
 const MAX_HEADERS: usize = 32;
 const MAX_HEADER_BYTES: usize = 8 * 1024;
-const MAX_REQUEST_BYTES: usize = 512 * 1024;
+const MAX_REQUEST_BYTES: usize = 1536 * 1024;
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Return the default loopback `heterarchy-runner` socket address (`127.0.0.1:8800`).
@@ -659,13 +660,31 @@ fn validate_optional_nonempty(value: Option<&str>) -> Result<(), RunnerClientErr
     Ok(())
 }
 
+fn strip_provider_namespace(model: &str) -> &str {
+    for prefix in ["agy/", "claude/"] {
+        if let Some(head) = model.get(..prefix.len())
+            && head.eq_ignore_ascii_case(prefix)
+        {
+            return &model[prefix.len()..];
+        }
+    }
+    model
+}
+
 fn validate_run_request(request: &CliRunRequest) -> Result<Vec<String>, RunnerClientError> {
     validate_run_id(&request.run_id)?;
-    if request.model_id.trim().is_empty()
-        || request.model_id.contains('\0')
-        || heterarchy_orchestration_sessions::is_retired_model_id(&request.model_id)
-        || request.effect.trim().is_empty()
-        || request.effect.contains('\0')
+    let model = request.model_id.trim();
+    let unprefixed_model = strip_provider_namespace(model);
+    let effect = request.effect.trim();
+    if model.is_empty()
+        || request.model_id.chars().any(char::is_control)
+        || model.starts_with('-')
+        || unprefixed_model.is_empty()
+        || unprefixed_model.starts_with('-')
+        || heterarchy_orchestration_sessions::is_retired_model_id(model)
+        || effect.is_empty()
+        || request.effect.chars().any(char::is_control)
+        || effect.starts_with('-')
         || request.prompt.trim().is_empty()
         || request.prompt.contains('\0')
         || request.prompt.len() > MAX_RUNNER_PROMPT_BYTES
@@ -687,12 +706,30 @@ fn validate_run_request(request: &CliRunRequest) -> Result<Vec<String>, RunnerCl
 fn prepare_wire_run_request(
     request: &CliRunRequest,
 ) -> Result<Cow<'_, CliRunRequest>, RunnerClientError> {
+    let catalog = active_model_catalog();
+    prepare_wire_run_request_in(&catalog, request)
+}
+
+/// Validate a [`CliRunRequest`] and project its wire payload for `heterarchy-runner`,
+/// normalizing image paths and translating custom catalog effect keys (e.g. `deep`)
+/// into their configured CLI runner effort token (e.g. `xhigh`) using `catalog`.
+///
+/// # Errors
+/// Returns [`RunnerClientError::InvalidRequest`] when request bounds or image paths are invalid.
+pub fn prepare_wire_run_request_in<'a>(
+    catalog: &ModelCatalog,
+    request: &'a CliRunRequest,
+) -> Result<Cow<'a, CliRunRequest>, RunnerClientError> {
     let canonical_images = validate_run_request(request)?;
-    if canonical_images == request.image_paths {
+    let resolved_effect = catalog.resolve_runner_effort(request.effect.trim());
+    if canonical_images == request.image_paths && resolved_effect == request.effect {
         Ok(Cow::Borrowed(request))
     } else {
         let mut normalized = request.clone();
         normalized.image_paths = canonical_images;
+        if resolved_effect != normalized.effect {
+            resolved_effect.clone_into(&mut normalized.effect);
+        }
         Ok(Cow::Owned(normalized))
     }
 }

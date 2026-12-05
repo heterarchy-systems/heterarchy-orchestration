@@ -187,6 +187,12 @@ async fn validates_requests_and_rejects_oversized_or_malformed_inputs() -> TestR
         );
     }
 
+    assert_eq!(MAX_RUNNER_PROMPT_BYTES, 768 * 1024);
+    let mut at_ceiling = sample_run_request("run-at-ceiling");
+    at_ceiling.prompt = "x".repeat(MAX_RUNNER_PROMPT_BYTES);
+    assert!(validate_run_request(&at_ceiling).is_ok());
+    assert!(bounded_json(&at_ceiling).is_ok());
+
     let mut oversized = sample_run_request("run-oversized");
     oversized.prompt = "x".repeat(MAX_RUNNER_PROMPT_BYTES + 1);
     assert_eq!(
@@ -257,7 +263,7 @@ async fn put_cli_config_round_trip_and_rejection() -> TestResult {
             Some(json!({
                 "codex_path": "/opt/homebrew/bin/codex",
                 "agy_path": "/usr/local/bin/agy",
-                "claude_path": "/Users/imhaneul/.local/bin/claude",
+                "claude_path": "/Users/example/.local/bin/claude",
                 "excluded_build_root": "/Volumes/ExternalSSD/RustBuild",
             }))
         );
@@ -266,7 +272,7 @@ async fn put_cli_config_round_trip_and_rejection() -> TestResult {
             &json!({
                 "codex_path": "/opt/homebrew/bin/codex",
                 "agy_path": "/usr/local/bin/agy",
-                "claude_path": "/Users/imhaneul/.local/bin/claude",
+                "claude_path": "/Users/example/.local/bin/claude",
                 "excluded_build_root": "/Volumes/ExternalSSD/RustBuild",
             }),
         )
@@ -277,7 +283,7 @@ async fn put_cli_config_round_trip_and_rejection() -> TestResult {
         .put_cli_config(&RunnerCliConfig {
             codex_path: Some("/opt/homebrew/bin/codex".to_owned()),
             agy_path: Some("/usr/local/bin/agy".to_owned()),
-            claude_path: Some("/Users/imhaneul/.local/bin/claude".to_owned()),
+            claude_path: Some("/Users/example/.local/bin/claude".to_owned()),
             excluded_build_root: Some("/Volumes/ExternalSSD/RustBuild".to_owned()),
         })
         .await?;
@@ -288,7 +294,7 @@ async fn put_cli_config_round_trip_and_rejection() -> TestResult {
     assert_eq!(synced.agy_path.as_deref(), Some("/usr/local/bin/agy"));
     assert_eq!(
         synced.claude_path.as_deref(),
-        Some("/Users/imhaneul/.local/bin/claude")
+        Some("/Users/example/.local/bin/claude")
     );
     assert_eq!(
         synced.excluded_build_root.as_deref(),
@@ -808,6 +814,105 @@ async fn image_paths_validated_canonicalized_and_forwarded_while_rejecting_unsaf
         assert_eq!(
             client.execute_run(&req).await.err(),
             Some(RunnerClientError::InvalidRequest)
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn stream_run_returns_immediately_on_final_frame_without_waiting_for_eof() -> TestResult {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut socket, _) = listener.accept().await?;
+        let mut req_buf = [0_u8; 4096];
+        let _ = socket.read(&mut req_buf).await?;
+        let final_payload = json!({
+            "run_id": "run-stream-early-final",
+            "provider": "codex",
+            "model_id": "gpt-6.2-sol",
+            "effect": "high",
+            "workspace_bound": false,
+            "execution_status": "completed",
+            "error_code": null,
+            "diagnostic": null,
+            "exit_code": 0,
+            "reply": "done without eof",
+            "reasoning_summary": null,
+            "events": [],
+            "latency_ms": 12
+        });
+        let chunk = format!("event: final\ndata: {final_payload}\n\n");
+        let headers = concat!(
+            "HTTP/1.1 200 OK\r\n",
+            "Content-Type: text/event-stream\r\n",
+            "Transfer-Encoding: chunked\r\n\r\n"
+        );
+        socket.write_all(headers.as_bytes()).await?;
+        socket
+            .write_all(format!("{:x}\r\n{chunk}\r\n", chunk.len()).as_bytes())
+            .await?;
+        socket.flush().await?;
+        // Deliberately keep TCP stream open until the client has returned `Ok(done)`.
+        let _ = release_rx.await;
+        Ok::<(), std::io::Error>(())
+    });
+
+    let client = RunnerHttpClient::new(addr)?;
+    let (tx, _rx) = tokio::sync::mpsc::channel(4);
+    let mut request = sample_run_request("run-stream-early-final");
+    request.timeout_ms = Some(5_000);
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        client.stream_run(&request, tx),
+    )
+    .await??;
+    assert_eq!(result.reply.as_deref(), Some("done without eof"));
+    let _ = release_tx.send(());
+    server.await??;
+    Ok(())
+}
+
+#[test]
+fn prepare_wire_run_request_translates_custom_catalog_effect_without_mutating_caller() -> TestResult
+{
+    use crate::swarm_autonomous::model_catalog::{
+        BUNDLED_MODEL_CATALOG_TOML, parse_and_validate_model_catalog,
+    };
+
+    let custom_toml = format!(
+        "{BUNDLED_MODEL_CATALOG_TOML}\n[effects.deep]\ntitle = \"Deep\"\nrunner_effort = \"xhigh\"\n"
+    );
+    let catalog = parse_and_validate_model_catalog(&custom_toml)?;
+
+    let mut request = sample_run_request("run-deep-effect");
+    request.effect = "deep".to_owned();
+    let wire = prepare_wire_run_request_in(&catalog, &request)?;
+    assert_eq!(wire.effect, "xhigh");
+    assert_eq!(request.effect, "deep");
+
+    let native = sample_run_request("run-native-effect");
+    let wire_native = prepare_wire_run_request_in(&catalog, &native)?;
+    assert!(matches!(wire_native, Cow::Borrowed(_)));
+    assert_eq!(wire_native.effect, "high");
+
+    for bad_model in [
+        "-bad",
+        "agy/-bad",
+        "AGY/--danger",
+        "claude/-p",
+        "agy/",
+        "claude/",
+        "gpt-6.2-sol\n--evil",
+    ] {
+        let mut bad_req = sample_run_request("run-bad-model");
+        bad_req.model_id = bad_model.to_owned();
+        assert_eq!(
+            prepare_wire_run_request_in(&catalog, &bad_req).err(),
+            Some(RunnerClientError::InvalidRequest),
+            "expected InvalidRequest for model_id={bad_model:?}"
         );
     }
     Ok(())

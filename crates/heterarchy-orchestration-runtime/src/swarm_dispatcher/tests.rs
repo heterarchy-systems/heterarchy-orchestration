@@ -38,14 +38,23 @@ use crate::{AgentProfileCreateCommand, OrchestrationRuntime};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
-struct TestRuntimeDir(PathBuf);
+struct TestRuntimeDir(
+    PathBuf,
+    heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema,
+);
 
 impl TestRuntimeDir {
-    fn new(label: &str) -> Result<Self, std::io::Error> {
+    fn new(label: &str) -> Result<Self, Box<dyn Error>> {
         let base = std::fs::canonicalize(std::env::temp_dir())?;
         let path = base.join(format!("swarm-disp-{label}-{}", Uuid::now_v7()));
         std::fs::create_dir(&path)?;
-        Ok(Self(path))
+        let pg_schema =
+            heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema::create()?;
+        Ok(Self(path, pg_schema))
+    }
+
+    fn database_url(&self) -> &str {
+        self.1.database_url()
     }
 }
 
@@ -347,7 +356,7 @@ fn setup_swarm_run_with_coordinator(
 async fn single_flight_coalescing_caps_32_messages_and_64_kib_and_requeues_remainder() -> TestResult
 {
     let dir = TestRuntimeDir::new("coalesce")?;
-    let runtime = OrchestrationRuntime::open(&dir.0)?;
+    let runtime = OrchestrationRuntime::open(&dir.0, dir.database_url())?;
     let workspace_id = WorkspaceId::from_uuid(Uuid::from_u128(0x7001));
     let (run, main_channel, coordinator) =
         setup_swarm_run_with_coordinator(&runtime, workspace_id)?;
@@ -433,7 +442,7 @@ async fn single_flight_coalescing_caps_32_messages_and_64_kib_and_requeues_remai
 #[tokio::test]
 async fn dispatcher_wires_wakeup_delta_and_metadata_into_cli_context() -> TestResult {
     let dir = TestRuntimeDir::new("cli-ctx-wiring")?;
-    let runtime = OrchestrationRuntime::open(&dir.0)?;
+    let runtime = OrchestrationRuntime::open(&dir.0, dir.database_url())?;
     let workspace_id = WorkspaceId::from_uuid(Uuid::from_u128(0x7010));
     let (run, main_channel, coordinator) =
         setup_swarm_run_with_coordinator(&runtime, workspace_id)?;
@@ -603,7 +612,7 @@ fn verify_dispatched_codex_plan(
 #[tokio::test]
 async fn agy_verifier_dispatch_snapshot_guards_flag_like_prompt_with_double_dash() -> TestResult {
     let dir = TestRuntimeDir::new("agy-cli-guard")?;
-    let runtime = OrchestrationRuntime::open(&dir.0)?;
+    let runtime = OrchestrationRuntime::open(&dir.0, dir.database_url())?;
     let workspace_id = WorkspaceId::from_uuid(Uuid::from_u128(0x7011));
     let (run, main_channel, coordinator) =
         setup_swarm_run_with_coordinator(&runtime, workspace_id)?;
@@ -830,7 +839,7 @@ fn seed_queued_parent_workers(
 #[tokio::test]
 async fn parent_slot_headroom_reserves_two_slots_for_leaf_helpers_and_verifiers() -> TestResult {
     let dir = TestRuntimeDir::new("headroom")?;
-    let runtime = OrchestrationRuntime::open(&dir.0)?;
+    let runtime = OrchestrationRuntime::open(&dir.0, dir.database_url())?;
     let workspace_id = WorkspaceId::from_uuid(Uuid::from_u128(0x7002));
     let (run, main_channel, coordinator) =
         setup_swarm_run_with_coordinator(&runtime, workspace_id)?;
@@ -992,7 +1001,7 @@ fn assert_quota_recovery(
 async fn crash_watermark_preservation_and_attempt_boundary_quota_failover_lose_zero_messages()
 -> TestResult {
     let dir = TestRuntimeDir::new("crash-quota")?;
-    let runtime = OrchestrationRuntime::open(&dir.0)?;
+    let runtime = OrchestrationRuntime::open(&dir.0, dir.database_url())?;
     let workspace_id = WorkspaceId::from_uuid(Uuid::from_u128(0x7003));
     let (run, main_channel, coordinator) =
         setup_swarm_run_with_coordinator(&runtime, workspace_id)?;
@@ -1094,7 +1103,7 @@ async fn crash_watermark_preservation_and_attempt_boundary_quota_failover_lose_z
 #[test]
 fn stall_monitor_nudges_single_bottleneck_and_aborts_when_max_nudges_exceeded() -> TestResult {
     let dir = TestRuntimeDir::new("stall-monitor")?;
-    let runtime = OrchestrationRuntime::open(&dir.0)?;
+    let runtime = OrchestrationRuntime::open(&dir.0, dir.database_url())?;
     let workspace_id = WorkspaceId::from_uuid(Uuid::from_u128(0x7004));
     let (run, _main_channel, coordinator) =
         setup_swarm_run_with_coordinator(&runtime, workspace_id)?;
@@ -1163,7 +1172,7 @@ fn stall_monitor_nudges_single_bottleneck_and_aborts_when_max_nudges_exceeded() 
 #[test]
 fn livelock_breaker_halts_ping_pong_pair_and_escalates_only_to_coordinator() -> TestResult {
     let dir = TestRuntimeDir::new("livelock")?;
-    let runtime = OrchestrationRuntime::open(&dir.0)?;
+    let runtime = OrchestrationRuntime::open(&dir.0, dir.database_url())?;
     let workspace_id = WorkspaceId::from_uuid(Uuid::from_u128(0x7005));
     let (run, main_channel, coordinator) =
         setup_swarm_run_with_coordinator(&runtime, workspace_id)?;
@@ -1321,7 +1330,7 @@ fn autonomy_outbox_bridge_consumes_swarm_settled_kind_6_alongside_dag_settled_ki
     );
 
     let dir = TestRuntimeDir::new("outbox-bridge")?;
-    let runtime = OrchestrationRuntime::open(&dir.0)?;
+    let runtime = OrchestrationRuntime::open(&dir.0, dir.database_url())?;
     let workspace_id = WorkspaceId::from_uuid(Uuid::from_u128(0x7006));
     let tree_digest = [0x44; 32];
     let diff_digest = [0x55; 32];
@@ -1414,7 +1423,7 @@ fn read_member_state_and_watermark(
 async fn dropping_dispatch_member_turn_future_mid_supervision_reconciles_working_state()
 -> TestResult {
     let dir = TestRuntimeDir::new("drop-safety")?;
-    let runtime = OrchestrationRuntime::open(&dir.0)?;
+    let runtime = OrchestrationRuntime::open(&dir.0, dir.database_url())?;
     let workspace_id = WorkspaceId::from_uuid(Uuid::from_u128(0x7007));
     let (run, main_channel, coordinator) =
         setup_swarm_run_with_coordinator(&runtime, workspace_id)?;
@@ -1509,7 +1518,7 @@ async fn dropping_dispatch_member_turn_future_mid_supervision_reconciles_working
 #[test]
 fn working_turn_drop_guard_reconciles_aborted_turn_without_stranding_working_state() -> TestResult {
     let dir = TestRuntimeDir::new("working-guard")?;
-    let runtime = OrchestrationRuntime::open(&dir.0)?;
+    let runtime = OrchestrationRuntime::open(&dir.0, dir.database_url())?;
     let workspace_id = WorkspaceId::from_uuid(Uuid::from_u128(0x7008));
     let (run, main_channel, coordinator) =
         setup_swarm_run_with_coordinator(&runtime, workspace_id)?;
@@ -1643,7 +1652,7 @@ async fn run_fix_and_verify_round(
 async fn multi_round_needs_changes_cycles_never_false_positive_livelock_until_stagnation()
 -> TestResult {
     let dir = TestRuntimeDir::new("multi-round-verify")?;
-    let runtime = OrchestrationRuntime::open(&dir.0)?;
+    let runtime = OrchestrationRuntime::open(&dir.0, dir.database_url())?;
     let workspace_id = WorkspaceId::from_uuid(Uuid::from_u128(0x7009));
     let (run, main_channel, coordinator) =
         setup_swarm_run_with_coordinator(&runtime, workspace_id)?;
@@ -1743,7 +1752,7 @@ async fn multi_round_needs_changes_cycles_never_false_positive_livelock_until_st
 #[test]
 fn dispatcher_worker_bearer_file_builder_validates_and_forwards_optional_paths() -> TestResult {
     let dir = TestRuntimeDir::new("bearer-builder")?;
-    let runtime = OrchestrationRuntime::open(&dir.0)?;
+    let runtime = OrchestrationRuntime::open(&dir.0, dir.database_url())?;
     let scratch = TestNonSsdScratch::new("disp-builder-bearer")?;
     let valid_file = scratch.0.join("valid.bearer");
     std::fs::write(&valid_file, "tok-valid")?;
@@ -1786,7 +1795,7 @@ fn dispatcher_worker_bearer_file_builder_validates_and_forwards_optional_paths()
 async fn clean_exit_hook_captures_output_on_zero_exit_skips_nonzero_and_recovers_on_error()
 -> TestResult {
     let dir = TestRuntimeDir::new("clean-exit-hook")?;
-    let runtime = OrchestrationRuntime::open(&dir.0)?;
+    let runtime = OrchestrationRuntime::open(&dir.0, dir.database_url())?;
     let workspace_id = WorkspaceId::from_uuid(Uuid::from_u128(0x7025));
     let (run, main_channel, coordinator) =
         setup_swarm_run_with_coordinator(&runtime, workspace_id)?;
@@ -1956,7 +1965,7 @@ async fn abort_cancels_inflight_process_group_reaps_descendants_and_restores_slo
     use heterarchy_orchestration_operations::LaunchUnknownReason;
 
     let dir = TestRuntimeDir::new("abort-cancels-pgid")?;
-    let runtime = OrchestrationRuntime::open(&dir.0)?;
+    let runtime = OrchestrationRuntime::open(&dir.0, dir.database_url())?;
     let workspace_id = WorkspaceId::from_uuid(Uuid::from_u128(0x7099));
     let (run, main_channel, coordinator) =
         setup_swarm_run_with_coordinator(&runtime, workspace_id)?;
@@ -2129,7 +2138,7 @@ async fn cancel_and_wait_out_of_band_fallback_terminates_verified_group_on_budge
     };
 
     let dir = TestRuntimeDir::new("oob-abort-fallback")?;
-    let runtime = OrchestrationRuntime::open(&dir.0)?;
+    let runtime = OrchestrationRuntime::open(&dir.0, dir.database_url())?;
     let workspace_id = WorkspaceId::from_uuid(Uuid::from_u128(0x70B0));
     let (run, main_channel, coordinator) =
         setup_swarm_run_with_coordinator(&runtime, workspace_id)?;
@@ -2213,7 +2222,7 @@ async fn cancel_and_wait_out_of_band_fallback_terminates_verified_group_on_budge
 async fn verifier_full_access_dispatch_unlocks_unsandboxed_execution_while_snapshot_keeps_write_false()
 -> TestResult {
     let dir = TestRuntimeDir::new("verifier-full-access")?;
-    let runtime = OrchestrationRuntime::open(&dir.0)?;
+    let runtime = OrchestrationRuntime::open(&dir.0, dir.database_url())?;
     let ws = WorkspaceId::from_uuid(Uuid::from_u128(0x70E1));
     let (run, ch, coord) = setup_swarm_run_with_coordinator(&runtime, ws)?;
     let runner = ScriptedRunner::new();

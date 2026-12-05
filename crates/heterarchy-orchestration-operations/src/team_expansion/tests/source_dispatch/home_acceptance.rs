@@ -10,7 +10,7 @@ use forge_persistence::{HomeHandoffAcceptanceOutcomeRecord, HomeHandoffProposalR
 use heterarchy_orchestration_sessions::{
     AgentProfile, HomeAcceptanceProfileAcquireOutcome, HomeAcceptanceProfileIntent,
     HomeAcceptanceProfilePinRecord, HomeAcceptanceSessionAcquireOutcome,
-    HomeAcceptanceSessionIntent, HomeAcceptanceSessionRecord,
+    HomeAcceptanceSessionIntent, HomeAcceptanceSessionRecord, test_postgres::TestPostgresSchema,
 };
 
 mod owners;
@@ -29,6 +29,7 @@ struct Fixture {
     source: source::Source,
     sessions: AgentSessionCatalog,
     profiles: AgentProfileCatalog,
+    _pg_schema: TestPostgresSchema,
     profile: AgentProfile,
     session: RegisteredAgentSession,
     proposal: HomeHandoffProposalRecord,
@@ -45,7 +46,9 @@ impl Fixture {
         let mut source = source::Source::new(&root, &operations.preparation)?;
         seed_recipient_alias(&operations.transfer.catalog.connection)?;
         record_original_affinity(&mut operations, &source, team_work)?;
-        let (profiles, sessions, profile, session) = owners::create(&root, &operations)?;
+        let pg_schema = TestPostgresSchema::create()?;
+        let (profiles, sessions, profile, session) =
+            owners::create(pg_schema.database_url(), &operations)?;
         let command = source_dispatch_command(
             &operations.preparation,
             Uuid::from_u128(0xAC40),
@@ -128,6 +131,7 @@ impl Fixture {
             source,
             sessions,
             profiles,
+            _pg_schema: pg_schema,
             profile,
             session,
             proposal,

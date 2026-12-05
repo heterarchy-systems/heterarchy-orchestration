@@ -14,11 +14,10 @@ use forge_domain::{
 use heterarchy_orchestration_operations::{
     AgentBindingActivation, AgentBindingReservation, AgentBindingReservationRequest,
     BindingActivationObservation, BindingRejectionAttemptDisposition,
-    BindingRejectionAttemptRequest, BindingRejectionAttemptResolution, BindingRejectionObservation,
-    BindingReservationObservation, MembershipCommitReceipt, OperationsCatalog, OperationsError,
-    RegistrationActivationReceipt, RegistrationBindingRejectionReceipt, RegistrationPhase,
-    RegistrationProfileScope, RegistrationProgress, RegistrationRequest,
-    ResolveBindingRejectionAttempt, WorkspaceParticipationId,
+    BindingRejectionAttemptRequest, BindingRejectionObservation, BindingReservationObservation,
+    MembershipCommitReceipt, OperationsCatalog, OperationsError, RegistrationActivationReceipt,
+    RegistrationBindingRejectionReceipt, RegistrationPhase, RegistrationProfileScope,
+    RegistrationProgress, RegistrationRequest, WorkspaceParticipationId,
     WorkspaceParticipationReplacementActivationReceipt,
     WorkspaceParticipationReplacementCommitReceipt, WorkspaceParticipationReplacementProgress,
     WorkspaceParticipationSessionExpectation, WorkspaceParticipationSessionRebindCommand,
@@ -689,79 +688,6 @@ impl OrchestrationRuntime {
             .map_err(Into::into)
     }
 
-    /// Persist or replay the trusted resolution of one legacy uncertain attempt.
-    ///
-    /// # Errors
-    /// Rejects non-operators, untrusted artifacts, foreign Sessions, terminal
-    /// evidence, changed attempt identity, or persistence failure.
-    pub fn resolve_member_binding_rejection_attempt(
-        &self,
-        target: MembershipTarget,
-        principal: AuthenticatedPrincipal,
-        request: &ResolveBindingRejectionAttempt,
-    ) -> Result<BindingRejectionAttemptResolution, RuntimeError> {
-        self.require_operator(principal)?;
-        let trusted_deployment = self
-            .trusted_binding_rejection_legacy_deployments
-            .iter()
-            .copied()
-            .find(|deployment| {
-                deployment.artifact_digest() == request.expected_legacy_client_artifact_digest
-            })
-            .ok_or(RuntimeError::Forbidden)?;
-        let plan = self.member_binding_rejection_plan(target, principal, request.request_id)?;
-        if plan.attempt().is_none()
-            || plan.rejection().is_some()
-            || request.operator_principal != principal
-        {
-            return Err(RuntimeError::Conflict);
-        }
-        let mut catalog = self.catalog()?;
-        catalog
-            .resolve_registration_binding_rejection_attempt(request, trusted_deployment)
-            .map_err(Into::into)
-    }
-
-    /// Consume one trusted resolution exactly once before Source dispatch.
-    ///
-    /// # Errors
-    /// Rejects non-operators, closed or foreign Sessions, corrupt durable
-    /// evidence, untrusted artifacts, repeated consumption, or persistence
-    /// failure.
-    pub fn consume_member_binding_rejection_resolution(
-        &self,
-        target: MembershipTarget,
-        principal: AuthenticatedPrincipal,
-        request_id: Uuid,
-        consumed_at: TimestampMillis,
-    ) -> Result<BindingRejectionAttemptDisposition, RuntimeError> {
-        self.require_operator(principal)?;
-        self.require_open_session(target.session_id, principal)?;
-        let _plan = self.member_binding_rejection_plan(target, principal, request_id)?;
-        let mut catalog = self.catalog()?;
-        let Some(resolution) =
-            catalog.registration_binding_rejection_attempt_resolution(request_id)?
-        else {
-            return Ok(BindingRejectionAttemptDisposition::ReadbackRequired);
-        };
-        let trusted_deployment = self
-            .trusted_binding_rejection_legacy_deployments
-            .iter()
-            .copied()
-            .find(|deployment| {
-                deployment.artifact_digest() == resolution.legacy_client_artifact_digest()
-            })
-            .ok_or(RuntimeError::Forbidden)?;
-        catalog
-            .consume_registration_binding_rejection_resolution(
-                request_id,
-                principal,
-                trusted_deployment,
-                consumed_at,
-            )
-            .map_err(Into::into)
-    }
-
     /// Record one authenticated Source terminal rejection observation.
     ///
     /// # Errors
@@ -1393,6 +1319,7 @@ mod tests {
     use std::fs;
 
     use forge_domain::{DirectTokenId, OAuthGrantId};
+    use heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema;
 
     use super::*;
 
@@ -1404,7 +1331,8 @@ mod tests {
             Uuid::now_v7()
         ));
         fs::create_dir(&root)?;
-        let runtime = OrchestrationRuntime::open(&root)?;
+        let pg_schema = TestPostgresSchema::create()?;
+        let runtime = OrchestrationRuntime::open(&root, pg_schema.database_url())?;
         let principal =
             AuthenticatedPrincipal::DirectToken(DirectTokenId::from_uuid(Uuid::from_u128(0xCA11)));
         let session = runtime.open_session(Uuid::from_u128(0xCA12), principal, 1)?;
@@ -1458,7 +1386,8 @@ mod tests {
             Uuid::now_v7()
         ));
         fs::create_dir(&root)?;
-        let runtime = OrchestrationRuntime::open(&root)?;
+        let pg_schema = TestPostgresSchema::create()?;
+        let runtime = OrchestrationRuntime::open(&root, pg_schema.database_url())?;
         let principal =
             AuthenticatedPrincipal::DirectToken(DirectTokenId::from_uuid(Uuid::from_u128(0xCA21)));
         let session = runtime.open_session(Uuid::from_u128(0xCA22), principal, 1)?;
@@ -1500,7 +1429,8 @@ mod tests {
             Uuid::now_v7()
         ));
         fs::create_dir(&root)?;
-        let runtime = OrchestrationRuntime::open(&root)?;
+        let pg_schema = TestPostgresSchema::create()?;
+        let runtime = OrchestrationRuntime::open(&root, pg_schema.database_url())?;
         let owner =
             AuthenticatedPrincipal::DirectToken(DirectTokenId::from_uuid(Uuid::from_u128(0xCA31)));
         let foreign =
@@ -1548,7 +1478,8 @@ mod tests {
             Uuid::now_v7()
         ));
         fs::create_dir(&root)?;
-        let runtime = OrchestrationRuntime::open(&root)?;
+        let pg_schema = TestPostgresSchema::create()?;
+        let runtime = OrchestrationRuntime::open(&root, pg_schema.database_url())?;
         let target = MembershipTarget::new(
             Uuid::from_u128(0xCA41),
             Uuid::from_u128(0xCA42),
@@ -1630,15 +1561,16 @@ mod tests {
             Uuid::now_v7()
         ));
         fs::create_dir(&root)?;
+        let pg_schema = TestPostgresSchema::create()?;
         let principal =
             AuthenticatedPrincipal::DirectToken(DirectTokenId::from_uuid(Uuid::from_u128(0xCA01)));
-        let runtime = OrchestrationRuntime::open(&root)?;
+        let runtime = OrchestrationRuntime::open(&root, pg_schema.database_url())?;
         let opened = runtime.open_session(Uuid::from_u128(0xCA02), principal, 1)?;
         let session_id = opened.session.session_id;
         let _closed = runtime.close_session(session_id, principal, opened.session.revision, 2)?;
         drop(runtime);
 
-        let reopened = OrchestrationRuntime::open(&root)?;
+        let reopened = OrchestrationRuntime::open(&root, pg_schema.database_url())?;
         let target =
             MembershipTarget::new(Uuid::from_u128(0xCA03), Uuid::from_u128(0xCA04), session_id)?;
         assert!(

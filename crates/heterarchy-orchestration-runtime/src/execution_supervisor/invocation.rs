@@ -20,6 +20,7 @@ use heterarchy_orchestration_sessions::CliEngine;
 use uuid::Uuid;
 
 use super::ExecutionSupervisorError;
+use crate::swarm_autonomous::model_catalog::active_model_catalog;
 use environment::{
     build_scrubbed_environment, resolve_effective_search_path, sanitize_ambient_host_env,
 };
@@ -418,9 +419,14 @@ fn validate_backend_addr(addr: SocketAddr) -> Result<(), ExecutionSupervisorErro
 }
 
 fn validate_model_token(model: &str) -> Result<&str, ExecutionSupervisorError> {
+    let unprefixed = strip_ascii_prefix_ignore_case(model, "agy/")
+        .or_else(|| strip_ascii_prefix_ignore_case(model, "claude/"))
+        .unwrap_or(model);
     if model.is_empty()
         || model.len() > MAX_MODEL_TOKEN_BYTES
         || model.starts_with('-')
+        || unprefixed.is_empty()
+        || unprefixed.starts_with('-')
         || heterarchy_orchestration_sessions::is_retired_model_id(model)
         || !model
             .bytes()
@@ -509,12 +515,15 @@ fn normalize_claude_reasoning_tier(tier: &str) -> &str {
     }
 }
 
-fn agy_model_supports_xhigh(base_model: &str) -> bool {
-    ["gemini-4-hydrogen", "gemini-4-neon"].iter().any(|family| {
-        base_model.eq_ignore_ascii_case(family)
-            || strip_ascii_prefix_ignore_case(base_model, family)
-                .is_some_and(|rest| rest.starts_with('-'))
-    })
+fn agy_model_caps_at_high(base_model: &str) -> bool {
+    let normalized = strip_ascii_prefix_ignore_case(base_model, "agy/").unwrap_or(base_model);
+    ["claude", "gemini-4-carbon", "gemini-4-argon"]
+        .iter()
+        .any(|family| {
+            normalized.eq_ignore_ascii_case(family)
+                || strip_ascii_prefix_ignore_case(normalized, family)
+                    .is_some_and(|rest| rest.starts_with('-'))
+        })
 }
 
 fn normalize_agy_reasoning_tier<'a>(tier: &'a str, base_model: &str) -> &'a str {
@@ -529,10 +538,10 @@ fn normalize_agy_reasoning_tier<'a>(tier: &'a str, base_model: &str) -> &'a str 
         || tier.eq_ignore_ascii_case("max")
         || tier.eq_ignore_ascii_case("xhigh")
     {
-        if agy_model_supports_xhigh(base_model) {
-            "xhigh"
-        } else {
+        if agy_model_caps_at_high(base_model) {
             "high"
+        } else {
+            "xhigh"
         }
     } else {
         tier
@@ -917,6 +926,10 @@ impl CliExecutableResolver {
         )
         .map_err(ExecutionSupervisorError::InvalidExecutionContext)?;
         let permissions = snapshot.permissions();
+        let catalog = active_model_catalog();
+        let resolved_reasoning = snapshot
+            .resolved_reasoning()
+            .map(|reasoning| catalog.resolve_runner_effort(reasoning));
         let effective_allow_write = permissions.allow_workspace_write()
             && subagent_policy != SubagentExecutionPolicy::ReadOnlyResearch;
         let is_full_access = (effective_allow_write || context.unsandboxed_full_access())
@@ -933,7 +946,7 @@ impl CliExecutableResolver {
                 args.push(OsString::from("--ephemeral"));
                 args.push(OsString::from("-m"));
                 args.push(OsString::from(model));
-                if let Some(reasoning) = snapshot.resolved_reasoning() {
+                if let Some(reasoning) = resolved_reasoning {
                     let tier = normalize_codex_reasoning_tier(validate_reasoning_tier(reasoning)?);
                     args.push(OsString::from("-c"));
                     args.push(OsString::from(format!("model_reasoning_effort={tier:?}")));
@@ -985,6 +998,7 @@ impl CliExecutableResolver {
             CliEngine::Agy => {
                 let args = self.build_agy_args(
                     model,
+                    resolved_reasoning,
                     snapshot,
                     context,
                     &canonical_images,
@@ -996,6 +1010,7 @@ impl CliExecutableResolver {
             CliEngine::Claude => {
                 let args = self.build_claude_args(
                     model,
+                    resolved_reasoning,
                     snapshot,
                     context,
                     &canonical_images,
@@ -1007,9 +1022,11 @@ impl CliExecutableResolver {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_agy_args(
         &self,
         model: &str,
+        resolved_reasoning: Option<&str>,
         snapshot: &AssignmentExecutionSnapshot,
         context: &CliExecutionContext,
         canonical_images: &[String],
@@ -1027,7 +1044,7 @@ impl CliExecutableResolver {
             args.push(OsString::from("stream-json"));
         }
         args.push(OsString::from("--disable-slash-commands"));
-        append_agy_model_and_effort_args(&mut args, model, snapshot.resolved_reasoning())?;
+        append_agy_model_and_effort_args(&mut args, model, resolved_reasoning)?;
         append_agy_permission_args(
             &mut args,
             snapshot.permissions(),
@@ -1043,9 +1060,11 @@ impl CliExecutableResolver {
         Ok(args)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_claude_args(
         &self,
         model: &str,
+        resolved_reasoning: Option<&str>,
         snapshot: &AssignmentExecutionSnapshot,
         context: &CliExecutionContext,
         canonical_images: &[String],
@@ -1067,7 +1086,7 @@ impl CliExecutableResolver {
         args.push(OsString::from("--no-session-persistence"));
         args.push(OsString::from("--model"));
         args.push(OsString::from(normalize_claude_model_id(model)));
-        if let Some(reasoning) = snapshot.resolved_reasoning() {
+        if let Some(reasoning) = resolved_reasoning {
             let tier = normalize_claude_reasoning_tier(validate_reasoning_tier(reasoning)?);
             args.push(OsString::from("--effort"));
             args.push(OsString::from(tier));

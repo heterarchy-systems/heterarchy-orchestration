@@ -188,7 +188,6 @@ async fn consume_sse_body(
     event_tx: &mpsc::Sender<RunnerStreamEvent>,
 ) -> Result<CliRunResponse, RunnerClientError> {
     let mut parser = SseLineParser::default();
-    let mut final_response: Option<CliRunResponse> = None;
 
     while let Some(frame_res) = body.frame().await {
         let frame = frame_res.map_err(|_| RunnerClientError::Protocol)?;
@@ -197,18 +196,18 @@ async fn consume_sse_body(
         };
         for parsed_frame in parser.push_chunk(chunk)? {
             if let Some(done) = dispatch_sse_frame(parsed_frame, event_tx).await? {
-                final_response = Some(done);
+                return Ok(done);
             }
         }
     }
 
     for trailing_frame in parser.finish()? {
         if let Some(done) = dispatch_sse_frame(trailing_frame, event_tx).await? {
-            final_response = Some(done);
+            return Ok(done);
         }
     }
 
-    final_response.ok_or(RunnerClientError::Protocol)
+    Err(RunnerClientError::Protocol)
 }
 
 async fn dispatch_sse_frame(

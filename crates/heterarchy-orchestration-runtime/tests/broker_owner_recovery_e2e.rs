@@ -78,9 +78,11 @@ async fn competition_and_recovery(cluster: &Cluster, config: BrokerClusterConfig
     let base = cluster.root.join("recovery");
     let root_x = data_root(&base, "host-x")?;
     let root_y = data_root(&base, "host-y")?;
+    let pg_schema = heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema::create()?;
 
     // Normal acquisition by host X: receipt names epoch 1 and X's instance.
-    let host_x = OrchestrationRuntime::open_with_broker_cluster(&root_x, config)?;
+    let host_x =
+        OrchestrationRuntime::open_with_broker_cluster(&root_x, pg_schema.database_url(), config)?;
     host_x.ensure_broker_owner().await?;
     host_x.ensure_broker_owner().await?;
     let destination = host_x.destination_id();
@@ -89,7 +91,8 @@ async fn competition_and_recovery(cluster: &Cluster, config: BrokerClusterConfig
     // state. Its initial CAS expectation (epoch 1) is still true, so the Broker
     // lets it take over; this is Broker CAS, not a Y-side decision.
     std::fs::copy(root_x.join(DESTINATION_FILE), root_y.join(DESTINATION_FILE))?;
-    let host_y = OrchestrationRuntime::open_with_broker_cluster(&root_y, config)?;
+    let host_y =
+        OrchestrationRuntime::open_with_broker_cluster(&root_y, pg_schema.database_url(), config)?;
     assert_eq!(host_y.destination_id(), destination);
     host_y.ensure_broker_owner().await?;
     host_y.ensure_broker_owner().await?;
@@ -101,7 +104,8 @@ async fn competition_and_recovery(cluster: &Cluster, config: BrokerClusterConfig
     // has stopped: the Broker offers no owner readback, so X cannot guess the
     // epoch and must not silently re-take ownership.
     drop(host_x);
-    let restarted_x = OrchestrationRuntime::open_with_broker_cluster(&root_x, config)?;
+    let restarted_x =
+        OrchestrationRuntime::open_with_broker_cluster(&root_x, pg_schema.database_url(), config)?;
     assert!(is_stale(&restarted_x.ensure_broker_owner().await));
     drop(host_y);
     assert!(is_stale(&restarted_x.ensure_broker_owner().await));
@@ -118,7 +122,8 @@ async fn competition_and_recovery(cluster: &Cluster, config: BrokerClusterConfig
     // then acquires with a *true* expectation and advances 2 -> 3. X's pending
     // stale acquisition is superseded by the adopted state.
     std::fs::copy(root_y.join(STATE_FILE), root_x.join(STATE_FILE))?;
-    let recovered_x = OrchestrationRuntime::open_with_broker_cluster(&root_x, config)?;
+    let recovered_x =
+        OrchestrationRuntime::open_with_broker_cluster(&root_x, pg_schema.database_url(), config)?;
     recovered_x.ensure_broker_owner().await?;
     recovered_x.ensure_broker_owner().await?;
     drop(recovered_x);
@@ -127,7 +132,8 @@ async fn competition_and_recovery(cluster: &Cluster, config: BrokerClusterConfig
     assert_ne!(recovered_instance, y_instance);
 
     // Y (stale epoch 2) is now the fenced one and stays fenced after restart.
-    let restarted_y = OrchestrationRuntime::open_with_broker_cluster(&root_y, config)?;
+    let restarted_y =
+        OrchestrationRuntime::open_with_broker_cluster(&root_y, pg_schema.database_url(), config)?;
     assert!(is_stale(&restarted_y.ensure_broker_owner().await));
     Ok(())
 }
@@ -223,16 +229,20 @@ async fn gate_versus_commit_window(cluster: &Cluster, config: BrokerClusterConfi
     let base = cluster.root.join("toctou");
     let root_a = data_root(&base, "a")?;
     let root_b = data_root(&base, "b")?;
-    let a = OrchestrationRuntime::open_with_broker_cluster(&root_a, config)?;
+    let pg_schema = heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema::create()?;
+    let a =
+        OrchestrationRuntime::open_with_broker_cluster(&root_a, pg_schema.database_url(), config)?;
     assert!(
-        OrchestrationRuntime::open_with_broker_cluster(&root_a, config).is_err(),
+        OrchestrationRuntime::open_with_broker_cluster(&root_a, pg_schema.database_url(), config)
+            .is_err(),
         "a second process must not share a live data root"
     );
 
     // A passes the gate and is "paused" before its catalog commit.
     a.ensure_broker_owner().await?;
     std::fs::copy(root_a.join(DESTINATION_FILE), root_b.join(DESTINATION_FILE))?;
-    let b = OrchestrationRuntime::open_with_broker_cluster(&root_b, config)?;
+    let b =
+        OrchestrationRuntime::open_with_broker_cluster(&root_b, pg_schema.database_url(), config)?;
     b.ensure_broker_owner().await?;
 
     // A resumes: the already-admitted commit lands in A's own catalog only.

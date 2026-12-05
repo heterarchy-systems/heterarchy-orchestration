@@ -7,13 +7,13 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use uuid::Uuid;
 
 use super::super::sql::{
-    SELECT_SWARM_BOARD_SINCE_ALL_CHANNELS_SQL, SELECT_SWARM_BOARD_SINCE_CHANNEL_SQL,
-    SELECT_SWARM_CHANNEL_BY_ID_SQL, SELECT_SWARM_CHANNEL_BY_NAME_SQL,
-    SELECT_SWARM_CHANNEL_SUBSCRIBER_IDS_SQL, SELECT_SWARM_CHANNELS_BY_RUN_SQL,
-    SELECT_SWARM_DOORBELLS_BY_RUN_SQL, SELECT_SWARM_MEMBER_BY_ID_SQL,
-    SELECT_SWARM_MEMBER_BY_ROSTER_SQL, SELECT_SWARM_MEMBERS_BY_RUN_SQL,
-    SELECT_SWARM_MESSAGE_BY_ID_SQL, SELECT_SWARM_RUN_BY_ID_SQL, SELECT_SWARM_RUN_BY_REQUEST_ID_SQL,
-    SELECT_SWARM_SUBSCRIPTIONS_BY_RUN_SQL,
+    SELECT_SWARM_BOARD_RECENT_CHANNEL_SQL, SELECT_SWARM_BOARD_SINCE_ALL_CHANNELS_SQL,
+    SELECT_SWARM_BOARD_SINCE_CHANNEL_SQL, SELECT_SWARM_CHANNEL_BY_ID_SQL,
+    SELECT_SWARM_CHANNEL_BY_NAME_SQL, SELECT_SWARM_CHANNEL_SUBSCRIBER_IDS_SQL,
+    SELECT_SWARM_CHANNELS_BY_RUN_SQL, SELECT_SWARM_DOORBELLS_BY_RUN_SQL,
+    SELECT_SWARM_MEMBER_BY_ID_SQL, SELECT_SWARM_MEMBER_BY_ROSTER_SQL,
+    SELECT_SWARM_MEMBERS_BY_RUN_SQL, SELECT_SWARM_MESSAGE_BY_ID_SQL, SELECT_SWARM_RUN_BY_ID_SQL,
+    SELECT_SWARM_RUN_BY_REQUEST_ID_SQL, SELECT_SWARM_SUBSCRIPTIONS_BY_RUN_SQL,
 };
 use super::super::{
     MAX_SWARM_CHANNELS_PER_RUN, MAX_SWARM_MEMBERS_PER_RUN, MAX_SWARM_SPAWN_DEPTH, SwarmCommitOid,
@@ -851,4 +851,23 @@ pub(super) fn query_board_messages_since(
             ],
         )
     }
+}
+
+pub(super) fn query_recent_board_messages_in_channel(
+    conn: &Connection,
+    workspace_id: WorkspaceId,
+    swarm_run_id: Uuid,
+    channel_id: Uuid,
+    sql_limit: i64,
+) -> Result<Vec<SwarmBoardMessage>, SwarmError> {
+    query_board_messages_with_params(
+        conn,
+        SELECT_SWARM_BOARD_RECENT_CHANNEL_SQL,
+        params![
+            workspace_id.into_uuid().as_bytes(),
+            swarm_run_id.as_bytes(),
+            channel_id.as_bytes(),
+            sql_limit,
+        ],
+    )
 }
