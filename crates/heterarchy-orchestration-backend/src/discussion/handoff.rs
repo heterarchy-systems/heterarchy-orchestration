@@ -13,8 +13,8 @@ use crate::discussion_harness::DiscussionTurnTimeouts;
 use super::engine::DiscussionError;
 use super::prompt::{
     build_adr_draft_prompt, build_compaction_prompt, build_plan_handoff_prompt,
-    extract_cited_paths, extract_key_headline, inspect_prompt_compaction_metrics_for_preset,
-    truncate_chars,
+    extract_cited_paths, extract_key_headline,
+    inspect_prompt_compaction_metrics_with_compactions_for_preset, truncate_chars,
 };
 use super::wire::{
     DiscussionAdrDraftResponse, DiscussionCompactionItemWire, DiscussionCompactionSource,
@@ -139,9 +139,10 @@ pub(super) async fn run_moderator_compaction(
     let round_index = last_turn.round_index.max(1);
     let up_to_turn_seq = last_turn.turn_seq.max(1);
     let (headline, summary_markdown) = parse_compaction_reply(&reply, round_index);
-    let metrics = inspect_prompt_compaction_metrics_for_preset(
+    let metrics = inspect_prompt_compaction_metrics_with_compactions_for_preset(
         &session.goal,
         &session.turns,
+        &session.compactions,
         session.context_preset,
     );
     Ok(DiscussionCompactionItemWire {
@@ -526,7 +527,7 @@ fn parse_adr_draft_reply(
     (title, default_path, default_tags, markdown_body)
 }
 
-fn parse_compaction_reply(reply: &str, round_index: u32) -> (String, String) {
+pub(super) fn parse_compaction_reply(reply: &str, round_index: u32) -> (String, String) {
     if let Some(obj) = extract_json_object_with_keys(reply, &["summaryMarkdown", "headline"])
         .or_else(|| extract_json_object_with_keys(reply, &["summary_markdown", "headline"]))
         && let Some(body) = json_non_empty_str(&obj, "summaryMarkdown")

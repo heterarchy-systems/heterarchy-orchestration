@@ -29,9 +29,10 @@ use super::wire::{
     DiscussionDeleteResponse, DiscussionExtensionDecisionRequest, DiscussionInterventionRequest,
     DiscussionListResponse, DiscussionPersonaListResponse, DiscussionPlanHandoffStreamSignal,
     DiscussionSessionResponse, DiscussionStatus, DiscussionStreamDoneWire, DiscussionStreamSignal,
-    ForkDiscussionRequest, ListDiscussionsQuery, ModeratorSystemPromptListResponse,
-    PlanDiscussionHandoffRequest, ResumeDiscussionRequest, UpdateDiscussionRequest,
-    UpsertDiscussionPersonaRequest, UpsertModeratorSystemPromptRequest,
+    ForkDiscussionRequest, ListDiscussionCompletionHistoryQuery, ListDiscussionsQuery,
+    ModeratorSystemPromptListResponse, PlanDiscussionHandoffRequest, ResumeDiscussionRequest,
+    UpdateDiscussionRequest, UpsertDiscussionPersonaRequest, UpsertModeratorSystemPromptRequest,
+    decode_discussion_completion_cursor,
 };
 
 const MAX_DISCUSSION_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -54,6 +55,10 @@ pub(crate) fn routes(state: BackendState) -> Router<BackendState> {
         .route(
             "/v1/discussion-moderator-prompts/{prompt_id}",
             delete(delete_discussion_moderator_prompt),
+        )
+        .route(
+            "/v1/discussion-completions",
+            get(list_discussion_completion_history),
         )
         .route(
             "/v1/discussions",
@@ -210,6 +215,35 @@ async fn list_discussions(
         .await
     {
         Ok(sessions) => (StatusCode::OK, Json(DiscussionListResponse { sessions })).into_response(),
+        Err(error) => discussion_error_response(&error),
+    }
+}
+
+async fn list_discussion_completion_history(
+    State(state): State<BackendState>,
+    Query(query): Query<ListDiscussionCompletionHistoryQuery>,
+) -> Response {
+    let limit = query.limit.unwrap_or(100);
+    if !(1..=200).contains(&limit) {
+        return discussion_error_response(&DiscussionError::InvalidInput(
+            "Discussion completion page limit must be between 1 and 200.",
+        ));
+    }
+    let cursor = match query.cursor {
+        Some(raw) => match decode_discussion_completion_cursor(&raw) {
+            Ok(cursor) => Some(cursor),
+            Err(message) => {
+                return discussion_error_response(&DiscussionError::InvalidInput(message));
+            }
+        },
+        None => None,
+    };
+    match state
+        .discussion_manager
+        .list_completion_history_page(cursor, usize::try_from(limit).unwrap_or(100))
+        .await
+    {
+        Ok(page) => (StatusCode::OK, Json(page)).into_response(),
         Err(error) => discussion_error_response(&error),
     }
 }
@@ -722,6 +756,12 @@ fn discussion_error_response(error: &DiscussionError) -> Response {
             StatusCode::NOT_FOUND,
             "NOT_FOUND",
             "The requested moderator system prompt was not found.",
+            false,
+        ),
+        DiscussionError::InterventionRequestConflict => (
+            StatusCode::CONFLICT,
+            "INTERVENTION_REQUEST_CONFLICT",
+            "This request identifier is already bound to different intervention input.",
             false,
         ),
         DiscussionError::InvalidState => (

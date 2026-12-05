@@ -14,15 +14,16 @@ use crate::discussion_harness::DiscussionParticipantRole;
 use super::handoff::sanitize_live_text_preview;
 use super::prompt::{
     build_auto_compaction_slice, build_epoch_summary_headline,
-    build_moderator_auto_compaction_for_preset, classify_multi_party_completion,
+    build_moderator_auto_compaction_with_prior_for_preset, classify_multi_party_completion,
     classify_synthesis_outcome, extract_extension_reason, synthesize_auto_compactions_for_preset,
     synthesize_moderator_auto_compactions_for_preset,
 };
 use super::wire::{
     DiscussionActiveStepWire, DiscussionAdrReceiptWire, DiscussionAppliedPersonasWire,
     DiscussionBudgetStateWire, DiscussionCompactionItemWire, DiscussionCompactionSource,
-    DiscussionConsensusOutcome, DiscussionContextPreset, DiscussionEpochArchiveWire,
-    DiscussionEpochCompletionWire, DiscussionFinalStanceWire,
+    DiscussionCompletionHistoryCursorWire, DiscussionCompletionHistoryItemWire,
+    DiscussionCompletionHistoryPageWire, DiscussionConsensusOutcome, DiscussionContextPreset,
+    DiscussionEpochArchiveWire, DiscussionEpochCompletionWire, DiscussionFinalStanceWire,
     DiscussionFrozenInstructionSnapshotWire, DiscussionInputBaselineWire,
     DiscussionInterventionKind, DiscussionInterventionLifecycle, DiscussionInterventionReceiptWire,
     DiscussionIssueWire, DiscussionLiveEventWire, DiscussionModelHistoryEntryWire,
@@ -36,14 +37,14 @@ use super::wire::{
     DiscussionTerminationReason, DiscussionTurnAttributionWire, DiscussionTurnWire,
     ForkDiscussionRequest, ModeratorSystemPromptDeleteResponse, ModeratorSystemPromptItemWire,
     ParticipantModelSwapWire, RecordDiscussionPlanLaunchWire, UpsertModeratorSystemPromptRequest,
-    compute_spec_sha256, is_valid_skill_participant_scope, legacy_models_from_participants,
-    merge_session_image_paths, participants_from_legacy_models, sha256_hex, validate_participants,
-    validate_skill_instructions, validate_skill_participants,
+    compute_spec_sha256, encode_discussion_completion_cursor, is_valid_skill_participant_scope,
+    legacy_models_from_participants, merge_session_image_paths, participants_from_legacy_models,
+    sha256_hex, validate_participants, validate_skill_instructions, validate_skill_participants,
 };
 
 const DB_FILENAME: &str = "discussions.sqlite3";
 const APPLICATION_ID: i32 = 0x4844_5343; // "HDSC"
-const SCHEMA_VERSION: i32 = 6;
+const SCHEMA_VERSION: i32 = 7;
 /// Round index of a multi-party follow-up human turn (it opens the next epoch's Phase 2).
 pub(crate) const MULTI_PARTY_FOLLOWUP_ROUND: u32 = 2;
 /// Step label of a multi-party follow-up human turn.
@@ -260,6 +261,7 @@ pub(crate) enum InterventionCommitOutcome {
     IdempotentReplay {
         record: Box<StoredDiscussionRecord>,
     },
+    RequestConflict,
     NotFound,
     InvalidState,
 }
@@ -308,12 +310,15 @@ where
 
 struct InterventionSessionRow {
     status_raw: String,
+    pause_reason_raw: Option<String>,
+    has_saved_outcome: bool,
     goal: String,
     steps_json: String,
     round_raw: i64,
     max_raw: i64,
     pending_ext_json: Option<String>,
     image_paths_json: String,
+    intervention_admission_closed: bool,
 }
 
 struct ExtensionSessionRow {
@@ -753,6 +758,84 @@ impl DiscussionStore {
             });
         }
         Ok(out)
+    }
+
+    pub(crate) fn list_completion_history_page(
+        &self,
+        cursor: Option<&DiscussionCompletionHistoryCursorWire>,
+        limit: usize,
+    ) -> Result<DiscussionCompletionHistoryPageWire, DiscussionStoreError> {
+        let limit_with_lookahead = i64::try_from(limit.saturating_add(1))
+            .map_err(|_| DiscussionStoreError::CorruptDatabase)?;
+        let cursor_ended_at_ms = cursor.map(|value| value.ended_at_ms);
+        let cursor_session_id = cursor.map(|value| value.session_id.as_str());
+        let cursor_epoch_number = cursor.map(|value| i64::from(value.epoch_number));
+        let mut stmt = self.conn.prepare(
+            r"
+            SELECT s.session_id, s.title, c.epoch_number, c.conclusion_turn_seq,
+                   c.ended_at_ms, c.termination_reason, c.consensus_outcome,
+                   c.has_concrete_disagreement, c.summary_headline
+            FROM discussion_epoch_completions c
+            JOIN discussion_sessions s ON s.session_id = c.session_id
+            WHERE EXISTS (
+                SELECT 1 FROM discussion_turns t
+                WHERE t.session_id = c.session_id
+                  AND t.turn_seq = c.conclusion_turn_seq
+                  AND t.role = 'moderator'
+            )
+              AND (
+                ?1 IS NULL
+                OR c.ended_at_ms < ?1
+                OR (c.ended_at_ms = ?1 AND s.session_id < ?2)
+                OR (c.ended_at_ms = ?1 AND s.session_id = ?2 AND c.epoch_number < ?3)
+              )
+            ORDER BY c.ended_at_ms DESC, s.session_id DESC, c.epoch_number DESC
+            LIMIT ?4
+            ",
+        )?;
+        let mut rows = stmt.query(params![
+            cursor_ended_at_ms,
+            cursor_session_id,
+            cursor_epoch_number,
+            limit_with_lookahead,
+        ])?;
+        let mut items = Vec::new();
+        while let Some(row) = rows.next()? {
+            let termination_reason_raw: String = row.get(5)?;
+            let consensus_outcome_raw: String = row.get(6)?;
+            items.push(DiscussionCompletionHistoryItemWire {
+                session_id: row.get(0)?,
+                title: row.get(1)?,
+                completion: DiscussionEpochCompletionWire {
+                    epoch_number: u32_from_i64(row.get(2)?)?,
+                    conclusion_turn_seq: u32_from_i64(row.get(3)?)?,
+                    ended_at_ms: row.get(4)?,
+                    termination_reason: str_to_termination_reason(&termination_reason_raw)?,
+                    consensus_outcome: str_to_consensus_outcome(&consensus_outcome_raw)?,
+                    has_concrete_disagreement: row.get::<_, i64>(7)? != 0,
+                    summary_headline: row.get(8)?,
+                },
+            });
+        }
+        let has_more = items.len() > limit;
+        if has_more {
+            items.pop();
+        }
+        let next_cursor = if has_more {
+            items
+                .last()
+                .map(|item| {
+                    encode_discussion_completion_cursor(&DiscussionCompletionHistoryCursorWire {
+                        ended_at_ms: item.completion.ended_at_ms,
+                        session_id: item.session_id.clone(),
+                        epoch_number: item.completion.epoch_number,
+                    })
+                })
+                .transpose()?
+        } else {
+            None
+        };
+        Ok(DiscussionCompletionHistoryPageWire { items, next_cursor })
     }
 
     #[cfg(test)]
@@ -1460,16 +1543,8 @@ impl DiscussionStore {
                 tx.commit()?;
                 return Ok(StepCommitOutcome::ContinueRunning(Box::new(record)));
             }
-            let keep_running = !interventions.is_empty();
-            if keep_running {
-                consume_interventions_into_turns_in_tx(
-                    &tx,
-                    &fence.session_id,
-                    &interventions,
-                    MULTI_PARTY_FOLLOWUP_ROUND,
-                    MULTI_PARTY_FOLLOWUP_LABEL,
-                    now_ms,
-                )?;
+            if !interventions.is_empty() {
+                return Ok(StepCommitOutcome::InvalidState);
             }
             return complete_multi_party_epoch_in_tx(
                 tx,
@@ -1480,7 +1555,6 @@ impl DiscussionStore {
                 &steps,
                 now_ms,
                 fence,
-                keep_running,
             );
         }
 
@@ -1765,6 +1839,66 @@ impl DiscussionStore {
         tx.commit()?;
         checkpoint_wal_passive(&self.conn);
         Ok(UpsertCompactionOutcome::Updated(Box::new(record)))
+    }
+
+    pub(crate) fn upsert_fenced_compaction(
+        &mut self,
+        fence: &RunFence,
+        compaction: DiscussionCompactionItemWire,
+        now_ms: i64,
+    ) -> Result<AttemptMutationOutcome, DiscussionStoreError> {
+        let tx = self.conn.transaction()?;
+        let row: Option<(String, String, Option<String>)> = tx
+            .query_row(
+                "SELECT goal, compactions_json, spec_json FROM discussion_sessions WHERE session_id = ?1 AND run_generation = ?2 AND status = 'running'",
+                params![
+                    fence.session_id,
+                    i64::try_from(fence.generation)
+                        .map_err(|_| DiscussionStoreError::CorruptDatabase)?,
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((goal, compactions_json, spec_json)) = row else {
+            return Ok(AttemptMutationOutcome::StaleFence);
+        };
+        let context_preset = spec_json
+            .as_deref()
+            .map(serde_json::from_str::<DiscussionSpecWire>)
+            .transpose()?
+            .map_or(DiscussionContextPreset::Standard, |s| s.context_preset);
+        let turns = load_turns_in_conn(&tx, &fence.session_id)?;
+        let mut compactions: Vec<DiscussionCompactionItemWire> =
+            serde_json::from_str(&compactions_json)?;
+        if compactions.is_empty() && !turns.is_empty() {
+            compactions =
+                synthesize_moderator_auto_compactions_for_preset(&goal, &turns, context_preset);
+        }
+        upsert_compaction_entry(&mut compactions, compaction);
+        let changed = tx.execute(
+            r"
+            UPDATE discussion_sessions
+            SET compactions_json = ?1,
+                updated_at_ms = ?2,
+                revision = revision + 1
+            WHERE session_id = ?3 AND run_generation = ?4 AND status = 'running'
+            ",
+            params![
+                serde_json::to_string(&compactions)?,
+                now_ms,
+                fence.session_id,
+                i64::try_from(fence.generation)
+                    .map_err(|_| DiscussionStoreError::CorruptDatabase)?,
+            ],
+        )?;
+        if changed != 1 {
+            return Ok(AttemptMutationOutcome::StaleFence);
+        }
+        let record = load_record_in_tx(&tx, &fence.session_id)?
+            .ok_or(DiscussionStoreError::CorruptDatabase)?;
+        tx.commit()?;
+        checkpoint_wal_passive(&self.conn);
+        Ok(AttemptMutationOutcome::Applied(Box::new(record)))
     }
 
     pub(crate) fn prepare_resume_session<F>(
@@ -2265,9 +2399,28 @@ impl DiscussionStore {
         let Some(sess) = load_intervention_session_row_in_tx(&tx, session_id)? else {
             return Ok(InterventionCommitOutcome::NotFound);
         };
+        let normalized_text = text.trim();
+        let normalized_image_paths = merge_session_image_paths(&[], image_paths);
+        let request_fingerprint = intervention_request_fingerprint(
+            normalized_text,
+            kind,
+            premise_override_mode,
+            &normalized_image_paths,
+        )?;
         if let Some(existing_receipt) =
             load_intervention_by_request_id(&tx, session_id, request_id)?
         {
+            let stored_fingerprint: Option<String> = tx
+                .query_row(
+                    "SELECT request_fingerprint FROM discussion_interventions WHERE session_id = ?1 AND request_id = ?2",
+                    params![session_id, request_id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten();
+            if stored_fingerprint.as_deref() != Some(request_fingerprint.as_str()) {
+                return Ok(InterventionCommitOutcome::RequestConflict);
+            }
             let mut record =
                 load_record_in_tx(&tx, session_id)?.ok_or(DiscussionStoreError::CorruptDatabase)?;
             record.response.last_intervention_receipt = Some(existing_receipt);
@@ -2278,6 +2431,18 @@ impl DiscussionStore {
         }
         let status = str_to_status(&sess.status_raw)?;
         let latest_completed_epoch = load_latest_epoch_number_in_tx(&tx, session_id)?;
+        let waiting_for_followup_epoch = status == DiscussionStatus::Partial
+            && sess.pending_ext_json.is_none()
+            && sess.pause_reason_raw.as_deref() == Some("budget_waiting")
+            && sess.has_saved_outcome
+            && latest_completed_epoch > 0;
+        if (status != DiscussionStatus::Completed
+            && sess.intervention_admission_closed
+            && !waiting_for_followup_epoch)
+            || (status != DiscussionStatus::Running && sess.pending_ext_json.is_some())
+        {
+            return Ok(InterventionCommitOutcome::InvalidState);
+        }
         // AC19: If an unstarted waiting Epoch already holds unconsumed interventions
         // with assigned_epoch > latest_completed_epoch (no step dispatched for it yet),
         // merge consecutive interventions into that same waiting Epoch in arrival seq order.
@@ -2321,13 +2486,13 @@ impl DiscussionStore {
             INSERT INTO discussion_interventions (
                 session_id, request_id, text, assigned_epoch, disposition,
                 committed_at_ms, summary_headline, consumed_at_ms, consumed_turn_seq,
-                kind, premise_override_mode, lifecycle, expected_boundary
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, ?8, ?9, 'accepted', ?10)
+                kind, premise_override_mode, lifecycle, expected_boundary, request_fingerprint
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, ?8, ?9, 'accepted', ?10, ?11)
             ",
             params![
                 session_id,
                 request_id,
-                text,
+                normalized_text,
                 i64::from(assigned_epoch),
                 &disposition,
                 now_ms,
@@ -2335,13 +2500,14 @@ impl DiscussionStore {
                 intervention_kind_to_str(kind),
                 premise_override_mode_to_str(premise_override_mode),
                 expected_boundary,
+                &request_fingerprint,
             ],
         )?;
-        let next_image_paths_json = if image_paths.is_empty() {
+        let next_image_paths_json = if normalized_image_paths.is_empty() {
             sess.image_paths_json.clone()
         } else {
             let existing_images: Vec<String> = serde_json::from_str(&sess.image_paths_json)?;
-            let merged = merge_session_image_paths(&existing_images, image_paths);
+            let merged = merge_session_image_paths(&existing_images, &normalized_image_paths);
             serde_json::to_string(&merged)?
         };
         if status == DiscussionStatus::Running || sess.pending_ext_json.is_some() {
@@ -2394,6 +2560,10 @@ impl DiscussionStore {
         if status == DiscussionStatus::Running {
             return Ok(ExtensionDecisionOutcome::InvalidState);
         }
+        let interventions = load_unconsumed_interventions_in_tx(&tx, params.session_id)?;
+        if !params.approve && !interventions.is_empty() {
+            return Ok(ExtensionDecisionOutcome::InvalidState);
+        }
         let pending_ext: DiscussionPendingExtensionWire = serde_json::from_str(&pending_ext_raw)?;
         let mut steps: Vec<DiscussionStepWire> = serde_json::from_str(&sess.steps_json)?;
         let round_counter = u32_from_i64(sess.round_raw)?;
@@ -2412,6 +2582,16 @@ impl DiscussionStore {
             let clamped_extra = params.extra_rounds.clamp(1, 3);
             let next_round = round_counter.saturating_add(1);
             let new_max_rounds = max_rounds.saturating_add(clamped_extra).max(next_round);
+            if !interventions.is_empty() {
+                consume_interventions_into_turns_in_tx(
+                    &tx,
+                    params.session_id,
+                    &interventions,
+                    next_round,
+                    "추가 조건 검토",
+                    params.now_ms,
+                )?;
+            }
             let next_generation = sess
                 .run_generation_raw
                 .checked_add(1)
@@ -2740,9 +2920,11 @@ fn configure_connection(conn: &mut Connection, now_ms: i64) -> Result<(), Discus
             ensure_v5_schema(conn)?;
             ensure_v6_schema(conn)?;
         }
-        (APPLICATION_ID, SCHEMA_VERSION) => ensure_v6_schema(conn)?,
+        (APPLICATION_ID, 6) => ensure_v6_schema(conn)?,
+        (APPLICATION_ID, SCHEMA_VERSION) => {}
         _ => return Err(DiscussionStoreError::CorruptDatabase),
     }
+    ensure_v7_schema(conn)?;
 
     reconcile_interrupted_sessions(conn, now_ms)
 }
@@ -2994,6 +3176,64 @@ fn ensure_v6_schema(conn: &mut Connection) -> Result<(), DiscussionStoreError> {
         "TEXT NULL",
     )?;
     tx.execute_batch(v6_tables_ddl())?;
+    tx.pragma_update(None, "user_version", 6)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn ensure_v7_schema(conn: &mut Connection) -> Result<(), DiscussionStoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    ensure_column_in_tx(
+        &tx,
+        "discussion_sessions",
+        "intervention_admission_closed",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    ensure_column_in_tx(
+        &tx,
+        "discussion_interventions",
+        "request_fingerprint",
+        "TEXT NULL",
+    )?;
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_discussion_completion_cursor ON discussion_epoch_completions (ended_at_ms DESC, session_id DESC, epoch_number DESC);",
+    )?;
+    let legacy_interventions = {
+        let mut stmt = tx.prepare(
+            "SELECT i.session_id, i.request_id, i.text, i.kind, i.premise_override_mode FROM discussion_interventions i JOIN discussion_sessions s ON s.session_id = i.session_id WHERE i.request_fingerprint IS NULL AND s.image_paths_json = '[]'",
+        )?;
+        stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?
+    };
+    let no_attachments: Vec<String> = Vec::new();
+    for (session_id, request_id, text, kind, mode) in legacy_interventions {
+        if !matches!(kind.as_str(), "general" | "premise_override")
+            || !matches!(
+                mode.as_str(),
+                "after_current_phase" | "restart_phase_immediately"
+            )
+        {
+            continue;
+        }
+        let fingerprint = intervention_request_fingerprint_components(
+            text.trim(),
+            &kind,
+            &mode,
+            &no_attachments,
+        )?;
+        tx.execute(
+            "UPDATE discussion_interventions SET request_fingerprint = ?1 WHERE session_id = ?2 AND request_id = ?3 AND request_fingerprint IS NULL",
+            params![fingerprint, session_id, request_id],
+        )?;
+    }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()?;
     Ok(())
@@ -4336,15 +4576,14 @@ fn sync_auto_compactions_on_moderator_turns(
     } else {
         for (idx, turn) in all_turns.iter().enumerate() {
             if turn.turn_seq >= newly_added_start_seq && turn.role == DiscussionRole::Moderator {
-                upsert_compaction_entry(
-                    &mut compactions,
-                    build_moderator_auto_compaction_for_preset(
-                        &goal,
-                        &all_turns,
-                        idx,
-                        context_preset,
-                    ),
+                let item = build_moderator_auto_compaction_with_prior_for_preset(
+                    &goal,
+                    &all_turns,
+                    idx,
+                    &compactions,
+                    context_preset,
                 );
+                upsert_compaction_entry(&mut compactions, item);
             }
         }
     }
@@ -4522,8 +4761,8 @@ fn load_intervention_session_row_in_tx(
 ) -> Result<Option<InterventionSessionRow>, DiscussionStoreError> {
     tx.query_row(
         r"
-        SELECT status, goal, steps_json, round_counter, max_rounds, pending_extension_json,
-               image_paths_json
+        SELECT status, pause_reason, outcome_axes_json, goal, steps_json, round_counter, max_rounds,
+               pending_extension_json, image_paths_json, intervention_admission_closed
         FROM discussion_sessions
         WHERE session_id = ?1
         ",
@@ -4531,12 +4770,15 @@ fn load_intervention_session_row_in_tx(
         |r| {
             Ok(InterventionSessionRow {
                 status_raw: r.get(0)?,
-                goal: r.get(1)?,
-                steps_json: r.get(2)?,
-                round_raw: r.get(3)?,
-                max_raw: r.get(4)?,
-                pending_ext_json: r.get(5)?,
-                image_paths_json: r.get(6)?,
+                pause_reason_raw: r.get(1)?,
+                has_saved_outcome: r.get::<_, Option<String>>(2)?.is_some(),
+                goal: r.get(3)?,
+                steps_json: r.get(4)?,
+                round_raw: r.get(5)?,
+                max_raw: r.get(6)?,
+                pending_ext_json: r.get(7)?,
+                image_paths_json: r.get(8)?,
+                intervention_admission_closed: r.get::<_, i64>(9)? != 0,
             })
         },
     )
@@ -4592,6 +4834,32 @@ fn build_intervention_disposition(
             ),
         )
     }
+}
+
+fn intervention_request_fingerprint(
+    text: &str,
+    kind: DiscussionInterventionKind,
+    premise_override_mode: DiscussionPremiseOverrideMode,
+    image_paths: &[String],
+) -> Result<String, DiscussionStoreError> {
+    intervention_request_fingerprint_components(
+        text,
+        intervention_kind_to_str(kind),
+        premise_override_mode_to_str(premise_override_mode),
+        image_paths,
+    )
+}
+
+fn intervention_request_fingerprint_components(
+    text: &str,
+    kind: &str,
+    premise_override_mode: &str,
+    image_paths: &[String],
+) -> Result<String, DiscussionStoreError> {
+    let normalized_payload =
+        serde_json::to_string(&(text, kind, premise_override_mode, image_paths))?;
+    let fingerprint = sha256_hex(&normalized_payload);
+    Ok(fingerprint)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4837,7 +5105,6 @@ fn finalize_epoch_in_tx(
             steps,
             now_ms,
             fence,
-            false,
         );
     }
 
@@ -4934,8 +5201,74 @@ fn drop_dangling_unattributed_steps_in_tx(
     Ok((kept, attrs))
 }
 
-/// Write the multi-party epoch completion row from the persisted structured outcome. With
-/// `keep_running` the session stays `running` (a continuation epoch follows in the same run).
+fn current_epoch_interventions_reviewed_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    session_id: &str,
+    epoch_number: u32,
+    conclusion_turn_seq: u32,
+) -> Result<bool, DiscussionStoreError> {
+    let mut stmt = tx.prepare(
+        "SELECT consumed_turn_seq FROM discussion_interventions WHERE session_id = ?1 AND assigned_epoch = ?2 ORDER BY seq",
+    )?;
+    let intervention_turns = stmt
+        .query_map(params![session_id, i64::from(epoch_number)], |row| {
+            row.get::<_, Option<i64>>(0)
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    if intervention_turns.is_empty() {
+        return Ok(true);
+    }
+    let (steps_json, step_attributions_json, turn_attributions_json): (String, String, String) =
+        tx.query_row(
+            "SELECT steps_json, step_attributions_json, turn_attributions_json FROM discussion_sessions WHERE session_id = ?1",
+            params![session_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+    let steps: Vec<DiscussionStepWire> = serde_json::from_str(&steps_json)?;
+    let step_attributions: Vec<DiscussionStepAttributionWire> =
+        serde_json::from_str(&step_attributions_json)?;
+    let turn_attributions: Vec<DiscussionTurnAttributionWire> =
+        serde_json::from_str(&turn_attributions_json)?;
+    let required_reviews: Vec<&DiscussionStepAttributionWire> = step_attributions
+        .iter()
+        .filter(|attribution| {
+            attribution.required && attribution.phase_kind == DiscussionPhaseKind::Phase3CrossReview
+        })
+        .collect();
+    let reviewers: HashSet<&str> = required_reviews
+        .iter()
+        .map(|attribution| attribution.participant_id.as_str())
+        .collect();
+    if reviewers.len() < 2 {
+        return Ok(false);
+    }
+    for intervention_turn in intervention_turns {
+        let Some(intervention_turn) = intervention_turn.and_then(|value| u32::try_from(value).ok())
+        else {
+            return Ok(false);
+        };
+        for attribution in &required_reviews {
+            let Some(step) = steps.get(attribution.step_index) else {
+                return Ok(false);
+            };
+            if step.status != DiscussionStepStatus::Completed {
+                return Ok(false);
+            }
+            let Some(turn) = turn_attributions
+                .iter()
+                .find(|turn| turn.step_id.as_deref() == Some(attribution.step_id.as_str()))
+            else {
+                return Ok(false);
+            };
+            if turn.turn_seq <= intervention_turn || turn.turn_seq >= conclusion_turn_seq {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Write the immutable multi-party epoch completion row from the persisted Phase 5 outcome.
 #[allow(clippy::too_many_arguments)]
 fn complete_multi_party_epoch_in_tx(
     tx: rusqlite::Transaction<'_>,
@@ -4946,18 +5279,31 @@ fn complete_multi_party_epoch_in_tx(
     steps: &[DiscussionStepWire],
     now_ms: i64,
     fence: &RunFence,
-    keep_running: bool,
 ) -> Result<StepCommitOutcome, DiscussionStoreError> {
+    if !load_unconsumed_interventions_in_tx(&tx, session_id)?.is_empty() {
+        return Ok(StepCommitOutcome::InvalidState);
+    }
     let turns = load_turns_in_conn(&tx, session_id)?;
-    let conclusion_turn_seq = turns
-        .iter()
-        .rev()
-        .find(|t| t.role == DiscussionRole::Moderator)
-        .or_else(|| turns.last())
-        .map_or(0, |t| t.turn_seq);
+    let Some(final_turn) = turns
+        .last()
+        .filter(|turn| turn.role == DiscussionRole::Moderator)
+    else {
+        return Ok(StepCommitOutcome::InvalidState);
+    };
+    let conclusion_turn_seq = final_turn.turn_seq;
     let epoch_number = load_latest_epoch_number_in_tx(&tx, session_id)?.saturating_add(1);
-    let outcome = load_multi_party_outcome_in_tx(&tx, session_id)?.flatten();
-    let classified = classify_multi_party_completion(title, epoch_number, outcome.as_ref());
+    if !current_epoch_interventions_reviewed_in_tx(
+        &tx,
+        session_id,
+        epoch_number,
+        conclusion_turn_seq,
+    )? {
+        return Ok(StepCommitOutcome::InvalidState);
+    }
+    let Some(outcome) = load_multi_party_outcome_in_tx(&tx, session_id)?.flatten() else {
+        return Ok(StepCommitOutcome::InvalidState);
+    };
+    let classified = classify_multi_party_completion(title, epoch_number, Some(&outcome));
     let completion = DiscussionEpochCompletionWire {
         epoch_number,
         conclusion_turn_seq,
@@ -4967,45 +5313,18 @@ fn complete_multi_party_epoch_in_tx(
         has_concrete_disagreement: classified.has_concrete_disagreement,
         summary_headline: classified.summary_headline,
     };
-    if !keep_running {
-        let record = complete_epoch_in_tx(
-            &tx,
-            session_id,
-            round_counter,
-            max_rounds,
-            steps,
-            &completion,
-            now_ms,
-            fence,
-        )?;
-        tx.commit()?;
-        return Ok(StepCommitOutcome::EpochCompleted(Box::new(record)));
-    }
-    sync_step_identity_rows_in_tx(&tx, session_id, steps, None)?;
-    insert_epoch_completion_in_tx(&tx, session_id, &completion)?;
-    let generation =
-        i64::try_from(fence.generation).map_err(|_| DiscussionStoreError::CorruptDatabase)?;
-    let changed = tx.execute(
-        r"
-        UPDATE discussion_sessions
-        SET steps_json = ?1, active_step_json = NULL, pending_extension_json = NULL,
-            step_started_at_ms = NULL, updated_at_ms = ?2, revision = revision + 1
-        WHERE session_id = ?3 AND status = 'running' AND run_generation = ?4
-        ",
-        params![
-            serde_json::to_string(steps)?,
-            now_ms,
-            session_id,
-            generation
-        ],
+    let record = complete_epoch_in_tx(
+        &tx,
+        session_id,
+        round_counter,
+        max_rounds,
+        steps,
+        &completion,
+        now_ms,
+        fence,
     )?;
-    if changed != 1 {
-        return Ok(StepCommitOutcome::StaleFence);
-    }
-    let record =
-        load_record_in_tx(&tx, session_id)?.ok_or(DiscussionStoreError::CorruptDatabase)?;
     tx.commit()?;
-    Ok(StepCommitOutcome::EpochCompletedContinue(Box::new(record)))
+    Ok(StepCommitOutcome::EpochCompleted(Box::new(record)))
 }
 
 /// `Some(outcome axes)` when the session is multi-party (frozen spec and non-empty step
@@ -5143,7 +5462,7 @@ fn insert_epoch_completion_in_tx(
 ) -> Result<(), DiscussionStoreError> {
     tx.execute(
         r"
-        INSERT OR REPLACE INTO discussion_epoch_completions (
+        INSERT INTO discussion_epoch_completions (
             session_id, epoch_number, conclusion_turn_seq, ended_at_ms,
             termination_reason, consensus_outcome, has_concrete_disagreement, summary_headline
         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
@@ -6458,6 +6777,7 @@ impl DiscussionStore {
                 final_stances_json = '[]', outcome_axes_json = NULL,
                 current_phase = ?4, current_baseline_json = ?5, budget_json = ?6,
                 pause_reason = NULL, unavailable_message = NULL, active_step_json = NULL,
+                intervention_admission_closed = 0,
                 updated_at_ms = ?7, revision = revision + 1
             WHERE session_id = ?8 AND run_generation = ?9 AND status = 'running'
             ",
@@ -6491,6 +6811,7 @@ impl DiscussionStore {
         fence: &RunFence,
         round_index: u32,
         step_label: &str,
+        close_admission: bool,
         now_ms: i64,
     ) -> Result<Option<AttemptMutationOutcome>, DiscussionStoreError> {
         let tx = self
@@ -6503,20 +6824,22 @@ impl DiscussionStore {
             RunFenceState::Running => {}
         }
         let interventions = load_unconsumed_interventions_in_tx(&tx, &fence.session_id)?;
-        if interventions.is_empty() {
+        if interventions.is_empty() && !close_admission {
             return Ok(None);
         }
-        consume_interventions_into_turns_in_tx(
-            &tx,
-            &fence.session_id,
-            &interventions,
-            round_index,
-            step_label,
-            now_ms,
-        )?;
+        if !interventions.is_empty() {
+            consume_interventions_into_turns_in_tx(
+                &tx,
+                &fence.session_id,
+                &interventions,
+                round_index,
+                step_label,
+                now_ms,
+            )?;
+        }
         tx.execute(
-            "UPDATE discussion_sessions SET updated_at_ms = ?1, revision = revision + 1 WHERE session_id = ?2",
-            params![now_ms, fence.session_id],
+            "UPDATE discussion_sessions SET intervention_admission_closed = CASE WHEN ?1 THEN 1 ELSE intervention_admission_closed END, updated_at_ms = ?2, revision = revision + 1 WHERE session_id = ?3",
+            params![i64::from(close_admission), now_ms, fence.session_id],
         )?;
         let record = load_record_in_tx(&tx, &fence.session_id)?
             .ok_or(DiscussionStoreError::CorruptDatabase)?;

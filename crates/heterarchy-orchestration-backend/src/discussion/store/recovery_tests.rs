@@ -11,6 +11,7 @@ use super::*;
 use crate::discussion::wire::{
     DiscussionAppliedPersonasWire, DiscussionAssistantReceiptWire, DiscussionAssistantRunStatus,
     DiscussionRole, DiscussionSeatSpecWire, DiscussionStepStatus, DiscussionStepWire,
+    decode_discussion_completion_cursor,
 };
 use crate::discussion_harness::DiscussionParticipantRole;
 
@@ -630,6 +631,174 @@ fn queued_intervention_inserts_steering_before_latest_incomplete_step() -> TestR
     assert_eq!(record.response.status, DiscussionStatus::Running);
     assert_eq!(record.response.turns.len(), 1);
     assert_eq!(record.response.turns[0].role, DiscussionRole::Human);
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn intervention_request_id_replays_original_receipt_and_rejects_changed_payload() -> TestResult {
+    let dir = TempDir::new("discussion-intervention-idempotency")?;
+    let mut store = DiscussionStore::open(dir.path(), 1_700_000_000_000)?;
+    create_session(&mut store, "intervention-idempotency")?;
+
+    let first = store.submit_intervention_v2(
+        "intervention-idempotency",
+        "same-request",
+        "  review this condition  ",
+        DiscussionInterventionKind::General,
+        DiscussionPremiseOverrideMode::AfterCurrentPhase,
+        &[],
+        |_, _, _, _| Vec::new(),
+        1_700_000_000_001,
+    )?;
+    let InterventionCommitOutcome::QueuedInCurrentEpoch {
+        record: first_record,
+    } = first
+    else {
+        return Err("first intervention was not queued".into());
+    };
+    let first_receipt = first_record
+        .response
+        .last_intervention_receipt
+        .clone()
+        .ok_or("first intervention receipt was missing")?;
+    store.conn.execute(
+        "UPDATE discussion_interventions SET request_fingerprint = NULL WHERE session_id = ?1 AND request_id = ?2",
+        params!["intervention-idempotency", "same-request"],
+    )?;
+    ensure_v7_schema(&mut store.conn)?;
+
+    store.conn.execute(
+        "INSERT INTO discussion_epoch_completions (session_id, epoch_number, conclusion_turn_seq, ended_at_ms, termination_reason, consensus_outcome, has_concrete_disagreement, summary_headline) VALUES (?1, 1, 2, 1_700_000_000_002, 'converged', 'explicit_consensus', 0, 'epoch one')",
+        params!["intervention-idempotency"],
+    )?;
+    store.conn.execute(
+        "UPDATE discussion_sessions SET status = 'completed', round_counter = 2 WHERE session_id = ?1",
+        params!["intervention-idempotency"],
+    )?;
+
+    let replay = store.submit_intervention_v2(
+        "intervention-idempotency",
+        "same-request",
+        "review this condition",
+        DiscussionInterventionKind::General,
+        DiscussionPremiseOverrideMode::AfterCurrentPhase,
+        &[],
+        |_, _, _, _| Vec::new(),
+        1_700_000_000_003,
+    )?;
+    let InterventionCommitOutcome::IdempotentReplay { record } = replay else {
+        return Err("same normalized request did not replay after epoch close".into());
+    };
+    assert_eq!(
+        record.response.last_intervention_receipt,
+        Some(first_receipt)
+    );
+
+    for (text, kind, mode, images) in [
+        (
+            "changed body",
+            DiscussionInterventionKind::General,
+            DiscussionPremiseOverrideMode::AfterCurrentPhase,
+            vec!["/tmp/evidence.png".to_owned()],
+        ),
+        (
+            "review this condition",
+            DiscussionInterventionKind::PremiseOverride,
+            DiscussionPremiseOverrideMode::AfterCurrentPhase,
+            vec!["/tmp/evidence.png".to_owned()],
+        ),
+        (
+            "review this condition",
+            DiscussionInterventionKind::General,
+            DiscussionPremiseOverrideMode::RestartPhaseImmediately,
+            vec!["/tmp/evidence.png".to_owned()],
+        ),
+        (
+            "review this condition",
+            DiscussionInterventionKind::General,
+            DiscussionPremiseOverrideMode::AfterCurrentPhase,
+            vec!["/tmp/other.png".to_owned()],
+        ),
+    ] {
+        assert!(matches!(
+            store.submit_intervention_v2(
+                "intervention-idempotency",
+                "same-request",
+                text,
+                kind,
+                mode,
+                &images,
+                |_, _, _, _| Vec::new(),
+                1_700_000_000_004,
+            )?,
+            InterventionCommitOutcome::RequestConflict
+        ));
+    }
+    let intervention_count: i64 = store.conn.query_row(
+        "SELECT COUNT(*) FROM discussion_interventions WHERE session_id = ?1",
+        params!["intervention-idempotency"],
+        |row| row.get(0),
+    )?;
+    assert_eq!(intervention_count, 1);
+    Ok(())
+}
+
+#[test]
+fn completion_history_cursor_pages_past_session_limit_without_duplicates() -> TestResult {
+    let dir = TempDir::new("discussion-completion-history-cursor")?;
+    let mut store = DiscussionStore::open(dir.path(), 1_700_000_000_000)?;
+    create_session(&mut store, "history-a")?;
+    create_session(&mut store, "history-b")?;
+    let tx = store.conn.transaction()?;
+    for (session_id, turn_seq) in [("history-a", 1), ("history-a", 2), ("history-b", 1)] {
+        tx.execute(
+            "INSERT INTO discussion_turns (session_id, turn_seq, role, model, text, job_id, round_index, is_steering, events_json, created_at_ms) VALUES (?1, ?2, 'moderator', 'model-moderator', 'final conclusion', ?3, ?4, 0, '[]', 1_700_000_000_099)",
+            params![session_id, turn_seq, format!("job-{session_id}-{turn_seq}"), turn_seq],
+        )?;
+    }
+    for (session_id, epoch_number, turn_seq) in [
+        ("history-a", 1, 1),
+        ("history-a", 2, 2),
+        ("history-b", 1, 1),
+    ] {
+        insert_epoch_completion_in_tx(
+            &tx,
+            session_id,
+            &DiscussionEpochCompletionWire {
+                epoch_number,
+                conclusion_turn_seq: turn_seq,
+                ended_at_ms: 1_700_000_000_100,
+                termination_reason: DiscussionTerminationReason::Converged,
+                consensus_outcome: DiscussionConsensusOutcome::ExplicitConsensus,
+                has_concrete_disagreement: false,
+                summary_headline: format!("{session_id} epoch {epoch_number}"),
+            },
+        )?;
+    }
+    tx.commit()?;
+
+    let first = store.list_completion_history_page(None, 2)?;
+    assert_eq!(
+        first
+            .items
+            .iter()
+            .map(|item| (item.session_id.as_str(), item.completion.epoch_number))
+            .collect::<Vec<_>>(),
+        [("history-b", 1), ("history-a", 2)]
+    );
+    let raw_cursor = first.next_cursor.ok_or("next cursor was missing")?;
+    let cursor = decode_discussion_completion_cursor(&raw_cursor)?;
+    let second = store.list_completion_history_page(Some(&cursor), 2)?;
+    assert_eq!(
+        second
+            .items
+            .iter()
+            .map(|item| (item.session_id.as_str(), item.completion.epoch_number))
+            .collect::<Vec<_>>(),
+        [("history-a", 1)]
+    );
+    assert!(second.next_cursor.is_none());
     Ok(())
 }
 
@@ -1581,6 +1750,51 @@ fn configure_multi_party_running(
         now_ms,
     )?;
     Ok(budget)
+}
+
+#[test]
+fn multi_party_review_barrier_consumes_current_input_and_closes_admission_atomically() -> TestResult
+{
+    let dir = TempDir::new("discussion-intervention-review-barrier")?;
+    let mut store = DiscussionStore::open(dir.path(), 1_700_000_000_000)?;
+    let record = create_session(&mut store, "intervention-review-barrier")?;
+    configure_multi_party_running(&mut store, &record, 1_700_000_000_001)?;
+    let fence = record.run_fence();
+    let request = |store: &mut DiscussionStore, request_id: &str| {
+        store.submit_intervention_v2(
+            "intervention-review-barrier",
+            request_id,
+            "review the counterexample",
+            DiscussionInterventionKind::General,
+            DiscussionPremiseOverrideMode::AfterCurrentPhase,
+            &[],
+            |_, _, _, _| Vec::new(),
+            1_700_000_000_002,
+        )
+    };
+    assert!(matches!(
+        request(&mut store, "before-review-barrier")?,
+        InterventionCommitOutcome::QueuedInCurrentEpoch { .. }
+    ));
+    assert!(matches!(
+        store.consume_interventions_fenced(&fence, 1, "직접 개입", true, 1_700_000_000_003)?,
+        Some(AttemptMutationOutcome::Applied(_))
+    ));
+    assert!(matches!(
+        request(&mut store, "after-review-barrier")?,
+        InterventionCommitOutcome::InvalidState
+    ));
+    assert!(matches!(
+        request(&mut store, "before-review-barrier")?,
+        InterventionCommitOutcome::IdempotentReplay { .. }
+    ));
+    let (unconsumed, total): (i64, i64) = store.conn.query_row(
+        "SELECT SUM(CASE WHEN consumed_at_ms IS NULL THEN 1 ELSE 0 END), COUNT(*) FROM discussion_interventions WHERE session_id = ?1",
+        params!["intervention-review-barrier"],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert_eq!((unconsumed, total), (0, 1));
+    Ok(())
 }
 
 fn assistant_receipt_fixture(

@@ -1122,6 +1122,7 @@ async fn discussion_prompt_compaction_and_unconfigured_runner_boundary() -> Test
         moderator_system_prompt: None,
         fallback_persona: None,
         previous_turns: &large_turns,
+        compactions: &[],
         assistant_briefs: &[],
         enable_ui_mockups: false,
         context_preset: super::wire::DiscussionContextPreset::Standard,

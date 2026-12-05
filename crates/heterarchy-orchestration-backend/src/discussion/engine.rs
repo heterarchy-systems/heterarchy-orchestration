@@ -24,8 +24,9 @@ use crate::discussion_harness::{
 use super::backoff::{ConnectionBackoffPolicy, compute_next_backoff_random};
 use super::handoff::{
     PreparedModeratorPlanHandoff, build_plan_handoff_response, ensure_synthesis_ready,
-    non_empty_trimmed, prepare_moderator_plan_handoff, run_moderator_adr_draft,
-    run_moderator_compaction, run_moderator_plan_handoff, sanitize_live_event_preview,
+    non_empty_trimmed, parse_compaction_reply, prepare_moderator_plan_handoff,
+    run_moderator_adr_draft, run_moderator_compaction, run_moderator_plan_handoff,
+    sanitize_live_event_preview,
 };
 use super::personas::{self, PersonaRegistryError};
 use super::prompt::{
@@ -33,17 +34,18 @@ use super::prompt::{
     GateDecision, MultiPartyAssistantScoutPromptInput, MultiPartyPromptAssembly,
     MultiPartyPromptInput, PromptBuildInput, assemble_multi_party_prompt_with_bundle,
     assemble_step_prompt_with_bundle, assistant_focus_slice, build_adaptive_round_steps,
-    build_assistant_scout_prompt_with_bundle, build_format_repair_prompt,
+    build_assistant_scout_prompt_with_bundle, build_compaction_prompt, build_format_repair_prompt,
     build_human_followup_steps, build_initial_steps, build_injected_steering_step,
     build_multiparty_assistant_scout_prompt_with_bundle, derive_session_title,
     evaluate_assigned_question_obligations, evaluate_four_axis_outcome_with_evidence,
-    find_evaded_required_assignments, parse_delegation_reply, parse_gate_decision,
-    parse_participant_turn_envelope, parse_phase_plan_envelope, parse_resolution_draft_envelope,
-    parse_synthesis_envelope, participant_role_label, resolve_skills_for_assistant_scout,
-    resolve_skills_for_speaking_seat, sanitize_assistant_fact_report, should_continue_round,
-    should_open_triad_assistant_gate, validate_participant_turn_in_context,
-    validate_resolution_draft_in_context, validate_synthesis_in_context,
-    verify_evidence_receipts_from_turns,
+    find_evaded_required_assignments,
+    inspect_prompt_compaction_metrics_with_compactions_for_preset, parse_delegation_reply,
+    parse_gate_decision, parse_participant_turn_envelope, parse_phase_plan_envelope,
+    parse_resolution_draft_envelope, parse_synthesis_envelope, participant_role_label,
+    resolve_skills_for_assistant_scout, resolve_skills_for_speaking_seat,
+    sanitize_assistant_fact_report, should_continue_round, should_open_triad_assistant_gate,
+    validate_participant_turn_in_context, validate_resolution_draft_in_context,
+    validate_synthesis_in_context, verify_evidence_receipts_from_turns,
 };
 use super::store::{
     AssistantAttemptReservationParams, AssistantReservationOutcome, AssistantSettlementOutcome,
@@ -58,10 +60,12 @@ use super::wire::{
     CreateDiscussionAdrDraftRequest, CreateDiscussionCompactionRequest, CreateDiscussionRequest,
     DiscussionActiveStepWire, DiscussionAdrDraftResponse, DiscussionAssistantReceiptWire,
     DiscussionAssistantRunStatus, DiscussionBudgetStateWire, DiscussionCompactionItemWire,
-    DiscussionContextPreset, DiscussionEpochArchiveWire, DiscussionExtensionDecisionRequest,
-    DiscussionFinalStanceWire, DiscussionFrozenInstructionSnapshotWire,
-    DiscussionFrozenPromptBundle, DiscussionInputBaselineWire, DiscussionInterventionRequest,
-    DiscussionIssueStatus, DiscussionIssueWire, DiscussionLiveEventWire, DiscussionModelsWire,
+    DiscussionCompactionSource, DiscussionCompletionHistoryCursorWire,
+    DiscussionCompletionHistoryPageWire, DiscussionContextPreset, DiscussionEpochArchiveWire,
+    DiscussionExtensionDecisionRequest, DiscussionFinalStanceWire,
+    DiscussionFrozenInstructionSnapshotWire, DiscussionFrozenPromptBundle,
+    DiscussionInputBaselineWire, DiscussionInterventionRequest, DiscussionIssueStatus,
+    DiscussionIssueWire, DiscussionLiveEventWire, DiscussionModelsWire,
     DiscussionParticipantFailureWire, DiscussionParticipantSpecWire,
     DiscussionPauseResolutionAction, DiscussionPersonaDeleteResponse, DiscussionPersonaItemWire,
     DiscussionPhaseKind, DiscussionPhasePlanAssignmentWire, DiscussionPhasePlanWire,
@@ -110,6 +114,7 @@ pub(crate) enum DiscussionError {
     NotFound,
     PersonaNotFound,
     ModeratorPromptNotFound,
+    InterventionRequestConflict,
     InvalidState,
     /// A previous Runner attempt is still `unknown` after the bounded recovery probe
     /// (runner unreachable or the run is still active), so resuming could duplicate work.
@@ -585,6 +590,17 @@ impl DiscussionManager {
             }
             Ok(sessions)
         })
+        .await
+    }
+
+    pub(crate) async fn list_completion_history_page(
+        &self,
+        cursor: Option<DiscussionCompletionHistoryCursorWire>,
+        limit: usize,
+    ) -> Result<DiscussionCompletionHistoryPageWire, DiscussionError> {
+        self.with_store(
+            move |store| Ok(store.list_completion_history_page(cursor.as_ref(), limit)?),
+        )
         .await
     }
 
@@ -1758,6 +1774,9 @@ impl DiscussionManager {
             InterventionCommitOutcome::IdempotentReplay { record } => {
                 Ok(self.overlay_runtime_fields(record.response, Some(record.run_generation)))
             }
+            InterventionCommitOutcome::RequestConflict => {
+                Err(DiscussionError::InterventionRequestConflict)
+            }
             InterventionCommitOutcome::QueuedInCurrentEpoch { record } => {
                 let snapshot =
                     self.overlay_runtime_fields(record.response, Some(record.run_generation));
@@ -2288,7 +2307,7 @@ impl DiscussionManager {
         };
         let cached = latest_rx.borrow().clone();
         let initial = match cached {
-            Some(c) if !snapshot_advances(&c, &durable) => c,
+            Some(c) if snapshot_advances(&durable, &c) => c,
             _ => durable,
         };
         publish_latest(&channel.latest_tx, &initial);
@@ -2885,6 +2904,8 @@ impl DiscussionManager {
             session_id,
             record,
             harness,
+            runner_client,
+            process_runner,
             step_cursor,
             &step,
             &step_id,
@@ -2902,6 +2923,8 @@ impl DiscussionManager {
         session_id: &str,
         record: &mut StoredDiscussionRecord,
         harness: &DiscussionHarnessResponse,
+        runner_client: &RunnerHttpClient,
+        process_runner: &LocalProcessRunner,
         step_cursor: usize,
         step: &DiscussionStepWire,
         step_id: &StepIdentity,
@@ -2959,6 +2982,8 @@ impl DiscussionManager {
                     session_id,
                     record,
                     harness,
+                    runner_client,
+                    process_runner,
                     step_cursor,
                     step,
                     model_id,
@@ -2977,6 +3002,8 @@ impl DiscussionManager {
         session_id: &str,
         record: &mut StoredDiscussionRecord,
         harness: &DiscussionHarnessResponse,
+        runner_client: &RunnerHttpClient,
+        process_runner: &LocalProcessRunner,
         step_cursor: usize,
         step: &DiscussionStepWire,
         model_id: &str,
@@ -3036,6 +3063,20 @@ impl DiscussionManager {
                 record.response.max_rounds,
             )
         {
+            if should_trigger_auto_moderator_checkpoint(&record.response)
+                && !self
+                    .try_run_in_flight_moderator_checkpoint(
+                        runner_client,
+                        process_runner,
+                        harness,
+                        record,
+                        control,
+                        channel,
+                    )
+                    .await
+            {
+                return false;
+            }
             let next_round = record.response.round_counter.saturating_add(1);
             let adaptive = build_adaptive_round_steps(
                 harness,
@@ -3107,6 +3148,150 @@ impl DiscussionManager {
 
         self.handle_step_commit_outcome(session_id, record, commit_res, control, channel)
             .await
+    }
+
+    /// Run a non-fatal, read-only Moderator Compaction checkpoint between rounds when prompt
+    /// pressure crosses 75% of the active preset budget (or begins evicting turns).
+    /// Returns `false` only when cancelled by the user or when the run fence is lost.
+    #[allow(clippy::too_many_lines)]
+    async fn try_run_in_flight_moderator_checkpoint(
+        &self,
+        runner_client: &RunnerHttpClient,
+        process_runner: &LocalProcessRunner,
+        harness: &DiscussionHarnessResponse,
+        record: &mut StoredDiscussionRecord,
+        control: &Arc<ActiveSessionControl>,
+        channel: &Arc<SessionRuntimeChannel>,
+    ) -> bool {
+        if control.cancel.is_cancelled() {
+            self.finalize_aborted(
+                &record.response.session_id.clone(),
+                record,
+                "사용자가 토론을 중지했어요.",
+                true,
+                control,
+                channel,
+            )
+            .await;
+            return false;
+        }
+        let Some(last_turn) = record.response.turns.last() else {
+            return true;
+        };
+        let round_index = last_turn.round_index.max(1);
+        let up_to_turn_seq = last_turn.turn_seq.max(1);
+        let seat = &record.response.models.moderator;
+        let prompt = build_compaction_prompt(&record.response, None);
+        let binary_override = resolve_binary_override(process_runner, seat.provider);
+        let timeout_ms = u64::try_from(
+            harness
+                .timeouts
+                .turn_timeout_for(&seat.effect, true)
+                .as_millis(),
+        )
+        .unwrap_or(1_800_000);
+        let run_id = format!("disc-auto-mod-compact-{}", Uuid::now_v7());
+        let cli_request = CliRunRequest {
+            run_id: run_id.clone(),
+            provider: seat.provider,
+            binary_override,
+            model_id: seat.model_id.clone(),
+            effect: seat.effect.clone(),
+            workspace_path: record.response.workspace_path.clone(),
+            approval_mode: RunnerApprovalMode::ReadOnly,
+            enable_web_search: false,
+            prompt,
+            image_paths: Vec::new(),
+            timeout_ms: Some(timeout_ms),
+            env_context: RunnerEnvContext::default(),
+        };
+
+        control.register_run_id(run_id.clone());
+        let (event_tx, mut event_rx) = mpsc::channel::<RunnerStreamEvent>(32);
+        let run_fut = runner_client.stream_run(&cli_request, event_tx);
+        tokio::pin!(run_fut);
+
+        let stream_res = loop {
+            tokio::select! {
+                () = control.cancel.cancelled() => {
+                    let _ = tokio::time::timeout(
+                        RUNNER_CANCEL_TIMEOUT,
+                        runner_client.cancel_run(&run_id),
+                    )
+                    .await;
+                    control.unregister_run_id(&run_id);
+                    let sid = record.response.session_id.clone();
+                    self.finalize_aborted(
+                        &sid,
+                        record,
+                        "사용자가 토론을 중지했어요.",
+                        true,
+                        control,
+                        channel,
+                    )
+                    .await;
+                    return false;
+                }
+                maybe_ev = event_rx.recv() => {
+                    if maybe_ev.is_none() {
+                        // Channel closed; wait on run_fut completion in next poll.
+                    }
+                }
+                res = &mut run_fut => break res,
+            }
+        };
+        control.unregister_run_id(&run_id);
+
+        let Ok(completed) = stream_res else {
+            warn!(
+                session_id = %record.response.session_id,
+                round = round_index,
+                "in-flight moderator checkpoint compaction failed; continuing with round auto-compactions"
+            );
+            return true;
+        };
+        if completed.execution_status != CliRunExecutionStatus::Completed {
+            warn!(
+                session_id = %record.response.session_id,
+                round = round_index,
+                "in-flight moderator checkpoint returned non-zero; continuing with round auto-compactions"
+            );
+            return true;
+        }
+        let Some(reply) = non_empty_trimmed(completed.reply.as_deref()) else {
+            return true;
+        };
+
+        let item = build_in_flight_moderator_compaction_item(
+            &record.response,
+            &reply,
+            round_index,
+            up_to_turn_seq,
+        );
+        let fence = record.run_fence();
+        let now_ms = current_millis();
+        match self
+            .with_store(move |store| Ok(store.upsert_fenced_compaction(&fence, item, now_ms)?))
+            .await
+        {
+            Ok(AttemptMutationOutcome::Applied(updated)) => {
+                *record = *updated;
+                channel.publish_snapshot(
+                    self.overlay_runtime_fields(
+                        record.response.clone(),
+                        Some(record.run_generation),
+                    ),
+                );
+                true
+            }
+            Ok(AttemptMutationOutcome::StaleFence) => {
+                let sid = record.response.session_id.clone();
+                self.abort_on_commit_failure(&sid, record, control, channel)
+                    .await;
+                false
+            }
+            _ => true,
+        }
     }
 
     async fn handle_step_commit_outcome(
@@ -3614,6 +3799,7 @@ impl DiscussionManager {
                         moderator_system_prompt,
                         fallback_persona,
                         previous_turns,
+                        compactions: &record.response.compactions,
                         assistant_briefs,
                         enable_ui_mockups: record.response.enable_ui_mockups,
                         context_preset: record.response.context_preset,
@@ -4769,7 +4955,14 @@ impl DiscussionManager {
                 if generation == Some(fence.generation) =>
             {
                 if let Ok(live) = control.live_events.lock() {
-                    response.live_events.clone_from(&live);
+                    response.live_events = live
+                        .iter()
+                        .cloned()
+                        .map(|mut ev| {
+                            super::handoff::sanitize_live_event_preview(&mut ev);
+                            ev
+                        })
+                        .collect();
                 }
             }
             _ => {}
@@ -4945,6 +5138,79 @@ fn sweep_idle_channels(coord: &mut CoordinatorState) {
     coord
         .channels
         .retain(|sid, ch| active.contains_key(sid) || ch.sender.receiver_count() > 0);
+}
+
+fn build_in_flight_moderator_compaction_item(
+    session: &DiscussionSessionResponse,
+    reply: &str,
+    round_index: u32,
+    up_to_turn_seq: u32,
+) -> DiscussionCompactionItemWire {
+    let (headline, summary_markdown) = parse_compaction_reply(reply, round_index);
+    let provisional = DiscussionCompactionItemWire {
+        compaction_id: format!("compact-mod-r{round_index}-t{up_to_turn_seq}"),
+        round_index,
+        up_to_turn_seq,
+        source: DiscussionCompactionSource::Moderator,
+        headline,
+        summary_markdown,
+        prompt_chars: 0,
+        prompt_bytes: 0,
+        budget_chars: 0,
+        budget_bytes: 0,
+        anchored_turn_seqs: Vec::new(),
+        omitted_turn_seqs: Vec::new(),
+        created_at_ms: current_millis().max(0),
+    };
+    let mut preview = session.compactions.clone();
+    preview.push(provisional.clone());
+    let metrics = inspect_prompt_compaction_metrics_with_compactions_for_preset(
+        &session.goal,
+        &session.turns,
+        &preview,
+        session.context_preset,
+    );
+    DiscussionCompactionItemWire {
+        prompt_chars: metrics.prompt_chars,
+        prompt_bytes: metrics.prompt_bytes,
+        budget_chars: metrics.budget_chars,
+        budget_bytes: metrics.budget_bytes,
+        anchored_turn_seqs: metrics.anchored_turn_seqs,
+        omitted_turn_seqs: metrics.omitted_turn_seqs,
+        ..provisional
+    }
+}
+
+const AUTO_MOD_CHECKPOINT_MIN_TURNS_SINCE_LAST: usize = 6;
+
+#[must_use]
+pub(crate) fn should_trigger_auto_moderator_checkpoint(
+    session: &DiscussionSessionResponse,
+) -> bool {
+    let last_mod_seq = session
+        .compactions
+        .iter()
+        .filter(|c| c.source == DiscussionCompactionSource::Moderator)
+        .map(|c| c.up_to_turn_seq)
+        .max()
+        .unwrap_or(0);
+    let new_turns_since_mod = session
+        .turns
+        .iter()
+        .filter(|t| t.turn_seq > last_mod_seq)
+        .count();
+    if new_turns_since_mod < AUTO_MOD_CHECKPOINT_MIN_TURNS_SINCE_LAST {
+        return false;
+    }
+    let budget_bytes = session.context_preset.max_prompt_bytes();
+    let metrics = inspect_prompt_compaction_metrics_with_compactions_for_preset(
+        &session.goal,
+        &session.turns,
+        &session.compactions,
+        session.context_preset,
+    );
+    metrics.prompt_bytes.saturating_mul(4) >= budget_bytes.saturating_mul(3)
+        || !metrics.omitted_turn_seqs.is_empty()
 }
 
 fn is_blind_parallel_pair(steps: &[DiscussionStepWire], cursor: usize) -> bool {
@@ -7132,6 +7398,7 @@ impl DiscussionManager {
         session_id: &str,
         record: &mut StoredDiscussionRecord,
         round_index: u32,
+        close_admission: bool,
         control: &Arc<ActiveSessionControl>,
         channel: &Arc<SessionRuntimeChannel>,
     ) -> bool {
@@ -7139,7 +7406,13 @@ impl DiscussionManager {
         let now_ms = current_millis();
         let outcome = self
             .with_store(move |store| {
-                Ok(store.consume_interventions_fenced(&fence, round_index, "직접 개입", now_ms)?)
+                Ok(store.consume_interventions_fenced(
+                    &fence,
+                    round_index,
+                    "직접 개입",
+                    close_admission,
+                    now_ms,
+                )?)
             })
             .await;
         match outcome {
@@ -7299,6 +7572,7 @@ impl DiscussionManager {
                 session_id,
                 record,
                 epoch_round(ids.epoch, 2),
+                false,
                 control,
                 channel,
             )
@@ -7510,6 +7784,7 @@ impl DiscussionManager {
                 session_id,
                 record,
                 epoch_round(ids.epoch, 3),
+                true,
                 control,
                 channel,
             )
@@ -7597,6 +7872,7 @@ impl DiscussionManager {
                 session_id,
                 record,
                 epoch_round(ids.epoch, 3),
+                false,
                 control,
                 channel,
             )
@@ -7640,6 +7916,7 @@ impl DiscussionManager {
                 session_id,
                 record,
                 epoch_round(ids.epoch, 3),
+                false,
                 control,
                 channel,
             )
@@ -7796,6 +8073,7 @@ impl DiscussionManager {
                 session_id,
                 record,
                 epoch_round(ids.epoch, 3),
+                false,
                 control,
                 channel,
             )
@@ -8127,6 +8405,7 @@ impl DiscussionManager {
                 session_id,
                 record,
                 epoch_round(ids.epoch, 4),
+                false,
                 control,
                 channel,
             )
@@ -8211,6 +8490,7 @@ impl DiscussionManager {
                 session_id,
                 record,
                 epoch_round(ids.epoch, 5),
+                false,
                 control,
                 channel,
             )

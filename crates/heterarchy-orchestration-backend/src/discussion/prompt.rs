@@ -1477,6 +1477,7 @@ pub(crate) struct PromptBuildInput<'a> {
     pub moderator_system_prompt: Option<&'a super::wire::DiscussionFrozenInstructionSnapshotWire>,
     pub fallback_persona: Option<&'a super::wire::DiscussionFrozenInstructionSnapshotWire>,
     pub previous_turns: &'a [DiscussionTurnWire],
+    pub compactions: &'a [DiscussionCompactionItemWire],
     pub assistant_briefs: &'a [AssistantScoutBrief],
     pub enable_ui_mockups: bool,
     pub context_preset: DiscussionContextPreset,
@@ -1987,7 +1988,13 @@ pub(crate) fn assemble_step_prompt_with_bundle(
 ) -> String {
     let header = build_prompt_header(input, bundle);
     let footer = build_prompt_footer(input);
-    assemble_with_turns_for_preset(&header, &footer, input.previous_turns, input.context_preset)
+    assemble_with_turns_and_compactions_for_preset(
+        &header,
+        &footer,
+        input.previous_turns,
+        input.compactions,
+        input.context_preset,
+    )
 }
 
 /// Inspect exact prompt character/byte usage, preserved anchors, and omitted turns
@@ -2001,14 +2008,32 @@ pub(crate) fn inspect_prompt_compaction_metrics(
     inspect_prompt_compaction_metrics_for_preset(goal, turns, DiscussionContextPreset::Standard)
 }
 
+#[cfg(test)]
 #[must_use]
 pub(crate) fn inspect_prompt_compaction_metrics_for_preset(
     goal: &str,
     turns: &[DiscussionTurnWire],
     preset: DiscussionContextPreset,
 ) -> PromptCompactionMetrics {
+    inspect_prompt_compaction_metrics_with_compactions_for_preset(goal, turns, &[], preset)
+}
+
+#[must_use]
+pub(crate) fn inspect_prompt_compaction_metrics_with_compactions_for_preset(
+    goal: &str,
+    turns: &[DiscussionTurnWire],
+    compactions: &[DiscussionCompactionItemWire],
+    preset: DiscussionContextPreset,
+) -> PromptCompactionMetrics {
     let header = format!("[TOPIC / GOAL]\n{goal}");
-    assemble_with_turns_and_metrics_for_preset(&header, "", turns, preset).1
+    assemble_with_turns_and_compactions_and_metrics_for_preset(
+        &header,
+        "",
+        turns,
+        compactions,
+        preset,
+    )
+    .1
 }
 
 /// Synthesize one `"auto"` compaction item per `Moderator` turn plus a trailing
@@ -2072,19 +2097,28 @@ pub(crate) fn synthesize_moderator_auto_compactions_for_preset(
     out
 }
 
-/// Build the `"auto"` compaction entry for the `Moderator` turn at `mod_idx`.
+/// Build the `"auto"` compaction entry for the `Moderator` turn at `mod_idx` with awareness of
+/// prior persisted compactions (including any `Moderator` checkpoint).
 #[must_use]
-pub(crate) fn build_moderator_auto_compaction_for_preset(
+pub(crate) fn build_moderator_auto_compaction_with_prior_for_preset(
     goal: &str,
     turns: &[DiscussionTurnWire],
     mod_idx: usize,
+    prior_compactions: &[DiscussionCompactionItemWire],
     preset: DiscussionContextPreset,
 ) -> DiscussionCompactionItemWire {
     let slice_start = turns[..mod_idx]
         .iter()
         .rposition(|turn| turn.role == DiscussionRole::Moderator)
         .map_or(0, |prev| prev + 1);
-    build_auto_compaction_slice(goal, turns, slice_start, mod_idx, preset)
+    build_auto_compaction_slice_with_prior(
+        goal,
+        turns,
+        slice_start,
+        mod_idx,
+        prior_compactions,
+        preset,
+    )
 }
 
 fn assemble_with_turns_for_preset(
@@ -2093,13 +2127,31 @@ fn assemble_with_turns_for_preset(
     turns: &[DiscussionTurnWire],
     preset: DiscussionContextPreset,
 ) -> String {
-    assemble_with_turns_and_metrics_for_preset(header, footer, turns, preset).0
+    assemble_with_turns_and_compactions_for_preset(header, footer, turns, &[], preset)
 }
 
-fn assemble_with_turns_and_metrics_for_preset(
+fn assemble_with_turns_and_compactions_for_preset(
     header: &str,
     footer: &str,
     turns: &[DiscussionTurnWire],
+    compactions: &[DiscussionCompactionItemWire],
+    preset: DiscussionContextPreset,
+) -> String {
+    assemble_with_turns_and_compactions_and_metrics_for_preset(
+        header,
+        footer,
+        turns,
+        compactions,
+        preset,
+    )
+    .0
+}
+
+fn assemble_with_turns_and_compactions_and_metrics_for_preset(
+    header: &str,
+    footer: &str,
+    turns: &[DiscussionTurnWire],
+    compactions: &[DiscussionCompactionItemWire],
     preset: DiscussionContextPreset,
 ) -> (String, PromptCompactionMetrics) {
     let budget_tokens = preset.max_prompt_tokens();
@@ -2116,6 +2168,12 @@ fn assemble_with_turns_and_metrics_for_preset(
             omitted_turn_seqs: Vec::new(),
         };
         return (prompt, metrics);
+    }
+
+    if let Some(folded) =
+        try_assemble_with_moderator_checkpoint(header, footer, turns, compactions, preset)
+    {
+        return folded;
     }
 
     let entries = build_compaction_entries(turns);
@@ -2141,7 +2199,13 @@ fn assemble_with_turns_and_metrics_for_preset(
         return (candidate, metrics);
     }
 
-    let selected = select_entries_within_budget_for_preset(header, footer, &entries, preset);
+    let selected = select_entries_within_budget_with_compactions_for_preset(
+        header,
+        footer,
+        &entries,
+        compactions,
+        preset,
+    );
     let mut anchored_turn_seqs = Vec::new();
     let mut omitted_turn_seqs = Vec::new();
     for (idx, (seq, is_anchor, _)) in entries.iter().enumerate() {
@@ -2153,7 +2217,14 @@ fn assemble_with_turns_and_metrics_for_preset(
             omitted_turn_seqs.push(*seq);
         }
     }
-    let rendered = render_selected_entries(&entries, &selected);
+    let rendered = render_selected_entries_with_compactions(
+        header,
+        footer,
+        &entries,
+        &selected,
+        compactions,
+        preset,
+    );
     let prompt = clamp_prompt_budget_for_preset(
         join_prompt_sections(header, Some(&rendered), footer),
         preset,
@@ -2403,9 +2474,18 @@ TASK: <구체적 사실·수치·근거 확인 질문 1문장> || HINT: <조사 
         _ => String::new(),
     };
 
+    let focus_pin_prefix = if input.previous_turns.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "{}\n\n",
+            build_essence_focus_pin(input.goal, input.previous_turns, input.compactions)
+        )
+    };
+
     if gate_suffix.is_empty() {
         format!(
-            "[CURRENT TURN ASSIGNMENT]\n역할: {}\n라운드: {} / {}\n단계: {} ({})\n지침: {}{}",
+            "{focus_pin_prefix}[CURRENT TURN ASSIGNMENT]\n역할: {}\n라운드: {} / {}\n단계: {} ({})\n지침: {}{}",
             participant_role_label(input.step.role),
             input.round_counter,
             input.max_rounds,
@@ -2416,7 +2496,7 @@ TASK: <구체적 사실·수치·근거 확인 질문 1문장> || HINT: <조사 
         )
     } else {
         format!(
-            "[CURRENT TURN ASSIGNMENT]\n역할: {}\n라운드: {} / {}\n단계: {} ({})\n지침: {}\n\n[CONVERGENCE GATE]\n{}{}",
+            "{focus_pin_prefix}[CURRENT TURN ASSIGNMENT]\n역할: {}\n라운드: {} / {}\n단계: {} ({})\n지침: {}\n\n[CONVERGENCE GATE]\n{}{}",
             participant_role_label(input.step.role),
             input.round_counter,
             input.max_rounds,
@@ -2468,7 +2548,13 @@ pub(crate) fn build_plan_handoff_prompt(
   "citedPaths": ["실제 인용된 상대/절대 경로 목록"],
   "planPrompt": "대상 파일, 아키텍처 불변식, 단계별 작업, 검증 게이트(테스트/체크)를 포함한 실행용 마크다운 프롬프트"
 }"#;
-    assemble_with_turns_for_preset(&header, footer, &session.turns, session.context_preset)
+    assemble_with_turns_and_compactions_for_preset(
+        &header,
+        footer,
+        &session.turns,
+        &session.compactions,
+        session.context_preset,
+    )
 }
 
 #[must_use]
@@ -2507,7 +2593,13 @@ pub(crate) fn build_adr_draft_prompt(
   "tags": ["adr", "architecture"],
   "markdownBody": "# 1. 배경 및 문제 정의\n...\n# 2. 합의된 아키텍처 결정\n...\n# 3. 대안 비교 및 잔여 트레이드오프\n...\n# 4. 검증 근거 및 인용 출처\n..."
 }"##;
-    assemble_with_turns_for_preset(&header, footer, &session.turns, session.context_preset)
+    assemble_with_turns_and_compactions_for_preset(
+        &header,
+        footer,
+        &session.turns,
+        &session.compactions,
+        session.context_preset,
+    )
 }
 
 #[must_use]
@@ -2559,7 +2651,13 @@ pub(crate) fn build_compaction_prompt(
   "headline": "토론 압축 핵심 한 줄 제목",
   "summaryMarkdown": "## 합의된 핵심 결정\n...\n\n## 핵심 쟁점 및 기각된 대안\n...\n\n## 남은 검증 전제\n..."
 }"###;
-    assemble_with_turns_for_preset(&header, footer, &session.turns, session.context_preset)
+    assemble_with_turns_and_compactions_for_preset(
+        &header,
+        footer,
+        &session.turns,
+        &session.compactions,
+        session.context_preset,
+    )
 }
 
 #[must_use]
@@ -2748,6 +2846,16 @@ fn select_entries_within_budget_for_preset(
     entries: &[(u32, bool, String)],
     preset: DiscussionContextPreset,
 ) -> Vec<bool> {
+    select_entries_within_budget_with_compactions_for_preset(header, footer, entries, &[], preset)
+}
+
+fn select_entries_within_budget_with_compactions_for_preset(
+    header: &str,
+    footer: &str,
+    entries: &[(u32, bool, String)],
+    compactions: &[DiscussionCompactionItemWire],
+    preset: DiscussionContextPreset,
+) -> Vec<bool> {
     let mut selected = vec![false; entries.len()];
 
     // Pass 1: Keep Turn 1 (index 0) and ALL Phase-1 opening anchors (minority falsification cards)
@@ -2755,7 +2863,14 @@ fn select_entries_within_budget_for_preset(
     for idx in 0..entries.len() {
         if entries[idx].1 {
             selected[idx] = true;
-            if !compacted_fits_for_preset(header, footer, entries, &selected, preset) {
+            if !compacted_fits_with_compactions_for_preset(
+                header,
+                footer,
+                entries,
+                &selected,
+                compactions,
+                preset,
+            ) {
                 selected[idx] = false;
             }
         }
@@ -2765,7 +2880,14 @@ fn select_entries_within_budget_for_preset(
     for idx in (1..entries.len()).rev() {
         if !selected[idx] {
             selected[idx] = true;
-            if !compacted_fits_for_preset(header, footer, entries, &selected, preset) {
+            if !compacted_fits_with_compactions_for_preset(
+                header,
+                footer,
+                entries,
+                &selected,
+                compactions,
+                preset,
+            ) {
                 selected[idx] = false;
                 break;
             }
@@ -2775,14 +2897,19 @@ fn select_entries_within_budget_for_preset(
     selected
 }
 
-fn compacted_fits_for_preset(
+fn compacted_fits_with_compactions_for_preset(
     header: &str,
     footer: &str,
     entries: &[(u32, bool, String)],
     selected: &[bool],
+    compactions: &[DiscussionCompactionItemWire],
     preset: DiscussionContextPreset,
 ) -> bool {
-    let rendered = render_selected_entries(entries, selected);
+    let rendered = if compactions.is_empty() {
+        render_selected_entries(entries, selected)
+    } else {
+        render_selected_entries_enriched(entries, selected, compactions)
+    };
     let total_bytes = header.len() + footer.len() + rendered.len() + 32;
     total_bytes <= preset.max_prompt_bytes()
 }
@@ -2808,6 +2935,304 @@ fn render_selected_entries(entries: &[(u32, bool, String)], selected: &[bool]) -
     blocks.join("\n\n---\n\n")
 }
 
+const MAX_CHECKPOINT_MARKDOWN_CHARS: usize = 6_000;
+const MAX_GAP_COMPACTION_CHARS: usize = 1_600;
+const MAX_FOCUS_PIN_GOAL_CHARS: usize = 600;
+
+fn build_essence_focus_pin(
+    goal: &str,
+    turns: &[DiscussionTurnWire],
+    compactions: &[DiscussionCompactionItemWire],
+) -> String {
+    let clean_goal = truncate_chars(
+        sanitize_scoped_evidence_text(goal).trim(),
+        MAX_FOCUS_PIN_GOAL_CHARS,
+    );
+    let mut lines = vec![
+        "[ORIGINAL GOAL & FOCUS ANCHOR — 본질 유지 및 재탕 금지 핀]".to_owned(),
+        format!("본래 토론 핵심 목표(GOAL): {clean_goal}"),
+    ];
+    let mut open_items = extract_compaction_unresolved_lines(compactions);
+    if open_items.len() < 4 {
+        for q in extract_open_question_lines(turns) {
+            if open_items.len() >= 4 {
+                break;
+            }
+            if !open_items.contains(&q) {
+                open_items.push(q);
+            }
+        }
+    }
+    if !open_items.is_empty() {
+        lines.push(format!("현재 미해결 핵심 질문:\n{}", open_items.join("\n")));
+    }
+    lines.push(
+        "수렴 원칙: (1) 위 본래 목표(GOAL)와 직접 연결되지 않는 지엽적 표현·부차적 말꼬리로 논점을 흐리지 마라. (2) 앞선 라운드·Compaction 원장에서 이미 합의되었거나 명확한 근거로 기각된 대안을 새로운 근거 없이 재탕하지 마라.".to_owned(),
+    );
+    lines.join("\n")
+}
+
+fn extract_compaction_unresolved_lines(
+    compactions: &[DiscussionCompactionItemWire],
+) -> Vec<String> {
+    let Some(mod_item) = compactions
+        .iter()
+        .rev()
+        .find(|c| c.source == DiscussionCompactionSource::Moderator)
+    else {
+        return Vec::new();
+    };
+    let safe = sanitize_scoped_evidence_text(&mod_item.summary_markdown);
+    let mut in_unresolved = false;
+    let mut out = Vec::new();
+    for raw_line in safe.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("## ") {
+            in_unresolved = trimmed.contains("남은 검증 전제") || trimmed.contains("미해결");
+            continue;
+        }
+        if in_unresolved && !trimmed.is_empty() {
+            let plain = strip_markdown_line_prefix(trimmed);
+            if plain.len() >= 4 && plain != "없음" {
+                out.push(format!("- {}", truncate_chars(plain, 180)));
+                if out.len() >= 4 {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn build_folded_checkpoint_entries(
+    turns: &[DiscussionTurnWire],
+    compactions: &[DiscussionCompactionItemWire],
+) -> Option<Vec<(u32, bool, String)>> {
+    if turns.len() < 5 {
+        return None;
+    }
+    let last_turn_seq = turns.last()?.turn_seq;
+    let ckpt = compactions
+        .iter()
+        .filter(|c| {
+            c.source == DiscussionCompactionSource::Moderator && c.up_to_turn_seq <= last_turn_seq
+        })
+        .max_by_key(|c| c.up_to_turn_seq)?;
+
+    let verbatim_tail_floor = turns.len().saturating_sub(3);
+    let mut folded_any = false;
+    let mut pre_ckpt_entries: Vec<(u32, bool, String)> = Vec::new();
+    let mut post_ckpt_entries: Vec<(u32, bool, String)> = Vec::new();
+
+    for (idx, turn) in turns.iter().enumerate() {
+        let keep_pre = idx == 0
+            || (turn.turn_seq <= ckpt.up_to_turn_seq && turn.role == DiscussionRole::Human);
+        let keep_post = turn.turn_seq > ckpt.up_to_turn_seq || idx >= verbatim_tail_floor;
+        if keep_pre && !keep_post {
+            pre_ckpt_entries.push((turn.turn_seq, true, format_previous_turn(turn)));
+        } else if keep_post {
+            let is_anchor =
+                idx == 0 || matches!(turn.role, DiscussionRole::Moderator | DiscussionRole::Human);
+            post_ckpt_entries.push((turn.turn_seq, is_anchor, format_previous_turn(turn)));
+        } else {
+            folded_any = true;
+        }
+    }
+    if !folded_any {
+        return None;
+    }
+
+    let ckpt_block = format!(
+        "[ROUND COMPACTION CHECKPOINT — Turn #1~#{} 중재자 압축 원장 (기합의·기각 사유 보존, 재탕 금지)]\n요약 제목: {}\n{}",
+        ckpt.up_to_turn_seq,
+        sanitize_scoped_evidence_text(&ckpt.headline),
+        truncate_chars(
+            &sanitize_scoped_evidence_text(&ckpt.summary_markdown),
+            MAX_CHECKPOINT_MARKDOWN_CHARS,
+        ),
+    );
+    let mut combined = Vec::with_capacity(pre_ckpt_entries.len() + 1 + post_ckpt_entries.len());
+    combined.extend(pre_ckpt_entries);
+    combined.push((ckpt.up_to_turn_seq, true, ckpt_block));
+    combined.extend(post_ckpt_entries);
+    Some(combined)
+}
+
+fn try_assemble_with_moderator_checkpoint(
+    header: &str,
+    footer: &str,
+    turns: &[DiscussionTurnWire],
+    compactions: &[DiscussionCompactionItemWire],
+    preset: DiscussionContextPreset,
+) -> Option<(String, PromptCompactionMetrics)> {
+    let combined = build_folded_checkpoint_entries(turns, compactions)?;
+
+    let budget_tokens = preset.max_prompt_tokens();
+    let budget_bytes = preset.max_prompt_bytes();
+    let full_refs: Vec<&str> = combined.iter().map(|(_, _, s)| s.as_str()).collect();
+    let candidate = join_prompt_sections(header, Some(&full_refs.join("\n\n---\n\n")), footer);
+    if fits_budget_for_preset(&candidate, preset) {
+        let mut anchored_turn_seqs: Vec<u32> = combined
+            .iter()
+            .filter(|(_, is_anchor, _)| *is_anchor)
+            .map(|(seq, _, _)| *seq)
+            .collect();
+        anchored_turn_seqs.sort_unstable();
+        anchored_turn_seqs.dedup();
+        let metrics = PromptCompactionMetrics {
+            prompt_chars: candidate.chars().count(),
+            prompt_bytes: candidate.len(),
+            budget_chars: budget_tokens,
+            budget_bytes,
+            anchored_turn_seqs,
+            omitted_turn_seqs: Vec::new(),
+        };
+        return Some((candidate, metrics));
+    }
+
+    let selected = select_entries_within_budget_with_compactions_for_preset(
+        header,
+        footer,
+        &combined,
+        compactions,
+        preset,
+    );
+    let mut anchored_turn_seqs = Vec::new();
+    let mut omitted_turn_seqs = Vec::new();
+    for (idx, (seq, is_anchor, _)) in combined.iter().enumerate() {
+        if selected[idx] {
+            if *is_anchor {
+                anchored_turn_seqs.push(*seq);
+            }
+        } else {
+            omitted_turn_seqs.push(*seq);
+        }
+    }
+    anchored_turn_seqs.sort_unstable();
+    anchored_turn_seqs.dedup();
+    let rendered = render_selected_entries_with_compactions(
+        header,
+        footer,
+        &combined,
+        &selected,
+        compactions,
+        preset,
+    );
+    let prompt = clamp_prompt_budget_for_preset(
+        join_prompt_sections(header, Some(&rendered), footer),
+        preset,
+    );
+    let metrics = PromptCompactionMetrics {
+        prompt_chars: prompt.chars().count(),
+        prompt_bytes: prompt.len(),
+        budget_chars: budget_tokens,
+        budget_bytes,
+        anchored_turn_seqs,
+        omitted_turn_seqs,
+    };
+    Some((prompt, metrics))
+}
+
+fn render_selected_entries_with_compactions(
+    header: &str,
+    footer: &str,
+    entries: &[(u32, bool, String)],
+    selected: &[bool],
+    compactions: &[DiscussionCompactionItemWire],
+    preset: DiscussionContextPreset,
+) -> String {
+    let base_rendered = render_selected_entries(entries, selected);
+    if compactions.is_empty() {
+        return base_rendered;
+    }
+    let enriched = render_selected_entries_enriched(entries, selected, compactions);
+    let total_bytes = header.len() + footer.len() + enriched.len() + 32;
+    if total_bytes <= preset.max_prompt_bytes() {
+        enriched
+    } else {
+        base_rendered
+    }
+}
+
+fn render_selected_entries_enriched(
+    entries: &[(u32, bool, String)],
+    selected: &[bool],
+    compactions: &[DiscussionCompactionItemWire],
+) -> String {
+    let mut blocks: Vec<String> = Vec::new();
+    let mut gap_seqs: Vec<u32> = Vec::new();
+
+    for (idx, (seq, _, formatted)) in entries.iter().enumerate() {
+        if selected[idx] {
+            if !gap_seqs.is_empty() {
+                blocks.push(format_gap_compaction_block(&gap_seqs, compactions));
+                gap_seqs.clear();
+            }
+            blocks.push(formatted.clone());
+        } else {
+            gap_seqs.push(*seq);
+        }
+    }
+    if !gap_seqs.is_empty() {
+        blocks.push(format_gap_compaction_block(&gap_seqs, compactions));
+    }
+    blocks.join("\n\n---\n\n")
+}
+
+fn extract_omitted_round_digest(summary_markdown: &str) -> String {
+    let safe = sanitize_scoped_evidence_text(summary_markdown);
+    if let Some(pos) = safe.find("### 라운드 논점 요약") {
+        let tail = &safe[pos..];
+        let trimmed_tail = tail
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("> 컨텍스트 예산 초과"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        return truncate_chars(trimmed_tail.trim(), 640);
+    }
+    truncate_chars(safe.trim(), 480)
+}
+
+fn format_gap_compaction_block(
+    omitted_seqs: &[u32],
+    compactions: &[DiscussionCompactionItemWire],
+) -> String {
+    let Some(&min_seq) = omitted_seqs.first() else {
+        return OMITTED_MIDDLE_NOTICE.to_owned();
+    };
+    let max_seq = omitted_seqs.iter().copied().max().unwrap_or(min_seq);
+
+    let mut matched_digests: Vec<String> = Vec::new();
+    let mut prev_auto_end = 0_u32;
+    for item in compactions {
+        if item.source != DiscussionCompactionSource::Auto {
+            continue;
+        }
+        let range_start = prev_auto_end.saturating_add(1);
+        let range_end = item.up_to_turn_seq;
+        prev_auto_end = range_end.max(prev_auto_end);
+        if range_end >= min_seq && range_start <= max_seq {
+            let safe_head = sanitize_scoped_evidence_text(&item.headline);
+            let safe_body = extract_omitted_round_digest(&item.summary_markdown);
+            matched_digests.push(format!(
+                "- [Round {} Compaction (#{range_start}~#{range_end}) — {safe_head}]\n{safe_body}",
+                item.round_index
+            ));
+        }
+    }
+
+    if matched_digests.is_empty() {
+        return OMITTED_MIDDLE_NOTICE.to_owned();
+    }
+    let seq_labels: Vec<String> = omitted_seqs.iter().map(|s| format!("#{s}")).collect();
+    let digest_text = truncate_chars(&matched_digests.join("\n"), MAX_GAP_COMPACTION_CHARS);
+    format!(
+        "[... 중간 토론 발언({}) 원문은 컨텍스트 예산 준수를 위해 생략되었습니다 — 라운드별 Compaction 요약 ...]\n{}",
+        seq_labels.join(", "),
+        digest_text
+    )
+}
+
 #[must_use]
 pub(crate) fn build_auto_compaction_slice(
     goal: &str,
@@ -2816,13 +3241,11 @@ pub(crate) fn build_auto_compaction_slice(
     end_idx: usize,
     preset: DiscussionContextPreset,
 ) -> DiscussionCompactionItemWire {
-    let slice = &turns[slice_start..=end_idx];
-    let anchor_turn = &turns[end_idx];
-    let round_index = anchor_turn.round_index.max(1);
-    let up_to_turn_seq = anchor_turn.turn_seq.max(1);
-    let metrics = inspect_prompt_compaction_metrics_for_preset(goal, &turns[..=end_idx], preset);
+    build_auto_compaction_slice_with_prior(goal, turns, slice_start, end_idx, &[], preset)
+}
 
-    let participant_lines: Vec<String> = slice
+fn build_participant_digest_lines(slice: &[DiscussionTurnWire]) -> Vec<String> {
+    slice
         .iter()
         .filter(|turn| turn.role != DiscussionRole::Moderator)
         .map(|turn| {
@@ -2832,12 +3255,42 @@ pub(crate) fn build_auto_compaction_slice(
                 DiscussionRole::Human => "사용자 개입",
                 DiscussionRole::Moderator => "중재자",
             };
-            let thesis =
-                extract_key_headline(&sanitize_scoped_evidence_text(&turn.text), MAX_THESIS_CHARS)
-                    .unwrap_or_else(|| "발언 본문 참조".to_owned());
-            format!("- **{label} (#{})**: {thesis}", turn.turn_seq)
+            let safe_turn = sanitize_scoped_evidence_text(&turn.text);
+            let thesis = extract_turn_compact_digest(&safe_turn, MAX_THESIS_CHARS)
+                .unwrap_or_else(|| "발언 본문 참조".to_owned());
+            let mut turn_refs = Vec::new();
+            collect_markdown_link_targets(&turn.text, &mut HashSet::new(), &mut turn_refs);
+            let ref_suffix = if turn_refs.is_empty() {
+                String::new()
+            } else {
+                let top_refs: Vec<&str> = turn_refs.iter().take(3).map(String::as_str).collect();
+                format!(" [근거: {}]", top_refs.join(", "))
+            };
+            format!("- **{label} (#{})**: {thesis}{ref_suffix}", turn.turn_seq)
         })
-        .collect();
+        .collect()
+}
+
+#[must_use]
+pub(crate) fn build_auto_compaction_slice_with_prior(
+    goal: &str,
+    turns: &[DiscussionTurnWire],
+    slice_start: usize,
+    end_idx: usize,
+    prior_compactions: &[DiscussionCompactionItemWire],
+    preset: DiscussionContextPreset,
+) -> DiscussionCompactionItemWire {
+    let slice = &turns[slice_start..=end_idx];
+    let anchor_turn = &turns[end_idx];
+    let round_index = anchor_turn.round_index.max(1);
+    let up_to_turn_seq = anchor_turn.turn_seq.max(1);
+    let metrics = inspect_prompt_compaction_metrics_with_compactions_for_preset(
+        goal,
+        &turns[..=end_idx],
+        prior_compactions,
+        preset,
+    );
+    let participant_lines = build_participant_digest_lines(slice);
 
     let safe_anchor_text = sanitize_scoped_evidence_text(&anchor_turn.text);
     let (headline, mut sections) = if anchor_turn.role == DiscussionRole::Moderator {
@@ -2912,6 +3365,33 @@ pub(crate) fn build_auto_compaction_slice(
         anchored_turn_seqs: metrics.anchored_turn_seqs,
         omitted_turn_seqs: metrics.omitted_turn_seqs,
         created_at_ms: anchor_turn.created_at_ms.max(0),
+    }
+}
+
+fn extract_turn_compact_digest(text: &str, max_chars: usize) -> Option<String> {
+    let mut points = Vec::new();
+    for raw_line in text.lines() {
+        let cleaned = strip_debate_status_prefix(raw_line.trim());
+        if cleaned.is_empty()
+            || cleaned.starts_with("```")
+            || cleaned
+                .chars()
+                .all(|ch| ch == '-' || ch == '*' || ch == '=')
+        {
+            continue;
+        }
+        let plain = strip_markdown_line_prefix(cleaned);
+        if !plain.is_empty() {
+            points.push(plain);
+            if points.len() >= 2 {
+                break;
+            }
+        }
+    }
+    if points.is_empty() {
+        None
+    } else {
+        Some(truncate_chars(&points.join(" / "), max_chars))
     }
 }
 
@@ -3961,13 +4441,21 @@ pub(crate) fn assemble_multi_party_prompt_with_bundle(
 
     let base_header = header_parts.join("\n\n");
 
-    let mut footer_parts = vec![format!(
+    let mut footer_parts = Vec::new();
+    if !input.previous_turns.is_empty() {
+        footer_parts.push(build_essence_focus_pin(
+            input.goal,
+            input.previous_turns,
+            &[],
+        ));
+    }
+    footer_parts.push(format!(
         "[CURRENT PHASE ASSIGNMENT]\nparticipantId: {}\n표시 이름: {}\n단계: {} ({})",
         input.participant.participant_id,
         input.participant.display_name,
         input.phase.as_str(),
         input.phase_id
-    )];
+    ));
     if !input.assigned_questions.is_empty() {
         footer_parts.push(format!(
             "[ASSIGNED QUESTIONS — MUST ANSWER DIRECTLY OR STATE EXPLICIT UNVERIFIED BOUNDARY]\n{}",

@@ -486,6 +486,7 @@ fn multiparty_skill_bodies_are_isolated_by_seat_and_session() -> TestResult {
             moderator_system_prompt: None,
             fallback_persona: None,
             previous_turns: &[],
+            compactions: &[],
             assistant_briefs: &[],
             enable_ui_mockups: false,
             context_preset: crate::discussion::wire::DiscussionContextPreset::Standard,
@@ -898,6 +899,7 @@ fn moderator_and_human_turns_anchored_during_prompt_compaction() -> TestResult {
         moderator_system_prompt: None,
         fallback_persona: None,
         previous_turns: &turns,
+        compactions: &[],
         assistant_briefs: &[],
         enable_ui_mockups: false,
         context_preset: crate::discussion::wire::DiscussionContextPreset::Standard,
@@ -1050,6 +1052,35 @@ async fn personas_http_crud_and_prompt_injection_preserves_harness_guard() -> Te
     Ok(())
 }
 
+fn is_backoff_retry_event(event: &Value) -> bool {
+    event["actionKind"] == "lifecycle" && event["actionLabel"] == "일시적 오류 백오프 재시도 중"
+}
+
+fn count_unique_retry_lifecycle_events(frames: &[(String, Value)]) -> usize {
+    let mut seen = std::collections::BTreeSet::new();
+    for (ev, payload) in frames {
+        if ev == "snapshot"
+            && let Some(step_idx) = payload["activeStep"]["stepIndex"].as_u64()
+            && let Some(events) = payload["liveEvents"].as_array()
+        {
+            for item in events.iter().filter(|item| is_backoff_retry_event(item)) {
+                if let Some(seq) = item["sequence"].as_u64() {
+                    seen.insert((step_idx, seq));
+                }
+            }
+        } else if ev == "live_event"
+            && is_backoff_retry_event(&payload["event"])
+            && let (Some(step_idx), Some(seq)) = (
+                payload["stepIndex"].as_u64(),
+                payload["event"]["sequence"].as_u64(),
+            )
+        {
+            seen.insert((step_idx, seq));
+        }
+    }
+    seen.len()
+}
+
 #[tokio::test]
 async fn transient_failure_retries_once_with_lifecycle_event_and_records_latency() -> TestResult {
     let dir = TempDir::create("discussion-transient-retry")?;
@@ -1084,14 +1115,7 @@ async fn transient_failure_retries_once_with_lifecycle_event_and_records_latency
 
     let frames =
         collect_sse_until_done(addr, &format!("/v1/discussions/{sid}/stream"), &token).await?;
-    let retry_events = frames
-        .iter()
-        .filter(|(ev, payload)| {
-            ev == "live_event"
-                && payload["event"]["actionKind"] == "lifecycle"
-                && payload["event"]["actionLabel"] == "일시적 오류 백오프 재시도 중"
-        })
-        .count();
+    let retry_events = count_unique_retry_lifecycle_events(&frames);
     assert_eq!(retry_events, 3);
 
     let (_, session) = http_json(
