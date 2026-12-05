@@ -52,6 +52,9 @@ fn models() -> DiscussionModelsWire {
         a: seat("model-a", RunnerProvider::Codex),
         moderator: seat("model-moderator", RunnerProvider::Codex),
         b: seat("model-b", RunnerProvider::Agy),
+        c: None,
+        d: None,
+        e: None,
     }
 }
 
@@ -100,6 +103,7 @@ fn create_session(
         enable_ui_mockups: false,
         round_counter: 1,
         max_rounds: 2,
+        round1_mode: None,
         steps: &steps(),
         now_ms: 1_700_000_000_000,
     })?)
@@ -248,6 +252,7 @@ fn ambiguous_v1_turn_is_preserved_but_cannot_be_attributed_for_resume() -> TestR
         enable_ui_mockups: false,
         round_counter: 1,
         max_rounds: 2,
+        round1_mode: None,
         steps: &[],
         copied_turns: &record.response.turns,
         compactions: &[],
@@ -1148,6 +1153,7 @@ fn fork_uses_copied_turn_step_identity_to_restore_only_confirmed_steps() -> Test
         enable_ui_mockups: false,
         round_counter: 1,
         max_rounds: 2,
+        round1_mode: None,
         steps: &[],
         copied_turns: &parent.response.turns,
         compactions: &[],
@@ -1219,6 +1225,7 @@ fn frozen_fork_parent_with_prompt(
         enable_ui_mockups: false,
         round_counter: 1,
         max_rounds: 2,
+        round1_mode: None,
         steps: &fixture_steps,
         now_ms: 100,
     })?;
@@ -1362,6 +1369,7 @@ fn frozen_fork<'a>(parent: &'a StoredDiscussionRecord, child: &'a str) -> ForkSe
         enable_ui_mockups: false,
         round_counter: 1,
         max_rounds: 2,
+        round1_mode: None,
         steps: &parent.response.steps,
         copied_turns: &parent.response.turns[..2],
         compactions: &[],
@@ -2303,6 +2311,7 @@ fn extension_approval_rejects_unresolved_attempts_without_mutating_session() -> 
         enable_ui_mockups: false,
         round_counter: 2,
         max_rounds: 2,
+        round1_mode: None,
         steps: &extension_steps,
         now_ms: 1_700_000_000_000,
     })?;

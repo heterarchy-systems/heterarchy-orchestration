@@ -78,6 +78,7 @@ fn ac01_ac02_bundled_markdown_preserves_exact_assembly_and_ignores_cwd_files() -
         enable_ui_mockups: false,
         context_preset: DiscussionContextPreset::Standard,
         delegation_max_tasks: None,
+        roundtable_debaters: None,
         round_counter: 1,
         max_rounds: 4,
     });
@@ -103,6 +104,7 @@ fn ac01_ac02_bundled_markdown_preserves_exact_assembly_and_ignores_cwd_files() -
         enable_ui_mockups: false,
         context_preset: DiscussionContextPreset::Standard,
         delegation_max_tasks: None,
+        roundtable_debaters: None,
         round_counter: 2,
         max_rounds: 4,
     });
@@ -141,6 +143,7 @@ fn ac01_ac02_bundled_markdown_preserves_exact_assembly_and_ignores_cwd_files() -
         enable_ui_mockups: false,
         context_preset: DiscussionContextPreset::Standard,
         delegation_max_tasks: None,
+        roundtable_debaters: None,
         round_counter: 2,
         max_rounds: 4,
     });
@@ -167,6 +170,7 @@ fn ac01_ac02_bundled_markdown_preserves_exact_assembly_and_ignores_cwd_files() -
         enable_ui_mockups: false,
         context_preset: DiscussionContextPreset::Standard,
         delegation_max_tasks: None,
+        roundtable_debaters: None,
         round_counter: 1,
         max_rounds: 4,
     });
@@ -1720,6 +1724,7 @@ async fn ac08_ac09_ac10_ac11_multiparty_assistants_privacy_budget_and_lifecycle(
         enable_ui_mockups: false,
         round_counter: 1,
         max_rounds: 3,
+        round1_mode: None,
         steps: &steps,
         personas: &DiscussionAppliedPersonasWire::default(),
         now_ms: 1000,

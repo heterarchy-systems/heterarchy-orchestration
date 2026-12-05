@@ -508,6 +508,7 @@ fn ui_mockup_prompt_contract_activates_only_when_enabled() -> TestResult {
             enable_ui_mockups: enabled,
             context_preset: DiscussionContextPreset::Standard,
             delegation_max_tasks: None,
+            roundtable_debaters: None,
             round_counter: 2,
             max_rounds: 2,
         })
@@ -623,6 +624,7 @@ fn workspace_absent_prompts_have_zero_coding_jargon_while_workspace_bound_inject
             enable_ui_mockups: false,
             context_preset: DiscussionContextPreset::Standard,
             delegation_max_tasks: Some(2),
+            roundtable_debaters: None,
             round_counter: step.round,
             max_rounds: 4,
         });
@@ -673,6 +675,7 @@ fn workspace_absent_prompts_have_zero_coding_jargon_while_workspace_bound_inject
         enable_ui_mockups: false,
         context_preset: DiscussionContextPreset::Standard,
         delegation_max_tasks: None,
+        roundtable_debaters: None,
         round_counter: 1,
         max_rounds: 4,
     });
@@ -1048,6 +1051,7 @@ fn empty_workspace_directory_injects_skip_notice_and_suppresses_local_only_scout
             enable_ui_mockups: false,
             context_preset: DiscussionContextPreset::Standard,
             delegation_max_tasks: None,
+            roundtable_debaters: None,
             round_counter: 1,
             max_rounds: 4,
         })

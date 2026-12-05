@@ -18,13 +18,13 @@ use super::wire::{
     DiscussionOutcomeAxesWire, DiscussionParticipantFailureWire, DiscussionParticipantSpecWire,
     DiscussionParticipationCompletenessWire, DiscussionParticipationMissingWire,
     DiscussionPhaseKind, DiscussionPhasePlanAssignmentWire, DiscussionPhasePlanWire,
-    DiscussionQuestionStatus, DiscussionResolutionDraftWire, DiscussionRole, DiscussionSeatRole,
-    DiscussionSeatSpecWire, DiscussionSessionResponse, DiscussionSkillInstructionWire,
-    DiscussionSpecWire, DiscussionStanceKind, DiscussionStepStatus, DiscussionStepWire,
-    DiscussionTerminationReason, DiscussionTurnAttributionWire, DiscussionTurnWire,
-    DiscussionUnresolvedQuestionWire, ModeratorPhasePlanEnvelope, ModeratorResolutionDraftEnvelope,
-    ModeratorSynthesisEnvelope, ParticipantFinalStanceEnvelope, ParticipantTurnEnvelope,
-    sha256_bytes_hex, sha256_hex,
+    DiscussionQuestionStatus, DiscussionResolutionDraftWire, DiscussionRole, DiscussionRound1Mode,
+    DiscussionSeatRole, DiscussionSeatSpecWire, DiscussionSessionResponse,
+    DiscussionSkillInstructionWire, DiscussionSpecWire, DiscussionStanceKind, DiscussionStepStatus,
+    DiscussionStepWire, DiscussionTerminationReason, DiscussionTurnAttributionWire,
+    DiscussionTurnWire, DiscussionUnresolvedQuestionWire, ModeratorPhasePlanEnvelope,
+    ModeratorResolutionDraftEnvelope, ModeratorSynthesisEnvelope, ParticipantFinalStanceEnvelope,
+    ParticipantTurnEnvelope, sha256_bytes_hex, sha256_hex,
 };
 
 pub(crate) const DISCUSSION_JSON_FENCE_OPEN: &str = "```heterarchy-discussion-json";
@@ -195,6 +195,9 @@ pub(crate) fn role_label(role: DiscussionRole) -> &'static str {
         DiscussionRole::A => "참가자 A",
         DiscussionRole::Moderator => "중재자",
         DiscussionRole::B => "참가자 B",
+        DiscussionRole::C => "참가자 C",
+        DiscussionRole::D => "참가자 D",
+        DiscussionRole::E => "참가자 E",
         DiscussionRole::Human => "사용자 직접 개입 (human_to_moderator)",
     }
 }
@@ -392,6 +395,242 @@ pub(crate) fn build_human_followup_steps(
         .collect()
 }
 
+fn format_debater_letters(roles: &[DiscussionParticipantRole]) -> String {
+    roles
+        .iter()
+        .filter_map(|role| role.debater_letter())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Build Round 1 steps for a 4..=6 seat Roundtable session (active debaters + 1R Moderator).
+///
+/// Round 2+ steps are generated dynamically after the Moderator emits `[CALL_SEATS: ...]`.
+#[must_use]
+pub(crate) fn build_roundtable_round1_steps(
+    active_debaters: &[DiscussionParticipantRole],
+    round1_mode: DiscussionRound1Mode,
+    _goal: &str,
+) -> Vec<DiscussionStepWire> {
+    let mut steps = Vec::with_capacity(active_debaters.len() + 1);
+    let active_letters = format_debater_letters(active_debaters);
+    let blind_parallel = round1_mode == DiscussionRound1Mode::Parallel;
+
+    for (index, &role) in active_debaters.iter().enumerate() {
+        let letter = role.debater_letter().unwrap_or("A");
+        let label = participant_role_label(role);
+        let opening = blind_parallel || index == 0;
+        let (short_label, title, instruction) = if blind_parallel {
+            (
+                format!("{letter} 독립 발제"),
+                format!("{label} 1라운드 독립 블라인드 발제"),
+                format!(
+                    "[ROUNDTABLE ROUND 1 — INDEPENDENT BLIND OPENING]\n\
+당신은 {label}로서 다른 참가자의 발언을 보지 않은 상태에서 독립적으로 첫 의견을 제출한다.\n\
+1. 주어진 주제와 배정된 관점(페르소나)에 근거해 핵심 판단, 확인된 사실·근거, 핵심 전제와 트레이드오프를 구조화해 제시하라.\n\
+2. 다른 참가자의 의견을 추측해 선제적으로 봉합하지 말고, 당신의 판단이 바뀔 수 있는 구체적 반증 조건과 검증이 필요한 불확실성을 분명히 밝혀라.\n\
+3. 확인된 사실, 추론, 미확인 가정을 분리해 표기하라."
+                ),
+            )
+        } else if index == 0 {
+            (
+                format!("{letter} 첫 발제"),
+                format!("{label} 1라운드 핵심 주장 및 전제 제시"),
+                format!(
+                    "[ROUNDTABLE ROUND 1 — SEQUENTIAL OPENING]\n\
+당신은 {label}로서 다자 합동 회의의 첫 발제를 맡는다.\n\
+주제에 대한 핵심 주장과 근거, 주요 전제와 트레이드오프를 구조화해 제시하고, 자신의 판단이 달라질 수 있는 구체적 반증 조건을 밝혀라."
+                ),
+            )
+        } else {
+            (
+                format!("{letter} 순차 발제"),
+                format!("{label} 1라운드 선행 의견 검토 및 독자 관점 제시"),
+                format!(
+                    "[ROUNDTABLE ROUND 1 — SEQUENTIAL COUNTER-PERSPECTIVE]\n\
+당신은 {label}로서 `previousTurns`의 앞선 발언들을 확정된 정답이 아니라 검증 대상 주장으로 대조하라.\n\
+1. 단순 동조·요약 반복을 피하고, 선행 발언의 숨은 전제·누락된 예외·과도한 일반화·트레이드오프를 근거로 검토하라.\n\
+2. 배정된 관점에서 구별되는 시각이나 더 견고한 대안, 적용 경계 조건과 반증 조건을 제시하라."
+                ),
+            )
+        };
+        steps.push(DiscussionStepWire {
+            step_index: index,
+            round: 1,
+            role,
+            opening,
+            blind_parallel,
+            convergence_gate: false,
+            is_steering: false,
+            short_label,
+            title,
+            instruction,
+            status: DiscussionStepStatus::Pending,
+        });
+    }
+
+    let mod_index = steps.len();
+    steps.push(DiscussionStepWire {
+        step_index: mod_index,
+        round: 1,
+        role: DiscussionParticipantRole::Moderator,
+        opening: false,
+        blind_parallel: false,
+        convergence_gate: false,
+        is_steering: false,
+        short_label: "중재 1R 통합·호명".to_owned(),
+        title: "중재자 1라운드 다자 논점 통합 및 2라운드 발언 좌석 호명".to_owned(),
+        instruction: format!(
+            "[ROUNDTABLE ROUND 1 MODERATOR SYNTHESIS & SEAT CALLING]\n\
+[호명 마커 — 필수] 응답의 맨 앞(첫 줄 또는 짧은 도입 한 줄 바로 뒤)에 아래 두 마커를 각각 독립된 한 줄로 적어라(코드 블록·인용문·굵게 표시로 감싸지 말 것):\n\
+  - 다음 라운드 발언 좌석 호명: `[CALL_SEATS: A, C]` (활성 좌석 `{active_letters}` 중 핵심 충돌 검증이 필요한 좌석만 쉼표로 지목) 또는 `[CALL_SEATS: ALL]`\n\
+  - 사실 검증 필요 대상: `[FACT_CHECK_NEEDED: NONE]`, `[FACT_CHECK_NEEDED: ALL]`, 또는 `[FACT_CHECK_NEEDED: A, C]` 중 하나\n\
+\n\
+역할 지침:\n\
+1. 1라운드에서 발언한 모든 활성 좌석({active_letters})의 핵심 주장, 확인된 공통 기반, 결정적 전제 충돌을 근거 기준으로 대조하라.\n\
+2. 물타기(기계적 절충)를 피하고, 전원 공통 맹점·과도한 가정·검증 공백이 있으면 중재자의 객관적·중립적 검토로 직접 짚어라(특정 좌석 편들기·근거 날조 금지).\n\
+3. 2라운드에서 발언할 좌석을 `[CALL_SEATS]`로 호명하고, 호명된 각 좌석이 직접 답변·검증해야 할 표적 교차 질문과 판단 기준을 명시하라."
+        ),
+        status: DiscussionStepStatus::Pending,
+    });
+    steps
+}
+
+/// Build Round 2+ (or post-steering follow-up) steps for a 4..=6 seat Roundtable session:
+/// sequential turns for the Moderator-called debater seats, followed by a Moderator convergence gate.
+#[must_use]
+pub(crate) fn build_roundtable_called_round_steps(
+    called_seats: &[DiscussionParticipantRole],
+    active_debaters: &[DiscussionParticipantRole],
+    next_round: u32,
+    max_rounds: u32,
+    start_index: usize,
+    is_steering: bool,
+) -> Vec<DiscussionStepWire> {
+    let effective_called: Vec<DiscussionParticipantRole> =
+        canonicalize_active_debaters(if called_seats.is_empty() {
+            active_debaters
+        } else {
+            called_seats
+        });
+    let effective_called = if effective_called.is_empty() {
+        canonicalize_active_debaters(active_debaters)
+    } else {
+        effective_called
+    };
+    let active_letters = format_debater_letters(active_debaters);
+    let called_letters = format_debater_letters(&effective_called);
+    let reached_cap = next_round >= max_rounds;
+
+    let mut steps = Vec::with_capacity(effective_called.len() + 1);
+    for (offset, &role) in effective_called.iter().enumerate() {
+        let letter = role.debater_letter().unwrap_or("A");
+        let label = participant_role_label(role);
+        let (short_label, title, instruction) = if is_steering {
+            (
+                format!("{letter} 스티어링 응답"),
+                format!("{label} 중재자 스티어링 반영 및 교차 검증"),
+                format!(
+                    "[ROUNDTABLE STEERING RESPONSE — {label}]\n\
+중재자가 사용자 개입을 반영해 호명한 좌석({called_letters})의 일원으로 발언한다.\n\
+1. 중재자의 스티어링 지침과 표적 질문에 직접 답하고, 직전 발언자들의 수정안·반론을 근거와 대조하라.\n\
+2. 타당한 지적은 수용해 입장을 수정하고, 유지할 주장이나 남는 제약·반증 조건은 구체적 근거와 함께 명확히 밝혀라."
+                ),
+            )
+        } else {
+            (
+                format!("{letter} {next_round}차 공방"),
+                format!("{label} {next_round}라운드 지목 쟁점 응답 및 교차 검증"),
+                format!(
+                    "[ROUNDTABLE ROUND {next_round} TARGETED CROSS-EXAMINATION — {label}]\n\
+당신은 직전 중재자 종합에서 호명된 좌석({called_letters}) 중 한 명이다.\n\
+1. 중재자가 배정한 표적 쟁점과 직전 발언자들의 근거·전제 충돌에 정면(Steelman)으로 답하라.\n\
+2. 입증된 반론은 지체 없이 수용해 수정안을 제시하고, 수용할 수 없는 전제나 남는 이견은 반증 조건·검증 근거와 함께 분명히 밝혀라.\n\
+3. 수정안이 이번 라운드에 호명되지 않은 다른 활성 좌석({active_letters})의 핵심 제약과 충돌할 소지가 있다면 스스로 명시하라."
+                ),
+            )
+        };
+        steps.push(DiscussionStepWire {
+            step_index: start_index + offset,
+            round: next_round,
+            role,
+            opening: false,
+            blind_parallel: false,
+            convergence_gate: false,
+            is_steering,
+            short_label,
+            title,
+            instruction,
+            status: DiscussionStepStatus::Pending,
+        });
+    }
+
+    let mod_index = start_index + steps.len();
+    let (mod_short, mod_title) = if is_steering {
+        (
+            "중재 결론 갱신".to_owned(),
+            "중재자 스티어링 논의 수렴 판정 및 결론 갱신".to_owned(),
+        )
+    } else if reached_cap {
+        (
+            "중재 최종 결론".to_owned(),
+            "중재자 최종 합의안 및 결론 정리".to_owned(),
+        )
+    } else {
+        (
+            "중재 수렴 판정".to_owned(),
+            format!("중재자 {next_round}라운드 수렴 판정 및 다음 호명"),
+        )
+    };
+    steps.push(DiscussionStepWire {
+        step_index: mod_index,
+        round: next_round,
+        role: DiscussionParticipantRole::Moderator,
+        opening: false,
+        blind_parallel: false,
+        convergence_gate: true,
+        is_steering,
+        short_label: mod_short,
+        title: mod_title,
+        instruction: format!(
+            "중재자로서 활성 좌석({active_letters})의 누적 주장·반론·검증 근거와 이번 라운드 호명 좌석({called_letters})의 응답을 대조해 수렴 여부를 판정하라. \
+물타기(기계적 절충) 없이 근거가 강한 안을 명확히 정리하고, 전원 공통 맹점·미호명 좌석 제약 충돌 여부를 점검하며, 소수·잔여 이견은 좌석 출처와 함께 보존하라."
+        ),
+        status: DiscussionStepStatus::Pending,
+    });
+    steps
+}
+
+/// Build a Roundtable Moderator steering step that parses user intervention and emits `[CALL_SEATS]`.
+#[must_use]
+pub(crate) fn build_roundtable_steering_step(
+    active_debaters: &[DiscussionParticipantRole],
+    round: u32,
+    step_index: usize,
+) -> DiscussionStepWire {
+    let active_letters = format_debater_letters(active_debaters);
+    DiscussionStepWire {
+        step_index,
+        round,
+        role: DiscussionParticipantRole::Moderator,
+        opening: false,
+        blind_parallel: false,
+        convergence_gate: false,
+        is_steering: true,
+        short_label: "중재 스티어링".to_owned(),
+        title: "중재자 사용자 개입 수신 및 발언 좌석 호명".to_owned(),
+        instruction: format!(
+            "[ROUNDTABLE MODERATOR STEERING & SEAT CALLING]\n\
+[호명 마커 — 필수] 응답의 맨 앞(첫 줄 또는 짧은 도입 한 줄 바로 뒤)에 아래 두 마커를 각각 독립된 한 줄로 적어라(코드 블록·인용문·굵게 표시로 감싸지 말 것):\n\
+  - 이어서 발언할 좌석 호명: `[CALL_SEATS: A, C]` (활성 좌석 `{active_letters}` 중 사용자 개입에 답해야 할 좌석만 쉼표로 지목) 또는 `[CALL_SEATS: ALL]`\n\
+  - 사실 검증 필요 대상: `[FACT_CHECK_NEEDED: NONE]`, `[FACT_CHECK_NEEDED: ALL]`, 또는 `[FACT_CHECK_NEEDED: A, C]` 중 하나\n\
+\n\
+사용자가 중재자에게 보낸 직접 개입과 조건 변경을 최우선으로 수용해 논의 초점을 재설정하고, 호명된 좌석들이 답변해야 할 구체적인 스티어링 지침과 검증 질문을 제시하라."
+        ),
+        status: DiscussionStepStatus::Pending,
+    }
+}
+
 /// Classified consensus/disagreement outcome of a Moderator synthesis turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SynthesisClassification {
@@ -521,7 +760,10 @@ fn marker_candidate_lines(reply: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-/// Parsed `[FACT_CHECK_NEEDED: NONE | A | B | BOTH]` Moderator convergence-gate signal.
+/// Parsed `[FACT_CHECK_NEEDED: ...]` Moderator convergence-gate signal.
+///
+/// Preserves exact 3-party variants (`None`, `A`, `B`, `Both`) while supporting
+/// arbitrary 4..=6 seat subsets (`Seats(u8)` bitmask over `A..=E`) and `All`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum FactCheckNeed {
     #[default]
@@ -529,36 +771,154 @@ pub(crate) enum FactCheckNeed {
     A,
     B,
     Both,
+    All,
+    Seats(u8),
 }
 
 impl FactCheckNeed {
     #[must_use]
     pub(crate) const fn targets_role(self, role: DiscussionParticipantRole) -> bool {
-        matches!(
-            (self, role),
-            (
-                Self::Both,
+        match self {
+            Self::None => false,
+            Self::A => matches!(role, DiscussionParticipantRole::A),
+            Self::B => matches!(role, DiscussionParticipantRole::B),
+            Self::Both => matches!(
+                role,
                 DiscussionParticipantRole::A | DiscussionParticipantRole::B
-            ) | (Self::A, DiscussionParticipantRole::A)
-                | (Self::B, DiscussionParticipantRole::B)
-        )
+            ),
+            Self::All => role.debater_index().is_some(),
+            Self::Seats(mask) => match role.debater_index() {
+                Some(idx) => (mask & (1_u8 << idx)) != 0,
+                None => false,
+            },
+        }
     }
 }
 
-/// Parse `[FACT_CHECK_NEEDED: NONE | A | B | BOTH]` order-independently from a Moderator reply.
-/// Unknown or missing markers default to [`FactCheckNeed::None`].
+fn debater_bit(role: DiscussionParticipantRole) -> u8 {
+    role.debater_index().map_or(0, |idx| 1_u8 << idx)
+}
+
+fn canonicalize_active_debaters(
+    debaters: &[DiscussionParticipantRole],
+) -> Vec<DiscussionParticipantRole> {
+    DiscussionParticipantRole::CANONICAL_DEBATERS
+        .into_iter()
+        .filter(|role| debaters.contains(role))
+        .collect()
+}
+
+fn parse_single_debater_token(token: &str) -> Option<DiscussionParticipantRole> {
+    match token.trim_matches('_') {
+        "A" | "PARTICIPANT_A" | "참가자_A" | "참가자A" | "SEAT_A" | "SEAT_1" => {
+            Some(DiscussionParticipantRole::A)
+        }
+        "B" | "PARTICIPANT_B" | "참가자_B" | "참가자B" | "SEAT_B" | "SEAT_2" => {
+            Some(DiscussionParticipantRole::B)
+        }
+        "C" | "PARTICIPANT_C" | "참가자_C" | "참가자C" | "SEAT_C" | "SEAT_3" => {
+            Some(DiscussionParticipantRole::C)
+        }
+        "D" | "PARTICIPANT_D" | "참가자_D" | "참가자D" | "SEAT_D" | "SEAT_4" => {
+            Some(DiscussionParticipantRole::D)
+        }
+        "E" | "PARTICIPANT_E" | "참가자_E" | "참가자E" | "SEAT_E" | "SEAT_5" => {
+            Some(DiscussionParticipantRole::E)
+        }
+        _ => None,
+    }
+}
+
+fn parse_debater_seat_mask(normalized_value: &str) -> u8 {
+    let mut mask = 0_u8;
+    for raw_seg in normalized_value.split([',', '/', '&', '+', ';', '|', '、', '·']) {
+        let seg = raw_seg.trim_matches('_');
+        if seg.is_empty() {
+            continue;
+        }
+        if let Some(role) = parse_single_debater_token(seg) {
+            mask |= debater_bit(role);
+            continue;
+        }
+        let parts: Vec<&str> = seg.split('_').filter(|part| !part.is_empty()).collect();
+        if parts.len() >= 2 {
+            let mut sub_mask = 0_u8;
+            let mut all_valid = true;
+            for part in parts {
+                if let Some(role) = parse_single_debater_token(part) {
+                    sub_mask |= debater_bit(role);
+                } else if !matches!(
+                    part,
+                    "AND" | "OR" | "및" | "와" | "과" | "참가자" | "PARTICIPANT" | "SEAT"
+                ) {
+                    all_valid = false;
+                    break;
+                }
+            }
+            if all_valid && sub_mask != 0 {
+                mask |= sub_mask;
+            }
+        }
+    }
+    mask
+}
+
+/// Parse `[CALL_SEATS: A, C]` / `[CALL_SEATS: ALL]` from a Moderator reply, filtering to
+/// `active_debaters`, normalizing to canonical `A -> B -> C -> D -> E` order with duplicates
+/// removed. Missing, malformed, `NONE`, or inactive-only markers fail-safe to all `active_debaters`.
+#[must_use]
+pub(crate) fn parse_call_seats(
+    reply: &str,
+    active_debaters: &[DiscussionParticipantRole],
+) -> Vec<DiscussionParticipantRole> {
+    let canonical_active = canonicalize_active_debaters(active_debaters);
+    if canonical_active.is_empty() {
+        return Vec::new();
+    }
+    if let Some(value) = marker_values(reply, "CALL_SEATS").next() {
+        let compact = value.replace(' ', "");
+        if matches!(
+            compact.as_str(),
+            "ALL" | "전원" | "전체" | "모두" | "EVERYONE"
+        ) {
+            return canonical_active;
+        }
+        if matches!(compact.as_str(), "NONE" | "없음") {
+            return canonical_active;
+        }
+        let mask = parse_debater_seat_mask(&value);
+        let selected: Vec<DiscussionParticipantRole> = canonical_active
+            .iter()
+            .copied()
+            .filter(|&role| (mask & debater_bit(role)) != 0)
+            .collect();
+        if !selected.is_empty() {
+            return selected;
+        }
+    }
+    canonical_active
+}
+
+/// Parse `[FACT_CHECK_NEEDED: NONE | A | B | BOTH | ALL | A, C ...]` order-independently from a
+/// Moderator reply. Unknown or missing markers default to [`FactCheckNeed::None`].
 #[must_use]
 pub(crate) fn parse_fact_check_needed(reply: &str) -> FactCheckNeed {
     for value in marker_values(reply, "FACT_CHECK_NEEDED") {
         let compact = value.replace(' ', "");
         match compact.as_str() {
             "NONE" | "없음" => return FactCheckNeed::None,
-            "BOTH" | "양측" | "ALL" | "A,B" | "A,_B" | "B,A" | "B,_A" | "A_B" | "B_A"
-            | "A_AND_B" | "B_AND_A" | "A/B" | "B/A" | "A+B" | "B+A" | "A&B" | "B&A" | "A_&_B"
-            | "B_&_A" => return FactCheckNeed::Both,
-            "A" | "PARTICIPANT_A" | "참가자_A" | "참가자A" => return FactCheckNeed::A,
-            "B" | "PARTICIPANT_B" | "참가자_B" | "참가자B" => return FactCheckNeed::B,
-            _ => {}
+            "BOTH" | "양측" => return FactCheckNeed::Both,
+            "ALL" | "전원" | "전체" | "모두" | "EVERYONE" => return FactCheckNeed::All,
+            _ => {
+                let mask = parse_debater_seat_mask(&value);
+                match mask {
+                    0 => {}
+                    0b0_0001 => return FactCheckNeed::A,
+                    0b0_0010 => return FactCheckNeed::B,
+                    0b0_0011 => return FactCheckNeed::Both,
+                    other => return FactCheckNeed::Seats(other),
+                }
+            }
         }
     }
     FactCheckNeed::None
@@ -1275,7 +1635,7 @@ pub(crate) fn extract_extension_reason(reply: &str, has_concrete_disagreement: b
         );
     }
     for raw_line in reply.lines() {
-        let cleaned = strip_debate_status_prefix(raw_line.trim());
+        let cleaned = strip_leading_control_markers(raw_line.trim());
         let plain = strip_markdown_line_prefix(cleaned);
         if plain.is_empty() || plain.starts_with('[') {
             continue;
@@ -1322,7 +1682,7 @@ fn extract_disagreement_lines(reply: &str) -> Vec<String> {
             continue;
         }
         if in_section {
-            let plain = strip_markdown_line_prefix(strip_debate_status_prefix(trimmed));
+            let plain = strip_markdown_line_prefix(strip_leading_control_markers(trimmed));
             if is_substantive_disagreement_line(plain) {
                 collected.push(plain.to_owned());
             }
@@ -1511,6 +1871,7 @@ pub(crate) struct PromptBuildInput<'a> {
     pub enable_ui_mockups: bool,
     pub context_preset: DiscussionContextPreset,
     pub delegation_max_tasks: Option<usize>,
+    pub roundtable_debaters: Option<&'a [DiscussionParticipantRole]>,
     pub round_counter: u32,
     pub max_rounds: u32,
 }
@@ -2288,6 +2649,82 @@ fn join_prompt_sections(header: &str, history: Option<&str>, footer: &str) -> St
     }
 }
 
+const fn roundtable_moderator_anti_compromise_constitution() -> &'static str {
+    "[ROUNDTABLE MODERATOR ANTI-COMPROMISE CONSTITUTION — 물타기 방지 4대 헌법]\n\
+1. 기계적 절충(물타기) 금지: 여러 참가자의 주장을 근거 대조 없이 적당히 섞어 어정쩡한 중간 타협안을 만들지 마라. 근거와 논리가 더 강한 주장은 명확히 채택하고, 반증되거나 취약한 주장은 기각 사유와 함께 분명히 배제하라.\n\
+2. 중재자 본인의 객관적·중립적 검토 포함: 모든 참가자가 공통으로 놓친 맹점, 과도한 가정, 논리적 비약, 또는 검증 공백이 있다면 중재자가 객관적·중립적 관점에서 직접 지적하라. 단, 특정 좌석 편들기나 확인되지 않은 근거·수치 날조는 엄금한다.\n\
+3. 수정안 종결 전 미호명 좌석 영향 점검: 일부 좌석만 호명해 도출한 수정안·조건부 합의가 이번 라운드에 발언하지 않은 좌석의 핵심 제약·전제와 충돌할 소지가 있다면, 성급히 `CONCLUDED`로 닫지 말고 해당 좌석을 `[CALL_SEATS]`로 호명해 확인하거나 검증 필요 전제로 명시하라.\n\
+4. 소수·잔여 이견 출처 보존: 다수가 동의하더라도 합리적 근거가 남은 소수 의견이나 미해소 이견을 지우지 말고, `남은 이견` 절에 발언 좌석 출처(예: `참가자 C`)와 함께 정직하게 보존하라."
+}
+
+fn build_roundtable_roster_section(
+    debaters: &[DiscussionParticipantRole],
+    personas: &DiscussionAppliedPersonasWire,
+) -> String {
+    let total_seats = debaters.len() + 1;
+    let mut section = format!(
+        "[ROUNDTABLE ROSTER — {total_seats}인 합동 회의 (중재자 1 + 토론자 {})]\n",
+        debaters.len()
+    );
+    for &role in debaters {
+        let label = participant_role_label(role);
+        let persona_name = personas
+            .seat(role)
+            .map_or("기본 관점", |p| p.display_name.as_str());
+        let _ = writeln!(section, "- {label}: {persona_name}");
+    }
+    let mod_name = personas
+        .seat(DiscussionParticipantRole::Moderator)
+        .map_or("중립 중재자", |p| p.display_name.as_str());
+    let _ = write!(section, "- 중재자: {mod_name}");
+    section
+}
+
+fn build_roundtable_convergence_gate_footer(
+    debaters: &[DiscussionParticipantRole],
+    concluded_tag: &str,
+    continue_tag: &str,
+    current_round: u32,
+    max_rounds: u32,
+) -> String {
+    let active_letters = format_debater_letters(debaters);
+    let example_pair = if debaters.len() >= 3 { "A, C" } else { "A, B" };
+    if current_round < max_rounds {
+        format!(
+            "[ROUNDTABLE CONVERGENCE & SYNTHESIS GATE — ROUND {current_round}/{max_rounds}]\n\
+[판정 마커 — 필수] 응답의 맨 앞(첫 줄 또는 짧은 도입 한 줄 바로 뒤)에 아래 네 마커를 각각 독립된 한 줄로 적어라. 코드 블록·인용문·굵게 표시로 감싸지 말고, 괄호 안 값은 선택지 규칙대로 정확히 적어라.\n\
+  - 진행 판정: `[DEBATE_STATUS: {concluded_tag}]` 또는 `[DEBATE_STATUS: {continue_tag}]`\n\
+  - 합의 판정: `[CONSENSUS_OUTCOME: EXPLICIT_CONSENSUS]`, `[CONSENSUS_OUTCOME: REMAINING_DISAGREEMENT]`, `[CONSENSUS_OUTCOME: INSUFFICIENT_EVIDENCE]` 중 하나\n\
+  - 다음 발언 좌석 호명: `{concluded_tag}`이면 `[CALL_SEATS: NONE]`, `{continue_tag}`이면 활성 좌석({active_letters}) 중 필요한 좌석만 지목(`[CALL_SEATS: {example_pair}]`) 또는 `[CALL_SEATS: ALL]`\n\
+  - 사실 검증 필요 대상: `[FACT_CHECK_NEEDED: NONE]`, `[FACT_CHECK_NEEDED: ALL]`, 또는 `[FACT_CHECK_NEEDED: {example_pair}]` 중 하나 (`{concluded_tag}`이면 `NONE`)\n\
+엔진은 이 마커 줄만 읽는다. 진행 판정 마커가 없거나 잘못되면 토론은 종결되지 않고 연장되며, `[CALL_SEATS]`가 누락·오타이면 활성 전원({active_letters})이 다음 라운드에 발언한다.\n\
+\n\
+진행 판정 기준:\n\
+1. {concluded_tag}: 핵심 사실 관계와 주요 대안·경계 조건이 충분히 검증되었고 미호명 좌석의 핵심 제약과 충돌할 위험이 해소되었다면 종결한다. 최종 권고안·합의 사항·검증 필요 전제·남은 이견(좌석 출처 포함)을 완성된 마크다운 구조로 정리하라.\n\
+2. {continue_tag}: 결정적 사실·전제 충돌이 남아 있거나, 일부 좌석 수정안이 미발언 좌석의 제약과 충돌할 소지가 있다면 연장한다. `[CALL_SEATS]`로 호명한 좌석들이 다음 라운드에서 답변·검증해야 할 표적 쟁점과 판단 기준을 명확히 지시하라.\n\
+\n\
+합의 판정 기준:\n\
+- EXPLICIT_CONSENSUS: 모든 쟁점이 합의되어 남은 이견이 없다.\n\
+- REMAINING_DISAGREEMENT: 구체적인 이견이 남아 있다({concluded_tag}와 함께 쓸 수 있으며, 소수 이견을 출처와 함께 보존해 사용자 결정으로 이관한다).\n\
+- INSUFFICIENT_EVIDENCE: 근거가 부족해 판단을 보류한다.\n\
+본문의 `남은 이견` 절에는 실제로 남은 이견만 좌석 출처와 함께 적고, 없으면 `없음`이라고만 적어라."
+        )
+    } else {
+        format!(
+            "[ROUNDTABLE FINAL SYNTHESIS — 기본 최대 라운드({max_rounds}) 도달, 종결 또는 연장 요청 판정]\n\
+[판정 마커 — 필수] 응답의 맨 앞(첫 줄 또는 짧은 도입 한 줄 바로 뒤)에 아래 네 마커를 각각 독립된 한 줄로 적어라. 코드 블록·인용문·굵게 표시로 감싸지 말 것.\n\
+  - 진행 판정: `[DEBATE_STATUS: {concluded_tag}]` 또는 `[DEBATE_STATUS: {continue_tag}]`\n\
+  - 합의 판정: `[CONSENSUS_OUTCOME: EXPLICIT_CONSENSUS]`, `[CONSENSUS_OUTCOME: REMAINING_DISAGREEMENT]`, `[CONSENSUS_OUTCOME: INSUFFICIENT_EVIDENCE]` 중 하나\n\
+  - 연장 시 발언 좌석 호명: `{concluded_tag}`이면 `[CALL_SEATS: NONE]`, `{continue_tag}`이면 연장 승인 시 발언할 활성 좌석({active_letters}) 지목(`[CALL_SEATS: {example_pair}]`) 또는 `[CALL_SEATS: ALL]`\n\
+  - 사실 검증 필요 대상: `[FACT_CHECK_NEEDED: NONE]`, `[FACT_CHECK_NEEDED: ALL]`, 또는 `[FACT_CHECK_NEEDED: {example_pair}]` 중 하나 (`{concluded_tag}`이면 `NONE`)\n\
+\n\
+작성 규칙:\n\
+- 사용자가 연장을 거절하고 현시점에서 바로 확정할 수도 있으므로, `{continue_tag}`를 선택하더라도 지금까지의 모든 좌석({active_letters}) 주장·반론·검증 근거와 중재자의 객관적 검토를 종합해 **최종(잠정) 권고안, 확인된 합의 사항, 검증 필요 전제, 남은 이견(좌석 출처 포함)**을 완결된 마크다운 구조로 작성하라.\n\
+- `{continue_tag}`를 선택한 경우 마지막에 연장 승인 시 `[CALL_SEATS]`로 호명한 좌석들이 답해야 할 표적 검증 질문을 함께 명시하라."
+        )
+    }
+}
+
 fn build_prompt_header(
     input: &PromptBuildInput<'_>,
     bundle: Option<&DiscussionFrozenPromptBundle>,
@@ -2306,6 +2743,9 @@ fn build_prompt_header(
             "[MODERATOR NEUTRALITY & STEERING CONSTITUTION]\n{}",
             input.harness.system.moderator_constitution
         ));
+        if input.roundtable_debaters.is_some() {
+            parts.push(roundtable_moderator_anti_compromise_constitution().to_owned());
+        }
         if let Some(mod_prompt) = input.moderator_system_prompt {
             parts.push(format!(
                 "[MODERATOR FACILITATION PROTOCOL — {} ({})]\n{}",
@@ -2321,6 +2761,9 @@ fn build_prompt_header(
             input.harness.system.debater_constitution
         ));
     }
+    if let Some(debaters) = input.roundtable_debaters {
+        parts.push(build_roundtable_roster_section(debaters, input.personas));
+    }
     parts.push(input.harness.system.untrusted_turns_guard.clone());
     parts.push(input.harness.system.citation_harness.clone());
     if input.step.is_steering {
@@ -2330,40 +2773,7 @@ fn build_prompt_header(
         parts.push(build_ui_mockup_contract(input.step.role).to_owned());
     }
 
-    if input.workspace_path.is_some()
-        || input.workspace_name.is_some()
-        || !input.skill_instructions.is_empty()
-    {
-        if input.workspace_path.is_some() || input.workspace_name.is_some() {
-            parts.push("[WORKSPACE & ATTACHED SKILLS]".to_owned());
-        } else {
-            parts.push("[ATTACHED SKILLS]".to_owned());
-        }
-        if let Some(name) = input.workspace_name {
-            parts.push(format!("연결 프로젝트 이름: {name}"));
-        }
-        if let Some(path) = input.workspace_path {
-            if is_workspace_directory_effectively_empty(path) {
-                parts.push(format!(
-                    "연결 프로젝트 경로: {path}\n{EMPTY_WORKSPACE_SKIP_NOTICE}"
-                ));
-            } else {
-                parts.push(format!(
-                    "읽기 전용 프로젝트 경로: {path} (파일을 수정하거나 코드를 구현하지 말고 읽기 전용 근거 열람·범위 지정 검색만 허용; target/dist/node_modules/.git 광범위 grep/find 금지; 로컬 파일 인용 시 `[표시 이름](파일 경로#L시작-L끝)` 마크다운 링크 형식 사용; 검증 명령을 제안할 때는 수정 대상 크레이트·파일과 영향 테스트 필터에만 한정된 Scoped Minimal Verification만 제안하고, 전체 저장소 `make test`/`make ci`/`cargo test --workspace`/`--all-targets`는 명시적 요청이 없는 한 제안하지 마라)"
-                ));
-            }
-        }
-        for skill in input.skill_instructions.iter().filter(|s| {
-            s.participant_id.is_none() || s.participant_id.as_deref() == input.participant_id
-        }) {
-            parts.push(format!(
-                "[ATTACHED SKILL: {} ({}) — SCOPED]\n{}",
-                skill.name,
-                skill.id,
-                sanitize_scoped_evidence_text(&skill.content),
-            ));
-        }
-    }
+    append_workspace_and_skill_sections(&mut parts, input);
 
     if let Some(persona) = input.personas.seat(input.step.role) {
         parts.push(format!(
@@ -2397,6 +2807,44 @@ fn build_prompt_header(
     }
 
     parts.join("\n\n")
+}
+
+fn append_workspace_and_skill_sections(parts: &mut Vec<String>, input: &PromptBuildInput<'_>) {
+    if input.workspace_path.is_none()
+        && input.workspace_name.is_none()
+        && input.skill_instructions.is_empty()
+    {
+        return;
+    }
+    if input.workspace_path.is_some() || input.workspace_name.is_some() {
+        parts.push("[WORKSPACE & ATTACHED SKILLS]".to_owned());
+    } else {
+        parts.push("[ATTACHED SKILLS]".to_owned());
+    }
+    if let Some(name) = input.workspace_name {
+        parts.push(format!("연결 프로젝트 이름: {name}"));
+    }
+    if let Some(path) = input.workspace_path {
+        if is_workspace_directory_effectively_empty(path) {
+            parts.push(format!(
+                "연결 프로젝트 경로: {path}\n{EMPTY_WORKSPACE_SKIP_NOTICE}"
+            ));
+        } else {
+            parts.push(format!(
+                "읽기 전용 프로젝트 경로: {path} (파일을 수정하거나 코드를 구현하지 말고 읽기 전용 근거 열람·범위 지정 검색만 허용; target/dist/node_modules/.git 광범위 grep/find 금지; 로컬 파일 인용 시 `[표시 이름](파일 경로#L시작-L끝)` 마크다운 링크 형식 사용; 검증 명령을 제안할 때는 수정 대상 크레이트·파일과 영향 테스트 필터에만 한정된 Scoped Minimal Verification만 제안하고, 전체 저장소 `make test`/`make ci`/`cargo test --workspace`/`--all-targets`는 명시적 요청이 없는 한 제안하지 마라)"
+            ));
+        }
+    }
+    for skill in input.skill_instructions.iter().filter(|s| {
+        s.participant_id.is_none() || s.participant_id.as_deref() == input.participant_id
+    }) {
+        parts.push(format!(
+            "[ATTACHED SKILL: {} ({}) — SCOPED]\n{}",
+            skill.name,
+            skill.id,
+            sanitize_scoped_evidence_text(&skill.content),
+        ));
+    }
 }
 
 fn render_triad_assistant_fact_results(
@@ -2460,7 +2908,11 @@ fn build_ui_mockup_contract(role: DiscussionParticipantRole) -> &'static str {
 - 수렴 판정 또는 최종(잠정) 종합 결론을 작성할 때(`CONCLUDED` 또는 최대 라운드 잠정 종합 포함)는 텍스트 요약만으로 끝내지 말고, 양측의 장점을 통합한 **최종 권고 UI 시안**을 반드시 완결된 단일 ```html-mockup 펜스 코드 블록으로 최종 결론 마크다운 본문에 직접 포함하라.\n\
 - 마크업 제약: 순수 HTML5 + 인라인 `<style>` CSS + 인라인 `<svg>`만 허용한다(`<script>`, 인라인 `on*=` JS 이벤트 핸들러, 외부 CDN/웹폰트/이미지 URL 금지; 탭·아코디언 등 인터랙션은 CSS `:hover`, `<details>/<summary>`, `input[type=\"radio\"]:checked`로 구현하고, 실제 한국어 UI 카피와 명시적 컨테이너 스타일을 포함하라)."
         }
-        DiscussionParticipantRole::A | DiscussionParticipantRole::B => {
+        DiscussionParticipantRole::A
+        | DiscussionParticipantRole::B
+        | DiscussionParticipantRole::C
+        | DiscussionParticipantRole::D
+        | DiscussionParticipantRole::E => {
             "[UI MOCKUP GENERATION CONTRACT — ACTIVE]\n\
 - 이 토론은 인라인 UI 시안 생성 모드가 활성화되어 있다.\n\
 - 당신은 주장·근거와 함께 제안하는 UI/UX 레이아웃을 보여주는 완결된 단일 ```html-mockup 펜스 코드 블록을 최소 1개 반드시 포함하라.\n\
@@ -2474,7 +2926,15 @@ fn build_prompt_footer(input: &PromptBuildInput<'_>) -> String {
     let round_str = input.round_counter.to_string();
     let max_rounds_str = input.max_rounds.to_string();
     let mut gate_suffix = if input.step.convergence_gate {
-        if input.round_counter < input.max_rounds {
+        if let Some(debaters) = input.roundtable_debaters {
+            build_roundtable_convergence_gate_footer(
+                debaters,
+                &input.harness.convergence_gate.concluded_tag,
+                &input.harness.convergence_gate.continue_tag,
+                input.round_counter,
+                input.max_rounds,
+            )
+        } else if input.round_counter < input.max_rounds {
             render_template(
                 &input.harness.convergence_gate.gate_instruction_template,
                 &[
@@ -3309,6 +3769,9 @@ fn build_participant_digest_lines(slice: &[DiscussionTurnWire]) -> Vec<String> {
             let label = match turn.role {
                 DiscussionRole::A => "참가자 A",
                 DiscussionRole::B => "참가자 B",
+                DiscussionRole::C => "참가자 C",
+                DiscussionRole::D => "참가자 D",
+                DiscussionRole::E => "참가자 E",
                 DiscussionRole::Human => "사용자 개입",
                 DiscussionRole::Moderator => "중재자",
             };
@@ -3428,7 +3891,7 @@ pub(crate) fn build_auto_compaction_slice_with_prior(
 fn extract_turn_compact_digest(text: &str, max_chars: usize) -> Option<String> {
     let mut points = Vec::new();
     for raw_line in text.lines() {
-        let cleaned = strip_debate_status_prefix(raw_line.trim());
+        let cleaned = strip_leading_control_markers(raw_line.trim());
         if cleaned.is_empty()
             || cleaned.starts_with("```")
             || cleaned
@@ -3454,7 +3917,7 @@ fn extract_turn_compact_digest(text: &str, max_chars: usize) -> Option<String> {
 
 pub(super) fn extract_key_headline(text: &str, max_chars: usize) -> Option<String> {
     for raw_line in text.lines() {
-        let cleaned = strip_debate_status_prefix(raw_line.trim());
+        let cleaned = strip_leading_control_markers(raw_line.trim());
         if cleaned.is_empty()
             || cleaned.starts_with("```")
             || cleaned
@@ -3474,7 +3937,7 @@ pub(super) fn extract_key_headline(text: &str, max_chars: usize) -> Option<Strin
 fn extract_synthesis_excerpt(text: &str, max_chars: usize) -> String {
     let mut kept_lines = Vec::new();
     for raw_line in text.lines() {
-        let cleaned = strip_debate_status_prefix(raw_line.trim());
+        let cleaned = strip_leading_control_markers(raw_line.trim());
         if kept_lines.is_empty() && cleaned.is_empty() {
             continue;
         }
@@ -3488,7 +3951,7 @@ fn extract_synthesis_excerpt(text: &str, max_chars: usize) -> String {
     }
 }
 
-fn strip_debate_status_prefix(line: &str) -> &str {
+pub(crate) fn strip_leading_control_markers(line: &str) -> &str {
     let mut rest = line.trim();
     loop {
         let mut stripped_any = false;
@@ -3502,7 +3965,7 @@ fn strip_debate_status_prefix(line: &str) -> &str {
             if let Some((key, _)) = inner.split_once(':').or_else(|| inner.split_once('：'))
                 && matches!(
                     normalize_marker_token(key).as_str(),
-                    "DEBATE_STATUS" | "CONSENSUS_OUTCOME" | "FACT_CHECK_NEEDED"
+                    "DEBATE_STATUS" | "CONSENSUS_OUTCOME" | "FACT_CHECK_NEEDED" | "CALL_SEATS"
                 )
             {
                 rest = after_open[end_idx + close_bracket.len_utf8()..].trim();

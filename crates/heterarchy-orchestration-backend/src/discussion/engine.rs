@@ -36,13 +36,14 @@ use super::prompt::{
     assemble_step_prompt_with_bundle, assistant_focus_slice, build_adaptive_round_steps,
     build_assistant_scout_prompt_with_bundle, build_compaction_prompt, build_format_repair_prompt,
     build_human_followup_steps, build_initial_steps, build_injected_steering_step,
-    build_multiparty_assistant_scout_prompt_with_bundle, derive_session_title,
+    build_multiparty_assistant_scout_prompt_with_bundle, build_roundtable_called_round_steps,
+    build_roundtable_round1_steps, build_roundtable_steering_step, derive_session_title,
     evaluate_assigned_question_obligations, evaluate_four_axis_outcome_with_evidence,
     find_evaded_required_assignments,
-    inspect_prompt_compaction_metrics_with_compactions_for_preset, parse_delegation_reply,
-    parse_gate_decision, parse_participant_turn_envelope, parse_phase_plan_envelope,
-    parse_resolution_draft_envelope, parse_synthesis_envelope, participant_role_label,
-    resolve_skills_for_assistant_scout, resolve_skills_for_speaking_seat,
+    inspect_prompt_compaction_metrics_with_compactions_for_preset, parse_call_seats,
+    parse_delegation_reply, parse_gate_decision, parse_participant_turn_envelope,
+    parse_phase_plan_envelope, parse_resolution_draft_envelope, parse_synthesis_envelope,
+    participant_role_label, resolve_skills_for_assistant_scout, resolve_skills_for_speaking_seat,
     sanitize_assistant_fact_report, should_continue_round, should_open_triad_assistant_gate,
     validate_participant_turn_in_context, validate_resolution_draft_in_context,
     validate_synthesis_in_context, verify_evidence_receipts_from_turns,
@@ -82,13 +83,13 @@ use super::wire::{
     ModeratorSystemPromptDeleteResponse, ModeratorSystemPromptItemWire, ParticipantTurnEnvelope,
     PlanDiscussionHandoffRequest, ResumeDiscussionRequest, StoredPromptBundleState,
     UpdateDiscussionRequest, UpsertDiscussionPersonaRequest, UpsertModeratorSystemPromptRequest,
-    compute_spec_sha256, legacy_models_from_participants, models_contain_retired,
-    normalize_create_request, participants_contain_retired, phase_plan_budget_shortfall,
-    sha256_hex, validate_adr_draft_request, validate_create_compaction_request,
-    validate_fork_request_with_preset, validate_intervention_request,
-    validate_moderator_prompt_upsert, validate_phase_plan_before_dispatch,
-    validate_plan_handoff_request, validate_resume_request, validate_session_id,
-    validate_skill_instructions, validate_update_request,
+    canonicalize_models_skill_participants, compute_spec_sha256, legacy_models_from_participants,
+    models_contain_retired, normalize_create_request, participants_contain_retired,
+    phase_plan_budget_shortfall, sha256_hex, validate_adr_draft_request,
+    validate_create_compaction_request, validate_fork_request_with_preset,
+    validate_intervention_request, validate_moderator_prompt_upsert,
+    validate_phase_plan_before_dispatch, validate_plan_handoff_request, validate_resume_request,
+    validate_session_id, validate_skill_instructions, validate_update_request,
 };
 
 const MAX_ACTIVE_DISCUSSIONS: usize = 8;
@@ -638,6 +639,7 @@ impl DiscussionManager {
         let context_preset = normalized_bundle.context_preset;
         let max_concurrency = normalized_bundle.max_concurrency;
         let max_rounds = normalized_bundle.max_rounds;
+        let round1_mode = normalized_bundle.round1_mode;
         let multi_party_explicit = normalized_bundle.multi_party_explicit;
 
         let root = self.data_root.clone();
@@ -757,6 +759,15 @@ impl DiscussionManager {
         let title = derive_session_title(&normalized.goal);
         let (initial_steps, initial_step_attrs) = if multi_party_explicit {
             build_phase1_multi_party_steps(&frozen_spec, &baseline.baseline_id)
+        } else if models.is_roundtable() {
+            (
+                build_roundtable_round1_steps(
+                    &models.active_debaters(),
+                    round1_mode.unwrap_or_default(),
+                    &normalized.goal,
+                ),
+                Vec::new(),
+            )
         } else {
             (build_initial_steps(&harness, &normalized.goal), Vec::new())
         };
@@ -798,6 +809,7 @@ impl DiscussionManager {
                         enable_ui_mockups: normalized.enable_ui_mockups.unwrap_or(false),
                         round_counter: 1,
                         max_rounds,
+                        round1_mode,
                         steps: &initial_steps,
                         now_ms,
                     })?;
@@ -939,6 +951,20 @@ impl DiscussionManager {
             );
         }
 
+        // Multi-party sessions are phase-driven: a pause after every step completed (moderator
+        // parse/validation failure, needs-response, budget wait) must stay resumable because the
+        // multi-party loop decides from persisted phase attribution what runs next.
+        let is_multi_party =
+            !existing.response.step_attributions.is_empty() && existing.response.spec.is_some();
+        if !is_multi_party
+            && let Some(ref replacement) = new_models
+            && replacement.active_debaters() != existing.response.models.active_debaters()
+        {
+            return Err(DiscussionError::InvalidInput(
+                "Resume replacement models must keep the exact same active debater seats as the existing session.",
+            ));
+        }
+
         // Resolve `unknown` attempts from durable Runner evidence before any mutation, so the
         // store precondition below only refuses when the outcome is genuinely unconfirmed.
         Box::pin(self.recover_unknown_attempts(session_id, process_runner.runner_addr())).await?;
@@ -978,12 +1004,16 @@ impl DiscussionManager {
             ));
         }
 
-        // Multi-party sessions are phase-driven: a pause after every step completed (moderator
-        // parse/validation failure, needs-response, budget wait) must stay resumable because the
-        // multi-party loop decides from persisted phase attribution what runs next.
-        let is_multi_party =
-            !existing.response.step_attributions.is_empty() && existing.response.spec.is_some();
+        let effective_models = new_models.as_ref().unwrap_or(&existing.response.models);
+        let roundtable_awaiting_called_round = !is_multi_party
+            && effective_models.is_roundtable()
+            && existing.response.steps.last().is_some_and(|step| {
+                step.status == DiscussionStepStatus::Completed
+                    && step.role == DiscussionParticipantRole::Moderator
+                    && !step.convergence_gate
+            });
         if !is_multi_party
+            && !roundtable_awaiting_called_round
             && !existing
                 .response
                 .steps
@@ -1001,6 +1031,8 @@ impl DiscussionManager {
         let sid = session_id.to_owned();
         let now_ms = current_millis();
         let harness_for_store = harness.clone();
+        let is_roundtable_resume = effective_models.is_roundtable();
+        let resume_debaters = effective_models.active_debaters();
         let predicted_fence = RunFence {
             session_id: sid.clone(),
             generation: existing
@@ -1021,13 +1053,21 @@ impl DiscussionManager {
                         &sid,
                         new_models.as_ref(),
                         |next_round, max_rounds, start_idx, goal| {
-                            build_adaptive_round_steps(
-                                &harness_for_store,
-                                next_round,
-                                max_rounds,
-                                start_idx,
-                                goal,
-                            )
+                            if is_roundtable_resume {
+                                vec![build_roundtable_steering_step(
+                                    &resume_debaters,
+                                    next_round,
+                                    start_idx,
+                                )]
+                            } else {
+                                build_adaptive_round_steps(
+                                    &harness_for_store,
+                                    next_round,
+                                    max_rounds,
+                                    start_idx,
+                                    goal,
+                                )
+                            }
                         },
                         now_ms,
                     )?)
@@ -1096,6 +1136,10 @@ impl DiscussionManager {
             .await?
             .ok_or(DiscussionError::NotFound)?;
         let effective_preset = req.context_preset.unwrap_or(parent.response.context_preset);
+        if req.participants.is_none() {
+            let effective_models = req.models.as_ref().unwrap_or(&parent.response.models);
+            canonicalize_models_skill_participants(&mut req.skill_instructions, effective_models);
+        }
         validate_skill_instructions(&mut req.skill_instructions, effective_preset)?;
 
         let parent_for_slice = parent.clone();
@@ -1208,23 +1252,22 @@ impl DiscussionManager {
             DiscussionStatus::Partial
         };
         let child_sid = format!("disc-{}", Uuid::now_v7());
-        let record = self
-            .persist_fork_session(
-                child_sid,
-                parent,
-                fork_bundle,
-                initial_status,
-                models,
-                effective_up_to_turn_seq,
-                req,
-                base_round,
-                max_rounds,
-                copied_steps,
-                copied_turns,
-                copied_compactions,
-                now_ms,
-            )
-            .await?;
+        let record = Box::pin(self.persist_fork_session(
+            child_sid,
+            parent,
+            fork_bundle,
+            initial_status,
+            models,
+            effective_up_to_turn_seq,
+            req,
+            base_round,
+            max_rounds,
+            copied_steps,
+            copied_turns,
+            copied_compactions,
+            now_ms,
+        ))
+        .await?;
         Ok(record.response)
     }
 
@@ -1261,13 +1304,21 @@ impl DiscussionManager {
         let max_rounds = parent.response.max_rounds.max(next_round);
         let resume_index = copied_steps.len();
         if parent.response.step_attributions.is_empty() {
-            copied_steps.extend(build_human_followup_steps(
-                &harness,
-                next_round,
-                max_rounds,
-                resume_index,
-                &parent.response.goal,
-            ));
+            if models.is_roundtable() {
+                copied_steps.push(build_roundtable_steering_step(
+                    &models.active_debaters(),
+                    next_round,
+                    resume_index,
+                ));
+            } else {
+                copied_steps.extend(build_human_followup_steps(
+                    &harness,
+                    next_round,
+                    max_rounds,
+                    resume_index,
+                    &parent.response.goal,
+                ));
+            }
         }
         copied_turns.push(DiscussionTurnWire {
             turn_seq: up_to_turn_seq + 1,
@@ -1293,23 +1344,22 @@ impl DiscussionManager {
                 session_id: child_sid.clone(),
                 generation: 1,
             })?;
-            let record = manager
-                .persist_fork_session(
-                    child_sid,
-                    parent,
-                    fork_bundle,
-                    DiscussionStatus::Running,
-                    models,
-                    up_to_turn_seq,
-                    request,
-                    next_round,
-                    max_rounds,
-                    copied_steps,
-                    copied_turns,
-                    copied_compactions,
-                    now_ms,
-                )
-                .await?;
+            let record = Box::pin(manager.persist_fork_session(
+                child_sid,
+                parent,
+                fork_bundle,
+                DiscussionStatus::Running,
+                models,
+                up_to_turn_seq,
+                request,
+                next_round,
+                max_rounds,
+                copied_steps,
+                copied_turns,
+                copied_compactions,
+                now_ms,
+            ))
+            .await?;
             let authoritative_resume_index = record
                 .response
                 .steps
@@ -1374,6 +1424,7 @@ impl DiscussionManager {
                 enable_ui_mockups: parent.response.enable_ui_mockups,
                 round_counter,
                 max_rounds,
+                round1_mode: parent.response.round1_mode,
                 steps: &steps,
                 copied_turns: &copied_turns,
                 compactions: &copied_compactions,
@@ -1960,6 +2011,8 @@ impl DiscussionManager {
         };
         let sid = session_id.to_owned();
         let harness_for_steps = harness.clone();
+        let is_roundtable_followup = durable.response.models.is_roundtable();
+        let followup_debaters = durable.response.models.active_debaters();
         // Ownership survives request cancellation until commit and spawn have settled.
         let manager = self.clone();
         tokio::spawn(async move {
@@ -1970,13 +2023,21 @@ impl DiscussionManager {
                 .with_store(move |store| {
                     let build_steps =
                         |next_round: u32, new_max: u32, resume_idx: usize, goal: &str| {
-                            build_human_followup_steps(
-                                &harness_for_steps,
-                                next_round,
-                                new_max,
-                                resume_idx,
-                                goal,
-                            )
+                            if is_roundtable_followup {
+                                vec![build_roundtable_steering_step(
+                                    &followup_debaters,
+                                    next_round,
+                                    resume_idx,
+                                )]
+                            } else {
+                                build_human_followup_steps(
+                                    &harness_for_steps,
+                                    next_round,
+                                    new_max,
+                                    resume_idx,
+                                    goal,
+                                )
+                            }
                         };
                     Ok(store.activate_intervention_followup(
                         &sid,
@@ -2079,6 +2140,21 @@ impl DiscussionManager {
         let concluded_tag = harness.convergence_gate.concluded_tag.clone();
         let continue_tag = harness.convergence_gate.continue_tag.clone();
         let harness_for_steps = harness.clone();
+        let is_roundtable_ext = existing.models.is_roundtable();
+        let ext_debaters = existing.models.active_debaters();
+        let ext_called = if is_roundtable_ext {
+            existing
+                .turns
+                .iter()
+                .rev()
+                .find(|turn| turn.role == DiscussionRole::Moderator)
+                .map_or_else(
+                    || ext_debaters.clone(),
+                    |turn| parse_call_seats(&turn.text, &ext_debaters),
+                )
+        } else {
+            Vec::new()
+        };
         let now_ms = current_millis();
 
         // The reserved slot owns this bounded task after a caller disconnects. Its guard
@@ -2099,13 +2175,24 @@ impl DiscussionManager {
                         concluded_tag: &concluded_tag,
                         continue_tag: &continue_tag,
                         build_extra_steps: |next_round, new_max, resume_idx, goal| {
-                            build_adaptive_round_steps(
-                                &harness_for_steps,
-                                next_round,
-                                new_max,
-                                resume_idx,
-                                goal,
-                            )
+                            if is_roundtable_ext {
+                                build_roundtable_called_round_steps(
+                                    &ext_called,
+                                    &ext_debaters,
+                                    next_round,
+                                    new_max,
+                                    resume_idx,
+                                    false,
+                                )
+                            } else {
+                                build_adaptive_round_steps(
+                                    &harness_for_steps,
+                                    next_round,
+                                    new_max,
+                                    resume_idx,
+                                    goal,
+                                )
+                            }
                         },
                         now_ms,
                     })?)
@@ -2746,6 +2833,9 @@ impl DiscussionManager {
                 let concluded_tag = harness.convergence_gate.concluded_tag.clone();
                 let continue_tag = harness.convergence_gate.continue_tag.clone();
                 let harness_for_store = harness.clone();
+                let is_roundtable = record.response.models.is_roundtable();
+                let active_debaters = record.response.models.active_debaters();
+                let active_debaters_review = active_debaters.clone();
                 let now_ms = current_millis();
                 let commit_res = self
                     .with_store(move |store| {
@@ -2754,21 +2844,37 @@ impl DiscussionManager {
                             &concluded_tag,
                             &continue_tag,
                             |round, insert_at, goal| {
-                                build_injected_steering_step(
-                                    &harness_for_store,
-                                    round,
-                                    insert_at,
-                                    goal,
-                                )
+                                if is_roundtable {
+                                    build_roundtable_steering_step(
+                                        &active_debaters,
+                                        round,
+                                        insert_at,
+                                    )
+                                } else {
+                                    build_injected_steering_step(
+                                        &harness_for_store,
+                                        round,
+                                        insert_at,
+                                        goal,
+                                    )
+                                }
                             },
                             |next_round, new_max, start_idx, goal| {
-                                build_adaptive_round_steps(
-                                    &harness_for_store,
-                                    next_round,
-                                    new_max,
-                                    start_idx,
-                                    goal,
-                                )
+                                if is_roundtable {
+                                    vec![build_roundtable_steering_step(
+                                        &active_debaters_review,
+                                        next_round,
+                                        start_idx,
+                                    )]
+                                } else {
+                                    build_adaptive_round_steps(
+                                        &harness_for_store,
+                                        next_round,
+                                        new_max,
+                                        start_idx,
+                                        goal,
+                                    )
+                                }
                             },
                             now_ms,
                         )?)
@@ -2794,24 +2900,25 @@ impl DiscussionManager {
                 continue;
             }
 
-            if is_blind_parallel_pair(&record.response.steps, step_cursor) {
-                if !self
-                    .run_blind_parallel_pair(
-                        &session_id,
-                        &mut record,
-                        &harness,
-                        &process_runner,
-                        &runner_client,
-                        &runner_instance_id,
-                        step_cursor,
-                        &control,
-                        &channel,
-                    )
-                    .await
+            if let Some((batch_indices, batch_end)) =
+                blind_parallel_batch_indices(&record.response.steps, step_cursor)
+            {
+                if !Box::pin(self.run_blind_parallel_batch(
+                    &session_id,
+                    &mut record,
+                    &harness,
+                    &process_runner,
+                    &runner_client,
+                    &runner_instance_id,
+                    &batch_indices,
+                    &control,
+                    &channel,
+                ))
+                .await
                 {
                     return;
                 }
-                step_cursor += 2;
+                step_cursor = batch_end;
                 continue;
             }
 
@@ -2854,7 +2961,11 @@ impl DiscussionManager {
             return false;
         };
         let step = record.response.steps[step_cursor].clone();
-        let seat = record.response.models.seat(step.role).clone();
+        let Some(seat) = record.response.models.seat(step.role).cloned() else {
+            self.abort_on_commit_failure(session_id, record, control, channel)
+                .await;
+            return false;
+        };
         let active_step = DiscussionActiveStepWire {
             step_index: step.step_index,
             role: step.role,
@@ -3054,60 +3165,133 @@ impl DiscussionManager {
             return false;
         }
 
-        if step.convergence_gate
-            && should_continue_round(
+        if !self
+            .maybe_append_next_round_steps(
+                session_id,
+                record,
+                harness,
+                runner_client,
+                process_runner,
+                step_cursor,
+                step,
                 &reply_for_gate,
+                turn_now,
+                control,
+                channel,
+            )
+            .await
+        {
+            return false;
+        }
+
+        self.finalize_fenced_after_commit(session_id, record, harness, turn_now, control, channel)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn maybe_append_next_round_steps(
+        &self,
+        session_id: &str,
+        record: &mut StoredDiscussionRecord,
+        harness: &DiscussionHarnessResponse,
+        runner_client: &RunnerHttpClient,
+        process_runner: &LocalProcessRunner,
+        step_cursor: usize,
+        step: &DiscussionStepWire,
+        reply_for_gate: &str,
+        turn_now: i64,
+        control: &Arc<ActiveSessionControl>,
+        channel: &Arc<SessionRuntimeChannel>,
+    ) -> bool {
+        let is_roundtable = record.response.models.is_roundtable();
+        let at_tail = step_cursor + 1 == record.response.steps.len();
+        let roundtable_r1_moderator = is_roundtable
+            && at_tail
+            && step.role == DiscussionParticipantRole::Moderator
+            && !step.convergence_gate
+            && !step.is_steering
+            && step.round == 1;
+        let roundtable_followup_steering = is_roundtable
+            && at_tail
+            && step.role == DiscussionParticipantRole::Moderator
+            && step.is_steering
+            && !step.convergence_gate;
+        let gate_continues = step.convergence_gate
+            && should_continue_round(
+                reply_for_gate,
                 &harness.convergence_gate.concluded_tag,
                 &harness.convergence_gate.continue_tag,
                 record.response.round_counter,
                 record.response.max_rounds,
-            )
+            );
+
+        if !(gate_continues || roundtable_r1_moderator || roundtable_followup_steering) {
+            return true;
+        }
+
+        if (gate_continues || roundtable_r1_moderator)
+            && should_trigger_auto_moderator_checkpoint(&record.response)
+            && !self
+                .try_run_in_flight_moderator_checkpoint(
+                    runner_client,
+                    process_runner,
+                    harness,
+                    record,
+                    control,
+                    channel,
+                )
+                .await
         {
-            if should_trigger_auto_moderator_checkpoint(&record.response)
-                && !self
-                    .try_run_in_flight_moderator_checkpoint(
-                        runner_client,
-                        process_runner,
-                        harness,
-                        record,
-                        control,
-                        channel,
-                    )
-                    .await
-            {
-                return false;
-            }
+            return false;
+        }
+        let (next_round, adaptive) = if is_roundtable {
+            let active_debaters = record.response.models.active_debaters();
+            let called = parse_call_seats(reply_for_gate, &active_debaters);
+            let target_round = if roundtable_followup_steering {
+                step.round
+            } else {
+                record.response.round_counter.saturating_add(1)
+            };
+            let steps = build_roundtable_called_round_steps(
+                &called,
+                &active_debaters,
+                target_round,
+                record.response.max_rounds,
+                step_cursor + 1,
+                roundtable_followup_steering,
+            );
+            (target_round, steps)
+        } else {
             let next_round = record.response.round_counter.saturating_add(1);
-            let adaptive = build_adaptive_round_steps(
+            let steps = build_adaptive_round_steps(
                 harness,
                 next_round,
                 record.response.max_rounds,
                 step_cursor + 1,
                 &record.response.goal,
             );
-            let fence = record.run_fence();
-            let append_res = self
-                .with_store(move |store| {
-                    Ok(store.append_fenced_adaptive_round(
-                        &fence,
-                        step_cursor + 1,
-                        next_round,
-                        &adaptive,
-                        turn_now,
-                    )?)
-                })
+            (next_round, steps)
+        };
+        let fence = record.run_fence();
+        let append_res = self
+            .with_store(move |store| {
+                Ok(store.append_fenced_adaptive_round(
+                    &fence,
+                    step_cursor + 1,
+                    next_round,
+                    &adaptive,
+                    turn_now,
+                )?)
+            })
+            .await;
+        if let Ok(AttemptMutationOutcome::Applied(updated)) = append_res {
+            *record = *updated;
+            true
+        } else {
+            self.abort_on_commit_failure(session_id, record, control, channel)
                 .await;
-            if let Ok(AttemptMutationOutcome::Applied(updated)) = append_res {
-                *record = *updated;
-            } else {
-                self.abort_on_commit_failure(session_id, record, control, channel)
-                    .await;
-                return false;
-            }
+            false
         }
-
-        self.finalize_fenced_after_commit(session_id, record, harness, turn_now, control, channel)
-            .await
     }
 
     async fn finalize_fenced_after_commit(
@@ -3123,6 +3307,9 @@ impl DiscussionManager {
         let concluded_tag = harness.convergence_gate.concluded_tag.clone();
         let continue_tag = harness.convergence_gate.continue_tag.clone();
         let harness_for_store = harness.clone();
+        let is_roundtable = record.response.models.is_roundtable();
+        let active_debaters = record.response.models.active_debaters();
+        let active_debaters_review = active_debaters.clone();
         let commit_res = self
             .with_store(move |store| {
                 Ok(store.finalize_fenced_session(
@@ -3130,16 +3317,28 @@ impl DiscussionManager {
                     &concluded_tag,
                     &continue_tag,
                     |round, insert_at, goal| {
-                        build_injected_steering_step(&harness_for_store, round, insert_at, goal)
+                        if is_roundtable {
+                            build_roundtable_steering_step(&active_debaters, round, insert_at)
+                        } else {
+                            build_injected_steering_step(&harness_for_store, round, insert_at, goal)
+                        }
                     },
                     |next_round, new_max, start_idx, goal| {
-                        build_adaptive_round_steps(
-                            &harness_for_store,
-                            next_round,
-                            new_max,
-                            start_idx,
-                            goal,
-                        )
+                        if is_roundtable {
+                            vec![build_roundtable_steering_step(
+                                &active_debaters_review,
+                                next_round,
+                                start_idx,
+                            )]
+                        } else {
+                            build_adaptive_round_steps(
+                                &harness_for_store,
+                                next_round,
+                                new_max,
+                                start_idx,
+                                goal,
+                            )
+                        }
                     },
                     now_ms,
                 )?)
@@ -3369,7 +3568,7 @@ impl DiscussionManager {
     }
 
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-    async fn run_blind_parallel_pair(
+    async fn run_blind_parallel_batch(
         &self,
         session_id: &str,
         record: &mut StoredDiscussionRecord,
@@ -3377,309 +3576,221 @@ impl DiscussionManager {
         process_runner: &LocalProcessRunner,
         runner_client: &RunnerHttpClient,
         runner_instance_id: &str,
-        step_cursor: usize,
+        batch_indices: &[usize],
         control: &Arc<ActiveSessionControl>,
         channel: &Arc<SessionRuntimeChannel>,
     ) -> bool {
-        let (Some(step0_id), Some(step1_id)) = (
-            record.step_ids.get(step_cursor).cloned(),
-            record.step_ids.get(step_cursor + 1).cloned(),
-        ) else {
-            self.abort_on_commit_failure(session_id, record, control, channel)
-                .await;
-            return false;
-        };
-        let step0 = record.response.steps[step_cursor].clone();
-        let step1 = record.response.steps[step_cursor + 1].clone();
-        let seat0 = record.response.models.seat(step0.role).clone();
-        let seat1 = record.response.models.seat(step1.role).clone();
+        struct BlindBatchItem {
+            step_id: StepIdentity,
+            step: DiscussionStepWire,
+            seat: DiscussionSeatSpecWire,
+            active_step: DiscussionActiveStepWire,
+        }
 
-        let active0 = DiscussionActiveStepWire {
-            step_index: step0.step_index,
-            role: step0.role,
-            model: seat0.model_id.clone(),
-            label: step0.short_label.clone(),
-            title: step0.title.clone(),
-            round: step0.round,
-            participant_id: None,
-            phase_id: None,
-        };
-        let active1 = DiscussionActiveStepWire {
-            step_index: step1.step_index,
-            role: step1.role,
-            model: seat1.model_id.clone(),
-            label: step1.short_label.clone(),
-            title: step1.title.clone(),
-            round: step1.round,
-            participant_id: None,
-            phase_id: None,
-        };
+        let mut batch = Vec::with_capacity(batch_indices.len());
+        for &idx in batch_indices {
+            let Some(step_id) = record.step_ids.get(idx).cloned() else {
+                self.abort_on_commit_failure(session_id, record, control, channel)
+                    .await;
+                return false;
+            };
+            let Some(step) = record.response.steps.get(idx).cloned() else {
+                self.abort_on_commit_failure(session_id, record, control, channel)
+                    .await;
+                return false;
+            };
+            let Some(seat) = record.response.models.seat(step.role).cloned() else {
+                self.abort_on_commit_failure(session_id, record, control, channel)
+                    .await;
+                return false;
+            };
+            let active_step = DiscussionActiveStepWire {
+                step_index: step.step_index,
+                role: step.role,
+                model: seat.model_id.clone(),
+                label: step.short_label.clone(),
+                title: step.title.clone(),
+                round: step.round,
+                participant_id: None,
+                phase_id: None,
+            };
+            batch.push(BlindBatchItem {
+                step_id,
+                step,
+                seat,
+                active_step,
+            });
+        }
         if let Ok(mut guard) = control.live_events.lock() {
             guard.clear();
         }
-
-        if !self
-            .mark_step_running_fenced(record, &step0_id, Some(&active0), channel)
-            .await
-            || !self
-                .mark_step_running_fenced(record, &step1_id, Some(&active1), channel)
+        for item in &batch {
+            if !self
+                .mark_step_running_fenced(record, &item.step_id, Some(&item.active_step), channel)
                 .await
-        {
-            self.abort_on_commit_failure(session_id, record, control, channel)
-                .await;
-            return false;
-        }
-
-        let (outcome0, outcome1) = tokio::join!(
-            self.run_blind_parallel_half(
-                runner_client,
-                process_runner,
-                harness,
-                record,
-                &step0,
-                &step0_id,
-                runner_instance_id,
-                &seat0,
-                &active0,
-                control,
-                channel,
-            ),
-            self.run_blind_parallel_half(
-                runner_client,
-                process_runner,
-                harness,
-                record,
-                &step1,
-                &step1_id,
-                runner_instance_id,
-                &seat1,
-                &active1,
-                control,
-                channel,
-            ),
-        );
-
-        match (outcome0, outcome1) {
-            (StepRunOutcome::Completed(c0), StepRunOutcome::Completed(c1)) => {
-                let fence = record.run_fence();
-                let turn_now = current_millis();
-                let commit_attempt_res = self
-                    .with_store(move |store| {
-                        let commits = [
-                            FencedTurnCommit {
-                                attempt: &c0.attempt,
-                                turn: NewTurnRecord {
-                                    role: DiscussionRole::from(step0.role),
-                                    model: &seat0.model_id,
-                                    text: &c0.reply,
-                                    reasoning_summary: c0.reasoning_summary.as_deref(),
-                                    job_id: &c0.run_id,
-                                    round_index: step0.round,
-                                    step_label: Some(&step0.short_label),
-                                    is_steering: step0.is_steering,
-                                    events: &c0.events,
-                                    latency_ms: Some(c0.latency_ms),
-                                    created_at_ms: turn_now,
-                                },
-                            },
-                            FencedTurnCommit {
-                                attempt: &c1.attempt,
-                                turn: NewTurnRecord {
-                                    role: DiscussionRole::from(step1.role),
-                                    model: &seat1.model_id,
-                                    text: &c1.reply,
-                                    reasoning_summary: c1.reasoning_summary.as_deref(),
-                                    job_id: &c1.run_id,
-                                    round_index: step1.round,
-                                    step_label: Some(&step1.short_label),
-                                    is_steering: step1.is_steering,
-                                    events: &c1.events,
-                                    latency_ms: Some(c1.latency_ms),
-                                    created_at_ms: turn_now,
-                                },
-                            },
-                        ];
-                        Ok(store.commit_step_attempts(&fence, &commits, turn_now)?)
-                    })
-                    .await;
-                if let Ok(AttemptMutationOutcome::Applied(updated)) = commit_attempt_res {
-                    *record = *updated;
-                    self.finalize_fenced_after_commit(
-                        session_id, record, harness, turn_now, control, channel,
-                    )
-                    .await
-                } else {
-                    self.abort_on_commit_failure(session_id, record, control, channel)
-                        .await;
-                    false
-                }
-            }
-            (StepRunOutcome::Completed(c0), other1) => {
-                self.commit_completed_blind_half(record, &step0, &seat0.model_id, *c0)
-                    .await;
-                self.finalize_failed_blind_half(
-                    session_id, record, &step1, &step1_id, other1, control, channel,
-                )
-                .await;
-                false
-            }
-            (other0, StepRunOutcome::Completed(c1)) => {
-                self.commit_completed_blind_half(record, &step1, &seat1.model_id, *c1)
-                    .await;
-                self.finalize_failed_blind_half(
-                    session_id, record, &step0, &step0_id, other0, control, channel,
-                )
-                .await;
-                false
-            }
-            (StepRunOutcome::FenceLost, _) | (_, StepRunOutcome::FenceLost) => {
+            {
                 self.abort_on_commit_failure(session_id, record, control, channel)
                     .await;
-                false
+                return false;
             }
-            (StepRunOutcome::Cancelled, _) | (_, StepRunOutcome::Cancelled) => {
-                self.finalize_aborted(
-                    session_id,
-                    record,
-                    "사용자가 토론을 중지했어요.",
-                    true,
-                    control,
-                    channel,
-                )
-                .await;
-                false
-            }
-            (other0, other1) => {
-                let (quota0, fail0) = unwrap_failure_outcome(other0);
-                let (quota1, fail1) = unwrap_failure_outcome(other1);
-                let quota_role = if quota0 {
-                    Some(step0.role)
-                } else if quota1 {
-                    Some(step1.role)
-                } else {
-                    None
-                };
-                if let Some(f0) = fail0 {
-                    let primary_reason = if quota0 {
-                        f0.message
-                    } else if quota1 {
-                        fail1.as_ref().map_or(f0.message, |f| f.message.clone())
-                    } else {
-                        f0.message
-                    };
-                    self.mark_step_failed_and_finalize(
-                        session_id,
-                        record,
-                        &[step0_id, step1_id],
-                        &primary_reason,
-                        quota_role,
+        }
+
+        let record_snapshot: &StoredDiscussionRecord = record;
+        let run_slot = |slot_idx: usize| {
+            let batch_ref = &batch;
+            async move {
+                let item = batch_ref.get(slot_idx)?;
+                Some(
+                    self.run_blind_parallel_half(
+                        runner_client,
+                        process_runner,
+                        harness,
+                        record_snapshot,
+                        &item.step,
+                        &item.step_id,
+                        runner_instance_id,
+                        &item.seat,
+                        &item.active_step,
                         control,
                         channel,
                     )
-                    .await;
+                    .await,
+                )
+            }
+        };
+        let (o0, o1, o2, o3, o4) = tokio::join!(
+            run_slot(0),
+            run_slot(1),
+            run_slot(2),
+            run_slot(3),
+            run_slot(4),
+        );
+        let outcomes = [o0, o1, o2, o3, o4];
+
+        let mut completed_items: Vec<(DiscussionStepWire, String, StepCompletedDetail)> =
+            Vec::with_capacity(batch.len());
+        let mut failed_items: Vec<(DiscussionStepWire, StepIdentity, StepRunOutcome)> = Vec::new();
+        for (item, maybe_outcome) in batch.into_iter().zip(outcomes.into_iter().flatten()) {
+            match maybe_outcome {
+                StepRunOutcome::Completed(detail) => {
+                    completed_items.push((item.step, item.seat.model_id, *detail));
                 }
-                false
+                other => {
+                    failed_items.push((item.step, item.step_id, other));
+                }
             }
         }
+
+        let turn_now = current_millis();
+        if !completed_items.is_empty() {
+            let fence = record.run_fence();
+            let commit_attempt_res = self
+                .with_store(move |store| {
+                    let commits: Vec<FencedTurnCommit<'_>> = completed_items
+                        .iter()
+                        .map(|(step, model_id, detail)| FencedTurnCommit {
+                            attempt: &detail.attempt,
+                            turn: NewTurnRecord {
+                                role: DiscussionRole::from(step.role),
+                                model: model_id,
+                                text: &detail.reply,
+                                reasoning_summary: detail.reasoning_summary.as_deref(),
+                                job_id: &detail.run_id,
+                                round_index: step.round,
+                                step_label: Some(&step.short_label),
+                                is_steering: step.is_steering,
+                                events: &detail.events,
+                                latency_ms: Some(detail.latency_ms),
+                                created_at_ms: turn_now,
+                            },
+                        })
+                        .collect();
+                    Ok(store.commit_step_attempts(&fence, &commits, turn_now)?)
+                })
+                .await;
+            if let Ok(AttemptMutationOutcome::Applied(updated)) = commit_attempt_res {
+                *record = *updated;
+            } else {
+                self.abort_on_commit_failure(session_id, record, control, channel)
+                    .await;
+                return false;
+            }
+        }
+
+        if failed_items.is_empty() {
+            return self
+                .finalize_fenced_after_commit(
+                    session_id, record, harness, turn_now, control, channel,
+                )
+                .await;
+        }
+
+        self.finalize_failed_blind_batch(session_id, record, failed_items, control, channel)
+            .await;
+        false
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn finalize_failed_blind_half(
+    async fn finalize_failed_blind_batch(
         &self,
         session_id: &str,
         record: &mut StoredDiscussionRecord,
-        failed_step: &DiscussionStepWire,
-        failed_step_id: &StepIdentity,
-        outcome: StepRunOutcome,
+        failed_items: Vec<(DiscussionStepWire, StepIdentity, StepRunOutcome)>,
         control: &Arc<ActiveSessionControl>,
         channel: &Arc<SessionRuntimeChannel>,
     ) {
-        match outcome {
-            StepRunOutcome::FenceLost => {
-                self.abort_on_commit_failure(session_id, record, control, channel)
-                    .await;
-            }
-            StepRunOutcome::Cancelled => {
-                self.finalize_aborted(
-                    session_id,
-                    record,
-                    "사용자가 토론을 중지했어요.",
-                    true,
-                    control,
-                    channel,
-                )
-                .await;
-            }
-            StepRunOutcome::QuotaExhausted(failure) => {
-                self.mark_step_failed_and_finalize(
-                    session_id,
-                    record,
-                    std::slice::from_ref(failed_step_id),
-                    &failure.message,
-                    Some(failed_step.role),
-                    control,
-                    channel,
-                )
-                .await;
-            }
-            StepRunOutcome::Failed(failure) => {
-                self.mark_step_failed_and_finalize(
-                    session_id,
-                    record,
-                    std::slice::from_ref(failed_step_id),
-                    &failure.message,
-                    None,
-                    control,
-                    channel,
-                )
-                .await;
-            }
-            StepRunOutcome::Completed(_) => {}
-        }
-    }
-
-    async fn commit_completed_blind_half(
-        &self,
-        record: &mut StoredDiscussionRecord,
-        step: &DiscussionStepWire,
-        model_id: &str,
-        completed: StepCompletedDetail,
-    ) {
-        let fence = record.run_fence();
-        let role = DiscussionRole::from(step.role);
-        let owned_model = model_id.to_owned();
-        let step_round = step.round;
-        let step_label = step.short_label.clone();
-        let is_steering = step.is_steering;
-        let now_ms = current_millis();
-        if let Ok(AttemptMutationOutcome::Applied(updated)) = self
-            .with_store(move |store| {
-                let turn = NewTurnRecord {
-                    role,
-                    model: &owned_model,
-                    text: &completed.reply,
-                    reasoning_summary: completed.reasoning_summary.as_deref(),
-                    job_id: &completed.run_id,
-                    round_index: step_round,
-                    step_label: Some(&step_label),
-                    is_steering,
-                    events: &completed.events,
-                    latency_ms: Some(completed.latency_ms),
-                    created_at_ms: now_ms,
-                };
-                Ok(store.commit_step_attempts(
-                    &fence,
-                    &[FencedTurnCommit {
-                        attempt: &completed.attempt,
-                        turn,
-                    }],
-                    now_ms,
-                )?)
-            })
-            .await
+        if failed_items
+            .iter()
+            .any(|(_, _, outcome)| matches!(outcome, StepRunOutcome::FenceLost))
         {
-            *record = *updated;
+            self.abort_on_commit_failure(session_id, record, control, channel)
+                .await;
+            return;
         }
+        if failed_items
+            .iter()
+            .any(|(_, _, outcome)| matches!(outcome, StepRunOutcome::Cancelled))
+        {
+            self.finalize_aborted(
+                session_id,
+                record,
+                "사용자가 토론을 중지했어요.",
+                true,
+                control,
+                channel,
+            )
+            .await;
+            return;
+        }
+        let mut failed_step_ids = Vec::with_capacity(failed_items.len());
+        let mut quota_role: Option<DiscussionParticipantRole> = None;
+        let mut quota_reason: Option<String> = None;
+        let mut first_reason: Option<String> = None;
+        for (step, step_id, outcome) in failed_items {
+            failed_step_ids.push(step_id);
+            let (is_quota, failure) = unwrap_failure_outcome(outcome);
+            if let Some(detail) = failure {
+                if is_quota && quota_role.is_none() {
+                    quota_role = Some(step.role);
+                    quota_reason = Some(detail.message.clone());
+                }
+                if first_reason.is_none() {
+                    first_reason = Some(detail.message);
+                }
+            }
+        }
+        let primary_reason = quota_reason
+            .or(first_reason)
+            .unwrap_or_else(|| "병렬 발제 단계 실행에 실패했어요.".to_owned());
+        self.mark_step_failed_and_finalize(
+            session_id,
+            record,
+            &failed_step_ids,
+            &primary_reason,
+            quota_role,
+            control,
+            channel,
+        )
+        .await;
     }
 
     async fn mark_step_running_fenced(
@@ -3784,6 +3895,11 @@ impl DiscussionManager {
                 .persona_snapshot
                 .as_ref()
         });
+        let roundtable_debaters = record
+            .response
+            .models
+            .is_roundtable()
+            .then(|| record.response.models.active_debaters());
         let build_speaking_prompt =
             |assistant_briefs: &[AssistantScoutBrief], delegation_max_tasks: Option<usize>| {
                 assemble_step_prompt_with_bundle(
@@ -3804,6 +3920,7 @@ impl DiscussionManager {
                         enable_ui_mockups: record.response.enable_ui_mockups,
                         context_preset: record.response.context_preset,
                         delegation_max_tasks,
+                        roundtable_debaters: roundtable_debaters.as_deref(),
                         round_counter: record.response.round_counter,
                         max_rounds: record.response.max_rounds,
                     },
@@ -5213,19 +5330,30 @@ pub(crate) fn should_trigger_auto_moderator_checkpoint(
         || !metrics.omitted_turn_seqs.is_empty()
 }
 
-fn is_blind_parallel_pair(steps: &[DiscussionStepWire], cursor: usize) -> bool {
-    steps
-        .get(cursor)
-        .zip(steps.get(cursor + 1))
-        .is_some_and(|(first, second)| {
-            first.status == DiscussionStepStatus::Pending
-                && second.status == DiscussionStepStatus::Pending
-                && first.round == 1
-                && second.round == 1
-                && first.blind_parallel
-                && second.blind_parallel
-                && first.role != second.role
-        })
+fn blind_parallel_batch_indices(
+    steps: &[DiscussionStepWire],
+    cursor: usize,
+) -> Option<(Vec<usize>, usize)> {
+    let first = steps.get(cursor)?;
+    if first.round != 1 || !first.blind_parallel {
+        return None;
+    }
+    let mut end = cursor;
+    let mut pending = Vec::with_capacity(5);
+    let mut seen_roles = std::collections::HashSet::with_capacity(5);
+    while let Some(step) = steps.get(end) {
+        if step.round != 1 || !step.blind_parallel {
+            break;
+        }
+        if step.status == DiscussionStepStatus::Pending
+            && pending.len() < 5
+            && seen_roles.insert(step.role)
+        {
+            pending.push(end);
+        }
+        end += 1;
+    }
+    (pending.len() >= 2).then_some((pending, end))
 }
 
 fn is_fork_moderator_conclusion(
@@ -6472,9 +6600,12 @@ fn participant_id_for_legacy_role(
     let spec = spec?;
     let seat = match role {
         DiscussionParticipantRole::Moderator => spec.moderator(),
-        DiscussionParticipantRole::A if spec.debater_count() == 2 => spec.debaters().next(),
-        DiscussionParticipantRole::B if spec.debater_count() == 2 => spec.debaters().nth(1),
-        DiscussionParticipantRole::A | DiscussionParticipantRole::B => None,
+        debater => {
+            let idx = debater.debater_index()?;
+            (spec.debater_count() <= 5)
+                .then(|| spec.debaters().nth(idx))
+                .flatten()
+        }
     }?;
     Some(&seat.participant_id)
 }
@@ -6490,7 +6621,10 @@ fn collect_all_assistant_attached_skills(record: &StoredDiscussionRecord) -> Vec
             }
         }
     } else {
-        for seat in [&record.response.models.a, &record.response.models.b] {
+        for (role, seat) in record.response.models.active_seats() {
+            if role == DiscussionParticipantRole::Moderator {
+                continue;
+            }
             if let Some(assistant) = seat.assistant.as_ref() {
                 for skill in &assistant.attached_skills {
                     ids.push(skill.as_str());
@@ -6510,10 +6644,11 @@ fn scoped_skills_for_speaking_seat(
     let seat_attached: &[String] = spec_seat.map_or(&[], |seat| seat.attached_skills.as_slice());
     let seat_assistant_attached: &[String] = spec_seat
         .and_then(|seat| seat.assistant.as_ref())
-        .or(match legacy_role {
-            Some(DiscussionParticipantRole::A) => record.response.models.a.assistant.as_ref(),
-            Some(DiscussionParticipantRole::B) => record.response.models.b.assistant.as_ref(),
-            _ => None,
+        .or_else(|| {
+            legacy_role
+                .filter(|role| *role != DiscussionParticipantRole::Moderator)
+                .and_then(|role| record.response.models.seat(role))
+                .and_then(|seat| seat.assistant.as_ref())
         })
         .map_or(&[], |assistant| assistant.attached_skills.as_slice());
     let all_assistant_skills = collect_all_assistant_attached_skills(record);
@@ -6556,13 +6691,13 @@ fn legacy_role_for_participant(
 ) -> DiscussionParticipantRole {
     match participant.role {
         DiscussionSeatRole::Moderator => DiscussionParticipantRole::Moderator,
-        DiscussionSeatRole::Debater => {
-            if debater_idx.is_multiple_of(2) {
-                DiscussionParticipantRole::A
-            } else {
-                DiscussionParticipantRole::B
-            }
-        }
+        DiscussionSeatRole::Debater => match debater_idx % 5 {
+            0 => DiscussionParticipantRole::A,
+            1 => DiscussionParticipantRole::B,
+            2 => DiscussionParticipantRole::C,
+            3 => DiscussionParticipantRole::D,
+            _ => DiscussionParticipantRole::E,
+        },
     }
 }
 
@@ -7517,31 +7652,30 @@ impl DiscussionManager {
 
         // Continuation epochs never run (or re-run) Phase 1.
         if ids.epoch == 1 && !phase1_indices.is_empty() {
-            let phase1_ok = self
-                .execute_multi_party_parallel_batch(
-                    session_id,
-                    record,
-                    &spec,
-                    &mut budget,
-                    &baseline,
-                    DiscussionPhaseKind::Phase1Opening,
-                    MP_PHASE1_ID,
-                    &phase1_indices,
-                    &HashMap::new(),
-                    &[],
-                    false,
-                    1, // Protect Phase 2 Moderator IssueStructuring call (+ Draft(1) + Closing(N+1))
-                    max_concurrency,
-                    harness,
-                    process_runner,
-                    runner_client,
-                    runner_instance_id,
-                    &mut turn_attributions,
-                    &mut repaired_envelopes,
-                    control,
-                    channel,
-                )
-                .await;
+            let phase1_ok = Box::pin(self.execute_multi_party_parallel_batch(
+                session_id,
+                record,
+                &spec,
+                &mut budget,
+                &baseline,
+                DiscussionPhaseKind::Phase1Opening,
+                MP_PHASE1_ID,
+                &phase1_indices,
+                &HashMap::new(),
+                &[],
+                false,
+                1, // Protect Phase 2 Moderator IssueStructuring call (+ Draft(1) + Closing(N+1))
+                max_concurrency,
+                harness,
+                process_runner,
+                runner_client,
+                runner_instance_id,
+                &mut turn_attributions,
+                &mut repaired_envelopes,
+                control,
+                channel,
+            ))
+            .await;
             if !phase1_ok {
                 return false;
             }
@@ -7834,34 +7968,33 @@ impl DiscussionManager {
                 None
             };
             if let Some(resume) = resume
-                && !self
-                    .run_debater_phase(
-                        session_id,
-                        record,
-                        &spec,
-                        &debaters,
-                        &mut budget,
-                        &baseline,
-                        DebaterPhaseRun {
-                            phase: DiscussionPhaseKind::Phase3CrossReview,
-                            phase_id: &ids.p3,
-                            template: &PHASE3_STEP_TEMPLATE,
-                            use_closing_reserve: false,
-                            mandatory_future_core_calls: 0,
-                            max_concurrency,
-                        },
-                        resume,
-                        &q_map,
-                        harness,
-                        process_runner,
-                        runner_client,
-                        runner_instance_id,
-                        &mut turn_attributions,
-                        &mut repaired_envelopes,
-                        control,
-                        channel,
-                    )
-                    .await
+                && !Box::pin(self.run_debater_phase(
+                    session_id,
+                    record,
+                    &spec,
+                    &debaters,
+                    &mut budget,
+                    &baseline,
+                    DebaterPhaseRun {
+                        phase: DiscussionPhaseKind::Phase3CrossReview,
+                        phase_id: &ids.p3,
+                        template: &PHASE3_STEP_TEMPLATE,
+                        use_closing_reserve: false,
+                        mandatory_future_core_calls: 0,
+                        max_concurrency,
+                    },
+                    resume,
+                    &q_map,
+                    harness,
+                    process_runner,
+                    runner_client,
+                    runner_instance_id,
+                    &mut turn_attributions,
+                    &mut repaired_envelopes,
+                    control,
+                    channel,
+                ))
+                .await
             {
                 return false;
             }
@@ -8237,35 +8370,34 @@ impl DiscussionManager {
             } else {
                 plan_debater_phase_resume(record, &turn_attributions, &ids.extra, true)
             };
-            if !self
-                .run_debater_phase(
-                    session_id,
-                    record,
-                    &spec,
-                    &debaters,
-                    &mut budget,
-                    &baseline,
-                    DebaterPhaseRun {
-                        phase: DiscussionPhaseKind::Phase3CrossReview,
-                        phase_id: &ids.extra,
-                        template: &REASK_STEP_TEMPLATE,
-                        use_closing_reserve: false,
-                        // Protect 1 call for the refreshed Phase 3.5 ResolutionDraft!
-                        mandatory_future_core_calls: 1,
-                        max_concurrency,
-                    },
-                    resume,
-                    &extra_q_map,
-                    harness,
-                    process_runner,
-                    runner_client,
-                    runner_instance_id,
-                    &mut turn_attributions,
-                    &mut repaired_envelopes,
-                    control,
-                    channel,
-                )
-                .await
+            if !Box::pin(self.run_debater_phase(
+                session_id,
+                record,
+                &spec,
+                &debaters,
+                &mut budget,
+                &baseline,
+                DebaterPhaseRun {
+                    phase: DiscussionPhaseKind::Phase3CrossReview,
+                    phase_id: &ids.extra,
+                    template: &REASK_STEP_TEMPLATE,
+                    use_closing_reserve: false,
+                    // Protect 1 call for the refreshed Phase 3.5 ResolutionDraft!
+                    mandatory_future_core_calls: 1,
+                    max_concurrency,
+                },
+                resume,
+                &extra_q_map,
+                harness,
+                process_runner,
+                runner_client,
+                runner_instance_id,
+                &mut turn_attributions,
+                &mut repaired_envelopes,
+                control,
+                channel,
+            ))
+            .await
             {
                 return false;
             }
@@ -8453,34 +8585,33 @@ impl DiscussionManager {
             None
         };
         if let Some(resume) = p4_resume
-            && !self
-                .run_debater_phase(
-                    session_id,
-                    record,
-                    &spec,
-                    &debaters,
-                    &mut budget,
-                    &phase4_baseline,
-                    DebaterPhaseRun {
-                        phase: DiscussionPhaseKind::Phase4FinalStance,
-                        phase_id: &ids.p4,
-                        template: &PHASE4_STEP_TEMPLATE,
-                        use_closing_reserve: true, // uses Closing Reserve N calls (AC23)
-                        mandatory_future_core_calls: 0,
-                        max_concurrency,
-                    },
-                    resume,
-                    &HashMap::new(),
-                    harness,
-                    process_runner,
-                    runner_client,
-                    runner_instance_id,
-                    &mut turn_attributions,
-                    &mut repaired_envelopes,
-                    control,
-                    channel,
-                )
-                .await
+            && !Box::pin(self.run_debater_phase(
+                session_id,
+                record,
+                &spec,
+                &debaters,
+                &mut budget,
+                &phase4_baseline,
+                DebaterPhaseRun {
+                    phase: DiscussionPhaseKind::Phase4FinalStance,
+                    phase_id: &ids.p4,
+                    template: &PHASE4_STEP_TEMPLATE,
+                    use_closing_reserve: true, // uses Closing Reserve N calls (AC23)
+                    mandatory_future_core_calls: 0,
+                    max_concurrency,
+                },
+                resume,
+                &HashMap::new(),
+                harness,
+                process_runner,
+                runner_client,
+                runner_instance_id,
+                &mut turn_attributions,
+                &mut repaired_envelopes,
+                control,
+                channel,
+            ))
+            .await
         {
             return false;
         }
@@ -8836,7 +8967,7 @@ impl DiscussionManager {
                 return false;
             }
         }
-        self.run_debater_phase(
+        Box::pin(self.run_debater_phase(
             session_id,
             record,
             spec,
@@ -8861,7 +8992,7 @@ impl DiscussionManager {
             repaired_envelopes,
             control,
             channel,
-        )
+        ))
         .await
     }
 
@@ -8914,7 +9045,7 @@ impl DiscussionManager {
             return true;
         }
         let previous_turns = record.response.turns.clone();
-        self.execute_multi_party_parallel_batch(
+        Box::pin(self.execute_multi_party_parallel_batch(
             session_id,
             record,
             spec,
@@ -8936,7 +9067,7 @@ impl DiscussionManager {
             repaired_envelopes,
             control,
             channel,
-        )
+        ))
         .await
     }
 

@@ -17,9 +17,10 @@ use crate::discussion_harness::DiscussionParticipantRole;
 use super::wire::{
     DiscussionAppliedPersonaWire, DiscussionAppliedPersonasWire, DiscussionPackDefaultsWire,
     DiscussionPackSeatConfigWire, DiscussionPersonaDeleteResponse, DiscussionPersonaItemWire,
-    DiscussionPersonaRoleScope, DiscussionRequestedPersonasWire, DiscussionTriadPersonaSeatsWire,
-    MAX_DISCUSSION_ASSISTANTS_PER_SEAT, MAX_PERSONA_INSTRUCTIONS_CHARS,
-    UpsertDiscussionPersonaRequest, is_allowed_discussion_assistant_model_in,
+    DiscussionPersonaRoleScope, DiscussionRequestedPersonasWire, DiscussionRound1Mode,
+    DiscussionTriadPersonaSeatsWire, MAX_DISCUSSION_ASSISTANTS_PER_SEAT,
+    MAX_PERSONA_INSTRUCTIONS_CHARS, UpsertDiscussionPersonaRequest,
+    is_allowed_discussion_assistant_model_in,
 };
 
 const PERSONAS_DIR_NAME: &str = "personas";
@@ -28,7 +29,7 @@ const MAX_PERSONA_BYTES: usize = 32 * 1024;
 const MAX_CUSTOM_PERSONAS: usize = 256;
 const BUILTIN_UPDATED_AT_MS: i64 = 1_732_233_600_000;
 
-const BUILTIN_PERSONA_TOMLS: [&str; 15] = [
+const BUILTIN_PERSONA_TOMLS: [&str; 16] = [
     r#"
 schema_version = 1
 id = "pragmatic-builder"
@@ -300,6 +301,24 @@ instructions = '''
 하네스가 허용하는 순서 안에서 현재 논점, 공동으로 확인된 사항, 남은 이견, 각 참가자에게 묻는 다음 질문을 정리한다. 종료 시에는 참가자 발언에 근거한 조건부 선택지, 미검증 가정, 필요한 실험과 사용자 결정 사항을 기록한다. 실험 제안에는 가설, 대상, 관측 지표, 기간·비용, 판단 기준이 있는지 확인하되 합의되지 않은 수치나 결론을 만들지 않는다. 해결되지 않은 항목은 미해결로 남기고 억지 합의나 과도한 반복을 요구하지 않는다.
 '''
 "#,
+    r#"
+schema_version = 1
+id = "roundtable-4-perspectives"
+display_name = "4인 다각도 합동 회의 팩 (제안 · 검증 · 대안 · 중립 의장)"
+description = "도메인에 구애받지 않고 핵심 제안(A), 전제·리스크 검증(B), 제3 대안·경계 조건 탐색(C), 중립 의장이 1라운드 병렬 독립 발제로 시작하는 범용 4인 합동 회의 팩입니다."
+role_scope = "pack"
+categories = ["범용·중재"]
+instructions = "4개 좌석이 독립적인 분석 관점에서 주제를 교차 검증하고, 중재자가 쟁점별로 필요한 좌석을 호명해 수렴을 이끕니다."
+
+[pack_defaults]
+round1_mode = "parallel"
+
+[seats]
+a = "당신은 핵심 제안·구조화 담당(참가자 A)이다. 주제의 목표와 제약을 명확히 정의하고, 검증 가능한 사실 근거와 실행 가능한 주력 안을 구조화해 제시하며, 자신의 판단이 바뀔 반증 조건을 명시하라."
+b = "당신은 전제 감사·반례 검증 담당(참가자 B)이다. 주력 안과 기존 가정의 숨은 전제, 누락된 예외, 실패 가능성 및 트레이드오프를 검증 가능한 근거와 구체적 반례로 감사하라."
+c = "당신은 제3 대안·경계 조건 탐색 담당(참가자 C)이다. 찬반 이분법을 넘어 다른 접근 축, 적용 경계 조건, 장기적·간접적 파급 영향과 더 견고한 대안을 근거와 함께 제시하라."
+moderator = "당신은 4인 다자 합동 회의의 중립 의장이다. 특정 좌석을 편들거나 근거 없는 기계적 절충(물타기)을 하지 말고, 각 좌석의 근거·전제 충돌과 전원 공통 맹점을 대조해 다음 라운드에 발언할 좌석을 명확히 호명하고 소수 이견을 출처와 함께 보존하라."
+"#,
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -337,7 +356,7 @@ struct RawPersonaToml {
     seat_configs: Vec<RawPackSeatConfigToml>,
 }
 
-const MAX_PACK_SEAT_CONFIGS: usize = 3;
+const MAX_PACK_SEAT_CONFIGS: usize = 6;
 const MIN_PACK_MAX_ROUNDS: u8 = 2;
 const MAX_PACK_MAX_ROUNDS: u8 = 6;
 const MAX_PACK_SEAT_SKILLS: usize = 16;
@@ -352,6 +371,8 @@ struct RawPackDefaultsToml {
     max_rounds: Option<u8>,
     #[serde(default)]
     enable_web_search: Option<bool>,
+    #[serde(default)]
+    round1_mode: Option<DiscussionRound1Mode>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -388,6 +409,12 @@ struct RawTriadSeats {
     a: String,
     moderator: String,
     b: String,
+    #[serde(default)]
+    c: Option<String>,
+    #[serde(default)]
+    d: Option<String>,
+    #[serde(default)]
+    e: Option<String>,
     #[serde(default)]
     extra_debaters: Vec<String>,
 }
@@ -540,7 +567,8 @@ pub(crate) fn delete_persona(
     })
 }
 
-/// Resolve optional requested persona IDs/triad pack into an immutable snapshot for prompt injection.
+/// Resolve optional requested persona IDs/pack into an immutable snapshot for prompt injection.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn resolve_requested_personas(
     data_root: &Path,
     requested: Option<&DiscussionRequestedPersonasWire>,
@@ -551,9 +579,19 @@ pub(crate) fn resolve_requested_personas(
     let a_id = normalize_optional_id(req.a.as_deref())?;
     let mod_id = normalize_optional_id(req.moderator.as_deref())?;
     let b_id = normalize_optional_id(req.b.as_deref())?;
+    let c_id = normalize_optional_id(req.c.as_deref())?;
+    let d_id = normalize_optional_id(req.d.as_deref())?;
+    let e_id = normalize_optional_id(req.e.as_deref())?;
     let triad_id = normalize_optional_id(req.triad_persona_id.as_deref())?;
 
-    if a_id.is_none() && mod_id.is_none() && b_id.is_none() && triad_id.is_none() {
+    if a_id.is_none()
+        && mod_id.is_none()
+        && b_id.is_none()
+        && c_id.is_none()
+        && d_id.is_none()
+        && e_id.is_none()
+        && triad_id.is_none()
+    {
         return Ok(DiscussionAppliedPersonasWire::default());
     }
 
@@ -601,6 +639,36 @@ pub(crate) fn resolve_requested_personas(
             DiscussionParticipantRole::B,
             "참가자 B",
         )?);
+        if let Some(ref c_val) = seats.c {
+            triad_resolved.c = Some(resolve_triad_seat_entry(
+                &catalog,
+                tid,
+                &triad.display_name,
+                c_val,
+                DiscussionParticipantRole::C,
+                "참가자 C",
+            )?);
+        }
+        if let Some(ref d_val) = seats.d {
+            triad_resolved.d = Some(resolve_triad_seat_entry(
+                &catalog,
+                tid,
+                &triad.display_name,
+                d_val,
+                DiscussionParticipantRole::D,
+                "참가자 D",
+            )?);
+        }
+        if let Some(ref e_val) = seats.e {
+            triad_resolved.e = Some(resolve_triad_seat_entry(
+                &catalog,
+                tid,
+                &triad.display_name,
+                e_val,
+                DiscussionParticipantRole::E,
+                "참가자 E",
+            )?);
+        }
     }
 
     Ok(DiscussionAppliedPersonasWire {
@@ -619,6 +687,18 @@ pub(crate) fn resolve_requested_personas(
         b: match resolve_single_seat(&catalog, b_id.as_deref(), DiscussionParticipantRole::B)? {
             Some(explicit) => Some(explicit),
             None => triad_resolved.b,
+        },
+        c: match resolve_single_seat(&catalog, c_id.as_deref(), DiscussionParticipantRole::C)? {
+            Some(explicit) => Some(explicit),
+            None => triad_resolved.c,
+        },
+        d: match resolve_single_seat(&catalog, d_id.as_deref(), DiscussionParticipantRole::D)? {
+            Some(explicit) => Some(explicit),
+            None => triad_resolved.d,
+        },
+        e: match resolve_single_seat(&catalog, e_id.as_deref(), DiscussionParticipantRole::E)? {
+            Some(explicit) => Some(explicit),
+            None => triad_resolved.e,
         },
     })
 }
@@ -663,11 +743,7 @@ fn resolve_triad_seat_entry(
 }
 
 const fn seat_role_slug(role: DiscussionParticipantRole) -> &'static str {
-    match role {
-        DiscussionParticipantRole::A => "a",
-        DiscussionParticipantRole::Moderator => "moderator",
-        DiscussionParticipantRole::B => "b",
-    }
+    role.as_slug()
 }
 
 fn resolve_single_seat(
@@ -702,14 +778,24 @@ fn validate_triad_seat_refs(
     catalog: &BTreeMap<String, DiscussionPersonaItemWire>,
     seats: &DiscussionTriadPersonaSeatsWire,
 ) -> Result<(), PersonaRegistryError> {
-    for (seat_value, role) in [
+    let mut entries: Vec<(&str, DiscussionParticipantRole)> = vec![
         (seats.a.as_str(), DiscussionParticipantRole::A),
         (
             seats.moderator.as_str(),
             DiscussionParticipantRole::Moderator,
         ),
         (seats.b.as_str(), DiscussionParticipantRole::B),
-    ] {
+    ];
+    if let Some(ref c) = seats.c {
+        entries.push((c.as_str(), DiscussionParticipantRole::C));
+    }
+    if let Some(ref d) = seats.d {
+        entries.push((d.as_str(), DiscussionParticipantRole::D));
+    }
+    if let Some(ref e) = seats.e {
+        entries.push((e.as_str(), DiscussionParticipantRole::E));
+    }
+    for (seat_value, role) in entries {
         if let Some(target) = catalog.get(seat_value) {
             if !is_scope_compatible(target.role_scope, role) {
                 return Err(PersonaRegistryError::InvalidInput(
@@ -726,7 +812,7 @@ fn validate_triad_seat_refs(
     }
     if !seats.extra_debaters.is_empty() {
         return Err(PersonaRegistryError::InvalidInput(
-            "Triad/pack [seats] supports strictly 3 seats (a, moderator, b); extra_debaters is not allowed.",
+            "Triad/pack [seats] uses explicit optional c, d, e seats; extra_debaters is not allowed.",
         ));
     }
     Ok(())
@@ -741,7 +827,11 @@ const fn is_scope_compatible(
         (DiscussionPersonaRoleScope::Any, _)
             | (
                 DiscussionPersonaRoleScope::Debater,
-                DiscussionParticipantRole::A | DiscussionParticipantRole::B
+                DiscussionParticipantRole::A
+                    | DiscussionParticipantRole::B
+                    | DiscussionParticipantRole::C
+                    | DiscussionParticipantRole::D
+                    | DiscussionParticipantRole::E
             )
             | (DiscussionPersonaRoleScope::A, DiscussionParticipantRole::A)
             | (
@@ -749,6 +839,9 @@ const fn is_scope_compatible(
                 DiscussionParticipantRole::Moderator
             )
             | (DiscussionPersonaRoleScope::B, DiscussionParticipantRole::B)
+            | (DiscussionPersonaRoleScope::C, DiscussionParticipantRole::C)
+            | (DiscussionPersonaRoleScope::D, DiscussionParticipantRole::D)
+            | (DiscussionPersonaRoleScope::E, DiscussionParticipantRole::E)
     )
 }
 
@@ -867,7 +960,10 @@ fn validate_raw_persona_in(
         | DiscussionPersonaRoleScope::Debater
         | DiscussionPersonaRoleScope::A
         | DiscussionPersonaRoleScope::Moderator
-        | DiscussionPersonaRoleScope::B => {
+        | DiscussionPersonaRoleScope::B
+        | DiscussionPersonaRoleScope::C
+        | DiscussionPersonaRoleScope::D
+        | DiscussionPersonaRoleScope::E => {
             if raw.seats.is_some() {
                 return Err(PersonaRegistryError::InvalidInput(
                     "Only role_scope = \"triad\" or \"pack\" may specify [seats].",
@@ -1175,7 +1271,10 @@ fn validate_pack_defaults(
             "Pack [pack_defaults].max_rounds must be between 2 and 6.",
         ));
     }
-    if moderator_prompt_id.is_none() && raw.max_rounds.is_none() && raw.enable_web_search.is_none()
+    if moderator_prompt_id.is_none()
+        && raw.max_rounds.is_none()
+        && raw.enable_web_search.is_none()
+        && raw.round1_mode.is_none()
     {
         return Ok(None);
     }
@@ -1183,6 +1282,7 @@ fn validate_pack_defaults(
         moderator_prompt_id,
         max_rounds: raw.max_rounds,
         enable_web_search: raw.enable_web_search,
+        round1_mode: raw.round1_mode,
     }))
 }
 
@@ -1193,7 +1293,7 @@ fn validate_pack_seat_configs(
 ) -> Result<Vec<DiscussionPackSeatConfigWire>, PersonaRegistryError> {
     if raw_configs.len() > MAX_PACK_SEAT_CONFIGS {
         return Err(PersonaRegistryError::InvalidInput(
-            "Pack [[seat_configs]] supports at most 3 entries (moderator, a, b).",
+            "Pack [[seat_configs]] supports at most 6 entries (moderator, a, b, c, d, e).",
         ));
     }
     let mut seen_seats = HashSet::with_capacity(raw_configs.len());
@@ -1219,8 +1319,29 @@ fn resolve_pack_seat_slot<'a>(
         "moderator" => Ok((trimmed.to_owned(), seats.moderator.as_str(), true)),
         "a" => Ok((trimmed.to_owned(), seats.a.as_str(), false)),
         "b" => Ok((trimmed.to_owned(), seats.b.as_str(), false)),
+        "c" => seats
+            .c
+            .as_deref()
+            .map(|val| (trimmed.to_owned(), val, false))
+            .ok_or(PersonaRegistryError::InvalidInput(
+                "Pack [[seat_configs]] references seat 'c', which is not configured in [seats].",
+            )),
+        "d" => seats
+            .d
+            .as_deref()
+            .map(|val| (trimmed.to_owned(), val, false))
+            .ok_or(PersonaRegistryError::InvalidInput(
+                "Pack [[seat_configs]] references seat 'd', which is not configured in [seats].",
+            )),
+        "e" => seats
+            .e
+            .as_deref()
+            .map(|val| (trimmed.to_owned(), val, false))
+            .ok_or(PersonaRegistryError::InvalidInput(
+                "Pack [[seat_configs]] references seat 'e', which is not configured in [seats].",
+            )),
         _ => Err(PersonaRegistryError::InvalidInput(
-            "Pack [[seat_configs]].seat must be moderator, a, or b.",
+            "Pack [[seat_configs]].seat must be one of moderator, a, b, c, d, or e.",
         )),
     }
 }
@@ -1419,25 +1540,65 @@ fn validate_pack_seats(
 ) -> Result<DiscussionTriadPersonaSeatsWire, PersonaRegistryError> {
     if !raw_seats.extra_debaters.is_empty() {
         return Err(PersonaRegistryError::InvalidInput(
-            "Triad/pack [seats] supports strictly 3 seats (a, moderator, b); extra_debaters is not allowed.",
+            "Triad/pack [seats] uses explicit optional c, d, e seats; extra_debaters is not allowed.",
         ));
     }
-    let a = validate_bounded_text(&raw_seats.a, MAX_PERSONA_INSTRUCTIONS_CHARS, "seats.a")?;
+    let seat_a = validate_bounded_text(&raw_seats.a, MAX_PERSONA_INSTRUCTIONS_CHARS, "seats.a")?;
     let moderator = validate_bounded_text(
         &raw_seats.moderator,
         MAX_PERSONA_INSTRUCTIONS_CHARS,
         "seats.moderator",
     )?;
-    let b = validate_bounded_text(&raw_seats.b, MAX_PERSONA_INSTRUCTIONS_CHARS, "seats.b")?;
-    if a == b {
+    let seat_b = validate_bounded_text(&raw_seats.b, MAX_PERSONA_INSTRUCTIONS_CHARS, "seats.b")?;
+    let seat_c = raw_seats
+        .c
+        .as_deref()
+        .map(|raw| validate_bounded_text(raw, MAX_PERSONA_INSTRUCTIONS_CHARS, "seats.c"))
+        .transpose()?;
+    let seat_d = raw_seats
+        .d
+        .as_deref()
+        .map(|raw| validate_bounded_text(raw, MAX_PERSONA_INSTRUCTIONS_CHARS, "seats.d"))
+        .transpose()?;
+    let seat_e = raw_seats
+        .e
+        .as_deref()
+        .map(|raw| validate_bounded_text(raw, MAX_PERSONA_INSTRUCTIONS_CHARS, "seats.e"))
+        .transpose()?;
+    if seat_d.is_some() && seat_c.is_none() {
         return Err(PersonaRegistryError::InvalidInput(
-            "Pack [seats] cannot duplicate debater references across a and b.",
+            "Pack [seats].d requires [seats].c to be configured.",
         ));
     }
+    if seat_e.is_some() && (seat_c.is_none() || seat_d.is_none()) {
+        return Err(PersonaRegistryError::InvalidInput(
+            "Pack [seats].e requires [seats].c and [seats].d to be configured.",
+        ));
+    }
+    let mut seen_debaters = HashSet::with_capacity(5);
+    for seat_val in [
+        Some(seat_a.as_str()),
+        Some(seat_b.as_str()),
+        seat_c.as_deref(),
+        seat_d.as_deref(),
+        seat_e.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !seen_debaters.insert(seat_val) {
+            return Err(PersonaRegistryError::InvalidInput(
+                "Pack [seats] cannot duplicate debater references across active debater seats.",
+            ));
+        }
+    }
     Ok(DiscussionTriadPersonaSeatsWire {
-        a,
+        a: seat_a,
         moderator,
-        b,
+        b: seat_b,
+        c: seat_c,
+        d: seat_d,
+        e: seat_e,
         extra_debaters: Vec::new(),
     })
 }
@@ -1531,6 +1692,7 @@ fn is_builtin_id(id: &str) -> bool {
             | "product-ops-architect"
             | "competitive-strategy-analyst"
             | "business-neutral-moderator"
+            | "roundtable-4-perspectives"
     )
 }
 
@@ -1659,7 +1821,7 @@ mod tests {
         let dir = TempDir::create("personas-contract")?;
 
         let seeded = list_personas(dir.path()).map_err(|err| format!("{err:?}"))?;
-        assert_eq!(seeded.len(), 15);
+        assert_eq!(seeded.len(), 16);
         assert!(seeded.iter().all(|item| item.built_in));
         let ids: Vec<&str> = seeded.iter().map(|item| item.persona_id.as_str()).collect();
         for expected in [
@@ -1678,6 +1840,7 @@ mod tests {
             "product-ops-architect",
             "competitive-strategy-analyst",
             "business-neutral-moderator",
+            "roundtable-4-perspectives",
         ] {
             assert!(
                 ids.contains(&expected),
@@ -1732,10 +1895,8 @@ mod tests {
         let triad_resolved = resolve_requested_personas(
             dir.path(),
             Some(&DiscussionRequestedPersonasWire {
-                a: None,
-                moderator: None,
-                b: None,
                 triad_persona_id: Some("triad-minimal-vs-invariants".to_owned()),
+                ..DiscussionRequestedPersonasWire::default()
             }),
         )
         .map_err(|err| format!("{err:?}"))?;
@@ -1896,9 +2057,7 @@ instructions = "기존 페르소나를 덮어쓰지 않아야 한다."
                 dir.path(),
                 Some(&DiscussionRequestedPersonasWire {
                     a: Some("perf-hawk".to_owned()),
-                    moderator: None,
-                    b: None,
-                    triad_persona_id: None,
+                    ..DiscussionRequestedPersonasWire::default()
                 }),
             ),
             Err(PersonaRegistryError::InvalidInput(_))
@@ -1908,10 +2067,9 @@ instructions = "기존 페르소나를 덮어쓰지 않아야 한다."
         let resolved = resolve_requested_personas(
             dir.path(),
             Some(&DiscussionRequestedPersonasWire {
-                a: None,
-                moderator: None,
                 b: Some("perf-hawk".to_owned()),
                 triad_persona_id: Some("triad-adversarial-audit".to_owned()),
+                ..DiscussionRequestedPersonasWire::default()
             }),
         )
         .map_err(|err| format!("{err:?}"))?;
@@ -1964,10 +2122,8 @@ b = "당신은 참가자 B로서 실패 모드와 보안 경계를 감사한다.
         let inline_resolved = resolve_requested_personas(
             dir,
             Some(&DiscussionRequestedPersonasWire {
-                a: None,
-                moderator: None,
-                b: None,
                 triad_persona_id: Some("custom-triad-pack".to_owned()),
+                ..DiscussionRequestedPersonasWire::default()
             }),
         )
         .map_err(|err| format!("{err:?}"))?;
@@ -2060,10 +2216,8 @@ b = "customer-validator"
         let resolved = resolve_requested_personas(
             dir.path(),
             Some(&DiscussionRequestedPersonasWire {
-                a: None,
-                moderator: None,
-                b: None,
                 triad_persona_id: Some("pack-triad-business-test".to_owned()),
+                ..DiscussionRequestedPersonasWire::default()
             }),
         )
         .map_err(|err| format!("{err:?}"))?;
@@ -2541,6 +2695,155 @@ assistant_effect = "deep"
                     },
                 )
                 .is_err()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn roundtable_pack_roundtrips_and_rejects_gapped_or_inactive_seats() -> TestResult {
+        let dir = TempDir::create("personas-roundtable-pack")?;
+        let six_seat_toml = r#"
+schema_version = 1
+id = "pack-roundtable-6-test"
+display_name = "6인 다자 검증 팩"
+description = "최대 6석(중재자+A~E) 및 round1_mode 기본값 라운드트립 테스트"
+role_scope = "pack"
+categories = ["범용·중재"]
+
+[pack_defaults]
+max_rounds = 4
+enable_web_search = true
+round1_mode = "sequential"
+
+[seats]
+a = "startup-strategist"
+moderator = "business-neutral-moderator"
+b = "customer-validator"
+c = "business-finance-analyst"
+d = "sales-growth-strategist"
+e = "product-ops-architect"
+
+[[seat_configs]]
+seat = "moderator"
+persona_id = "business-neutral-moderator"
+provider = "codex"
+model_id = "gpt-6.2-astra"
+effect = "high"
+
+[[seat_configs]]
+seat = "a"
+persona_id = "startup-strategist"
+provider = "codex"
+model_id = "gpt-6.2-sol"
+effect = "high"
+
+[[seat_configs]]
+seat = "b"
+persona_id = "customer-validator"
+provider = "agy"
+model_id = "gemini-4-hydrogen"
+effect = "high"
+
+[[seat_configs]]
+seat = "c"
+persona_id = "business-finance-analyst"
+provider = "claude"
+model_id = "claude-opus-5-5"
+effect = "high"
+attached_skills = ["deepsearch"]
+assistant_count = 1
+assistant_provider = "claude"
+assistant_model_id = "claude-haiku-5-5"
+assistant_effect = "medium"
+
+[[seat_configs]]
+seat = "d"
+persona_id = "sales-growth-strategist"
+provider = "codex"
+model_id = "gpt-6.2-sol"
+effect = "medium"
+
+[[seat_configs]]
+seat = "e"
+persona_id = "product-ops-architect"
+provider = "agy"
+model_id = "gemini-4-hydrogen"
+effect = "medium"
+"#;
+        let created = upsert_persona(
+            dir.path(),
+            &UpsertDiscussionPersonaRequest {
+                file_name: Some("pack-roundtable-6-test.toml".to_owned()),
+                toml_content: six_seat_toml.to_owned(),
+                overwrite: false,
+            },
+        )
+        .map_err(|err| format!("{err:?}"))?;
+        let created_json = serde_json::to_value(&created)?;
+        assert_eq!(created_json["packDefaults"]["round1Mode"], "sequential");
+        assert_eq!(created_json["seats"]["c"], "business-finance-analyst");
+        assert_eq!(created_json["seats"]["d"], "sales-growth-strategist");
+        assert_eq!(created_json["seats"]["e"], "product-ops-architect");
+        assert_eq!(created.seat_configs.len(), 6);
+
+        let resolved = resolve_requested_personas(
+            dir.path(),
+            Some(&DiscussionRequestedPersonasWire {
+                triad_persona_id: Some("pack-roundtable-6-test".to_owned()),
+                ..DiscussionRequestedPersonasWire::default()
+            }),
+        )
+        .map_err(|err| format!("{err:?}"))?;
+        assert_eq!(
+            resolved.c.as_ref().map(|p| p.persona_id.as_str()),
+            Some("business-finance-analyst")
+        );
+        assert_eq!(
+            resolved.d.as_ref().map(|p| p.persona_id.as_str()),
+            Some("sales-growth-strategist")
+        );
+        assert_eq!(
+            resolved.e.as_ref().map(|p| p.persona_id.as_str()),
+            Some("product-ops-architect")
+        );
+
+        let builtin_rt = resolve_requested_personas(
+            dir.path(),
+            Some(&DiscussionRequestedPersonasWire {
+                triad_persona_id: Some("roundtable-4-perspectives".to_owned()),
+                ..DiscussionRequestedPersonasWire::default()
+            }),
+        )
+        .map_err(|err| format!("{err:?}"))?;
+        assert_eq!(
+            builtin_rt.c.as_ref().map(|p| p.persona_id.as_str()),
+            Some("roundtable-4-perspectives:c")
+        );
+        assert!(builtin_rt.d.is_none());
+
+        for bad_toml in [
+            // Gapped seat: d without c.
+            "schema_version = 1\nid = \"bad-gap-d\"\ndisplay_name = \"Bad\"\ndescription = \"Bad\"\nrole_scope = \"pack\"\n[seats]\na = \"startup-strategist\"\nmoderator = \"business-neutral-moderator\"\nb = \"customer-validator\"\nd = \"sales-growth-strategist\"\n",
+            // Gapped seat: e without d.
+            "schema_version = 1\nid = \"bad-gap-e\"\ndisplay_name = \"Bad\"\ndescription = \"Bad\"\nrole_scope = \"pack\"\n[seats]\na = \"startup-strategist\"\nmoderator = \"business-neutral-moderator\"\nb = \"customer-validator\"\nc = \"business-finance-analyst\"\ne = \"product-ops-architect\"\n",
+            // seat_configs referencing c when [seats] has only 3 seats.
+            "schema_version = 1\nid = \"bad-cfg-c\"\ndisplay_name = \"Bad\"\ndescription = \"Bad\"\nrole_scope = \"pack\"\n[seats]\na = \"startup-strategist\"\nmoderator = \"business-neutral-moderator\"\nb = \"customer-validator\"\n[[seat_configs]]\nseat = \"c\"\nmodel_id = \"gpt-6.2-sol\"\n",
+            // Duplicate debater persona between a and c.
+            "schema_version = 1\nid = \"bad-dup-c\"\ndisplay_name = \"Bad\"\ndescription = \"Bad\"\nrole_scope = \"pack\"\n[seats]\na = \"startup-strategist\"\nmoderator = \"business-neutral-moderator\"\nb = \"customer-validator\"\nc = \"startup-strategist\"\n",
+        ] {
+            assert!(
+                upsert_persona(
+                    dir.path(),
+                    &UpsertDiscussionPersonaRequest {
+                        file_name: None,
+                        toml_content: bad_toml.to_owned(),
+                        overwrite: false,
+                    },
+                )
+                .is_err(),
+                "expected fail-closed rejection for:\n{bad_toml}"
             );
         }
         Ok(())

@@ -14,8 +14,9 @@ use crate::discussion_harness::DiscussionParticipantRole;
 use super::handoff::sanitize_live_text_preview;
 use super::prompt::{
     build_auto_compaction_slice, build_epoch_summary_headline,
-    build_moderator_auto_compaction_with_prior_for_preset, classify_multi_party_completion,
-    classify_synthesis_outcome, extract_extension_reason, synthesize_auto_compactions_for_preset,
+    build_moderator_auto_compaction_with_prior_for_preset, build_roundtable_called_round_steps,
+    classify_multi_party_completion, classify_synthesis_outcome, extract_extension_reason,
+    parse_call_seats, synthesize_auto_compactions_for_preset,
     synthesize_moderator_auto_compactions_for_preset,
 };
 use super::wire::{
@@ -31,13 +32,14 @@ use super::wire::{
     DiscussionPendingExtensionWire, DiscussionPhaseKind, DiscussionPhasePlanWire,
     DiscussionPlanHandoffResponse, DiscussionPlanHistoryItemWire, DiscussionPlanLaunchWire,
     DiscussionPremiseOverrideMode, DiscussionResolutionDraftWire, DiscussionRole,
-    DiscussionSeatRole, DiscussionSessionResponse, DiscussionSessionSummaryWire,
-    DiscussionSkillInstructionWire, DiscussionSpecWire, DiscussionStatus,
-    DiscussionStepAttributionWire, DiscussionStepStatus, DiscussionStepWire,
+    DiscussionRound1Mode, DiscussionSeatRole, DiscussionSessionResponse,
+    DiscussionSessionSummaryWire, DiscussionSkillInstructionWire, DiscussionSpecWire,
+    DiscussionStatus, DiscussionStepAttributionWire, DiscussionStepStatus, DiscussionStepWire,
     DiscussionTerminationReason, DiscussionTurnAttributionWire, DiscussionTurnWire,
     ForkDiscussionRequest, ModeratorSystemPromptDeleteResponse, ModeratorSystemPromptItemWire,
     ParticipantModelSwapWire, RecordDiscussionPlanLaunchWire, UpsertModeratorSystemPromptRequest,
-    compute_spec_sha256, encode_discussion_completion_cursor, is_valid_skill_participant_scope,
+    canonicalize_models_skill_participants, compute_spec_sha256,
+    encode_discussion_completion_cursor, is_valid_skill_participant_scope,
     legacy_models_from_participants, merge_session_image_paths, participants_from_legacy_models,
     sha256_hex, validate_participants, validate_skill_instructions, validate_skill_participants,
 };
@@ -204,6 +206,7 @@ pub(crate) struct NewSessionRecord<'a> {
     pub enable_ui_mockups: bool,
     pub round_counter: u32,
     pub max_rounds: u32,
+    pub round1_mode: Option<DiscussionRound1Mode>,
     pub steps: &'a [DiscussionStepWire],
     pub now_ms: i64,
 }
@@ -232,6 +235,7 @@ pub(crate) struct ForkSessionRecord<'a> {
     pub enable_ui_mockups: bool,
     pub round_counter: u32,
     pub max_rounds: u32,
+    pub round1_mode: Option<DiscussionRound1Mode>,
     pub steps: &'a [DiscussionStepWire],
     pub copied_turns: &'a [DiscussionTurnWire],
     pub compactions: &'a [DiscussionCompactionItemWire],
@@ -402,11 +406,11 @@ impl DiscussionStore {
                 revision, started_at_ms, step_started_at_ms, created_at_ms, updated_at_ms,
                 personas_json, parent_session_id, forked_from_turn_seq, branch_label,
                 quota_exhausted_role, adr_receipt_json, compactions_json, run_generation,
-                image_paths_json, enable_ui_mockups
+                image_paths_json, enable_ui_mockups, round1_mode
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
                 NULL, NULL, 0, 0, 1, ?18, NULL, ?18, ?18, ?19, NULL, NULL, NULL, NULL, NULL, '[]', 1,
-                ?20, ?21
+                ?20, ?21, ?22
             )
             ",
             params![
@@ -431,6 +435,7 @@ impl DiscussionStore {
                 serde_json::to_string(new.personas)?,
                 serde_json::to_string(new.image_paths)?,
                 i64::from(new.enable_ui_mockups),
+                new.round1_mode.map(round1_mode_to_str),
             ],
         )?;
         sync_step_identity_rows_in_tx(&tx, new.session_id, new.steps, None)?;
@@ -515,6 +520,15 @@ impl DiscussionStore {
             fork.copied_turns,
             fork.forked_from_turn_seq,
         );
+        let effective_models = models.as_ref().unwrap_or(fork.models);
+        let effective_round1_mode =
+            if effective_models.is_roundtable() && parent.response.step_attributions.is_empty() {
+                fork.round1_mode
+                    .or(parent.response.round1_mode)
+                    .or(Some(DiscussionRound1Mode::Parallel))
+            } else {
+                None
+            };
         tx.execute(
             r"
             INSERT INTO discussion_sessions (
@@ -526,11 +540,11 @@ impl DiscussionStore {
                 revision, started_at_ms, step_started_at_ms, created_at_ms, updated_at_ms,
                 personas_json, parent_session_id, forked_from_turn_seq, branch_label,
                 quota_exhausted_role, adr_receipt_json, compactions_json, run_generation,
-                image_paths_json, enable_ui_mockups
+                image_paths_json, enable_ui_mockups, round1_mode
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
                 NULL, NULL, 0, 0, 1, ?18, NULL, ?18, ?18, ?19, ?20, ?21, ?22, NULL, NULL, ?23,
-                ?24, ?25, ?26
+                ?24, ?25, ?26, ?27
             )
             ",
             params![
@@ -544,7 +558,7 @@ impl DiscussionStore {
                 fork.workspace_id,
                 fork.workspace_name,
                 fork.workspace_path,
-                serde_json::to_string(models.as_ref().unwrap_or(fork.models))?,
+                serde_json::to_string(effective_models)?,
                 serde_json::to_string(&attached_skills)?,
                 serde_json::to_string(&skill_instructions)?,
                 i64::from(fork.enable_web_search),
@@ -560,6 +574,7 @@ impl DiscussionStore {
                 i64::from(effective_status == DiscussionStatus::Running),
                 serde_json::to_string(&parent.response.image_paths)?,
                 i64::from(fork.enable_ui_mockups),
+                effective_round1_mode.map(round1_mode_to_str),
             ],
         )?;
         let step_ids = sync_step_identity_rows_in_tx(
@@ -708,9 +723,12 @@ impl DiscussionStore {
             let spec_json: Option<String> = row.get(27)?;
             let parsed_spec: Option<DiscussionSpecWire> =
                 spec_json.as_deref().map(serde_json::from_str).transpose()?;
-            let participant_count = parsed_spec
-                .as_ref()
-                .map_or(3, |s| u32::try_from(s.participants.len()).unwrap_or(3));
+            let parsed_models: DiscussionModelsWire = serde_json::from_str(&models_json)?;
+            let fallback_count =
+                u32::try_from(parsed_models.active_debaters().len() + 1).unwrap_or(3);
+            let participant_count = parsed_spec.as_ref().map_or(fallback_count, |s| {
+                u32::try_from(s.participants.len()).unwrap_or(fallback_count)
+            });
             let context_preset = parsed_spec
                 .as_ref()
                 .map_or(DiscussionContextPreset::Standard, |s| s.context_preset);
@@ -730,7 +748,7 @@ impl DiscussionStore {
                 workspace_id: row.get(5)?,
                 workspace_name: row.get(6)?,
                 workspace_path: row.get(7)?,
-                models: serde_json::from_str(&models_json)?,
+                models: parsed_models,
                 attached_skills: serde_json::from_str(&skills_json)?,
                 round_counter: u32_from_i64(row.get(10)?)?,
                 max_rounds: u32_from_i64(row.get(11)?)?,
@@ -2028,17 +2046,6 @@ impl DiscussionStore {
                 cursor = start_idx;
             }
         }
-        if cursor >= combined_steps.len() && !is_multi_party {
-            return Ok(ResumeSessionOutcome::InvalidState);
-        }
-        let next_generation = generation_raw
-            .checked_add(1)
-            .ok_or(DiscussionStoreError::CorruptDatabase)?;
-        sync_step_identity_rows_in_tx(&tx, session_id, &combined_steps, None)?;
-
-        // AC14: Automatically promote interrupted legacy 3-seat sessions (spec_json IS NULL)
-        // to the single unified engine (2 debaters + 1 moderator, specRevision = 1) while
-        // preserving all historical turns as `legacy_triad = true` without retroactive rewrite.
         let (existing_spec_rev, existing_spec_json, existing_models_json, existing_personas_json, existing_budget_json): (
             i64,
             Option<String>,
@@ -2050,12 +2057,64 @@ impl DiscussionStore {
             params![session_id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )?;
+        let existing_models: DiscussionModelsWire = serde_json::from_str(&existing_models_json)?;
+        let effective_models: DiscussionModelsWire = match models {
+            Some(m) => {
+                if !is_multi_party && m.active_debaters() != existing_models.active_debaters() {
+                    return Ok(ResumeSessionOutcome::InvalidState);
+                }
+                m.clone()
+            }
+            None => existing_models,
+        };
+        if !is_multi_party
+            && effective_models.is_roundtable()
+            && cursor >= combined_steps.len()
+            && let Some(last_step) = combined_steps.last()
+            && last_step.role == DiscussionParticipantRole::Moderator
+            && !last_step.convergence_gate
+        {
+            let active_debaters = effective_models.active_debaters();
+            let existing_turns = load_turns_in_conn(&tx, session_id)?;
+            let called = existing_turns
+                .iter()
+                .rev()
+                .find(|turn| turn.role == DiscussionRole::Moderator)
+                .map_or_else(
+                    || active_debaters.clone(),
+                    |turn| parse_call_seats(&turn.text, &active_debaters),
+                );
+            let next_round = if last_step.is_steering {
+                last_step.round
+            } else {
+                round_counter.saturating_add(1)
+            };
+            max_rounds = max_rounds.max(next_round);
+            round_counter = round_counter.max(next_round);
+            let start_idx = combined_steps.len();
+            combined_steps.extend(build_roundtable_called_round_steps(
+                &called,
+                &active_debaters,
+                next_round,
+                max_rounds,
+                start_idx,
+                last_step.is_steering,
+            ));
+            cursor = start_idx;
+        }
+        if cursor >= combined_steps.len() && !is_multi_party {
+            return Ok(ResumeSessionOutcome::InvalidState);
+        }
+        let next_generation = generation_raw
+            .checked_add(1)
+            .ok_or(DiscussionStoreError::CorruptDatabase)?;
+        sync_step_identity_rows_in_tx(&tx, session_id, &combined_steps, None)?;
+
+        // AC14: Automatically promote interrupted legacy 3-seat sessions (spec_json IS NULL)
+        // to the single unified engine (2 debaters + 1 moderator, specRevision = 1) while
+        // preserving all historical turns as `legacy_triad = true` without retroactive rewrite.
         let (upgraded_spec_rev, upgraded_spec_json, upgraded_budget_json, upgraded_turn_attrs_json) =
             if existing_spec_json.is_none() && existing_spec_rev == 0 {
-                let effective_models: DiscussionModelsWire = match models {
-                    Some(m) => m.clone(),
-                    None => serde_json::from_str(&existing_models_json)?,
-                };
                 let effective_personas: DiscussionAppliedPersonasWire =
                     serde_json::from_str(&existing_personas_json)?;
                 let participants = participants_from_legacy_models(
@@ -2086,6 +2145,9 @@ impl DiscussionStore {
                         participant_id: match t.role {
                             DiscussionRole::A => "seat-1".to_owned(),
                             DiscussionRole::B => "seat-2".to_owned(),
+                            DiscussionRole::C => "seat-3".to_owned(),
+                            DiscussionRole::D => "seat-4".to_owned(),
+                            DiscussionRole::E => "seat-5".to_owned(),
                             DiscussionRole::Moderator => "moderator".to_owned(),
                             DiscussionRole::Human => "user".to_owned(),
                         },
@@ -2099,10 +2161,13 @@ impl DiscussionStore {
                     })
                     .collect();
                 let budget = if existing_budget_json.is_none() {
-                    DiscussionBudgetStateWire::for_debater_count(2, None)
-                        .ok()
-                        .map(|b| serde_json::to_string(&b))
-                        .transpose()?
+                    DiscussionBudgetStateWire::for_debater_count(
+                        effective_models.active_debaters().len(),
+                        None,
+                    )
+                    .ok()
+                    .map(|b| serde_json::to_string(&b))
+                    .transpose()?
                 } else {
                     existing_budget_json
                 };
@@ -2112,6 +2177,14 @@ impl DiscussionStore {
                     budget,
                     Some(serde_json::to_string(&attrs)?),
                 )
+            } else if !is_multi_party
+                && models.is_some()
+                && let Some(ref spec_raw) = existing_spec_json
+            {
+                let mut spec: DiscussionSpecWire = serde_json::from_str(spec_raw)?;
+                sync_spec_participants_from_models(&mut spec, &effective_models, now_ms);
+                spec.spec_sha256 = compute_spec_sha256(&spec);
+                (None, Some(serde_json::to_string(&spec)?), None, None)
             } else {
                 (None, None, None, None)
             };
@@ -3188,6 +3261,7 @@ fn ensure_v7_schema(conn: &mut Connection) -> Result<(), DiscussionStoreError> {
         "intervention_admission_closed",
         "INTEGER NOT NULL DEFAULT 0",
     )?;
+    ensure_column_in_tx(&tx, "discussion_sessions", "round1_mode", "TEXT NULL")?;
     ensure_column_in_tx(
         &tx,
         "discussion_interventions",
@@ -3316,7 +3390,8 @@ fn init_fresh_schema(conn: &Connection) -> Result<(), DiscussionStoreError> {
             assistant_receipts_json TEXT NOT NULL DEFAULT '[]',
             image_paths_json TEXT NOT NULL DEFAULT '[]',
             epoch_archives_json TEXT NOT NULL DEFAULT '[]',
-            enable_ui_mockups INTEGER NOT NULL DEFAULT 0
+            enable_ui_mockups INTEGER NOT NULL DEFAULT 0,
+            round1_mode TEXT NULL
         );
         CREATE INDEX idx_discussion_sessions_updated
             ON discussion_sessions (updated_at_ms DESC);
@@ -4025,6 +4100,7 @@ struct RawSessionRow {
     image_paths_json: String,
     epoch_archives_json: String,
     enable_ui_mockups: i64,
+    round1_mode: Option<String>,
 }
 
 fn query_session_row(
@@ -4046,7 +4122,8 @@ fn query_session_row(
             budget_json, issues_json, phase_plans_json, resolution_drafts_json,
             final_stances_json, participant_failures_json, outcome_axes_json,
             pause_reason, turn_attributions_json, step_attributions_json, prompt_bundle_json,
-            assistant_receipts_json, image_paths_json, epoch_archives_json, enable_ui_mockups
+            assistant_receipts_json, image_paths_json, epoch_archives_json, enable_ui_mockups,
+            round1_mode
         FROM discussion_sessions
         WHERE session_id = ?1
         ",
@@ -4107,6 +4184,7 @@ fn query_session_row(
                 image_paths_json: row.get(51)?,
                 epoch_archives_json: row.get(52)?,
                 enable_ui_mockups: row.get(53)?,
+                round1_mode: row.get(54)?,
             })
         },
     )
@@ -4238,6 +4316,11 @@ fn load_record_in_conn(
     let image_paths: Vec<String> = serde_json::from_str(&data.image_paths_json)?;
     let epoch_archives: Vec<DiscussionEpochArchiveWire> =
         serde_json::from_str(&data.epoch_archives_json)?;
+    let round1_mode = data
+        .round1_mode
+        .as_deref()
+        .map(str_to_round1_mode)
+        .transpose()?;
     let prompt_bundle_state = match data.prompt_bundle_json.as_deref() {
         None => super::wire::StoredPromptBundleState::LegacyAbsent,
         Some(raw) => super::wire::DiscussionFrozenPromptBundle::parse_and_verify(raw),
@@ -4263,6 +4346,7 @@ fn load_record_in_conn(
             context_preset,
             round_counter: u32_from_i64(data.round_counter)?,
             max_rounds: u32_from_i64(data.max_rounds)?,
+            round1_mode,
             steps,
             active_step,
             active_steps,
@@ -4330,7 +4414,9 @@ fn derive_active_steps(
         .map(|step| DiscussionActiveStepWire {
             step_index: step.step_index,
             role: step.role,
-            model: models.seat(step.role).model_id.clone(),
+            model: models
+                .seat(step.role)
+                .map_or_else(|| models.moderator.model_id.clone(), |s| s.model_id.clone()),
             label: step.short_label.clone(),
             title: step.title.clone(),
             round: step.round,
@@ -4493,6 +4579,9 @@ const fn role_to_str(role: DiscussionRole) -> &'static str {
         DiscussionRole::A => "a",
         DiscussionRole::Moderator => "moderator",
         DiscussionRole::B => "b",
+        DiscussionRole::C => "c",
+        DiscussionRole::D => "d",
+        DiscussionRole::E => "e",
         DiscussionRole::Human => "human",
     }
 }
@@ -4502,17 +4591,16 @@ fn str_to_role(raw: &str) -> Result<DiscussionRole, DiscussionStoreError> {
         "a" => Ok(DiscussionRole::A),
         "moderator" => Ok(DiscussionRole::Moderator),
         "b" => Ok(DiscussionRole::B),
+        "c" => Ok(DiscussionRole::C),
+        "d" => Ok(DiscussionRole::D),
+        "e" => Ok(DiscussionRole::E),
         "human" => Ok(DiscussionRole::Human),
         _ => Err(DiscussionStoreError::CorruptDatabase),
     }
 }
 
 const fn participant_role_to_str(role: DiscussionParticipantRole) -> &'static str {
-    match role {
-        DiscussionParticipantRole::A => "a",
-        DiscussionParticipantRole::Moderator => "moderator",
-        DiscussionParticipantRole::B => "b",
-    }
+    role.as_slug()
 }
 
 fn str_to_participant_role(raw: &str) -> Result<DiscussionParticipantRole, DiscussionStoreError> {
@@ -4520,7 +4608,71 @@ fn str_to_participant_role(raw: &str) -> Result<DiscussionParticipantRole, Discu
         "a" => Ok(DiscussionParticipantRole::A),
         "moderator" => Ok(DiscussionParticipantRole::Moderator),
         "b" => Ok(DiscussionParticipantRole::B),
+        "c" => Ok(DiscussionParticipantRole::C),
+        "d" => Ok(DiscussionParticipantRole::D),
+        "e" => Ok(DiscussionParticipantRole::E),
         _ => Err(DiscussionStoreError::CorruptDatabase),
+    }
+}
+
+const fn round1_mode_to_str(mode: DiscussionRound1Mode) -> &'static str {
+    match mode {
+        DiscussionRound1Mode::Parallel => "parallel",
+        DiscussionRound1Mode::Sequential => "sequential",
+    }
+}
+
+fn str_to_round1_mode(raw: &str) -> Result<DiscussionRound1Mode, DiscussionStoreError> {
+    match raw {
+        "parallel" => Ok(DiscussionRound1Mode::Parallel),
+        "sequential" => Ok(DiscussionRound1Mode::Sequential),
+        _ => Err(DiscussionStoreError::CorruptDatabase),
+    }
+}
+
+fn sync_spec_participants_from_models(
+    spec: &mut DiscussionSpecWire,
+    models: &DiscussionModelsWire,
+    now_ms: i64,
+) {
+    let mut debater_index = 0;
+    for participant in &mut spec.participants {
+        let seat = if participant.role == DiscussionSeatRole::Moderator {
+            Some(&models.moderator)
+        } else {
+            let seat = match debater_index {
+                0 => Some(&models.a),
+                1 => Some(&models.b),
+                2 => models.c.as_ref(),
+                3 => models.d.as_ref(),
+                4 => models.e.as_ref(),
+                _ => None,
+            };
+            debater_index += 1;
+            seat
+        };
+        if let Some(seat) = seat
+            && (participant.provider != seat.provider
+                || participant.model_id != seat.model_id
+                || participant.effect != seat.effect
+                || participant.assistant_count != seat.assistant_count
+                || participant.assistant != seat.assistant)
+        {
+            participant.provider = seat.provider;
+            participant.model_id.clone_from(&seat.model_id);
+            participant.effect.clone_from(&seat.effect);
+            participant.assistant_count = seat.assistant_count;
+            participant.assistant.clone_from(&seat.assistant);
+            participant
+                .model_history
+                .push(DiscussionModelHistoryEntryWire {
+                    provider: seat.provider,
+                    model_id: seat.model_id.clone(),
+                    effect: seat.effect.clone(),
+                    changed_at_ms: now_ms,
+                    reason: Some("resume_model_swap".to_owned()),
+                });
+        }
     }
 }
 
@@ -6056,7 +6208,7 @@ fn prepare_fork_context_in_tx(
             spec.frozen_at_ms = fork.now_ms;
         }
     }
-    let replaces_roster = request.is_some_and(|req| req.participants.is_some());
+    let mut replaces_roster = request.is_some_and(|req| req.participants.is_some());
     let inherited_preset = parent.response.context_preset;
     let effective_preset = request
         .and_then(|req| req.context_preset)
@@ -6126,35 +6278,44 @@ fn prepare_fork_context_in_tx(
             let models = request
                 .and_then(|req| req.models.as_ref())
                 .ok_or(DiscussionStoreError::InvalidState)?;
-            let mut debater_index = 0;
-            for participant in &mut spec.participants {
-                let seat = if participant.role == DiscussionSeatRole::Moderator {
-                    Some(&models.moderator)
-                } else {
-                    let seat = match debater_index {
-                        0 => Some(&models.a),
-                        1 => Some(&models.b),
-                        _ => None,
+            if models.active_debaters().len() == spec.debater_count() {
+                let mut debater_index = 0;
+                for participant in &mut spec.participants {
+                    let seat = if participant.role == DiscussionSeatRole::Moderator {
+                        Some(&models.moderator)
+                    } else {
+                        let seat = match debater_index {
+                            0 => Some(&models.a),
+                            1 => Some(&models.b),
+                            2 => models.c.as_ref(),
+                            3 => models.d.as_ref(),
+                            4 => models.e.as_ref(),
+                            _ => None,
+                        };
+                        debater_index += 1;
+                        seat
                     };
-                    debater_index += 1;
-                    seat
-                };
-                if let Some(seat) = seat {
-                    participant.provider = seat.provider;
-                    participant.model_id.clone_from(&seat.model_id);
-                    participant.effect.clone_from(&seat.effect);
-                    participant.assistant_count = seat.assistant_count;
-                    participant.assistant.clone_from(&seat.assistant);
-                    participant
-                        .model_history
-                        .push(DiscussionModelHistoryEntryWire {
-                            provider: seat.provider,
-                            model_id: seat.model_id.clone(),
-                            effect: seat.effect.clone(),
-                            changed_at_ms: fork.now_ms,
-                            reason: Some("fork_model_change".to_owned()),
-                        });
+                    if let Some(seat) = seat {
+                        participant.provider = seat.provider;
+                        participant.model_id.clone_from(&seat.model_id);
+                        participant.effect.clone_from(&seat.effect);
+                        participant.assistant_count = seat.assistant_count;
+                        participant.assistant.clone_from(&seat.assistant);
+                        participant
+                            .model_history
+                            .push(DiscussionModelHistoryEntryWire {
+                                provider: seat.provider,
+                                model_id: seat.model_id.clone(),
+                                effect: seat.effect.clone(),
+                                changed_at_ms: fork.now_ms,
+                                reason: Some("fork_model_change".to_owned()),
+                            });
+                    }
                 }
+            } else {
+                spec.participants =
+                    participants_from_legacy_models(models, Some(fork.personas), fork.now_ms);
+                replaces_roster = true;
             }
         }
         if let Some(prompt_id) = request.and_then(|req| req.moderator_system_prompt_id.as_deref()) {
@@ -6223,9 +6384,18 @@ fn prepare_fork_context_in_tx(
     }
     let mut skills = parent.skill_instructions.clone();
     let mut replacements = fork.skill_instructions.to_vec();
+    if request.is_none_or(|req| req.participants.is_none()) {
+        canonicalize_models_skill_participants(&mut replacements, fork.models);
+    }
     validate_skill_instructions(&mut replacements, effective_preset)
         .map_err(|_| DiscussionStoreError::InvalidState)?;
     let mut requested_skills = request.map_or_else(Vec::new, |req| req.skill_instructions.clone());
+    if request.is_some_and(|req| req.participants.is_none()) {
+        let effective_models = request
+            .and_then(|req| req.models.as_ref())
+            .unwrap_or(fork.models);
+        canonicalize_models_skill_participants(&mut requested_skills, effective_models);
+    }
     validate_skill_instructions(&mut requested_skills, effective_preset)
         .map_err(|_| DiscussionStoreError::InvalidState)?;
     for incoming in [&replacements[..], &requested_skills[..]] {

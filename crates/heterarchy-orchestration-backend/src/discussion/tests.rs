@@ -1,6 +1,7 @@
 mod compaction_contracts;
 mod gate_contracts;
 mod recovery_contracts;
+mod roundtable_contracts;
 mod upgrade_contracts;
 mod v2_contracts;
 
@@ -1028,6 +1029,9 @@ fn assert_orphaned_running_session_recovers(dir: &Path) -> TestResult {
                 assistant_count: 0,
                 assistant: None,
             },
+            c: None,
+            d: None,
+            e: None,
         },
         attached_skills: &[],
         skill_instructions: &[],
@@ -1037,6 +1041,7 @@ fn assert_orphaned_running_session_recovers(dir: &Path) -> TestResult {
         enable_ui_mockups: false,
         round_counter: 1,
         max_rounds: 2,
+        round1_mode: None,
         steps: &[DiscussionStepWire {
             step_index: 0,
             round: 1,
@@ -1128,6 +1133,7 @@ async fn discussion_prompt_compaction_and_unconfigured_runner_boundary() -> Test
         enable_ui_mockups: false,
         context_preset: super::wire::DiscussionContextPreset::Standard,
         delegation_max_tasks: None,
+        roundtable_debaters: None,
         round_counter: 2,
         max_rounds: 4,
     });
@@ -1405,15 +1411,19 @@ async fn stop_finalizes_orphaned_running_db_session_and_resume_resets_epoch_time
                     assistant_count: 0,
                     assistant: None,
                 },
+                c: None,
+                d: None,
+                e: None,
             },
             attached_skills: &[],
             skill_instructions: &[],
             image_paths: &[],
             personas: &super::wire::DiscussionAppliedPersonasWire::default(),
             enable_web_search: false,
-        enable_ui_mockups: false,
+            enable_ui_mockups: false,
             round_counter: 1,
             max_rounds: 2,
+            round1_mode: None,
             steps: &[DiscussionStepWire {
                 step_index: 0,
                 round: 1,
@@ -1571,15 +1581,19 @@ async fn discussion_rejects_retired_models_on_write_while_reading_historical_row
                     assistant_count: 0,
                     assistant: None,
                 },
+                c: None,
+                d: None,
+                e: None,
             },
             attached_skills: &[],
             skill_instructions: &[],
             image_paths: &[],
             personas: &super::wire::DiscussionAppliedPersonasWire::default(),
             enable_web_search: false,
-        enable_ui_mockups: false,
+            enable_ui_mockups: false,
             round_counter: 1,
             max_rounds: 2,
+            round1_mode: None,
             steps: &[DiscussionStepWire {
                 step_index: 0,
                 round: 1,

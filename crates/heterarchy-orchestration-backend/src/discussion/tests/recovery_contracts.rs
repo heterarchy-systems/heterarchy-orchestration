@@ -453,6 +453,9 @@ fn seed_interrupted_attempt(
             a: seat("gpt-6.2-sol"),
             moderator: seat("gpt-6.2-astra"),
             b: seat("gpt-6.2-sol"),
+            c: None,
+            d: None,
+            e: None,
         },
         attached_skills: &[],
         skill_instructions: &[],
@@ -462,6 +465,7 @@ fn seed_interrupted_attempt(
         enable_ui_mockups: false,
         round_counter: 1,
         max_rounds: 2,
+        round1_mode: None,
         steps: &steps,
         now_ms: 1_700_000_000_000,
     })?;

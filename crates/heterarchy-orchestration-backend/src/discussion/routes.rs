@@ -326,15 +326,13 @@ async fn submit_intervention(
     Path(session_id): Path<String>,
     Json(payload): Json<DiscussionInterventionRequest>,
 ) -> Response {
-    match state
-        .discussion_manager
-        .submit_intervention(
-            &session_id,
-            payload,
-            state.discussion_harness_path.clone(),
-            state.process_runner.clone(),
-        )
-        .await
+    match Box::pin(state.discussion_manager.submit_intervention(
+        &session_id,
+        payload,
+        state.discussion_harness_path.clone(),
+        state.process_runner.clone(),
+    ))
+    .await
     {
         Ok(session) => (StatusCode::OK, Json(session)).into_response(),
         Err(error) => discussion_error_response(&error),

@@ -64,12 +64,72 @@ pub enum DiscussionHarnessError {
 }
 
 /// Participant role identifier inside Discussion Harness steps.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DiscussionParticipantRole {
     A,
     B,
+    C,
+    D,
+    E,
     Moderator,
+}
+
+impl DiscussionParticipantRole {
+    /// Canonical ordered list of all possible debater seat roles.
+    pub const CANONICAL_DEBATERS: [Self; 5] = [Self::A, Self::B, Self::C, Self::D, Self::E];
+
+    /// Lowercase wire slug for this seat role.
+    #[must_use]
+    pub const fn as_slug(self) -> &'static str {
+        match self {
+            Self::A => "a",
+            Self::B => "b",
+            Self::C => "c",
+            Self::D => "d",
+            Self::E => "e",
+            Self::Moderator => "moderator",
+        }
+    }
+
+    /// Single-letter uppercase tag for debater seats (`None` for moderator).
+    #[must_use]
+    pub const fn debater_letter(self) -> Option<&'static str> {
+        match self {
+            Self::A => Some("A"),
+            Self::B => Some("B"),
+            Self::C => Some("C"),
+            Self::D => Some("D"),
+            Self::E => Some("E"),
+            Self::Moderator => None,
+        }
+    }
+
+    /// Zero-based canonical debater index (`0..=4`) or `None` for moderator.
+    #[must_use]
+    pub const fn debater_index(self) -> Option<usize> {
+        match self {
+            Self::A => Some(0),
+            Self::B => Some(1),
+            Self::C => Some(2),
+            Self::D => Some(3),
+            Self::E => Some(4),
+            Self::Moderator => None,
+        }
+    }
+
+    /// Canonical `models`-path `participantId` used for scoped skills and attributions.
+    #[must_use]
+    pub const fn canonical_participant_id(self) -> &'static str {
+        match self {
+            Self::A => "seat-1",
+            Self::B => "seat-2",
+            Self::C => "seat-3",
+            Self::D => "seat-4",
+            Self::E => "seat-5",
+            Self::Moderator => "moderator",
+        }
+    }
 }
 
 fn default_harness_id() -> String {

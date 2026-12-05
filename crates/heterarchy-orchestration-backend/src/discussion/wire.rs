@@ -211,6 +211,9 @@ pub enum DiscussionRole {
     A,
     Moderator,
     B,
+    C,
+    D,
+    E,
     Human,
 }
 
@@ -220,8 +223,20 @@ impl From<DiscussionParticipantRole> for DiscussionRole {
             DiscussionParticipantRole::A => Self::A,
             DiscussionParticipantRole::Moderator => Self::Moderator,
             DiscussionParticipantRole::B => Self::B,
+            DiscussionParticipantRole::C => Self::C,
+            DiscussionParticipantRole::D => Self::D,
+            DiscussionParticipantRole::E => Self::E,
         }
     }
+}
+
+/// Round 1 speaking order for 4..=6 seat Roundtable sessions (`models.c` present).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DiscussionRound1Mode {
+    #[default]
+    Parallel,
+    Sequential,
 }
 
 /// Durable lifecycle state of one Discussion session.
@@ -361,6 +376,9 @@ pub enum DiscussionPersonaRoleScope {
     A,
     Moderator,
     B,
+    C,
+    D,
+    E,
     Triad,
     Debater,
     Pack,
@@ -373,6 +391,12 @@ pub struct DiscussionTriadPersonaSeatsWire {
     pub a: String,
     pub moderator: String,
     pub b: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub c: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub d: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_debaters: Vec<String>,
 }
@@ -387,6 +411,8 @@ pub struct DiscussionPackDefaultsWire {
     pub max_rounds: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enable_web_search: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub round1_mode: Option<DiscussionRound1Mode>,
 }
 
 /// Optional per-seat model/profile, skill, and assistant preset inside a pack persona.
@@ -483,6 +509,12 @@ pub struct DiscussionRequestedPersonasWire {
     pub moderator: Option<String>,
     #[serde(default)]
     pub b: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub c: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub d: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e: Option<String>,
     #[serde(default)]
     pub triad_persona_id: Option<String>,
 }
@@ -496,7 +528,7 @@ pub struct DiscussionAppliedPersonaWire {
     pub instructions: String,
 }
 
-/// Three-seat resolved persona snapshot stored on a Discussion session.
+/// Resolved persona snapshot stored on a Discussion session (3..=6 seats).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiscussionAppliedPersonasWire {
@@ -506,6 +538,12 @@ pub struct DiscussionAppliedPersonasWire {
     pub moderator: Option<DiscussionAppliedPersonaWire>,
     #[serde(default)]
     pub b: Option<DiscussionAppliedPersonaWire>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub c: Option<DiscussionAppliedPersonaWire>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub d: Option<DiscussionAppliedPersonaWire>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e: Option<DiscussionAppliedPersonaWire>,
 }
 
 impl DiscussionAppliedPersonasWire {
@@ -515,6 +553,9 @@ impl DiscussionAppliedPersonasWire {
             DiscussionParticipantRole::A => self.a.as_ref(),
             DiscussionParticipantRole::Moderator => self.moderator.as_ref(),
             DiscussionParticipantRole::B => self.b.as_ref(),
+            DiscussionParticipantRole::C => self.c.as_ref(),
+            DiscussionParticipantRole::D => self.d.as_ref(),
+            DiscussionParticipantRole::E => self.e.as_ref(),
         }
     }
 }
@@ -563,23 +604,76 @@ pub struct DiscussionSeatSpecWire {
     pub assistant: Option<DiscussionSeatAssistantSpecWire>,
 }
 
-/// Complete three-seat configuration for a Discussion session.
+/// Complete seat configuration for a Discussion session (3-seat Triad or 4..=6 seat Roundtable).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiscussionModelsWire {
     pub a: DiscussionSeatSpecWire,
     pub moderator: DiscussionSeatSpecWire,
     pub b: DiscussionSeatSpecWire,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub c: Option<DiscussionSeatSpecWire>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub d: Option<DiscussionSeatSpecWire>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e: Option<DiscussionSeatSpecWire>,
 }
 
 impl DiscussionModelsWire {
+    /// Look up the configured seat spec for `role`, returning `None` for inactive optional seats.
     #[must_use]
-    pub fn seat(&self, role: DiscussionParticipantRole) -> &DiscussionSeatSpecWire {
+    pub fn seat(&self, role: DiscussionParticipantRole) -> Option<&DiscussionSeatSpecWire> {
         match role {
-            DiscussionParticipantRole::A => &self.a,
-            DiscussionParticipantRole::Moderator => &self.moderator,
-            DiscussionParticipantRole::B => &self.b,
+            DiscussionParticipantRole::A => Some(&self.a),
+            DiscussionParticipantRole::Moderator => Some(&self.moderator),
+            DiscussionParticipantRole::B => Some(&self.b),
+            DiscussionParticipantRole::C => self.c.as_ref(),
+            DiscussionParticipantRole::D => self.d.as_ref(),
+            DiscussionParticipantRole::E => self.e.as_ref(),
         }
+    }
+
+    /// Returns `true` when this configuration activates the 4..=6 seat Roundtable protocol (`c` set).
+    #[must_use]
+    pub const fn is_roundtable(&self) -> bool {
+        self.c.is_some()
+    }
+
+    /// Canonical ordered list of active debater roles (`A, B[, C[, D[, E]]]`).
+    #[must_use]
+    pub fn active_debaters(&self) -> Vec<DiscussionParticipantRole> {
+        let mut debaters = Vec::with_capacity(5);
+        debaters.push(DiscussionParticipantRole::A);
+        debaters.push(DiscussionParticipantRole::B);
+        if self.c.is_some() {
+            debaters.push(DiscussionParticipantRole::C);
+        }
+        if self.d.is_some() {
+            debaters.push(DiscussionParticipantRole::D);
+        }
+        if self.e.is_some() {
+            debaters.push(DiscussionParticipantRole::E);
+        }
+        debaters
+    }
+
+    /// Canonical list of all active seats (moderator + active debaters).
+    #[must_use]
+    pub fn active_seats(&self) -> Vec<(DiscussionParticipantRole, &DiscussionSeatSpecWire)> {
+        let mut seats = Vec::with_capacity(6);
+        seats.push((DiscussionParticipantRole::A, &self.a));
+        seats.push((DiscussionParticipantRole::Moderator, &self.moderator));
+        seats.push((DiscussionParticipantRole::B, &self.b));
+        if let Some(ref c) = self.c {
+            seats.push((DiscussionParticipantRole::C, c));
+        }
+        if let Some(ref d) = self.d {
+            seats.push((DiscussionParticipantRole::D, d));
+        }
+        if let Some(ref e) = self.e {
+            seats.push((DiscussionParticipantRole::E, e));
+        }
+        seats
     }
 }
 
@@ -1801,6 +1895,8 @@ pub struct CreateDiscussionRequest {
     #[serde(default)]
     pub max_rounds: Option<u32>,
     #[serde(default)]
+    pub round1_mode: Option<DiscussionRound1Mode>,
+    #[serde(default)]
     pub models: Option<DiscussionModelsWire>,
     #[serde(default)]
     pub participants: Option<Vec<DiscussionParticipantSpecWire>>,
@@ -2164,6 +2260,8 @@ pub struct DiscussionSessionResponse {
     pub context_preset: DiscussionContextPreset,
     pub round_counter: u32,
     pub max_rounds: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub round1_mode: Option<DiscussionRound1Mode>,
     pub steps: Vec<DiscussionStepWire>,
     #[serde(default)]
     pub active_step: Option<DiscussionActiveStepWire>,
@@ -2430,6 +2528,7 @@ pub(crate) struct NormalizedCreateDiscussion {
     pub context_preset: DiscussionContextPreset,
     pub max_concurrency: u32,
     pub max_rounds: u32,
+    pub round1_mode: Option<DiscussionRound1Mode>,
     pub multi_party_explicit: bool,
 }
 
@@ -2453,75 +2552,74 @@ pub(crate) fn participants_from_legacy_models(
         content: p.instructions.clone(),
         sha256: sha256_hex(&p.instructions),
     };
-    let a_persona = personas.and_then(|p| p.a.as_ref());
+    let make_debater =
+        |role: DiscussionParticipantRole, seat: &DiscussionSeatSpecWire, default_name: &str| {
+            let persona = personas.and_then(|p| p.seat(role));
+            DiscussionParticipantSpecWire {
+                participant_id: role.canonical_participant_id().to_owned(),
+                display_name: seat
+                    .label
+                    .clone()
+                    .unwrap_or_else(|| default_name.to_owned()),
+                role: DiscussionSeatRole::Debater,
+                provider: seat.provider,
+                model_id: seat.model_id.clone(),
+                effect: seat.effect.clone(),
+                model_history: make_history(seat),
+                persona_id: persona.map(|p| p.persona_id.clone()),
+                persona_snapshot: persona.map(to_snapshot),
+                moderator_system_prompt_id: None,
+                moderator_system_prompt_snapshot: None,
+                attached_skills: seat.attached_skills.clone(),
+                reference_scope: None,
+                assistant_count: seat.assistant_count,
+                assistant: seat.assistant.clone(),
+            }
+        };
     let mod_persona = personas.and_then(|p| p.moderator.as_ref());
-    let b_persona = personas.and_then(|p| p.b.as_ref());
 
-    vec![
-        DiscussionParticipantSpecWire {
-            participant_id: "seat-1".to_owned(),
-            display_name: models
-                .a
-                .label
-                .clone()
-                .unwrap_or_else(|| "참가자 A".to_owned()),
-            role: DiscussionSeatRole::Debater,
-            provider: models.a.provider,
-            model_id: models.a.model_id.clone(),
-            effect: models.a.effect.clone(),
-            model_history: make_history(&models.a),
-            persona_id: a_persona.map(|p| p.persona_id.clone()),
-            persona_snapshot: a_persona.map(to_snapshot),
-            moderator_system_prompt_id: None,
-            moderator_system_prompt_snapshot: None,
-            attached_skills: models.a.attached_skills.clone(),
-            reference_scope: None,
-            assistant_count: models.a.assistant_count,
-            assistant: models.a.assistant.clone(),
-        },
-        DiscussionParticipantSpecWire {
-            participant_id: "seat-2".to_owned(),
-            display_name: models
-                .b
-                .label
-                .clone()
-                .unwrap_or_else(|| "참가자 B".to_owned()),
-            role: DiscussionSeatRole::Debater,
-            provider: models.b.provider,
-            model_id: models.b.model_id.clone(),
-            effect: models.b.effect.clone(),
-            model_history: make_history(&models.b),
-            persona_id: b_persona.map(|p| p.persona_id.clone()),
-            persona_snapshot: b_persona.map(to_snapshot),
-            moderator_system_prompt_id: None,
-            moderator_system_prompt_snapshot: None,
-            attached_skills: models.b.attached_skills.clone(),
-            reference_scope: None,
-            assistant_count: models.b.assistant_count,
-            assistant: models.b.assistant.clone(),
-        },
-        DiscussionParticipantSpecWire {
-            participant_id: "moderator".to_owned(),
-            display_name: models
-                .moderator
-                .label
-                .clone()
-                .unwrap_or_else(|| "중재자".to_owned()),
-            role: DiscussionSeatRole::Moderator,
-            provider: models.moderator.provider,
-            model_id: models.moderator.model_id.clone(),
-            effect: models.moderator.effect.clone(),
-            model_history: make_history(&models.moderator),
-            persona_id: mod_persona.map(|p| p.persona_id.clone()),
-            persona_snapshot: mod_persona.map(to_snapshot),
-            moderator_system_prompt_id: None,
-            moderator_system_prompt_snapshot: None,
-            attached_skills: models.moderator.attached_skills.clone(),
-            reference_scope: None,
-            assistant_count: 0,
-            assistant: None,
-        },
-    ]
+    let mut out = Vec::with_capacity(6);
+    out.push(make_debater(
+        DiscussionParticipantRole::A,
+        &models.a,
+        "참가자 A",
+    ));
+    out.push(make_debater(
+        DiscussionParticipantRole::B,
+        &models.b,
+        "참가자 B",
+    ));
+    if let Some(ref c) = models.c {
+        out.push(make_debater(DiscussionParticipantRole::C, c, "참가자 C"));
+    }
+    if let Some(ref d) = models.d {
+        out.push(make_debater(DiscussionParticipantRole::D, d, "참가자 D"));
+    }
+    if let Some(ref e) = models.e {
+        out.push(make_debater(DiscussionParticipantRole::E, e, "참가자 E"));
+    }
+    out.push(DiscussionParticipantSpecWire {
+        participant_id: "moderator".to_owned(),
+        display_name: models
+            .moderator
+            .label
+            .clone()
+            .unwrap_or_else(|| "중재자".to_owned()),
+        role: DiscussionSeatRole::Moderator,
+        provider: models.moderator.provider,
+        model_id: models.moderator.model_id.clone(),
+        effect: models.moderator.effect.clone(),
+        model_history: make_history(&models.moderator),
+        persona_id: mod_persona.map(|p| p.persona_id.clone()),
+        persona_snapshot: mod_persona.map(to_snapshot),
+        moderator_system_prompt_id: None,
+        moderator_system_prompt_snapshot: None,
+        attached_skills: models.moderator.attached_skills.clone(),
+        reference_scope: None,
+        assistant_count: 0,
+        assistant: None,
+    });
+    out
 }
 
 pub(crate) fn legacy_models_from_participants(
@@ -2564,10 +2662,16 @@ pub(crate) fn legacy_models_from_participants(
             p.assistant.clone()
         },
     };
+    let c = debaters.next().map(to_seat);
+    let d = debaters.next().map(to_seat);
+    let e = debaters.next().map(to_seat);
     Ok(DiscussionModelsWire {
         a: to_seat(first),
         moderator: to_seat(moderator),
         b: to_seat(second),
+        c,
+        d,
+        e,
     })
 }
 
@@ -3247,6 +3351,36 @@ pub(crate) fn is_valid_skill_participant_scope(
     false
 }
 
+pub(crate) fn canonicalize_models_skill_participants(
+    skills: &mut [DiscussionSkillInstructionWire],
+    models: &DiscussionModelsWire,
+) {
+    for skill in skills {
+        let Some(raw_pid) = skill.participant_id.as_deref() else {
+            continue;
+        };
+        let trimmed = raw_pid.trim();
+        let (base, is_assistant) = trimmed
+            .strip_suffix(ASSISTANT_SKILL_SCOPE_SUFFIX)
+            .map_or((trimmed, false), |prefix| (prefix, true));
+        let mapped = match base {
+            "a" => Some("seat-1"),
+            "b" => Some("seat-2"),
+            "c" if models.c.is_some() => Some("seat-3"),
+            "d" if models.d.is_some() => Some("seat-4"),
+            "e" if models.e.is_some() => Some("seat-5"),
+            _ => None,
+        };
+        if let Some(canonical) = mapped {
+            skill.participant_id = Some(if is_assistant {
+                format!("{canonical}{ASSISTANT_SKILL_SCOPE_SUFFIX}")
+            } else {
+                canonical.to_owned()
+            });
+        }
+    }
+}
+
 pub(crate) fn validate_skill_participants(
     skills: &[DiscussionSkillInstructionWire],
     participants: &[DiscussionParticipantSpecWire],
@@ -3330,33 +3464,13 @@ pub(crate) fn normalize_create_request(
     request.models = Some(models.clone());
     request.participants = Some(participants.clone());
 
-    if let Some(ref mut requested_personas) = request.personas {
-        requested_personas.a = normalize_optional_text(requested_personas.a.take(), 64)?;
-        requested_personas.moderator =
-            normalize_optional_text(requested_personas.moderator.take(), 64)?;
-        requested_personas.b = normalize_optional_text(requested_personas.b.take(), 64)?;
-        requested_personas.triad_persona_id =
-            normalize_optional_text(requested_personas.triad_persona_id.take(), 64)?;
-    }
-
+    normalize_requested_personas(request.personas.as_mut())?;
     normalize_skill_id_list(&mut request.attached_skills)?;
-    let total_attached_skills: usize = request.attached_skills.len()
-        + participants
-            .iter()
-            .map(|seat| {
-                seat.attached_skills.len()
-                    + seat
-                        .assistant
-                        .as_ref()
-                        .map_or(0, |assistant| assistant.attached_skills.len())
-            })
-            .sum::<usize>();
-    if total_attached_skills > MAX_ATTACHED_SKILLS {
-        return Err(DiscussionValidationError::InvalidInput(
-            "Too many attached skills supplied across room, seats, and assistants.",
-        ));
-    }
+    validate_total_attached_skills(&request.attached_skills, &participants)?;
     let context_preset = request.context_preset.unwrap_or_default();
+    if !multi_party_explicit {
+        canonicalize_models_skill_participants(&mut request.skill_instructions, &models);
+    }
     validate_skill_instructions(&mut request.skill_instructions, context_preset)?;
     validate_skill_participants(&request.skill_instructions, &participants)?;
     request.image_paths = validate_attached_image_paths(&request.image_paths)
@@ -3384,6 +3498,11 @@ pub(crate) fn normalize_create_request(
         .max_rounds
         .unwrap_or(harness.default_max_rounds)
         .clamp(2, 16);
+    let round1_mode = if !multi_party_explicit && models.is_roundtable() {
+        Some(request.round1_mode.unwrap_or_default())
+    } else {
+        None
+    };
     Ok(NormalizedCreateDiscussion {
         request,
         models,
@@ -3392,8 +3511,49 @@ pub(crate) fn normalize_create_request(
         context_preset,
         max_concurrency,
         max_rounds,
+        round1_mode,
         multi_party_explicit,
     })
+}
+
+fn normalize_requested_personas(
+    personas: Option<&mut DiscussionRequestedPersonasWire>,
+) -> Result<(), DiscussionValidationError> {
+    if let Some(requested_personas) = personas {
+        requested_personas.a = normalize_optional_text(requested_personas.a.take(), 64)?;
+        requested_personas.moderator =
+            normalize_optional_text(requested_personas.moderator.take(), 64)?;
+        requested_personas.b = normalize_optional_text(requested_personas.b.take(), 64)?;
+        requested_personas.c = normalize_optional_text(requested_personas.c.take(), 64)?;
+        requested_personas.d = normalize_optional_text(requested_personas.d.take(), 64)?;
+        requested_personas.e = normalize_optional_text(requested_personas.e.take(), 64)?;
+        requested_personas.triad_persona_id =
+            normalize_optional_text(requested_personas.triad_persona_id.take(), 64)?;
+    }
+    Ok(())
+}
+
+fn validate_total_attached_skills(
+    room_skills: &[String],
+    participants: &[DiscussionParticipantSpecWire],
+) -> Result<(), DiscussionValidationError> {
+    let total_attached_skills: usize = room_skills.len()
+        + participants
+            .iter()
+            .map(|seat| {
+                seat.attached_skills.len()
+                    + seat
+                        .assistant
+                        .as_ref()
+                        .map_or(0, |assistant| assistant.attached_skills.len())
+            })
+            .sum::<usize>();
+    if total_attached_skills > MAX_ATTACHED_SKILLS {
+        return Err(DiscussionValidationError::InvalidInput(
+            "Too many attached skills supplied across room, seats, and assistants.",
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) struct ValidatedUpdateFields {
@@ -3755,27 +3915,35 @@ pub(super) fn models_contain_retired(models: &DiscussionModelsWire) -> bool {
         return true;
     }
     let catalog = active_model_catalog();
-    [&models.a, &models.moderator, &models.b]
-        .into_iter()
-        .any(|seat| {
-            heterarchy_orchestration_sessions::is_retired_model_id(&seat.model_id)
-                || heterarchy_orchestration_sessions::is_retired_model_id(&seat.id)
-                || seat.assistant.as_ref().is_some_and(|assistant| {
-                    heterarchy_orchestration_sessions::is_retired_model_id(&assistant.model_id)
-                        || heterarchy_orchestration_sessions::is_retired_model_id(&assistant.id)
-                        || (seat.assistant_count > 0
-                            && !is_allowed_discussion_assistant_model_in(
-                                &catalog,
-                                assistant.provider,
-                                &assistant.model_id,
-                            ))
-                })
-        })
+    models.active_seats().into_iter().any(|(_, seat)| {
+        heterarchy_orchestration_sessions::is_retired_model_id(&seat.model_id)
+            || heterarchy_orchestration_sessions::is_retired_model_id(&seat.id)
+            || seat.assistant.as_ref().is_some_and(|assistant| {
+                heterarchy_orchestration_sessions::is_retired_model_id(&assistant.model_id)
+                    || heterarchy_orchestration_sessions::is_retired_model_id(&assistant.id)
+                    || (seat.assistant_count > 0
+                        && !is_allowed_discussion_assistant_model_in(
+                            &catalog,
+                            assistant.provider,
+                            &assistant.model_id,
+                        ))
+            })
+    })
 }
 
 pub(super) fn validate_models(
     models: &mut DiscussionModelsWire,
 ) -> Result<(), DiscussionValidationError> {
+    if models.d.is_some() && models.c.is_none() {
+        return Err(DiscussionValidationError::InvalidInput(
+            "Discussion seat 'd' requires seat 'c' to be configured.",
+        ));
+    }
+    if models.e.is_some() && (models.c.is_none() || models.d.is_none()) {
+        return Err(DiscussionValidationError::InvalidInput(
+            "Discussion seat 'e' requires seats 'c' and 'd' to be configured.",
+        ));
+    }
     let catalog = active_model_catalog();
     validate_seat(&catalog, &mut models.a, DiscussionParticipantRole::A)?;
     validate_seat(
@@ -3784,6 +3952,15 @@ pub(super) fn validate_models(
         DiscussionParticipantRole::Moderator,
     )?;
     validate_seat(&catalog, &mut models.b, DiscussionParticipantRole::B)?;
+    if let Some(ref mut c) = models.c {
+        validate_seat(&catalog, c, DiscussionParticipantRole::C)?;
+    }
+    if let Some(ref mut d) = models.d {
+        validate_seat(&catalog, d, DiscussionParticipantRole::D)?;
+    }
+    if let Some(ref mut e) = models.e {
+        validate_seat(&catalog, e, DiscussionParticipantRole::E)?;
+    }
     Ok(())
 }
 
@@ -4175,50 +4352,25 @@ mod boundary_tests {
 
     #[test]
     fn discussion_claude_assistants_and_agy_claude_seats_follow_locked_contract() {
-        assert!(is_allowed_discussion_assistant_model(
-            RunnerProvider::Claude,
-            "claude-sonnet-5-5"
-        ));
-        assert!(is_allowed_discussion_assistant_model(
-            RunnerProvider::Claude,
-            "claude-haiku-5-5"
-        ));
-        assert!(!is_allowed_discussion_assistant_model(
-            RunnerProvider::Claude,
-            "claude-opus-5-5"
-        ));
-        assert!(!is_allowed_discussion_assistant_model(
-            RunnerProvider::Claude,
-            "claude-fable-5-2"
-        ));
-        assert!(!is_allowed_discussion_assistant_model(
-            RunnerProvider::Agy,
-            "agy/claude-sonnet-5-5"
-        ));
-        assert!(is_allowed_discussion_assistant_model(
-            RunnerProvider::Codex,
-            "gpt-6-luna-max"
-        ));
-        assert!(is_allowed_discussion_assistant_model(
-            RunnerProvider::Codex,
-            "gpt-6-luna-extra"
-        ));
-        assert!(is_allowed_discussion_assistant_model(
-            RunnerProvider::Claude,
-            "agy/claude-sonnet-5-5"
-        ));
-        assert!(is_allowed_discussion_assistant_model(
-            RunnerProvider::Agy,
-            "gemini-4-hydrogen:extra"
-        ));
-        assert!(!is_allowed_discussion_assistant_model(
-            RunnerProvider::Claude,
-            "Claude Sonnet 5.5"
-        ));
-        assert!(!is_allowed_discussion_assistant_model(
-            RunnerProvider::Codex,
-            "gpt-5.6-terra"
-        ));
+        for (provider, model_id, expected) in [
+            (RunnerProvider::Claude, "claude-sonnet-5-5", true),
+            (RunnerProvider::Claude, "claude-haiku-5-5", true),
+            (RunnerProvider::Claude, "claude-opus-5-5", false),
+            (RunnerProvider::Claude, "claude-fable-5-2", false),
+            (RunnerProvider::Agy, "agy/claude-sonnet-5-5", false),
+            (RunnerProvider::Codex, "gpt-6-luna-max", true),
+            (RunnerProvider::Codex, "gpt-6-luna-extra", true),
+            (RunnerProvider::Claude, "agy/claude-sonnet-5-5", true),
+            (RunnerProvider::Agy, "gemini-4-hydrogen:extra", true),
+            (RunnerProvider::Claude, "Claude Sonnet 5.5", false),
+            (RunnerProvider::Codex, "gpt-5.6-terra", false),
+        ] {
+            assert_eq!(
+                is_allowed_discussion_assistant_model(provider, model_id),
+                expected,
+                "assistant model allowance mismatch for ({provider:?}, {model_id})"
+            );
+        }
 
         let mut models = DiscussionModelsWire {
             a: DiscussionSeatSpecWire {
@@ -4258,6 +4410,9 @@ mod boundary_tests {
                 assistant_count: 0,
                 assistant: None,
             },
+            c: None,
+            d: None,
+            e: None,
         };
         assert!(validate_models(&mut models).is_ok());
         let derived = participants_from_legacy_models(&models, None, 0);

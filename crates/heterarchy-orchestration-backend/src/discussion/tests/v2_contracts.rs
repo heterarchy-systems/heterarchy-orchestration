@@ -491,6 +491,7 @@ fn multiparty_skill_bodies_are_isolated_by_seat_and_session() -> TestResult {
             enable_ui_mockups: false,
             context_preset: crate::discussion::wire::DiscussionContextPreset::Standard,
             delegation_max_tasks: None,
+            roundtable_debaters: None,
             round_counter: 1,
             max_rounds: 2,
         });
@@ -904,6 +905,7 @@ fn moderator_and_human_turns_anchored_during_prompt_compaction() -> TestResult {
         enable_ui_mockups: false,
         context_preset: crate::discussion::wire::DiscussionContextPreset::Standard,
         delegation_max_tasks: None,
+        roundtable_debaters: None,
         round_counter: 3,
         max_rounds: 4,
     });
@@ -925,7 +927,12 @@ async fn assert_persona_crud_endpoints(addr: std::net::SocketAddr, token: &str) 
     let list_arr = list_body["personas"]
         .as_array()
         .ok_or("missing personas array")?;
-    assert_eq!(list_arr.len(), 15);
+    assert_eq!(list_arr.len(), 16);
+    assert!(
+        list_arr
+            .iter()
+            .any(|item| item["personaId"] == "roundtable-4-perspectives")
+    );
 
     // Built-in cannot be deleted (400).
     let (del_builtin_status, _) = http_json(
@@ -3767,6 +3774,9 @@ fn seed_session_with_interrupted_attempt(
             a: seat("gpt-6.2-sol"),
             moderator: seat("gpt-6.2-astra"),
             b: seat("gpt-6.2-sol"),
+            c: None,
+            d: None,
+            e: None,
         },
         attached_skills: &[],
         skill_instructions: &[],
@@ -3776,6 +3786,7 @@ fn seed_session_with_interrupted_attempt(
         enable_ui_mockups: false,
         round_counter: 1,
         max_rounds: 2,
+        round1_mode: None,
         steps: &steps,
         now_ms: 1_700_000_000_000,
     })?;
