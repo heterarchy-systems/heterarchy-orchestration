@@ -89,7 +89,7 @@ const DESTINATION_BYTES: usize = 16;
 #[derive(Debug)]
 pub struct CatalogHandle<T> {
     catalog: Arc<Mutex<T>>,
-    owner_pin: Arc<Mutex<rusqlite::Connection>>,
+    owner_pin: Arc<File>,
 }
 
 impl<T> Clone for CatalogHandle<T> {
@@ -126,10 +126,9 @@ pub struct OrchestrationRuntime {
     broker_cluster: RwLock<BrokerClusterConfig>,
     broker_owner: AsyncMutex<BrokerOwnerAuthority>,
     governance_tick: Arc<Semaphore>,
-    // Held from before catalog initialization until this runtime is dropped.
-    // The mutex makes the Send-but-not-Sync SQLite connection shareable; it is
-    // never used for catalog work.
-    owner_lock: Arc<Mutex<rusqlite::Connection>>,
+    // Held from before catalog initialization until this runtime and every
+    // exported CatalogHandle are dropped.
+    owner_lock: Arc<File>,
     catalog_bridge_slots: Arc<Semaphore>,
     operator_policy: access::OperatorPolicy,
 }
@@ -277,7 +276,7 @@ impl OrchestrationRuntime {
             broker_cluster: RwLock::new(broker_cluster),
             broker_owner: AsyncMutex::new(broker_owner),
             governance_tick: Arc::new(Semaphore::new(1)),
-            owner_lock: Arc::new(Mutex::new(owner_lock)),
+            owner_lock: Arc::new(owner_lock),
             catalog_bridge_slots: Arc::new(Semaphore::new(1)),
             operator_policy: access::OperatorPolicy::default(),
         })
@@ -807,7 +806,6 @@ impl From<OperationsError> for RuntimeError {
             OperationsError::Bounds(_) => Self::InvalidInput,
             OperationsError::Conflict(_) => Self::Conflict,
             OperationsError::ResyncRequired(_) => Self::ResyncRequired,
-            OperationsError::ProviderRetired => Self::ProviderRetired,
             other => Self::persistence(other),
         }
     }
@@ -820,18 +818,14 @@ fn profile_error_to_runtime(error: AgentProfileError) -> RuntimeError {
         | AgentProfileError::InvalidText { .. }
         | AgentProfileError::TooManyCapabilities { .. }
         | AgentProfileError::DuplicateCapability
-        | AgentProfileError::HomeAcceptanceProfilePageLimit
         | AgentProfileError::Timestamp(_) => RuntimeError::InvalidInput,
         AgentProfileError::ProfileMissing(_) => RuntimeError::NotFound,
         AgentProfileError::ProfileRevisionConflict { .. }
         | AgentProfileError::ProfileClockRegression { .. }
-        | AgentProfileError::LiveRuntimeSessions(_)
         | AgentProfileError::ReplayConflict(_)
         | AgentProfileError::ProfileMutationReplayConflict(_)
         | AgentProfileError::LogicalSessionReplayConflict(_)
         | AgentProfileError::LogicalSessionProfileConflict { .. }
-        | AgentProfileError::HomeAcceptanceProfilePinned
-        | AgentProfileError::HomeAcceptanceProfileConflict
         | AgentProfileError::ProfileNotActive { .. }
         | AgentProfileError::ProfileIdConflict(_) => RuntimeError::Conflict,
         other => RuntimeError::ProfileCatalog(other),
@@ -894,47 +888,86 @@ fn read_destination(file: &mut File) -> Result<Uuid, RuntimeError> {
     Ok(destination)
 }
 
-const OWNER_LOCK_FILE_NAME: &str = "runtime-owner.sqlite3";
+const OWNER_LOCK_FILE_NAME: &str = "runtime-owner.lock";
+const LEGACY_OWNER_LOCK_FILE_NAME: &str = "runtime-owner.sqlite3";
 
 /// Take the process-spanning mutable-owner marker for one data-root.
 ///
-/// The marker is a dedicated SQLite file opened with an uncommitted
-/// `BEGIN EXCLUSIVE` transaction that lives as long as the returned
-/// connection. A second mutable runtime on the same data-root fails its own
-/// `BEGIN EXCLUSIVE` immediately and is refused with
-/// [`RuntimeError::OwnerAlreadyActive`]; a crashed owner releases the lock
-/// through ordinary SQLite journal recovery on the next open, so restart
-/// semantics stay consistent without stale-marker cleanup.
-fn acquire_owner_lock(root: &Path) -> Result<rusqlite::Connection, RuntimeError> {
-    let connection = rusqlite::Connection::open_with_flags(
-        root.join(OWNER_LOCK_FILE_NAME),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
-            | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
-            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
-    .map_err(owner_lock_error)?;
-    connection
-        .busy_timeout(std::time::Duration::ZERO)
-        .map_err(owner_lock_error)?;
-    // No second connection or diagnostic query on conflict: it could wait on
-    // the very exclusive lock that just refused admission. The held lock,
-    // rather than a persisted boot row, is the ownership evidence.
-    connection
-        .execute_batch("PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE")
-        .map_err(owner_lock_error)?;
-    Ok(connection)
+/// The marker is a lightweight OS advisory lock file (`flock(2)` on Unix via
+/// [`File::try_lock`]) that lives as long as the returned open file description
+/// is held by the runtime and any exported [`CatalogHandle`]. A second mutable
+/// runtime on the same data-root fails `try_lock` immediately with
+/// [`RuntimeError::OwnerAlreadyActive`], and a crashed owner releases the lock
+/// automatically when the kernel closes its file descriptors.
+#[cfg(unix)]
+fn same_file(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    left.dev() == right.dev() && left.ino() == right.ino()
 }
 
-fn owner_lock_error(error: rusqlite::Error) -> RuntimeError {
-    if matches!(
-        &error,
-        rusqlite::Error::SqliteFailure(failure, _)
-            if matches!(failure.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
-    ) {
-        RuntimeError::OwnerAlreadyActive("exclusive data-root lock is held".to_owned())
-    } else {
-        RuntimeError::persistence(OperationsError::Sqlite(error))
+#[cfg(not(unix))]
+fn same_file(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
+    left.len() == right.len()
+}
+
+fn verify_owner_lock_file_identity(lock_path: &Path, file: &File) -> Result<(), RuntimeError> {
+    let file_meta = file.metadata().map_err(RuntimeError::Io)?;
+    let path_meta = match std::fs::symlink_metadata(lock_path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(RuntimeError::InvalidDataRoot);
+        }
+        Err(error) => return Err(RuntimeError::Io(error)),
+    };
+    if !file_meta.is_file()
+        || !path_meta.is_file()
+        || path_meta.file_type().is_symlink()
+        || !same_file(&path_meta, &file_meta)
+    {
+        return Err(RuntimeError::InvalidDataRoot);
+    }
+    Ok(())
+}
+
+fn acquire_owner_lock(root: &Path) -> Result<File, RuntimeError> {
+    let lock_path = root.join(OWNER_LOCK_FILE_NAME);
+    match std::fs::symlink_metadata(&lock_path) {
+        Ok(metadata) if !metadata.is_file() || metadata.file_type().is_symlink() => {
+            return Err(RuntimeError::InvalidDataRoot);
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(RuntimeError::Io(error)),
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(RuntimeError::Io)?;
+    verify_owner_lock_file_identity(&lock_path, &file)?;
+    match file.try_lock() {
+        Ok(()) => {
+            cleanup_stale_legacy_owner_db(root);
+            Ok(file)
+        }
+        Err(std::fs::TryLockError::WouldBlock) => Err(RuntimeError::OwnerAlreadyActive(
+            "exclusive data-root lock is held".to_owned(),
+        )),
+        Err(std::fs::TryLockError::Error(error)) => Err(RuntimeError::Io(error)),
+    }
+}
+
+fn cleanup_stale_legacy_owner_db(root: &Path) {
+    for suffix in ["", "-journal", "-wal", "-shm"] {
+        let candidate = root.join(format!("{LEGACY_OWNER_LOCK_FILE_NAME}{suffix}"));
+        if let Ok(metadata) = std::fs::symlink_metadata(&candidate)
+            && metadata.is_file()
+            && !metadata.file_type().is_symlink()
+        {
+            let _ = std::fs::remove_file(candidate);
+        }
     }
 }
 
@@ -1107,8 +1140,12 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let root = std::env::temp_dir().join(format!("orchestration-owner-{}", Uuid::now_v7()));
         std::fs::create_dir(&root)?;
+        let legacy_owner_db = root.join(LEGACY_OWNER_LOCK_FILE_NAME);
+        std::fs::write(&legacy_owner_db, b"stale sqlite owner file")?;
         let pg_schema = TestPostgresSchema::create()?;
         let first = OrchestrationRuntime::open(&root, pg_schema.database_url())?;
+        assert!(root.join(OWNER_LOCK_FILE_NAME).is_file());
+        assert!(!legacy_owner_db.exists());
 
         let Err(second_error) = OrchestrationRuntime::open(&root, pg_schema.database_url()) else {
             return Err("expected the second owner to be refused".into());
@@ -1158,6 +1195,49 @@ mod tests {
             Err(RuntimeError::CorruptDestinationIdentity)
         ));
 
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_lock_rejects_symlink_and_post_open_inode_swap()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!(
+            "orchestration-owner-lock-hardening-{}",
+            Uuid::now_v7()
+        ));
+        std::fs::create_dir(&root)?;
+        let lock_path = root.join(OWNER_LOCK_FILE_NAME);
+        let decoy = root.join("decoy.lock");
+        std::fs::write(&decoy, b"decoy")?;
+        symlink(&decoy, &lock_path)?;
+        assert!(matches!(
+            acquire_owner_lock(&root),
+            Err(RuntimeError::InvalidDataRoot)
+        ));
+        std::fs::remove_file(&lock_path)?;
+
+        let file = acquire_owner_lock(&root)?;
+        verify_owner_lock_file_identity(&lock_path, &file)?;
+
+        std::fs::remove_file(&lock_path)?;
+        symlink(&decoy, &lock_path)?;
+        assert!(matches!(
+            verify_owner_lock_file_identity(&lock_path, &file),
+            Err(RuntimeError::InvalidDataRoot)
+        ));
+
+        std::fs::remove_file(&lock_path)?;
+        std::fs::write(&lock_path, b"different-inode")?;
+        assert!(matches!(
+            verify_owner_lock_file_identity(&lock_path, &file),
+            Err(RuntimeError::InvalidDataRoot)
+        ));
+
+        drop(file);
         std::fs::remove_dir_all(root)?;
         Ok(())
     }

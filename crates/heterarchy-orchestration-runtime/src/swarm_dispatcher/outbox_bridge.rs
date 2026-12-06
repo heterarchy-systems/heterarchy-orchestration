@@ -164,7 +164,7 @@ struct MigrationSwarmSettlementCursor {
 /// `DAG_SETTLED_KIND = 5` (and kinds `0..=4`).
 pub struct AutonomyOutboxBridge {
     operations: Arc<Mutex<OperationsCatalog>>,
-    owner_pin: Option<Arc<Mutex<rusqlite::Connection>>>,
+    owner_pin: Option<Arc<std::fs::File>>,
     destination_id: Uuid,
     swarm_cursors: Arc<Mutex<BTreeMap<Uuid, MigrationSwarmSettlementCursor>>>,
 }

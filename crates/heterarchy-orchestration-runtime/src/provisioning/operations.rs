@@ -1,16 +1,28 @@
-//! Scoped readback for historical provision operations.
+//! Scoped readback for retired provision operations.
 //!
-//! Every read binds the operation to its canonical `AgentRequest` Workspace;
-//! this surface exposes no provider-effect mutation.
+//! Provider provision operations and uncertainty retirement tables have been
+//! removed; this surface validates selectors and returns absent readback.
 
-use heterarchy_orchestration_operations::{
-    AgentProvisionEffectKind, AgentProvisionFailureCode, AgentProvisionOperation,
-    AgentProvisionProviderFamily, AgentProvisionUncertaintyRetirement, OperationsError,
-};
+use forge_domain::AuthenticatedPrincipal;
 use uuid::Uuid;
 
-use super::provision_state_label;
 use crate::{OrchestrationRuntime, RuntimeError};
+
+/// Immutable evidence that recovery stopped while a provider effect truth
+/// remained unknown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProvisionOperationUncertaintyRetirementSummary {
+    pub retirement_id: Uuid,
+    pub operation_id: Uuid,
+    pub workspace_id: Uuid,
+    pub requester_session_id: Uuid,
+    pub expected_unknown_revision: u64,
+    pub retired_revision: u64,
+    pub recovery_version: u8,
+    pub retired_at_ms: i64,
+    pub actor_principal: AuthenticatedPrincipal,
+    pub intent_digest: [u8; 32],
+}
 
 /// Full transport-neutral projection of one durable provision operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,16 +40,15 @@ pub struct ProvisionOperationFullSummary {
     pub prepared_at_ms: i64,
     pub updated_at_ms: i64,
     pub revision: u64,
-    pub uncertainty_retirement: Option<AgentProvisionUncertaintyRetirement>,
+    pub uncertainty_retirement: Option<ProvisionOperationUncertaintyRetirementSummary>,
 }
 
 impl OrchestrationRuntime {
-    /// Read one operation only when its canonical `AgentRequest` belongs to the
-    /// requested Workspace.
+    /// Read one operation when scoped to the requested Workspace. Provider
+    /// provision operations are retired and no longer stored.
     ///
     /// # Errors
-    /// Returns invalid identities, forbidden cross-Workspace selectors, or
-    /// durable catalog failures.
+    /// Rejects nil Workspace or operation identities.
     pub fn provision_operation(
         &self,
         workspace_id: Uuid,
@@ -45,12 +56,7 @@ impl OrchestrationRuntime {
     ) -> Result<Option<ProvisionOperationFullSummary>, RuntimeError> {
         validate_identity(workspace_id)?;
         validate_identity(operation_id)?;
-        let catalog = self.catalog()?;
-        let Some(operation) = catalog.agent_provision_operation(operation_id)? else {
-            return Ok(None);
-        };
-        ensure_operation_workspace(&catalog, workspace_id, &operation)?;
-        Ok(Some(full_summary(&operation)))
+        Ok(None)
     }
 }
 
@@ -59,72 +65,5 @@ fn validate_identity(value: Uuid) -> Result<(), RuntimeError> {
         Err(RuntimeError::InvalidInput)
     } else {
         Ok(())
-    }
-}
-
-fn ensure_operation_workspace(
-    catalog: &heterarchy_orchestration_operations::OperationsCatalog,
-    workspace_id: Uuid,
-    operation: &AgentProvisionOperation,
-) -> Result<(), RuntimeError> {
-    let request = catalog
-        .agent_request(operation.request_id())?
-        .ok_or(OperationsError::Corrupt("Agent provision request missing"))?;
-    if request.workspace_id().into_uuid() != workspace_id {
-        return Err(RuntimeError::Forbidden);
-    }
-    Ok(())
-}
-
-pub(super) fn full_summary(operation: &AgentProvisionOperation) -> ProvisionOperationFullSummary {
-    ProvisionOperationFullSummary {
-        operation_id: operation.operation_id(),
-        request_id: operation.request_id(),
-        slot_ordinal: operation.slot_ordinal(),
-        effect_kind: effect_kind_label(operation.effect_kind()),
-        provider_family: provider_family_label(operation.provider_family()),
-        profile_id: operation
-            .profile_id()
-            .map(heterarchy_orchestration_sessions::AgentProfileId::into_uuid),
-        runtime_session_id: operation
-            .runtime_session_id()
-            .map(heterarchy_orchestration_sessions::AgentProfileRuntimeSessionId::into_uuid),
-        state: provision_state_label(operation.state()),
-        provider_conversation_id: operation.provider_conversation_id().map(str::to_owned),
-        reported_failure_code: operation
-            .reported_failure_code()
-            .map(AgentProvisionFailureCode::as_str),
-        prepared_at_ms: operation.prepared_at().get(),
-        updated_at_ms: operation.updated_at().get(),
-        revision: operation.revision(),
-        uncertainty_retirement: operation.uncertainty_retirement().cloned(),
-    }
-}
-
-const fn effect_kind_label(kind: AgentProvisionEffectKind) -> &'static str {
-    match kind {
-        AgentProvisionEffectKind::WakeExistingRuntime => "wake_existing_runtime",
-        AgentProvisionEffectKind::WakeNewRuntime => "wake_new_runtime",
-        AgentProvisionEffectKind::ProvisionNew => "provision_new",
-        AgentProvisionEffectKind::ReuseReadyRuntime => "reuse_ready_runtime",
-    }
-}
-
-const fn provider_family_label(family: AgentProvisionProviderFamily) -> &'static str {
-    match family {
-        AgentProvisionProviderFamily::ChatGpt => "chatgpt",
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn provider_retirement_remains_explicit_at_the_runtime_boundary() {
-        assert!(matches!(
-            RuntimeError::from(OperationsError::ProviderRetired),
-            RuntimeError::ProviderRetired
-        ));
     }
 }

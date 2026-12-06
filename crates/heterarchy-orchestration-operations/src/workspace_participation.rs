@@ -297,13 +297,6 @@ impl OperationsCatalog {
             });
         }
 
-        crate::leadership::work_roster::ensure_identity_admission_open(
-            &tx,
-            workspace_id,
-            profile_link.session_id(),
-            Some(profile_link.profile_id()),
-        )?;
-
         let (participation_id, participation_created) = resolve_or_create_participation(
             &tx,
             workspace_id,

@@ -1,11 +1,8 @@
 //! Orchestration-owned participant, event and inbox persistence.
 //! Imported effect references are migration evidence; Forge retains live work truth.
 mod activation;
-mod adoption;
 mod agent_profile_view;
-mod agent_provision;
 mod agent_request;
-mod agent_request_resolution;
 mod approval;
 mod approval_versions;
 pub mod assignment_execution_snapshot;
@@ -25,7 +22,6 @@ mod effect_binding;
 mod effect_fact;
 mod election_subject;
 mod events;
-pub mod home_acceptance;
 mod import_handoff;
 mod importer;
 mod inbox;
@@ -42,7 +38,6 @@ pub mod reviewer_qualification_rule;
 pub mod swarm;
 pub mod team_expansion;
 pub use team_expansion::{
-    LegacySlotRecoveryCommand, LegacySlotRecoveryIntent, LegacySlotRecoveryReceipt,
     TeamCapacityReceipt, TeamCapacitySetCommand, TeamCapacitySnapshot,
     TeamCreateWithCapacityCommand, TeamExpansionActor, TeamExpansionApprovalSlotPlan,
     TeamExpansionApprovalSlotPlanV3, TeamExpansionDecision, TeamExpansionDecisionCommand,
@@ -74,7 +69,6 @@ mod teams;
 mod wire;
 mod work_credit;
 mod work_credit_subject;
-mod workspace_chat_target;
 pub mod workspace_model_policy;
 mod workspace_participation;
 mod workspace_project;
@@ -115,7 +109,6 @@ pub use mission_evaluation::{
     MissionT2DeferredCheckpoint, MissionWorkUnitId, PositiveWeight,
 };
 
-pub use workspace_chat_target::{WorkspaceChatTarget, WorkspaceChatTargetPage};
 pub use workspace_model_policy::{
     ReplaceWorkspaceModelPolicyCommand, WorkspaceModelPolicyMutation, WorkspaceModelPolicySnapshot,
 };
@@ -130,21 +123,9 @@ pub use agent_profile_view::{
     AgentProfileWorkspaceSessionBindingKind, AgentProfileWorkspaceSessionView,
     MAX_AGENT_PROFILE_VERIFIED_SESSIONS,
 };
-pub use agent_provision::{
-    AgentProvisionDispatch, AgentProvisionDispatchAction, AgentProvisionDispatchOutcome,
-    AgentProvisionEffectKind, AgentProvisionFailureCode, AgentProvisionOperation,
-    AgentProvisionPrepareOutcome, AgentProvisionProviderFamily, AgentProvisionState,
-    AgentProvisionUncertaintyRetirement, AgentProvisionUncertaintyRetirementCommand,
-    AgentProvisionUncertaintyRetirementOutcome, AgentProvisionUncertaintyRetirementTarget,
-};
 pub use agent_request::{
-    AgentRequestCommand, AgentRequestCurrentScopeProfiles, AgentRequestEffectScope,
-    AgentRequestIndependence, AgentRequestIntent, AgentRequestRecord, AgentRequestRequester,
-    AgentRequestState, AgentRequestSubmitOutcome, MAX_AGENT_REQUEST_CURRENT_SCOPE_PROFILES,
-};
-pub use agent_request_resolution::{
-    AgentRequestResolution, AgentRequestResolutionKind, AgentRequestResolutionOutcome,
-    AgentRequestResolutionSelection, AgentRequestResolutionSlot, CommitAgentRequestResolution,
+    AgentRequestCommand, AgentRequestEffectScope, AgentRequestIndependence, AgentRequestIntent,
+    AgentRequestRecord, AgentRequestRequester, AgentRequestState, AgentRequestSubmitOutcome,
 };
 pub use approval::{
     AdmissionIssuance, AdmissionIssuerConfig, ApprovalAutoScope, ApprovalDecisionOutcome,
@@ -168,9 +149,7 @@ pub use binding_observation::{
 };
 pub use binding_rejection::{
     BindingRejectionAttemptDisposition, BindingRejectionAttemptRequest,
-    BindingRejectionAttemptResolution, BindingRejectionSourceRequestPolicy,
-    LegacyBindingRejectionEnvelopePolicy, RegistrationBindingRejectionReceipt,
-    ResolveBindingRejectionAttempt, TrustedLegacyBindingRejectionDeployment,
+    RegistrationBindingRejectionReceipt,
 };
 pub use broker_cluster::{
     BrokerClusterConfig, BrokerClusterNodeProbe, BrokerClusterProbe, BrokerClusterProbeError,
@@ -233,15 +212,6 @@ pub use leadership::confirm_saga::{
     FencedConfirmCommand, FencedConfirmOutcome, LeadershipFenceExecutor, ProductionFence,
     complete_fenced_confirm, replay_fenced_confirm, run_fenced_confirm,
 };
-pub use leadership::work_exchange::{
-    LeadershipWorkExchangePage, LeadershipWorkExchangeReason, LeadershipWorkExchangeRecord,
-    LeadershipWorkExchangeState,
-};
-pub use leadership::work_roster::{
-    LeadershipWorkRoster, LeadershipWorkRosterBinding, LeadershipWorkRosterBindingOrigin,
-    LeadershipWorkRosterDispatch, LeadershipWorkRosterPrepareOutcome, LeadershipWorkRosterSession,
-    LeadershipWorkRosterSide, LeadershipWorkRosterState,
-};
 pub use leadership::{
     BALLOT_WINDOW_MS, BallotChoice, BallotReceipt, CastBallotCommand, CloseElectionCommand,
     ConfirmBootstrapEvidenceCommand, ConfirmPendingBootstrapCommand, CurrentLeadershipAuthority,
@@ -258,22 +228,12 @@ pub use membership::{
     MembershipCommitReceipt, VisibleLogicalEvent, VisibleLogicalMember, VisibleLogicalReceipt,
 };
 pub use operational_actor::OperationalActor;
-pub use operational_messages::governance::{
-    GovernanceInvitation, GovernanceInvitationPhase, GovernanceInvitationQueueOutcome,
-};
 pub use operational_messages::{
-    AppendWorkspaceMessageCommand, EnqueueProviderMessageCommand, IncomingProviderMessageOutcome,
-    MAX_MESSAGE_BODY_BYTES, MAX_MESSAGE_PAGE_SIZE, MAX_PROVIDER_ID_BYTES,
-    MAX_PROVIDER_MESSAGE_JSON_BYTES, MessageAppendOutcome, MessageAuthor, MessageChannel,
-    MessageContext, MessageId, MessageOrigin, MessagePage, MessageReadScope,
-    NodeMessageRouteTarget, NodeMessageRouteWitness, ProviderMessageDeliveryReceipt,
-    ProviderMessageDispatch, ProviderMessageDispatchAction, ProviderMessageDispatchOutcome,
-    ProviderMessageInFlightPage, ProviderMessageOutbox, ProviderMessageQueueOutcome,
-    ProviderMessageSource, ProviderMessageState, ProviderMessageTarget,
-    ProviderMessageUnknownIsolationCommand, ProviderMessageUnknownIsolationReason,
-    ProviderMessageUnknownIsolationReceipt, ProviderTurnObservation,
-    RecordIncomingProviderMessageCommand, WorkspaceMessage, provider_message_text,
-    validate_chat_text,
+    AppendWorkspaceMessageCommand, MAX_MESSAGE_BODY_BYTES, MAX_MESSAGE_PAGE_SIZE,
+    MAX_PROVIDER_ID_BYTES, MAX_PROVIDER_MESSAGE_JSON_BYTES, MessageAppendOutcome, MessageAuthor,
+    MessageChannel, MessageContext, MessageId, MessageOrigin, MessagePage, MessageReadScope,
+    NodeMessageRouteTarget, NodeMessageRouteWitness, ProviderMessageSource, ProviderMessageState,
+    WorkspaceMessage, validate_chat_text,
 };
 pub use presence::{LogicalPresenceSnapshot, LogicalPresenceTarget, LogicalPresenceTouch};
 pub use reviewer_assignment::{
@@ -357,14 +317,6 @@ pub enum OperationsError {
         #[source]
         source: rusqlite::Error,
     },
-    #[error(
-        "operations Home acceptance {acceptance_id} commit is unconfirmed; read back the same identity"
-    )]
-    HomeAcceptanceCommitUnconfirmed {
-        acceptance_id: uuid::Uuid,
-        #[source]
-        source: rusqlite::Error,
-    },
     #[error("operations import {migration_id} commit is unconfirmed; read the same identity")]
     CommitUnconfirmed {
         migration_id: uuid::Uuid,
@@ -393,12 +345,6 @@ pub enum OperationsError {
         "operations binding rejection {request_id} commit is unconfirmed; read the same identity"
     )]
     BindingRejectionCommitUnconfirmed {
-        request_id: uuid::Uuid,
-        #[source]
-        source: rusqlite::Error,
-    },
-    #[error("legacy adoption {request_id} commit is unconfirmed; read the same adoption identity")]
-    AdoptionCommitUnconfirmed {
         request_id: uuid::Uuid,
         #[source]
         source: rusqlite::Error,
@@ -475,24 +421,6 @@ pub enum OperationsError {
         #[source]
         source: rusqlite::Error,
     },
-    #[error(
-        "Agent provision operation {operation_id} commit is unconfirmed; read back the same operation identity"
-    )]
-    AgentProvisionCommitUnconfirmed {
-        operation_id: uuid::Uuid,
-        #[source]
-        source: rusqlite::Error,
-    },
-    #[error(
-        "Agent provision uncertainty retirement {retirement_id} for operation {operation_id} commit is unconfirmed in catalog {destination_id}; query the same operation identity before retrying"
-    )]
-    AgentProvisionUncertaintyRetirementCommitUnconfirmed {
-        operation_id: uuid::Uuid,
-        retirement_id: uuid::Uuid,
-        destination_id: uuid::Uuid,
-        #[source]
-        source: rusqlite::Error,
-    },
     #[error("operations commit is unconfirmed for Workspace {workspace_id}, request {request_id}")]
     OperationCommitUnconfirmed {
         workspace_id: forge_domain::WorkspaceId,
@@ -516,8 +444,6 @@ pub enum OperationsError {
     Corrupt(&'static str),
     #[error("operations request conflicts: {0}")]
     Conflict(&'static str),
-    #[error("ChatGPT provider operations are retired")]
-    ProviderRetired,
     #[error("operations projection requires source resynchronization: {0}")]
     ResyncRequired(&'static str),
     #[error("operations bound exceeded: {0}")]

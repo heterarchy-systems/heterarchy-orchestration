@@ -27,45 +27,21 @@ pub mod test_postgres;
 
 pub use catalog::{
     AGENT_SESSION_APPLICATION_ID, AGENT_SESSION_SCHEMA_VERSION, AgentSessionCatalog,
-    AgentSessionCatalogError, HomeAcceptanceOperationsAdmission,
-    HomeAcceptanceOperationsResolution, HomeAcceptanceSessionAcquireOutcome,
-    HomeAcceptanceSessionError, HomeAcceptanceSessionHoldReference, HomeAcceptanceSessionIntent,
-    HomeAcceptanceSessionPendingPage, HomeAcceptanceSessionRecord, HomeAcceptanceSessionResolution,
-    HomeAcceptanceSessionState,
+    AgentSessionCatalogError,
 };
 pub use identity_mapping::{AgentIdentityMappingError, link_existing_logical_session};
 pub use pg_worker::{PgUrlError, parse_postgres_url};
-pub use profile_catalog::MAX_AGENT_PROFILE_RUNTIME_SESSIONS;
 pub use profile_catalog::{
     AGENT_PROFILE_APPLICATION_ID, AGENT_PROFILE_SCHEMA_VERSION, AgentProfile, AgentProfileCatalog,
-    AgentProfileCreateOutcome, AgentProfileCreationOrigin, AgentProfileDeletionCommand,
-    AgentProfileDeletionIntent, AgentProfileDeletionIntentPage, AgentProfileDeletionManifest,
-    AgentProfileDeletionRuntimeEntry, AgentProfileDeletionRuntimeEntryPage,
-    AgentProfileDeletionRuntimeTarget, AgentProfileError, AgentProfileId,
+    AgentProfileCreateOutcome, AgentProfileCreationOrigin, AgentProfileError, AgentProfileId,
     AgentProfileLifecycleState, AgentProfileLogicalSessionLink,
     AgentProfileLogicalSessionLinkOutcome, AgentProfileOperationalState,
-    AgentProfileProviderFamily, AgentProfileRevision, AgentProfileRuntimeSession,
-    AgentProfileRuntimeSessionCreateOutcome, AgentProfileRuntimeSessionHistory,
-    AgentProfileRuntimeSessionId, AgentProfileRuntimeSessionPage,
-    AgentProfileRuntimeSessionRevision, AgentProfileRuntimeSessionState, CliEngine,
-    CreateAgentProfile, CreateAgentProfileRuntimeSession, ExecutionPreference,
-    ProfileConfiguration, ProfileMutation, ProfileMutationCommand, ProfileMutationKind,
-    ProfileMutationReceipt, RolePromptDigest, is_retired_model_id,
+    AgentProfileProviderFamily, AgentProfileRevision, CliEngine, CreateAgentProfile,
+    ExecutionPreference, ProfileConfiguration, ProfileMutation, ProfileMutationCommand,
+    ProfileMutationKind, ProfileMutationReceipt, RolePromptDigest, is_retired_model_id,
 };
 pub use profile_catalog::{
     AgentProfileLogicalSessionHistory, MAX_AGENT_PROFILE_LOGICAL_SESSION_LINKS,
-};
-pub use profile_catalog::{
-    AgentProfileResolutionClaim, AgentProfileResolutionClaimCommand,
-    AgentProfileResolutionClaimKind, AgentProfileResolutionClaimTarget,
-    AgentProfileResolverAvailability, AgentProfileResolverCandidate,
-    AgentProfileResolverCandidates, MAX_AGENT_PROFILE_RESOLVER_CANDIDATES,
-};
-pub use profile_catalog::{
-    HomeAcceptanceProfileAcquireOutcome, HomeAcceptanceProfileError, HomeAcceptanceProfileIntent,
-    HomeAcceptanceProfileOperationsAdmission, HomeAcceptanceProfileOperationsResolution,
-    HomeAcceptanceProfilePendingPage, HomeAcceptanceProfilePinRecord,
-    HomeAcceptanceProfilePinReference, HomeAcceptanceProfileState,
 };
 
 /// Authoritative PostgreSQL logical session catalog binding; no cached session decisions.
@@ -171,47 +147,7 @@ fn map_catalog_error(error: &AgentSessionCatalogError) -> ControlError {
         | AgentSessionCatalogError::ForeignPrincipal(_) => AgentSessionAuthorityFailure::NotFound,
         AgentSessionCatalogError::SessionIdConflict(_)
         | AgentSessionCatalogError::RevisionConflict(_)
-        | AgentSessionCatalogError::HomeAcceptancePending(_)
         | AgentSessionCatalogError::Transition(_) => AgentSessionAuthorityFailure::Conflict,
-        AgentSessionCatalogError::HomeAcceptance(source)
-            if matches!(
-                source.as_ref(),
-                HomeAcceptanceSessionError::Conflict
-                    | HomeAcceptanceSessionError::InvalidIntent(_)
-                    | HomeAcceptanceSessionError::InvalidResolution(_)
-                    | HomeAcceptanceSessionError::PageSize
-            ) =>
-        {
-            AgentSessionAuthorityFailure::Conflict
-        }
-        AgentSessionCatalogError::HomeAcceptance(source)
-            if matches!(
-                source.as_ref(),
-                HomeAcceptanceSessionError::Session(source)
-                    if matches!(
-                        source.as_ref(),
-                        AgentSessionCatalogError::SessionMissing(_)
-                            | AgentSessionCatalogError::ForeignPrincipal(_)
-                    )
-            ) =>
-        {
-            AgentSessionAuthorityFailure::NotFound
-        }
-        AgentSessionCatalogError::HomeAcceptance(source)
-            if matches!(
-                source.as_ref(),
-                HomeAcceptanceSessionError::Session(source)
-                    if matches!(
-                        source.as_ref(),
-                        AgentSessionCatalogError::SessionIdConflict(_)
-                            | AgentSessionCatalogError::RevisionConflict(_)
-                            | AgentSessionCatalogError::HomeAcceptancePending(_)
-                            | AgentSessionCatalogError::Transition(_)
-                    )
-            ) =>
-        {
-            AgentSessionAuthorityFailure::Conflict
-        }
         _ => AgentSessionAuthorityFailure::Unavailable,
     }
     .into_control_error()

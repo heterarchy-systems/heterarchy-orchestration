@@ -1973,13 +1973,15 @@ mod tests {
     impl VarTmpForgeRoot {
         fn new(label: &str) -> TestResult<Self> {
             use std::os::unix::fs::PermissionsExt;
-            let raw = std::env::var_os("HETERARCHY_TEST_WORKTREE_ROOT")
-                .map_or_else(std::env::temp_dir, PathBuf::from)
-                .join(format!(
-                    "heterarchy-forge-{label}-{}-{}",
-                    std::process::id(),
-                    Uuid::now_v7()
-                ));
+            let base = std::env::var_os("HETERARCHY_TEST_WORKTREE_ROOT")
+                .map(PathBuf::from)
+                .filter(|path| !path.starts_with("/Volumes/256.SSD/RustBuild"))
+                .unwrap_or_else(|| PathBuf::from("/var/tmp"));
+            let raw = base.join(format!(
+                "heterarchy-forge-{label}-{}-{}",
+                std::process::id(),
+                Uuid::now_v7()
+            ));
             fs::create_dir_all(&raw)?;
             fs::set_permissions(&raw, fs::Permissions::from_mode(0o700))?;
             Ok(Self(raw.canonicalize()?))

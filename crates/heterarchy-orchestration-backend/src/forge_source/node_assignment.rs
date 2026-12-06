@@ -254,16 +254,6 @@ impl NodeAssignmentObservation {
             heterarchy_orchestration_runtime::chat::ChatSourceObservation {
                 scope: node.scope,
                 current_dag_revision: node.current_dag_revision,
-                assignment: self.assignment.map(|assignment| {
-                    heterarchy_orchestration_runtime::chat::ChatSourceAssignment {
-                        id: assignment.id(),
-                        revision: assignment.revision(),
-                        target_agent_id: assignment.target_agent_id(),
-                        target_session_id: assignment.target_session_id(),
-                        state: assignment.state(),
-                        cancellation_requested: assignment.cancellation_requested(),
-                    }
-                }),
             },
         )
     }

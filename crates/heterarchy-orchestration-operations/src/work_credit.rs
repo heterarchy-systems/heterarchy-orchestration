@@ -1303,9 +1303,6 @@ macro_rules! fulfillment_attribution_sql {
            WHERE workspace_id=?1 AND phase=3
            UNION ALL
            SELECT workspace_id,activity_id,agent_id,session_id,participant_id
-           FROM ops_legacy_adoptions WHERE workspace_id=?1
-           UNION ALL
-           SELECT workspace_id,activity_id,agent_id,session_id,participant_id
            FROM ops_logical_departures WHERE workspace_id=?1
          ),
          ledger AS (

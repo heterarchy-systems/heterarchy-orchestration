@@ -69,7 +69,9 @@ struct TestNonSsdScratch(PathBuf);
 impl TestNonSsdScratch {
     fn new(label: &str) -> Result<Self, std::io::Error> {
         let base = std::env::var_os("HETERARCHY_TEST_WORKTREE_ROOT")
-            .map_or_else(std::env::temp_dir, PathBuf::from);
+            .map(PathBuf::from)
+            .filter(|path| !path.starts_with("/Volumes/256.SSD/RustBuild"))
+            .unwrap_or_else(|| PathBuf::from("/var/tmp"));
         let path = base.join(format!("swarm-disp-{label}-{}", Uuid::now_v7()));
         std::fs::create_dir_all(&path)?;
         Ok(Self(path))

@@ -799,7 +799,7 @@ fn schema_v1_migrates_in_place_to_v2_preserving_sessions_turns_and_reconciling_r
     let store = DiscussionStore::open(dir.path(), 1_700_000_500_000)?;
     let verify_conn = Connection::open(&db_path)?;
     let ver: i32 = verify_conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    assert_eq!(ver, 7);
+    assert_eq!(ver, 8);
 
     let done = store
         .get_session("disc-v1-done")?
@@ -2484,7 +2484,7 @@ fn schema_v3_migrates_idempotently_to_v4_on_startup() -> TestResult {
     let store = DiscussionStore::open(dir.path(), 1_700_000_600_000)?;
     let verify_conn = Connection::open(&db_path)?;
     let ver: i32 = verify_conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    assert_eq!(ver, 7);
+    assert_eq!(ver, 8);
     assert!(store.list_sessions(None)?.is_empty());
     Ok(())
 }
@@ -4955,7 +4955,9 @@ async fn multiparty_stuck_legacy_followup_shape_recovers_into_epoch2() -> TestRe
     let followup = "후속 질문: 소규모 팀에도 적용되나요";
     {
         let conn = Connection::open(dir.path().join("discussions.sqlite3"))?;
-        conn.execute_batch("ALTER TABLE discussion_sessions DROP COLUMN epoch_archives_json;")?;
+        conn.execute_batch(
+            "ALTER TABLE discussion_sessions DROP COLUMN epoch_archives_json; PRAGMA user_version = 6;",
+        )?;
         let steps_json: String = conn.query_row(
             "SELECT steps_json FROM discussion_sessions WHERE session_id = ?1",
             [&sid],

@@ -26,8 +26,6 @@ use std::{
 };
 use uuid::Uuid;
 
-mod home_acceptance;
-
 type SourceDispatchResult<T = ()> = Result<T, Box<dyn Error>>;
 
 const SOURCE_BACKEND: Uuid = Uuid::from_u128(0xA100);

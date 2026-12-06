@@ -1,9 +1,6 @@
 //! Historical exact Forge node-route evidence for chat recovery.
 
-use forge_domain::{
-    AgentAssignmentId, AgentAssignmentRevision, AgentAssignmentState, AgentInstanceId,
-    AgentSessionId, DagRevisionNumber,
-};
+use forge_domain::DagRevisionNumber;
 use heterarchy_orchestration_operations::{
     NodeMessageRouteTarget, NodeMessageRouteWitness, NodeTeamBindingScope, OperationalActor,
 };
@@ -34,23 +31,6 @@ pub enum ChatNodeTarget {
     },
 }
 
-/// Current assignment details returned by the trusted Forge source adapter.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ChatSourceAssignment {
-    /// Exact Forge assignment identity.
-    pub id: AgentAssignmentId,
-    /// Exact Forge assignment revision.
-    pub revision: AgentAssignmentRevision,
-    /// Assigned Forge Agent identity.
-    pub target_agent_id: AgentInstanceId,
-    /// Assigned logical Agent Session.
-    pub target_session_id: AgentSessionId,
-    /// Assignment lifecycle state observed from Forge.
-    pub state: AgentAssignmentState,
-    /// Whether Forge has requested cancellation for this assignment.
-    pub cancellation_requested: bool,
-}
-
 /// Typed in-process Forge evidence for one exact historical node scope.
 ///
 /// This is an adapter-to-Runtime value, never a deserialized HTTP request field.
@@ -60,8 +40,6 @@ pub struct ChatSourceObservation {
     pub scope: NodeTeamBindingScope,
     /// Current DAG revision observed alongside the requested node.
     pub current_dag_revision: DagRevisionNumber,
-    /// Assignment attached to the requested node, when one exists.
-    pub assignment: Option<ChatSourceAssignment>,
 }
 
 impl ChatNodeTarget {

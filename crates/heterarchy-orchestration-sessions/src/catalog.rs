@@ -22,29 +22,22 @@ use uuid::Uuid;
 
 use crate::pg_worker::{PgWorker, PgWorkerError, is_unique_violation};
 
-mod home_acceptance;
 mod sql;
-pub use home_acceptance::{
-    HomeAcceptanceOperationsAdmission, HomeAcceptanceOperationsResolution,
-    HomeAcceptanceSessionAcquireOutcome, HomeAcceptanceSessionError,
-    HomeAcceptanceSessionHoldReference, HomeAcceptanceSessionIntent,
-    HomeAcceptanceSessionPendingPage, HomeAcceptanceSessionRecord, HomeAcceptanceSessionResolution,
-    HomeAcceptanceSessionState,
-};
 use sql::{
     ADVISORY_LOCK_SQL, AGENT_SESSIONS_INDEX_SQL, AGENT_SESSIONS_TABLE_EXISTS_SQL,
     AGENT_SESSIONS_TABLE_SQL, CLOSE_SESSION_SQL, INSERT_SESSION_SQL, LOAD_SESSION_FOR_UPDATE_SQL,
-    LOAD_SESSION_SQL, SCHEMA_MIGRATIONS_EXISTS_SQL, SCHEMA_MIGRATIONS_TABLE_SQL,
-    SELECT_SCHEMA_VERSION_SQL, SELECT_SESSION_ID_BY_REQUEST_ANY_PRINCIPAL_SQL,
-    SELECT_SESSION_ID_BY_REQUEST_SQL, UPSERT_SCHEMA_VERSION_SQL,
+    LOAD_SESSION_SQL, MIGRATE_V1_TO_V2_SQL, SCHEMA_MIGRATIONS_EXISTS_SQL,
+    SCHEMA_MIGRATIONS_TABLE_SQL, SELECT_SCHEMA_VERSION_SQL,
+    SELECT_SESSION_ID_BY_REQUEST_ANY_PRINCIPAL_SQL, SELECT_SESSION_ID_BY_REQUEST_SQL,
+    UPSERT_SCHEMA_VERSION_SQL,
 };
 
 /// Advisory lock / application identifier for the logical Agent session catalog.
 pub const AGENT_SESSION_APPLICATION_ID: i64 = 0x4846_4153;
 /// Canonical schema version for the logical Agent session catalog.
-pub const AGENT_SESSION_SCHEMA_VERSION: i64 = 1;
+pub const AGENT_SESSION_SCHEMA_VERSION: i64 = 2;
 const SCHEMA_COMPONENT: &str = "agent_sessions";
-const SCHEMA_VERSION_I32: i32 = 1;
+const SCHEMA_VERSION_I32: i32 = 2;
 const UUID_BYTES: usize = 16;
 
 /// PostgreSQL-backed app-global logical Agent session catalog.
@@ -304,7 +297,6 @@ impl AgentSessionCatalog {
             if current.principal() != principal {
                 return Err(AgentSessionCatalogError::ForeignPrincipal(id));
             }
-            home_acceptance::ensure_session_unpinned(&mut transaction, id)?;
             let closed = current.close(expected_revision, observed_at)?;
             let (principal_kind, principal_id) = encode_principal(principal);
             let id_bytes = id.into_uuid().into_bytes();
@@ -377,52 +369,8 @@ fn initialize_or_validate(client: &mut postgres::Client) -> Result<(), AgentSess
         .map(|row| row.get::<_, i32>(0));
 
     match existing_version {
-        None => {
-            let has_sessions: bool = transaction
-                .query_one(AGENT_SESSIONS_TABLE_EXISTS_SQL, &[])
-                .map_err(|error| {
-                    AgentSessionCatalogError::Postgres(crate::pg_worker::redact_pg_error(
-                        "session catalog query",
-                        &error,
-                    ))
-                })?
-                .get(0);
-            if has_sessions {
-                return Err(AgentSessionCatalogError::Schema(
-                    "agent_sessions exists without schema version metadata",
-                ));
-            }
-            transaction
-                .batch_execute(AGENT_SESSIONS_TABLE_SQL)
-                .map_err(|error| {
-                    AgentSessionCatalogError::Postgres(crate::pg_worker::redact_pg_error(
-                        "session catalog query",
-                        &error,
-                    ))
-                })?;
-            transaction
-                .batch_execute(AGENT_SESSIONS_INDEX_SQL)
-                .map_err(|error| {
-                    AgentSessionCatalogError::Postgres(crate::pg_worker::redact_pg_error(
-                        "session catalog query",
-                        &error,
-                    ))
-                })?;
-            home_acceptance::schema::create_schema(&mut transaction)
-                .map_err(|error| AgentSessionCatalogError::HomeAcceptance(Box::new(error)))?;
-            let now_ms = current_unix_millis();
-            transaction
-                .execute(
-                    UPSERT_SCHEMA_VERSION_SQL,
-                    &[&SCHEMA_COMPONENT, &SCHEMA_VERSION_I32, &now_ms],
-                )
-                .map_err(|error| {
-                    AgentSessionCatalogError::Postgres(crate::pg_worker::redact_pg_error(
-                        "session catalog query",
-                        &error,
-                    ))
-                })?;
-        }
+        None => initialize_fresh_schema(&mut transaction)?,
+        Some(1) => migrate_v1_to_v2(&mut transaction)?,
         Some(SCHEMA_VERSION_I32) => {
             validate_schema(&mut transaction)?;
         }
@@ -437,6 +385,75 @@ fn initialize_or_validate(client: &mut postgres::Client) -> Result<(), AgentSess
             &error,
         ))
     })?;
+    Ok(())
+}
+
+fn initialize_fresh_schema(
+    transaction: &mut postgres::Transaction<'_>,
+) -> Result<(), AgentSessionCatalogError> {
+    let has_sessions: bool = transaction
+        .query_one(AGENT_SESSIONS_TABLE_EXISTS_SQL, &[])
+        .map_err(|error| {
+            AgentSessionCatalogError::Postgres(crate::pg_worker::redact_pg_error(
+                "session catalog query",
+                &error,
+            ))
+        })?
+        .get(0);
+    if has_sessions {
+        return Err(AgentSessionCatalogError::Schema(
+            "agent_sessions exists without schema version metadata",
+        ));
+    }
+    transaction
+        .batch_execute(AGENT_SESSIONS_TABLE_SQL)
+        .map_err(|error| {
+            AgentSessionCatalogError::Postgres(crate::pg_worker::redact_pg_error(
+                "session catalog query",
+                &error,
+            ))
+        })?;
+    transaction
+        .batch_execute(AGENT_SESSIONS_INDEX_SQL)
+        .map_err(|error| {
+            AgentSessionCatalogError::Postgres(crate::pg_worker::redact_pg_error(
+                "session catalog query",
+                &error,
+            ))
+        })?;
+    record_schema_version(transaction)
+}
+
+fn migrate_v1_to_v2(
+    transaction: &mut postgres::Transaction<'_>,
+) -> Result<(), AgentSessionCatalogError> {
+    transaction
+        .batch_execute(MIGRATE_V1_TO_V2_SQL)
+        .map_err(|error| {
+            AgentSessionCatalogError::Postgres(crate::pg_worker::redact_pg_error(
+                "session catalog query",
+                &error,
+            ))
+        })?;
+    record_schema_version(transaction)?;
+    validate_schema(transaction)
+}
+
+fn record_schema_version(
+    transaction: &mut postgres::Transaction<'_>,
+) -> Result<(), AgentSessionCatalogError> {
+    let now_ms = current_unix_millis();
+    transaction
+        .execute(
+            UPSERT_SCHEMA_VERSION_SQL,
+            &[&SCHEMA_COMPONENT, &SCHEMA_VERSION_I32, &now_ms],
+        )
+        .map_err(|error| {
+            AgentSessionCatalogError::Postgres(crate::pg_worker::redact_pg_error(
+                "session catalog query",
+                &error,
+            ))
+        })?;
     Ok(())
 }
 
@@ -513,8 +530,6 @@ pub(super) fn validate_schema(
     if !has_sessions {
         return Err(AgentSessionCatalogError::Schema("agent_sessions"));
     }
-    home_acceptance::schema::validate_schema(client)
-        .map_err(|error| AgentSessionCatalogError::HomeAcceptance(Box::new(error)))?;
     Ok(())
 }
 
@@ -720,10 +735,6 @@ pub enum AgentSessionCatalogError {
     InvalidDatabaseUrl,
     #[error("Agent session catalog schema version {0} is unsupported")]
     UnsupportedSchemaVersion(i32),
-    #[error(transparent)]
-    HomeAcceptance(#[from] Box<HomeAcceptanceSessionError>),
-    #[error("Agent session has a pending Home acceptance hold: {0}")]
-    HomeAcceptancePending(AgentSessionId),
     #[error("Agent session catalog is missing or has invalid schema object {0}")]
     Schema(&'static str),
     #[error("Agent session catalog integrity check failed")]
@@ -1000,16 +1011,48 @@ mod tests {
         let catalog = AgentSessionCatalog::open(schema.database_url())?;
         drop(catalog);
         schema.exec_sql(
-            "UPDATE orchestration_schema_migrations SET schema_version = 2 WHERE component = 'agent_sessions'",
+            "UPDATE orchestration_schema_migrations SET schema_version = 99 WHERE component = 'agent_sessions'",
         )?;
         assert!(matches!(
             AgentSessionCatalog::open_existing_read_only(schema.database_url()),
-            Err(AgentSessionCatalogError::UnsupportedSchemaVersion(2))
+            Err(AgentSessionCatalogError::UnsupportedSchemaVersion(99))
         ));
         assert!(matches!(
             AgentSessionCatalog::open(schema.database_url()),
-            Err(AgentSessionCatalogError::UnsupportedSchemaVersion(2))
+            Err(AgentSessionCatalogError::UnsupportedSchemaVersion(99))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn v1_catalog_migrates_to_v2_dropping_home_acceptance_pins_losslessly()
+    -> Result<(), Box<dyn Error>> {
+        let schema = TestPostgresSchema::create()?;
+        let owner = token_principal(60);
+        let mut catalog = AgentSessionCatalog::open(schema.database_url())?;
+        let opened = catalog.open_session(&command(61, 62, owner, 10)?)?;
+        drop(catalog);
+
+        schema.exec_sql(
+            "CREATE TABLE home_acceptance_session_pins (acceptance_id BYTEA PRIMARY KEY);
+             UPDATE orchestration_schema_migrations SET schema_version = 1 WHERE component = 'agent_sessions';",
+        )?;
+
+        let reopened = AgentSessionCatalog::open(schema.database_url())?;
+        assert_eq!(
+            reopened.resolve(opened.session().id(), owner)?,
+            Some(opened.session().clone())
+        );
+        let pins_exist: bool = reopened.worker.exec(|client| -> Result<bool, AgentSessionCatalogError> {
+            Ok(client
+                .query_one(
+                    "SELECT to_regclass(format('%I.home_acceptance_session_pins', current_schema())) IS NOT NULL",
+                    &[],
+                )
+                .map_err(|error| AgentSessionCatalogError::Postgres(error.to_string()))?
+                .get(0))
+        })?;
+        assert!(!pins_exist);
         Ok(())
     }
 

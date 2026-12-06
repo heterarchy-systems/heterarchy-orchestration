@@ -3549,9 +3549,11 @@ mod client_and_cli_e2e {
 
     impl VarTmpDir {
         fn create(label: &str) -> TestResult<Self> {
-            let raw = std::env::var_os("HETERARCHY_TEST_WORKTREE_ROOT")
-                .map_or_else(std::env::temp_dir, PathBuf::from)
-                .join(format!("{label}-{}-{}", std::process::id(), Uuid::now_v7()));
+            let base = std::env::var_os("HETERARCHY_TEST_WORKTREE_ROOT")
+                .map(PathBuf::from)
+                .filter(|path| !path.starts_with("/Volumes/256.SSD/RustBuild"))
+                .unwrap_or_else(|| PathBuf::from("/var/tmp"));
+            let raw = base.join(format!("{label}-{}-{}", std::process::id(), Uuid::now_v7()));
             fs::create_dir_all(&raw)?;
             fs::set_permissions(&raw, fs::Permissions::from_mode(0o700))?;
             Ok(Self(raw.canonicalize()?))
@@ -4776,13 +4778,15 @@ mod live_east_west_bridge_e2e {
 
     impl VarTmpScratch {
         fn create(label: &str) -> TestResult<Self> {
-            let raw = std::env::var_os("HETERARCHY_TEST_WORKTREE_ROOT")
-                .map_or_else(std::env::temp_dir, PathBuf::from)
-                .join(format!(
-                    "heterarchy-{label}-{}-{}",
-                    std::process::id(),
-                    Uuid::now_v7()
-                ));
+            let base = std::env::var_os("HETERARCHY_TEST_WORKTREE_ROOT")
+                .map(PathBuf::from)
+                .filter(|path| !path.starts_with("/Volumes/256.SSD/RustBuild"))
+                .unwrap_or_else(|| PathBuf::from("/var/tmp"));
+            let raw = base.join(format!(
+                "heterarchy-{label}-{}-{}",
+                std::process::id(),
+                Uuid::now_v7()
+            ));
             fs::create_dir_all(&raw)?;
             fs::set_permissions(&raw, fs::Permissions::from_mode(0o700))?;
             Ok(Self(raw.canonicalize()?))

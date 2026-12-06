@@ -193,22 +193,6 @@ fn runtime_classification(error: &RuntimeError) -> (StatusCode, &'static str, &'
             StatusCode::CONFLICT, LaneError::COMMITTED_BUT_UNCONFIRMED,
             "Read the same Profile mutation receipt before retrying.", false,
         ),
-        RuntimeError::ProfileCatalog(
-            heterarchy_orchestration_sessions::AgentProfileError::HomeAcceptanceProfileCommitUnconfirmed { .. }
-            | heterarchy_orchestration_sessions::AgentProfileError::HomeAcceptanceProfileReadbackRequired { .. },
-        ) => (
-            StatusCode::CONFLICT, LaneError::COMMITTED_BUT_UNCONFIRMED,
-            "Read the same Home acceptance Profile pin before continuing.", false,
-        ),
-        RuntimeError::SessionCatalog(
-            heterarchy_orchestration_sessions::AgentSessionCatalogError::HomeAcceptance(source),
-        ) if matches!(source.as_ref(),
-            heterarchy_orchestration_sessions::HomeAcceptanceSessionError::CommitUnconfirmed { .. }
-            | heterarchy_orchestration_sessions::HomeAcceptanceSessionError::ReadbackRequired { .. }
-        ) => (
-            StatusCode::CONFLICT, LaneError::COMMITTED_BUT_UNCONFIRMED,
-            "Read the same Home acceptance Session hold before continuing.", false,
-        ),
         RuntimeError::SourceAuthorityUnavailable => (StatusCode::SERVICE_UNAVAILABLE,"WORKSPACE_SCOPE_UNAVAILABLE","The exact source scope authority is unavailable.",true),
         RuntimeError::Forbidden => (
             StatusCode::FORBIDDEN,
@@ -307,12 +291,6 @@ fn chat_classification(
         }
         ChatError::ReplayConflict => runtime_classification(&RuntimeError::Conflict),
         ChatError::Runtime(error) => runtime_classification(error),
-        ChatError::Operations(OperationsError::ProviderRetired) => (
-            StatusCode::GONE,
-            "PROVIDER_RETIRED",
-            "Provider-backed effects have been retired.",
-            false,
-        ),
         ChatError::Operations(error) if operations_commit_unconfirmed(error) => (
             StatusCode::CONFLICT,
             LaneError::COMMITTED_BUT_UNCONFIRMED,
@@ -365,7 +343,6 @@ fn operations_commit_unconfirmed(source: &OperationsError) -> bool {
             | OperationsError::LeadershipCommitUnconfirmed { .. }
             | OperationsError::LeadershipFenceUnconfirmed { .. }
             | OperationsError::AgentRequestCommitUnconfirmed { .. }
-            | OperationsError::AgentProvisionCommitUnconfirmed { .. }
             | OperationsError::BindingRejectionCommitUnconfirmed { .. }
     )
 }
@@ -414,60 +391,6 @@ mod tests {
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(body.code, "UNSUPPORTED_BINDING_REJECTION_TARGET");
         assert!(!body.retryable);
-    }
-
-    #[test]
-    fn home_profile_pin_conflict_is_not_a_store_outage() {
-        let error = RuntimeError::from(
-            heterarchy_orchestration_sessions::AgentProfileError::HomeAcceptanceProfilePinned,
-        );
-        let (status, body) = runtime_error_response(&error);
-        assert_eq!(status, StatusCode::CONFLICT);
-        assert_eq!(body.code, "ORCHESTRATION_CONFLICT");
-        assert!(!body.retryable);
-    }
-
-    #[test]
-    fn home_owner_uncertain_mutations_require_exact_readback() {
-        use heterarchy_orchestration_sessions::{
-            AgentProfileError, AgentSessionCatalogError, HomeAcceptanceSessionError,
-        };
-        let acceptance_id = Uuid::from_u128(8);
-        let errors = [
-            RuntimeError::ProfileCatalog(
-                AgentProfileError::HomeAcceptanceProfileCommitUnconfirmed {
-                    acceptance_id,
-                    detail: "synthetic profile commit failure".to_owned(),
-                },
-            ),
-            RuntimeError::ProfileCatalog(
-                AgentProfileError::HomeAcceptanceProfileReadbackRequired {
-                    acceptance_id,
-                    source: Box::new(AgentProfileError::Corrupt("synthetic readback failure")),
-                },
-            ),
-            RuntimeError::SessionCatalog(AgentSessionCatalogError::HomeAcceptance(Box::new(
-                HomeAcceptanceSessionError::CommitUnconfirmed {
-                    acceptance_id,
-                    detail: "synthetic session commit failure".to_owned(),
-                },
-            ))),
-            RuntimeError::SessionCatalog(AgentSessionCatalogError::HomeAcceptance(Box::new(
-                HomeAcceptanceSessionError::ReadbackRequired {
-                    acceptance_id,
-                    source: Box::new(AgentSessionCatalogError::Schema(
-                        "synthetic readback failure",
-                    )),
-                },
-            ))),
-        ];
-        for error in errors {
-            let (status, body) = runtime_error_response(&error);
-            assert_eq!(status, StatusCode::CONFLICT);
-            assert_eq!(body.code, "COMMITTED_BUT_UNCONFIRMED");
-            assert!(!body.retryable);
-            assert!(!body.message.contains("synthetic"));
-        }
     }
 
     fn corrupt_catalog_error() -> Result<OperationsError, Box<dyn std::error::Error>> {

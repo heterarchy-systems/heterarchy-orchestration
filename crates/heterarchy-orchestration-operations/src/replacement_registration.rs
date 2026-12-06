@@ -328,21 +328,6 @@ impl OperationsCatalog {
             commit_replacement(transaction, self.destination, request_id)?;
             return Ok(progress);
         }
-        crate::leadership::work_roster::ensure_profile_admission_open(
-            &transaction,
-            target.workspace_id(),
-            target.profile_id(),
-        )?;
-        crate::leadership::work_roster::ensure_session_admission_open(
-            &transaction,
-            target.workspace_id(),
-            target.current_session_id(),
-        )?;
-        crate::leadership::work_roster::ensure_session_admission_open(
-            &transaction,
-            target.workspace_id(),
-            verified_new_session.id(),
-        )?;
         validate_current_target(&transaction, target, request)?;
         let occupied: bool = transaction.query_row(
             "SELECT EXISTS(SELECT 1 FROM ops_workspace_participation_replacement_registrations WHERE workspace_id=?1 AND (new_session_id=?2 OR agent_id=?3) UNION ALL SELECT 1 FROM ops_registration_requests WHERE workspace_id=?1 AND (session_id=?2 OR agent_id=?3) UNION ALL SELECT 1 FROM ops_current_effect_bindings WHERE workspace_id=?1 AND (session_id=?2 OR agent_id=?3) UNION ALL SELECT 1 FROM ops_logical_members WHERE workspace_id=?1 AND session_id=?2 UNION ALL SELECT 1 FROM ops_workspace_participation_session_rebinds WHERE workspace_id=?1 AND new_session_id=?2)",

@@ -320,11 +320,7 @@ async fn dispatch_owned(
             } else {
                 match reserved.send().await {
                     Ok(HomeTransferSourceResponse::Outcome(record)) => Some(record),
-                    Ok(
-                        HomeTransferSourceResponse::Record(_)
-                        | HomeTransferSourceResponse::ReservationRetirementOutcome(_)
-                        | HomeTransferSourceResponse::ReservationRetirementRecord(_),
-                    ) => {
+                    Ok(HomeTransferSourceResponse::Record(_)) => {
                         return Err(ApiError::SourceBindingUnconfirmed);
                     }
                     Err(error) => {
@@ -443,11 +439,7 @@ async fn source_get(
             }
             Ok(record)
         }
-        HomeTransferSourceResponse::Outcome(_)
-        | HomeTransferSourceResponse::ReservationRetirementOutcome(_)
-        | HomeTransferSourceResponse::ReservationRetirementRecord(_) => {
-            Err(ApiError::SourceBindingUnconfirmed)
-        }
+        HomeTransferSourceResponse::Outcome(_) => Err(ApiError::SourceBindingUnconfirmed),
     }
 }
 

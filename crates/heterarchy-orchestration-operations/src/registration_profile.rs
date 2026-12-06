@@ -106,16 +106,6 @@ pub(crate) fn record(
         }
         return Ok(());
     }
-    crate::leadership::work_roster::ensure_profile_admission_open(
-        connection,
-        workspace_id,
-        link.profile_id(),
-    )?;
-    crate::leadership::work_roster::ensure_session_admission_open(
-        connection,
-        workspace_id,
-        link.session_id(),
-    )?;
     connection.execute("INSERT INTO ops_registration_profile_scopes(request_id,workspace_id,profile_id,link_request_id,profile_revision,session_id,session_revision) VALUES(?1,?2,?3,?4,?5,?6,?7)", params![expected.request_id.as_bytes(),workspace_id.into_uuid().as_bytes(),expected.profile_id.into_uuid().as_bytes(),expected.link_request_id.as_bytes(),expected.profile_revision.get(),expected.session_id.into_uuid().as_bytes(),expected.session_revision.get()])?;
     Ok(())
 }

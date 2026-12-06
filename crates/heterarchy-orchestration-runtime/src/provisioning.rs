@@ -12,13 +12,10 @@ use uuid::Uuid;
 
 use forge_domain::TimestampMillis;
 use heterarchy_orchestration_operations::{
-    AgentProvisionOperation, AgentProvisionState, AgentRequestCommand, AgentRequestEffectScope,
-    AgentRequestIndependence, AgentRequestIntent, AgentRequestRecord, AgentRequestRequester,
-    AgentRequestResolution, AgentRequestResolutionKind, AgentRequestState, OperationsError,
+    AgentRequestCommand, AgentRequestEffectScope, AgentRequestIndependence, AgentRequestIntent,
+    AgentRequestRecord, AgentRequestRequester, AgentRequestState, OperationsError,
 };
-use heterarchy_orchestration_sessions::{
-    AgentProfileError, AgentProfileId, AgentProfileRuntimeSessionId,
-};
+use heterarchy_orchestration_sessions::AgentProfileError;
 use thiserror::Error;
 
 use crate::{OrchestrationRuntime, RuntimeError};
@@ -149,27 +146,6 @@ pub struct AgentRequestResolutionSummary {
     pub slots: Vec<ResolutionSlotSummary>,
 }
 
-/// One historical provision operation. This projection never dispatches work.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProvisionOperationSummary {
-    /// Deterministic operation identity.
-    pub operation_id: Uuid,
-    /// Slot ordinal.
-    pub slot_ordinal: u8,
-    /// Durable historical operation state label.
-    pub state: &'static str,
-    /// Bound historical Profile identity, if one was recorded.
-    pub profile_id: Option<Uuid>,
-    /// Bound historical `RuntimeSession` identity, if one was recorded.
-    pub runtime_session_id: Option<Uuid>,
-    /// Always false for this read-only projection.
-    pub created: bool,
-    /// Durable historical operation revision.
-    pub revision: u64,
-    /// Always false for this read-only projection.
-    pub changed: bool,
-}
-
 impl OrchestrationRuntime {
     /// Submit one durable `AgentRequest` intent.
     ///
@@ -194,52 +170,20 @@ impl OrchestrationRuntime {
         ))
     }
 
-    /// Read the durable resolution of one request, when reserved.
+    /// Read the durable resolution of one request. Provider resolutions are
+    /// retired and no longer stored.
     ///
     /// # Errors
-    /// Returns durable catalog failures.
+    /// Rejects nil request identities.
     pub fn agent_request_resolution(
         &self,
         request_id: Uuid,
     ) -> Result<Option<AgentRequestResolutionSummary>, RuntimeError> {
-        let catalog = self.catalog()?;
-        Ok(into_runtime(catalog.agent_request_resolution(request_id))?
-            .as_ref()
-            .map(|resolution| AgentRequestResolutionSummary::from_resolution(resolution, false)))
-    }
-
-    /// Read at most the request's bounded slot count from historical resolution
-    /// rows. This never creates or dispatches provider work.
-    ///
-    /// # Errors
-    /// Preserves durable request/resolution/operation decoding failures.
-    pub fn agent_request_provision_operations(
-        &self,
-        request_id: Uuid,
-    ) -> Result<Vec<ProvisionOperationSummary>, RuntimeError> {
         if request_id.is_nil() {
             return Err(RuntimeError::InvalidInput);
         }
-        let catalog = self.catalog()?;
-        let Some(resolution) = into_runtime(catalog.agent_request_resolution(request_id))? else {
-            return Ok(Vec::new());
-        };
-        let mut operations = Vec::with_capacity(resolution.slots().len());
-        for slot in resolution.slots() {
-            let ordinal = slot.selection().slot_ordinal();
-            if let Some(operation) = into_runtime(
-                catalog.agent_provision_operation_for_request_slot(request_id, ordinal),
-            )? {
-                operations.push(ProvisionOperationSummary::from_operation(&operation));
-            }
-        }
-        Ok(operations)
+        Ok(None)
     }
-}
-
-/// Convert a domain result into the runtime error vocabulary.
-fn into_runtime<T, E: Into<RuntimeError>>(result: Result<T, E>) -> Result<T, RuntimeError> {
-    result.map_err(Into::into)
 }
 
 fn workspace(value: Uuid) -> Result<forge_domain::WorkspaceId, ProvisioningError> {
@@ -285,53 +229,6 @@ impl AgentRequestSubmitSummary {
             state: request_state_label(record.state()),
             revision: record.revision(),
             created,
-        }
-    }
-}
-
-impl AgentRequestResolutionSummary {
-    fn from_resolution(resolution: &AgentRequestResolution, created: bool) -> Self {
-        Self {
-            request_id: resolution.request().request_id(),
-            workspace_id: resolution.request().workspace_id().into_uuid(),
-            request_state: request_state_label(resolution.request().state()),
-            request_revision: resolution.request().revision(),
-            created,
-            slots: resolution
-                .slots()
-                .iter()
-                .copied()
-                .map(|slot| {
-                    let selection = slot.selection();
-                    ResolutionSlotSummary {
-                        slot_ordinal: selection.slot_ordinal(),
-                        kind: resolution_kind_label(selection.kind()),
-                        claim_id: selection.claim_id(),
-                        profile_id: selection.profile_id().map(AgentProfileId::into_uuid),
-                        runtime_session_id: selection
-                            .runtime_session_id()
-                            .map(AgentProfileRuntimeSessionId::into_uuid),
-                        runtime_session_revision: selection.runtime_session_revision(),
-                    }
-                })
-                .collect(),
-        }
-    }
-}
-
-impl ProvisionOperationSummary {
-    fn from_operation(operation: &AgentProvisionOperation) -> Self {
-        Self {
-            operation_id: operation.operation_id(),
-            slot_ordinal: operation.slot_ordinal(),
-            state: provision_state_label(operation.state()),
-            profile_id: operation.profile_id().map(AgentProfileId::into_uuid),
-            runtime_session_id: operation
-                .runtime_session_id()
-                .map(AgentProfileRuntimeSessionId::into_uuid),
-            created: false,
-            revision: operation.revision(),
-            changed: false,
         }
     }
 }
@@ -395,32 +292,6 @@ pub const fn request_state_label(state: AgentRequestState) -> &'static str {
     }
 }
 
-/// Deterministic resolution kind labels shared by every transport projection.
-#[must_use]
-pub const fn resolution_kind_label(kind: AgentRequestResolutionKind) -> &'static str {
-    match kind {
-        AgentRequestResolutionKind::ReuseCurrentScope => "reuse_current_scope",
-        AgentRequestResolutionKind::ReuseReadyRuntime => "reuse_ready_runtime",
-        AgentRequestResolutionKind::WakeExistingRuntime => "wake_existing_runtime",
-        AgentRequestResolutionKind::WakeNewRuntime => "wake_new_runtime",
-        AgentRequestResolutionKind::ProvisionNew => "provision_new",
-    }
-}
-
-/// Deterministic provision state labels shared by every transport projection.
-#[must_use]
-pub const fn provision_state_label(state: AgentProvisionState) -> &'static str {
-    match state {
-        AgentProvisionState::Prepared => "prepared",
-        AgentProvisionState::EffectPending => "effect_pending",
-        AgentProvisionState::EffectUnknown => "effect_unknown",
-        AgentProvisionState::Observed => "observed",
-        AgentProvisionState::Confirmed => "confirmed",
-        AgentProvisionState::Failed => "failed",
-        AgentProvisionState::Cancelled => "cancelled",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -430,14 +301,6 @@ mod tests {
         assert_eq!(
             request_state_label(AgentRequestState::ResolutionPending),
             "resolution_pending"
-        );
-        assert_eq!(
-            resolution_kind_label(AgentRequestResolutionKind::ProvisionNew),
-            "provision_new"
-        );
-        assert_eq!(
-            provision_state_label(AgentProvisionState::EffectUnknown),
-            "effect_unknown"
         );
     }
 
@@ -482,11 +345,6 @@ mod tests {
         assert_eq!(request.state, "resolution_pending");
         assert_eq!(request.revision, 1);
         assert!(runtime.agent_request_resolution(request_id)?.is_none());
-        assert!(
-            runtime
-                .agent_request_provision_operations(request_id)?
-                .is_empty()
-        );
         assert!(
             runtime
                 .provision_operation(workspace_id, Uuid::from_u128(0xA106))?

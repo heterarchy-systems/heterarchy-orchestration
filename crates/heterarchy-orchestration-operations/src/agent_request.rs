@@ -10,7 +10,6 @@ use heterarchy_orchestration_policy::{
     AgentRequestAdmissionDecision, AgentRequestAdmissionInput, MAX_AGENT_REQUEST_COUNT,
     evaluate_agent_request_admission,
 };
-use heterarchy_orchestration_sessions::AgentProfileId;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use uuid::Uuid;
 
@@ -18,7 +17,6 @@ use crate::teams::ensure_verified_workspace;
 use crate::{OperationsCatalog, OperationsError, wire};
 
 const AGENT_REQUESTS_SQL: &str = "CREATE TABLE ops_agent_requests (request_id BLOB PRIMARY KEY NOT NULL CHECK(length(request_id)=16 AND request_id != zeroblob(16)), workspace_id BLOB NOT NULL CHECK(length(workspace_id)=16), activity_id BLOB NOT NULL CHECK(length(activity_id)=16 AND activity_id != zeroblob(16)), requester_agent_id BLOB NOT NULL CHECK(length(requester_agent_id)=16 AND requester_agent_id != zeroblob(16)), requester_session_id BLOB NOT NULL CHECK(length(requester_session_id)=16 AND requester_session_id != zeroblob(16)), coordinator_revision INTEGER NOT NULL CHECK(coordinator_revision>0), objective TEXT NOT NULL CHECK(length(CAST(objective AS BLOB)) BETWEEN 1 AND 4096), capability TEXT NOT NULL CHECK(length(CAST(capability AS BLOB)) BETWEEN 1 AND 128), requested_count INTEGER NOT NULL CHECK(requested_count BETWEEN 1 AND 4), effect_scope INTEGER NOT NULL CHECK(effect_scope IN(0,1)), independence_requirement INTEGER NOT NULL CHECK(independence_requirement IN(0,1)), reason TEXT NOT NULL CHECK(length(CAST(reason AS BLOB)) BETWEEN 1 AND 2048), state INTEGER NOT NULL CHECK(state IN(1,2)), created_at_ms INTEGER NOT NULL CHECK(created_at_ms>=0), revision INTEGER NOT NULL CHECK(revision IN(1,2)), CHECK(state=revision))";
-const AGENT_REQUEST_FULFILLMENTS_SQL: &str = "CREATE TABLE ops_agent_request_fulfillments (request_id BLOB PRIMARY KEY NOT NULL CHECK(length(request_id)=16 AND request_id != zeroblob(16)), fulfilled_at_ms INTEGER NOT NULL CHECK(fulfilled_at_ms>=0), ready_slot_count INTEGER NOT NULL CHECK(ready_slot_count BETWEEN 1 AND 4), FOREIGN KEY(request_id) REFERENCES ops_agent_requests(request_id))";
 
 /// Upper bound of one bounded request page, mirroring the team read model.
 pub const MAX_AGENT_REQUESTS_PER_READ: usize = 256;
@@ -26,7 +24,6 @@ pub const MAX_AGENT_REQUESTS_PER_READ: usize = 256;
 const MAX_OBJECTIVE_BYTES: usize = 4_096;
 const MAX_CAPABILITY_BYTES: usize = 128;
 const MAX_REASON_BYTES: usize = 2_048;
-pub const MAX_AGENT_REQUEST_CURRENT_SCOPE_PROFILES: usize = 64;
 
 /// Effect intent requested from a future resolved Agent. This never grants the
 /// corresponding permission; Plan05/approval/Writer Lease still own effects.
@@ -277,25 +274,6 @@ impl AgentRequestSubmitOutcome {
     }
 }
 
-/// Bounded current-Activity Profile observation used only as resolver input.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AgentRequestCurrentScopeProfiles {
-    profiles: Vec<AgentProfileId>,
-    truncated: bool,
-}
-
-impl AgentRequestCurrentScopeProfiles {
-    #[must_use]
-    pub fn profiles(&self) -> &[AgentProfileId] {
-        &self.profiles
-    }
-
-    #[must_use]
-    pub const fn truncated(&self) -> bool {
-        self.truncated
-    }
-}
-
 impl OperationsCatalog {
     /// Commit one admitted Agent request. Exact request replay returns the same
     /// row; changed replay conflicts. No resolver/provider effect is performed.
@@ -362,34 +340,6 @@ impl OperationsCatalog {
         load_request(&self.connection, request_id)
     }
 
-    /// Retired provider-based `AgentRequest` fulfillment entrypoint.
-    ///
-    /// # Errors
-    /// Always returns [`OperationsError::ProviderRetired`] without reading or
-    /// writing the catalog. Existing request state remains available through
-    /// [`OperationsCatalog::agent_request`].
-    pub fn reconcile_agent_request_fulfillment(
-        &mut self,
-        request_id: Uuid,
-        observed_at: TimestampMillis,
-    ) -> Result<AgentRequestRecord, OperationsError> {
-        let _ = (request_id, observed_at);
-        Err(OperationsError::ProviderRetired)
-    }
-
-    /// Read capability-independent Profile identities already attached to the
-    /// request's current Activity, excluding the requester Agent. Session
-    /// replacement is stable because the join uses canonical participant id.
-    ///
-    /// # Errors
-    /// Returns malformed identity, storage, or bound conversion failures.
-    pub fn agent_request_current_scope_profiles(
-        &self,
-        request: &AgentRequestRecord,
-    ) -> Result<AgentRequestCurrentScopeProfiles, OperationsError> {
-        load_current_scope_profiles(&self.connection, request)
-    }
-
     /// Read one bounded, newest-first page of the Workspace's durable
     /// `AgentRequests`.
     ///
@@ -405,7 +355,7 @@ impl OperationsCatalog {
         let transaction = self.connection.unchecked_transaction()?;
         ensure_verified_workspace(&transaction, workspace_id)?;
         let mut statement = transaction.prepare(
-            "SELECT r.request_id,r.workspace_id,r.activity_id,r.requester_agent_id,r.requester_session_id,r.coordinator_revision,r.objective,r.capability,r.requested_count,r.effect_scope,r.independence_requirement,r.reason,r.state,r.created_at_ms,r.revision,f.fulfilled_at_ms FROM ops_agent_requests AS r LEFT JOIN ops_agent_request_fulfillments AS f ON f.request_id=r.request_id WHERE r.workspace_id=?1 ORDER BY r.created_at_ms DESC, r.request_id LIMIT ?2",
+            "SELECT r.request_id,r.workspace_id,r.activity_id,r.requester_agent_id,r.requester_session_id,r.coordinator_revision,r.objective,r.capability,r.requested_count,r.effect_scope,r.independence_requirement,r.reason,r.state,r.created_at_ms,r.revision FROM ops_agent_requests AS r WHERE r.workspace_id=?1 ORDER BY r.created_at_ms DESC, r.request_id LIMIT ?2",
         )?;
         let mut rows = statement.query(params![
             workspace_id.into_uuid().as_bytes(),
@@ -429,7 +379,6 @@ impl OperationsCatalog {
                 state: row.get(12)?,
                 created_at_ms: row.get(13)?,
                 revision: row.get(14)?,
-                fulfilled_at_ms: row.get(15)?,
             };
             items.push(decode_request(&raw)?);
         }
@@ -450,66 +399,13 @@ fn bounded_request_limit(value: u32) -> Result<usize, OperationsError> {
     Ok(value)
 }
 
-pub(crate) fn load_current_scope_profiles(
-    connection: &Connection,
-    request: &AgentRequestRecord,
-) -> Result<AgentRequestCurrentScopeProfiles, OperationsError> {
-    let limit = i64::try_from(MAX_AGENT_REQUEST_CURRENT_SCOPE_PROFILES + 1)
-        .map_err(|_| OperationsError::Bounds("AgentRequest current-scope profiles"))?;
-    let mut statement = connection.prepare(
-        "SELECT DISTINCT m.agent_profile_id
-             FROM ops_current_effect_bindings b
-             JOIN ops_workspace_participation_mappings m
-               ON m.workspace_id=b.workspace_id AND m.participant_id=b.participant_id
-             WHERE b.workspace_id=?1 AND b.activity_id=?2 AND b.agent_id!=?3
-             ORDER BY m.agent_profile_id ASC
-             LIMIT ?4",
-    )?;
-    let rows = statement.query_map(
-        params![
-            request.workspace_id.into_uuid().as_bytes(),
-            request.activity_id.into_uuid().as_bytes(),
-            request.requester_agent_id.into_uuid().as_bytes(),
-            limit,
-        ],
-        |row| row.get::<_, Vec<u8>>(0),
-    )?;
-    let mut profiles = rows
-        .map(|raw| {
-            let bytes = wire::id(raw?)?;
-            AgentProfileId::from_uuid(Uuid::from_bytes(bytes))
-                .map_err(|_| OperationsError::Corrupt("AgentRequest current-scope Profile"))
-        })
-        .collect::<Result<Vec<_>, OperationsError>>()?;
-    let truncated = profiles.len() > MAX_AGENT_REQUEST_CURRENT_SCOPE_PROFILES;
-    profiles.truncate(MAX_AGENT_REQUEST_CURRENT_SCOPE_PROFILES);
-    Ok(AgentRequestCurrentScopeProfiles {
-        profiles,
-        truncated,
-    })
-}
-
 pub(crate) fn create_schema(connection: &rusqlite::Transaction<'_>) -> Result<(), OperationsError> {
     connection.execute_batch(AGENT_REQUESTS_SQL)?;
     Ok(())
 }
 
-pub(crate) fn create_fulfillment_schema(
-    connection: &rusqlite::Transaction<'_>,
-) -> Result<(), OperationsError> {
-    connection.execute_batch(AGENT_REQUEST_FULFILLMENTS_SQL)?;
-    Ok(())
-}
-
 pub(crate) fn schema_objects() -> Vec<(&'static str, &'static str, &'static str)> {
-    vec![
-        ("table", "ops_agent_requests", AGENT_REQUESTS_SQL),
-        (
-            "table",
-            "ops_agent_request_fulfillments",
-            AGENT_REQUEST_FULFILLMENTS_SQL,
-        ),
-    ]
+    vec![("table", "ops_agent_requests", AGENT_REQUESTS_SQL)]
 }
 
 fn validate_text(field: &'static str, value: &str, maximum: usize) -> Result<(), OperationsError> {
@@ -550,18 +446,37 @@ struct RawAgentRequest {
     state: i64,
     created_at_ms: i64,
     revision: i64,
-    fulfilled_at_ms: Option<i64>,
 }
 
 fn load_request(
     connection: &Connection,
     request_id: Uuid,
 ) -> Result<Option<AgentRequestRecord>, OperationsError> {
-    let raw = connection.query_row(
-        "SELECT r.request_id,r.workspace_id,r.activity_id,r.requester_agent_id,r.requester_session_id,r.coordinator_revision,r.objective,r.capability,r.requested_count,r.effect_scope,r.independence_requirement,r.reason,r.state,r.created_at_ms,r.revision,f.fulfilled_at_ms FROM ops_agent_requests AS r LEFT JOIN ops_agent_request_fulfillments AS f ON f.request_id=r.request_id WHERE r.request_id=?1",
-        params![request_id.as_bytes()],
-        |row| Ok(RawAgentRequest { request_id: row.get(0)?, workspace_id: row.get(1)?, activity_id: row.get(2)?, requester_agent_id: row.get(3)?, requester_session_id: row.get(4)?, coordinator_revision: row.get(5)?, objective: row.get(6)?, capability: row.get(7)?, count: row.get(8)?, effect_scope: row.get(9)?, independence: row.get(10)?, reason: row.get(11)?, state: row.get(12)?, created_at_ms: row.get(13)?, revision: row.get(14)?, fulfilled_at_ms: row.get(15)? }),
-    ).optional()?;
+    let raw = connection
+        .query_row(
+            "SELECT r.request_id,r.workspace_id,r.activity_id,r.requester_agent_id,r.requester_session_id,r.coordinator_revision,r.objective,r.capability,r.requested_count,r.effect_scope,r.independence_requirement,r.reason,r.state,r.created_at_ms,r.revision FROM ops_agent_requests AS r WHERE r.request_id=?1",
+            params![request_id.as_bytes()],
+            |row| {
+                Ok(RawAgentRequest {
+                    request_id: row.get(0)?,
+                    workspace_id: row.get(1)?,
+                    activity_id: row.get(2)?,
+                    requester_agent_id: row.get(3)?,
+                    requester_session_id: row.get(4)?,
+                    coordinator_revision: row.get(5)?,
+                    objective: row.get(6)?,
+                    capability: row.get(7)?,
+                    count: row.get(8)?,
+                    effect_scope: row.get(9)?,
+                    independence: row.get(10)?,
+                    reason: row.get(11)?,
+                    state: row.get(12)?,
+                    created_at_ms: row.get(13)?,
+                    revision: row.get(14)?,
+                })
+            },
+        )
+        .optional()?;
     raw.as_ref().map(decode_request).transpose()
 }
 
@@ -584,28 +499,13 @@ impl AgentRequestPage {
     }
 }
 
-pub(crate) fn load_request_for_resolution(
-    connection: &Connection,
-    request_id: Uuid,
-) -> Result<Option<AgentRequestRecord>, OperationsError> {
-    load_request(connection, request_id)
-}
-
 fn decode_request(raw: &RawAgentRequest) -> Result<AgentRequestRecord, OperationsError> {
     let count =
         u8::try_from(raw.count).map_err(|_| OperationsError::Corrupt("AgentRequest count"))?;
     if count == 0 || count > MAX_AGENT_REQUEST_COUNT || raw.coordinator_revision <= 0 {
         return Err(OperationsError::Corrupt("AgentRequest row"));
     }
-    let (state, revision) =
-        decode_request_state(raw.state, raw.revision, raw.fulfilled_at_ms.is_some())?;
-    if let Some(fulfilled_at_ms) = raw.fulfilled_at_ms
-        && fulfilled_at_ms < raw.created_at_ms
-    {
-        return Err(OperationsError::Corrupt(
-            "AgentRequest fulfillment timestamp",
-        ));
-    }
+    let (state, revision) = decode_request_state(raw.state, raw.revision)?;
     validate_text(
         "AgentRequest objective",
         &raw.objective,
@@ -645,12 +545,10 @@ fn decode_request(raw: &RawAgentRequest) -> Result<AgentRequestRecord, Operation
 fn decode_request_state(
     state: i64,
     revision: i64,
-    fulfilled: bool,
 ) -> Result<(AgentRequestState, u64), OperationsError> {
-    let (state, revision) = match (state, revision, fulfilled) {
-        (1, 1, false) => (AgentRequestState::ResolutionPending, 1),
-        (2, 2, false) => (AgentRequestState::ResolutionReserved, 2),
-        (2, 2, true) => (AgentRequestState::Fulfilled, 3),
+    let (state, revision) = match (state, revision) {
+        (1, 1) => (AgentRequestState::ResolutionPending, 1),
+        (2, 2) => (AgentRequestState::ResolutionReserved, 2),
         _ => return Err(OperationsError::Corrupt("AgentRequest state/revision")),
     };
     Ok((state, revision))

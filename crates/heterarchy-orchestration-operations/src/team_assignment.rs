@@ -656,7 +656,6 @@ pub fn record_assignment_affinity(
             "assignment affinity requires verified Workspace",
         ));
     }
-    crate::home_acceptance::ensure_node_admission_open(&transaction, &command.node_scope)?;
     validate_node_binding(&transaction, command)?;
     let actor = crate::operational_actor::resolve_actor(
         &transaction,
@@ -2038,8 +2037,6 @@ fn with_replayed(mut stored: StoredAffinity, replayed: bool) -> AssignmentAffini
 
 #[cfg(test)]
 mod tests {
-    mod home_acceptance;
-
     use super::*;
     use crate::OperationalActor;
     use forge_domain::AgentAssignmentState;

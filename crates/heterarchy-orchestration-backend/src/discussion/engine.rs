@@ -10633,7 +10633,7 @@ impl DiscussionManager {
                                 expected_input_sha256: &hash_c,
                                 final_status: DiscussionAssistantRunStatus::Cancelled,
                                 reason_code: Some(reason),
-                                private_report: None,
+                                has_private_report: false,
                                 latency_ms: Some(latency_ms),
                                 now_ms: settle_ms,
                             })?,
@@ -10703,7 +10703,7 @@ impl DiscussionManager {
             let step_id_c = step_id.0.clone();
             let hash_c = input_sha256.clone();
             let reason_c = reason_code.clone();
-            let report_c = clean_report.clone();
+            let has_private_report = clean_report.is_some();
             let settle_ms = current_millis();
             let settle_res = self
                 .with_store(move |store| {
@@ -10718,7 +10718,7 @@ impl DiscussionManager {
                             expected_input_sha256: &hash_c,
                             final_status,
                             reason_code: reason_c.as_deref(),
-                            private_report: report_c.as_deref(),
+                            has_private_report,
                             latency_ms: Some(latency_ms),
                             now_ms: settle_ms,
                         })?,

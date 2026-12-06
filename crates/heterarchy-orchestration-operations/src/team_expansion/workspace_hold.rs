@@ -10,8 +10,7 @@ mod schema;
 mod tests;
 
 pub(super) use schema::{
-    create_recovery_schema, create_schema as create_workspace_hold_schema, recovery_schema_objects,
-    schema_objects as workspace_hold_schema_objects,
+    create_schema as create_workspace_hold_schema, schema_objects as workspace_hold_schema_objects,
 };
 
 use std::collections::BTreeSet;
@@ -23,204 +22,12 @@ use uuid::Uuid;
 
 use super::existing_home_transfer::{self, ExistingHomeTransferSource};
 use crate::{
-    LeadershipScope, LegacySlotRecoveryCommand, LegacySlotRecoveryIntent,
-    LegacySlotRecoveryReceipt, OperationsError, TeamExpansionActor, TeamExpansionApprovalSlotPlan,
-    TeamExpansionApprovalSlotPlanV3, TeamExpansionSlotRef, TeamExpansionWorkspaceTarget,
-    TeamExpansionWorkspaceTargetV3, leadership::current_leadership_authority_in_transaction, teams,
-    wire,
+    OperationsError, TeamExpansionApprovalSlotPlan, TeamExpansionApprovalSlotPlanV3,
+    TeamExpansionSlotRef, TeamExpansionWorkspaceTarget, TeamExpansionWorkspaceTargetV3, wire,
 };
 
 const MAX_WORKSPACE_LOGICAL_AGENTS: usize = 12;
 type StoredPlanParts = (i64, Option<Vec<u8>>, Option<Vec<u8>>);
-type RawRecoveryTuple = (
-    Vec<u8>,
-    i64,
-    Vec<u8>,
-    Vec<u8>,
-    i64,
-    i64,
-    i64,
-    Vec<u8>,
-    Vec<u8>,
-    Vec<u8>,
-    Vec<u8>,
-    Vec<u8>,
-    Vec<u8>,
-    Vec<u8>,
-    Vec<u8>,
-    String,
-    i64,
-);
-
-pub(super) fn recover_legacy_slot(
-    connection: &mut Connection,
-    command: &LegacySlotRecoveryCommand,
-    trusted_now: impl FnOnce() -> Result<TimestampMillis, OperationsError>,
-) -> Result<LegacySlotRecoveryReceipt, OperationsError> {
-    validate_recovery_intent(command.intent)?;
-    let transaction =
-        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let actor = authorize_recovery(&transaction, command)?;
-    if let Some(existing) = load_recovery_by_request(
-        &transaction,
-        command.intent.workspace_id,
-        command.intent.request_id,
-        true,
-    )? {
-        if recovery_matches_intent(&existing, command.intent) {
-            transaction.commit()?;
-            return Ok(existing);
-        }
-        return Err(OperationsError::Conflict(
-            "legacy Team expansion recovery replay",
-        ));
-    }
-    if recovery_request_exists(&transaction, command.intent.request_id)? {
-        return Err(OperationsError::Conflict(
-            "legacy Team expansion recovery Workspace",
-        ));
-    }
-    let approval_request_id = validate_recovery_source(&transaction, command.intent)?;
-    validate_recovery_current_state(&transaction, command.intent, &actor)?;
-    let recorded_at = trusted_now()?;
-    super::ensure_source_time_not_regressed(
-        &transaction,
-        command.intent.workspace_id,
-        command.intent.team_id,
-        recorded_at,
-    )?;
-    transaction.execute(
-        "INSERT INTO ops_team_expansion_legacy_slot_recoveries(request_id,decision_id,ordinal,approval_request_id,workspace_id,team_id,expected_team_revision,capacity_revision,leadership_revision,target_profile_id,target_participation_id,actor_activity_id,actor_agent_id,actor_session_id,actor_participation_id,actor_profile_id,actor_participant_id,actor_display_name,recorded_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
-        params![
-            command.intent.request_id.as_bytes(),
-            command.intent.slot.approval_id().as_bytes(),
-            i64::from(command.intent.slot.ordinal()),
-            approval_request_id.as_bytes(),
-            command.intent.workspace_id.into_uuid().as_bytes(),
-            command.intent.team_id.as_bytes(),
-            i64::try_from(command.intent.expected_team_revision)
-                .map_err(|_| OperationsError::Bounds("Team revision"))?,
-            i64::try_from(command.intent.expected_capacity_revision)
-                .map_err(|_| OperationsError::Bounds("capacity revision"))?,
-            command.expected_leadership_revision,
-            command.intent.target_profile_id.as_bytes(),
-            command.intent.target_participation_id.into_uuid().as_bytes(),
-            actor.activity_id.into_uuid().as_bytes(),
-            actor.agent_id.into_uuid().as_bytes(),
-            actor.session_id.into_uuid().as_bytes(),
-            actor.participation_id.into_uuid().as_bytes(),
-            actor.profile_id.as_bytes(),
-            actor.participant_id.as_bytes(),
-            actor.display_name,
-            recorded_at.get(),
-        ],
-    )?;
-    let fresh = load_recovery_by_request(
-        &transaction,
-        command.intent.workspace_id,
-        command.intent.request_id,
-        false,
-    )?
-    .ok_or(OperationsError::Corrupt(
-        "legacy Team expansion recovery readback",
-    ))?;
-    let commit_result = transaction.commit();
-    match commit_result {
-        Ok(()) => Ok(fresh),
-        Err(source) => match load_recovery_by_request(
-            connection,
-            command.intent.workspace_id,
-            command.intent.request_id,
-            true,
-        ) {
-            Ok(Some(existing)) if recovery_matches_intent(&existing, command.intent) => {
-                Ok(existing)
-            }
-            Ok(Some(_)) => Err(OperationsError::Conflict(
-                "legacy Team expansion recovery after unconfirmed commit",
-            )),
-            Ok(None) | Err(_) => Err(OperationsError::OperationCommitUnconfirmed {
-                workspace_id: command.intent.workspace_id,
-                request_id: command.intent.request_id,
-                source,
-            }),
-        },
-    }
-}
-
-fn authorize_recovery(
-    transaction: &Transaction<'_>,
-    command: &LegacySlotRecoveryCommand,
-) -> Result<TeamExpansionActor, OperationsError> {
-    teams::ensure_verified_workspace(transaction, command.intent.workspace_id)?;
-    let (actor, _) =
-        super::validate_actor(transaction, command.intent.workspace_id, command.actor)?;
-    let authority = current_leadership_authority_in_transaction(
-        transaction,
-        LeadershipScope::workspace(command.intent.workspace_id),
-    )?
-    .ok_or(OperationsError::Conflict(
-        "legacy Team expansion recovery requires current Workspace Orchestrator",
-    ))?;
-    if authority.participant_id() != actor.participant_id
-        || authority.leadership_revision() != command.expected_leadership_revision
-    {
-        return Err(OperationsError::Conflict(
-            "legacy Team expansion recovery authority changed",
-        ));
-    }
-    Ok(actor)
-}
-
-pub(super) fn read_legacy_slot_recovery(
-    connection: &Connection,
-    intent: &LegacySlotRecoveryIntent,
-    reader: crate::OperationalActor,
-) -> Result<Option<LegacySlotRecoveryReceipt>, OperationsError> {
-    validate_recovery_intent(*intent)?;
-    let transaction = connection.unchecked_transaction()?;
-    teams::ensure_verified_workspace(&transaction, intent.workspace_id)?;
-    let (reader, _) = super::validate_actor(&transaction, intent.workspace_id, reader)?;
-    let current = current_leadership_authority_in_transaction(
-        &transaction,
-        LeadershipScope::workspace(intent.workspace_id),
-    )?
-    .is_some_and(|authority| authority.participant_id() == reader.participant_id);
-    let owner: Option<(Vec<u8>, Vec<u8>)> = transaction
-        .query_row(
-            "SELECT actor_participation_id,actor_profile_id FROM ops_team_expansion_legacy_slot_recoveries WHERE workspace_id=?1 AND request_id=?2",
-            params![
-                intent.workspace_id.into_uuid().as_bytes(),
-                intent.request_id.as_bytes(),
-            ],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
-    if owner.is_none() {
-        transaction.commit()?;
-        return Ok(None);
-    }
-    let original = owner.is_some_and(|(participation, profile)| {
-        participation.as_slice() == reader.participation_id.into_uuid().as_bytes()
-            && profile.as_slice() == reader.profile_id.as_bytes()
-    });
-    if !current && !original {
-        transaction.commit()?;
-        return Ok(None);
-    }
-    let existing =
-        load_recovery_by_request(&transaction, intent.workspace_id, intent.request_id, false)?
-            .ok_or(OperationsError::Corrupt(
-                "legacy Team expansion recovery owner source missing",
-            ))?;
-    if !recovery_matches_intent(&existing, *intent) {
-        return Err(OperationsError::Conflict(
-            "legacy Team expansion recovery readback mismatch",
-        ));
-    }
-    transaction.commit()?;
-    Ok(Some(existing))
-}
 
 /// The exact occupancy key used by registration admission.
 ///
@@ -344,12 +151,10 @@ impl WorkspaceHoldReservation {
     }
 }
 
-/// Whether an approved decision is protected by a Workspace hold manifest or
-/// predates that contract. The legacy state carries no reservation guarantee.
+/// Whether an approved decision is protected by a Workspace hold manifest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum WorkspaceHoldDisposition {
     Reserved,
-    LegacyUnreserved,
 }
 
 impl WorkspaceCapacitySnapshot {
@@ -593,16 +398,9 @@ pub(super) fn validate_slot_assignment_target(
         WorkspaceHoldTarget::Unregistered {
             profile_id: planned_profile,
         } if planned_profile == profile_id => Ok(()),
-        WorkspaceHoldTarget::New => {
-            let binding = load_binding(connection, workspace_id, slot)?;
-            if binding.is_some_and(|binding| binding.profile_id == profile_id) {
-                Ok(())
-            } else {
-                Err(OperationsError::Conflict(
-                    "Team expansion Workspace Profile binding mismatch",
-                ))
-            }
-        }
+        WorkspaceHoldTarget::New => Err(OperationsError::Conflict(
+            "Team expansion Workspace Profile binding mismatch",
+        )),
         WorkspaceHoldTarget::ExistingWorkspace { .. }
         | WorkspaceHoldTarget::Unregistered { .. } => Err(OperationsError::Conflict(
             "Team expansion Workspace Profile target mismatch",
@@ -722,175 +520,6 @@ fn validate_identity(
         return Err(OperationsError::Conflict(
             "Team expansion Workspace hold identity",
         ));
-    }
-    Ok(())
-}
-
-fn validate_recovery_intent(intent: LegacySlotRecoveryIntent) -> Result<(), OperationsError> {
-    if intent.request_id.is_nil()
-        || intent.slot.approval_id().is_nil()
-        || intent.request_id == intent.slot.approval_id()
-        || intent.workspace_id.into_uuid().is_nil()
-        || intent.team_id.is_nil()
-        || intent.expected_team_revision == 0
-        || intent.expected_capacity_revision == 0
-        || intent.target_profile_id.is_nil()
-    {
-        return Err(OperationsError::Conflict(
-            "legacy Team expansion recovery identity",
-        ));
-    }
-    Ok(())
-}
-
-struct RecoverySourceRaw {
-    request: Vec<u8>,
-    state: String,
-    classification: String,
-    approved_count: i64,
-    used: Option<Vec<u8>>,
-    assigned: Option<Vec<u8>>,
-}
-
-fn validate_recovery_source(
-    connection: &Connection,
-    intent: LegacySlotRecoveryIntent,
-) -> Result<Uuid, OperationsError> {
-    let source: Option<RecoverySourceRaw> = connection
-            .query_row(
-                "SELECT marker.request_id,marker.decision_state,marker.classification,
-                        decision.approved_count,used.join_request_id,assignment.request_id
-                 FROM ops_team_expansion_workspace_hold_pre_hold_decisions AS marker
-                 JOIN ops_team_expansion_decisions AS decision
-                   ON decision.workspace_id=marker.workspace_id AND decision.team_id=marker.team_id
-                  AND decision.decision_id=marker.decision_id AND decision.request_id=marker.request_id
-                 JOIN ops_team_expansion_slots AS slot
-                   ON slot.workspace_id=decision.workspace_id AND slot.team_id=decision.team_id
-                  AND slot.decision_id=decision.decision_id AND slot.request_id=decision.request_id
-                  AND slot.ordinal=?4
-                 LEFT JOIN ops_team_expansion_slot_uses AS used
-                   ON used.workspace_id=slot.workspace_id AND used.team_id=slot.team_id
-                  AND used.decision_id=slot.decision_id AND used.ordinal=slot.ordinal
-                 LEFT JOIN ops_team_expansion_slot_assignments AS assignment
-                   ON assignment.workspace_id=slot.workspace_id AND assignment.team_id=slot.team_id
-                  AND assignment.decision_id=slot.decision_id AND assignment.ordinal=slot.ordinal
-                 WHERE marker.workspace_id=?1 AND marker.team_id=?2 AND marker.decision_id=?3",
-                params![
-                    intent.workspace_id.into_uuid().as_bytes(),
-                    intent.team_id.as_bytes(),
-                    intent.slot.approval_id().as_bytes(),
-                    i64::from(intent.slot.ordinal()),
-                ],
-                |row| Ok(RecoverySourceRaw {
-                    request: row.get(0)?, state: row.get(1)?, classification: row.get(2)?,
-                    approved_count: row.get(3)?, used: row.get(4)?, assigned: row.get(5)?,
-                }),
-            )
-            .optional()?;
-    let Some(source) = source else {
-        return Err(OperationsError::Conflict(
-            "legacy Team expansion recovery source",
-        ));
-    };
-    if source.state != "APPROVED"
-        || source.classification != "PRE_HOLD"
-        || intent.slot.ordinal()
-            >= u8::try_from(source.approved_count)
-                .map_err(|_| OperationsError::Corrupt("approved count"))?
-        || source.used.is_some()
-        || source.assigned.is_some()
-        || manifest_exists(connection, intent.workspace_id, intent.slot.approval_id())?
-    {
-        return Err(OperationsError::Conflict(
-            "legacy Team expansion slot is not recoverable",
-        ));
-    }
-    let approval_request_id = Uuid::from_bytes(wire::id(source.request)?);
-    if approval_request_id == intent.request_id {
-        return Err(OperationsError::Conflict(
-            "legacy recovery request reuses approval identity",
-        ));
-    }
-    Ok(approval_request_id)
-}
-
-fn validate_recovery_current_state(
-    connection: &Connection,
-    intent: LegacySlotRecoveryIntent,
-    actor: &TeamExpansionActor,
-) -> Result<(), OperationsError> {
-    let (team_revision, active) =
-        super::team_revision_and_active(connection, intent.workspace_id, intent.team_id)?;
-    if !active || team_revision != intent.expected_team_revision {
-        return Err(OperationsError::Conflict(
-            "legacy Team expansion recovery Team revision",
-        ));
-    }
-    let capacity = super::load_current_capacity(connection, intent.workspace_id, intent.team_id)?
-        .ok_or(OperationsError::Conflict("team capacity is not configured"))?;
-    if capacity.revision != intent.expected_capacity_revision {
-        return Err(OperationsError::Conflict(
-            "legacy Team expansion recovery capacity revision",
-        ));
-    }
-    validate_workspace_profile_tuple(
-        connection,
-        intent.workspace_id,
-        intent.target_profile_id,
-        intent.target_participation_id.into_uuid(),
-    )?;
-    let has_home: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM ops_team_members WHERE workspace_id=?1 AND participation_id=?2 AND state='JOINED')",
-        params![
-            intent.workspace_id.into_uuid().as_bytes(),
-            intent.target_participation_id.into_uuid().as_bytes(),
-        ],
-        |row| row.get(0),
-    )?;
-    if has_home {
-        return Err(OperationsError::Conflict(
-            "legacy recovery target has a home Team",
-        ));
-    }
-    let inbound_dispatch: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM ops_temporary_dispatch_reservations WHERE workspace_id=?1 AND receiving_team_id=?2 AND (target_participation_id=?3 OR target_profile_id=?4) AND state IN('RESERVED','SOURCE_READY','ACTIVE','DRAINING'))",
-        params![
-            intent.workspace_id.into_uuid().as_bytes(),
-            intent.team_id.as_bytes(),
-            intent.target_participation_id.into_uuid().as_bytes(),
-            intent.target_profile_id.as_bytes(),
-        ],
-        |row| row.get(0),
-    )?;
-    if inbound_dispatch {
-        return Err(OperationsError::Conflict(
-            "legacy recovery target has inbound Team dispatch",
-        ));
-    }
-    if actor.participation_id == intent.target_participation_id {
-        return Err(OperationsError::Conflict(
-            "Workspace Orchestrator cannot be the recovered target",
-        ));
-    }
-    ensure_profile_has_no_other_active_workspace_hold(
-        connection,
-        intent.workspace_id,
-        intent.target_profile_id,
-        intent.slot,
-    )?;
-    let duplicate_recovery: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM ops_team_expansion_legacy_slot_recoveries AS recovery LEFT JOIN ops_team_expansion_slot_uses AS used ON used.workspace_id=recovery.workspace_id AND used.team_id=recovery.team_id AND used.decision_id=recovery.decision_id AND used.ordinal=recovery.ordinal WHERE recovery.workspace_id=?1 AND recovery.target_profile_id=?2 AND used.join_request_id IS NULL)",
-        params![intent.workspace_id.into_uuid().as_bytes(), intent.target_profile_id.as_bytes()],
-        |row| row.get(0),
-    )?;
-    if duplicate_recovery {
-        return Err(OperationsError::Conflict(
-            "Profile already has an active legacy slot recovery",
-        ));
-    }
-    let snapshot = workspace_capacity_snapshot(connection, intent.workspace_id)?;
-    if snapshot.used > MAX_WORKSPACE_LOGICAL_AGENTS {
-        return Err(OperationsError::Bounds("workspace logical Agent capacity"));
     }
     Ok(())
 }
@@ -1105,68 +734,6 @@ fn manifest_exists(
     )?)
 }
 
-fn load_legacy_classification(
-    connection: &Connection,
-    workspace_id: WorkspaceId,
-    team_id: Uuid,
-    decision_id: Uuid,
-) -> Result<Option<(Uuid, String, String)>, OperationsError> {
-    let raw: Option<(Vec<u8>, String, String)> = connection
-        .query_row(
-            "SELECT request_id,decision_state,classification FROM ops_team_expansion_workspace_hold_pre_hold_decisions WHERE workspace_id=?1 AND team_id=?2 AND decision_id=?3",
-            params![
-                workspace_id.into_uuid().as_bytes(),
-                team_id.as_bytes(),
-                decision_id.as_bytes(),
-            ],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .optional()?;
-    raw.map(|(request, state, classification)| {
-        Ok((Uuid::from_bytes(wire::id(request)?), state, classification))
-    })
-    .transpose()
-}
-
-pub(super) fn is_legacy_approval(
-    connection: &Connection,
-    workspace_id: WorkspaceId,
-    team_id: Uuid,
-    decision_id: Uuid,
-    request_id: Uuid,
-) -> Result<bool, OperationsError> {
-    Ok(
-        load_legacy_classification(connection, workspace_id, team_id, decision_id)?.is_some_and(
-            |(stored_request, state, classification)| {
-                stored_request == request_id && state == "APPROVED" && classification == "PRE_HOLD"
-            },
-        ),
-    )
-}
-
-fn load_decision_identity(
-    connection: &Connection,
-    workspace_id: WorkspaceId,
-    decision_id: Uuid,
-) -> Result<Option<(Uuid, Uuid, String, i64)>, OperationsError> {
-    let raw: Option<(Vec<u8>, Vec<u8>, String, i64)> = connection
-        .query_row(
-            "SELECT request_id,team_id,state,approved_count FROM ops_team_expansion_decisions WHERE workspace_id=?1 AND decision_id=?2",
-            params![workspace_id.into_uuid().as_bytes(), decision_id.as_bytes()],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )
-        .optional()?;
-    raw.map(|(request, team, state, count)| {
-        Ok((
-            Uuid::from_bytes(wire::id(request)?),
-            Uuid::from_bytes(wire::id(team)?),
-            state,
-            count,
-        ))
-    })
-    .transpose()
-}
-
 fn validate_manifest_readback(
     connection: &Connection,
     workspace_id: WorkspaceId,
@@ -1237,12 +804,10 @@ fn validate_manifest_readback(
 }
 
 /// Check an approved decision's exact target plan when recovering a mutation
-/// result. `LegacyUnreserved` explicitly means the decision predates Workspace
-/// holds; callers preserve its receipt without treating it as reserved. New
-/// approval writes must require `Reserved` before commit.
+/// result. New approval writes must require `Reserved` before commit.
 ///
 /// # Errors
-/// Returns `Corrupt` when a present manifest is incomplete or differs from
+/// Returns `Corrupt` when the manifest is missing, incomplete, or differs from
 /// the original slot plan.
 pub(super) fn validate_workspace_hold_manifest(
     connection: &Connection,
@@ -1253,48 +818,21 @@ pub(super) fn validate_workspace_hold_manifest(
     approved_count: u8,
     plans: &[WorkspaceHoldPlanSlot],
 ) -> Result<WorkspaceHoldDisposition, OperationsError> {
-    let has_manifest = manifest_exists(connection, workspace_id, decision_id)?;
-    let legacy = load_legacy_classification(connection, workspace_id, team_id, decision_id)?;
-    if has_manifest {
-        if legacy.is_some() {
-            return Err(OperationsError::Corrupt(
-                "Team expansion decision is both legacy and reserved",
-            ));
-        }
-        validate_manifest_readback(
-            connection,
-            workspace_id,
-            team_id,
-            decision_id,
-            request_id,
-            approved_count,
-            plans,
-        )?;
-        return Ok(WorkspaceHoldDisposition::Reserved);
-    }
-    let Some((legacy_request, legacy_state, classification)) = legacy else {
+    if !manifest_exists(connection, workspace_id, decision_id)? {
         return Err(OperationsError::Corrupt(
             "Approved Team expansion Workspace hold manifest missing",
         ));
-    };
-    let current_decision = load_decision_identity(connection, workspace_id, decision_id)?;
-    let Some((current_request, current_team, current_state, current_count)) = current_decision
-    else {
-        return Err(OperationsError::Corrupt("Team expansion decision missing"));
-    };
-    if legacy_request != request_id
-        || classification != "PRE_HOLD"
-        || legacy_state != current_state
-        || current_request != request_id
-        || current_team != team_id
-        || current_state != "APPROVED"
-        || current_count != i64::from(approved_count)
-    {
-        return Err(OperationsError::Corrupt(
-            "Legacy Team expansion Workspace hold marker mismatch",
-        ));
     }
-    Ok(WorkspaceHoldDisposition::LegacyUnreserved)
+    validate_manifest_readback(
+        connection,
+        workspace_id,
+        team_id,
+        decision_id,
+        request_id,
+        approved_count,
+        plans,
+    )?;
+    Ok(WorkspaceHoldDisposition::Reserved)
 }
 
 pub(super) fn workspace_hold_manifest_matches_intent(
@@ -1453,7 +991,7 @@ fn active_workspace_hold_keys(
     workspace_id: WorkspaceId,
 ) -> Result<BTreeSet<WorkspaceIdentityKey>, OperationsError> {
     let mut statement = connection.prepare(
-        "SELECT plan.decision_id,plan.ordinal,plan.target_kind,plan.target_profile_id,plan.target_participation_id,binding.profile_id
+        "SELECT plan.decision_id,plan.ordinal,plan.target_kind,plan.target_profile_id,plan.target_participation_id
          FROM ops_team_expansion_workspace_hold_manifests AS manifest
          JOIN ops_team_expansion_decisions AS decision
            ON decision.workspace_id=manifest.workspace_id AND decision.team_id=manifest.team_id AND decision.decision_id=manifest.decision_id AND decision.request_id=manifest.request_id
@@ -1461,8 +999,6 @@ fn active_workspace_hold_keys(
            ON plan.workspace_id=manifest.workspace_id AND plan.team_id=manifest.team_id AND plan.decision_id=manifest.decision_id
          JOIN ops_team_expansion_slots AS slot
            ON slot.workspace_id=plan.workspace_id AND slot.team_id=plan.team_id AND slot.decision_id=plan.decision_id AND slot.ordinal=plan.ordinal
-         LEFT JOIN ops_team_expansion_workspace_hold_bindings AS binding
-           ON binding.workspace_id=plan.workspace_id AND binding.decision_id=plan.decision_id AND binding.ordinal=plan.ordinal
          LEFT JOIN ops_team_expansion_slot_uses AS slot_use
            ON slot_use.workspace_id=slot.workspace_id AND slot_use.team_id=slot.team_id AND slot_use.decision_id=slot.decision_id AND slot_use.ordinal=slot.ordinal
          WHERE manifest.workspace_id=?1 AND decision.state='APPROVED' AND slot_use.join_request_id IS NULL
@@ -1475,7 +1011,6 @@ fn active_workspace_hold_keys(
             target_kind: row.get(2)?,
             target_profile: row.get(3)?,
             target_participation: row.get(4)?,
-            bound_profile: row.get(5)?,
         })
     })?;
 
@@ -1489,22 +1024,17 @@ fn active_workspace_hold_keys(
         let target_kind = row.target_kind;
         let (target_profile, _target_participation) =
             parse_target(target_kind, row.target_profile, row.target_participation)?;
-        let bound_profile = row
-            .bound_profile
-            .map(|bytes| wire::id(bytes).map(Uuid::from_bytes))
-            .transpose()?;
-        let key = match (target_profile, bound_profile) {
+        let key = match target_profile {
             // The approval-time plan is immutable source evidence for the
             // reserved stable Profile. A later Workspace departure must not
             // free that seat or make unrelated capacity reads fail. Current
             // participation is revalidated when assigning or consuming.
-            (Some(target), None) => WorkspaceIdentityKey::Profile(target),
-            (None, Some(bound)) => WorkspaceIdentityKey::Profile(bound),
-            (None, None) if target_kind == 2 => WorkspaceIdentityKey::UnboundSlot {
+            Some(target) => WorkspaceIdentityKey::Profile(target),
+            None if target_kind == 2 => WorkspaceIdentityKey::UnboundSlot {
                 decision_id,
                 ordinal,
             },
-            _ => {
+            None => {
                 return Err(OperationsError::Corrupt(
                     "Team expansion Workspace hold target binding",
                 ));
@@ -1523,26 +1053,6 @@ fn active_workspace_hold_keys(
             ));
         }
     }
-    let mut recoveries = connection.prepare(
-        "SELECT recovery.target_profile_id
-         FROM ops_team_expansion_legacy_slot_recoveries AS recovery
-         LEFT JOIN ops_team_expansion_slot_uses AS used
-           ON used.workspace_id=recovery.workspace_id AND used.team_id=recovery.team_id
-          AND used.decision_id=recovery.decision_id AND used.ordinal=recovery.ordinal
-         WHERE recovery.workspace_id=?1 AND used.join_request_id IS NULL",
-    )?;
-    let rows = recoveries.query_map(params![workspace_id.into_uuid().as_bytes()], |row| {
-        row.get::<_, Vec<u8>>(0)
-    })?;
-    for row in rows {
-        let profile = Uuid::from_bytes(wire::id(row?)?);
-        if !active_profiles.insert(profile) || !keys.insert(WorkspaceIdentityKey::Profile(profile))
-        {
-            return Err(OperationsError::Corrupt(
-                "Profile is held by multiple Team expansion reservations",
-            ));
-        }
-    }
     Ok(keys)
 }
 
@@ -1557,12 +1067,10 @@ fn ensure_profile_has_no_other_active_workspace_hold(
             SELECT 1 FROM ops_team_expansion_workspace_hold_plans AS plan
             JOIN ops_team_expansion_decisions AS decision
               ON decision.workspace_id=plan.workspace_id AND decision.team_id=plan.team_id AND decision.decision_id=plan.decision_id
-            LEFT JOIN ops_team_expansion_workspace_hold_bindings AS binding
-              ON binding.workspace_id=plan.workspace_id AND binding.decision_id=plan.decision_id AND binding.ordinal=plan.ordinal
             LEFT JOIN ops_team_expansion_slot_uses AS used
               ON used.workspace_id=plan.workspace_id AND used.team_id=plan.team_id AND used.decision_id=plan.decision_id AND used.ordinal=plan.ordinal
             WHERE plan.workspace_id=?1 AND decision.state='APPROVED' AND used.join_request_id IS NULL
-              AND (plan.target_profile_id=?2 OR binding.profile_id=?2)
+              AND plan.target_profile_id=?2
               AND (plan.decision_id<>?3 OR plan.ordinal<>?4)
         )",
         params![
@@ -1573,17 +1081,7 @@ fn ensure_profile_has_no_other_active_workspace_hold(
         ],
         |row| row.get(0),
     )?;
-    let legacy_duplicate: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM ops_team_expansion_legacy_slot_recoveries AS recovery LEFT JOIN ops_team_expansion_slot_uses AS used ON used.workspace_id=recovery.workspace_id AND used.team_id=recovery.team_id AND used.decision_id=recovery.decision_id AND used.ordinal=recovery.ordinal WHERE recovery.workspace_id=?1 AND recovery.target_profile_id=?2 AND used.join_request_id IS NULL AND (recovery.decision_id<>?3 OR recovery.ordinal<>?4))",
-        params![
-            workspace_id.into_uuid().as_bytes(),
-            profile_id.as_bytes(),
-            current_slot.approval_id().as_bytes(),
-            i64::from(current_slot.ordinal()),
-        ],
-        |row| row.get(0),
-    )?;
-    if duplicate || legacy_duplicate {
+    if duplicate {
         return Err(OperationsError::Conflict(
             "Profile already has an active Team expansion hold",
         ));
@@ -1614,25 +1112,7 @@ fn load_plan_target(
         )
         .optional()?;
     let Some((kind, profile, participation)) = raw else {
-        let recovery: Option<(Vec<u8>, Vec<u8>)> = connection
-            .query_row(
-                "SELECT target_profile_id,target_participation_id FROM ops_team_expansion_legacy_slot_recoveries WHERE workspace_id=?1 AND decision_id=?2 AND ordinal=?3",
-                params![
-                    workspace_id.into_uuid().as_bytes(),
-                    slot.approval_id().as_bytes(),
-                    i64::from(slot.ordinal()),
-                ],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        return recovery
-            .map(|(profile, participation)| {
-                Ok(WorkspaceHoldTarget::ExistingWorkspace {
-                    profile_id: Uuid::from_bytes(wire::id(profile)?),
-                    participation_id: Uuid::from_bytes(wire::id(participation)?),
-                })
-            })
-            .transpose();
+        return Ok(None);
     };
     let (profile_id, participation_id) = parse_target(kind, profile, participation)?;
     match (kind, profile_id, participation_id) {
@@ -1648,138 +1128,6 @@ fn load_plan_target(
             "Team expansion Workspace hold target shape",
         )),
     }
-}
-
-fn load_binding(
-    connection: &Connection,
-    workspace_id: WorkspaceId,
-    slot: TeamExpansionSlotRef,
-) -> Result<Option<HoldBinding>, OperationsError> {
-    let raw = connection
-        .query_row(
-            "SELECT profile_id FROM ops_team_expansion_workspace_hold_bindings WHERE workspace_id=?1 AND decision_id=?2 AND ordinal=?3",
-            params![
-                workspace_id.into_uuid().as_bytes(),
-                slot.approval_id().as_bytes(),
-                i64::from(slot.ordinal()),
-            ],
-            |row| row.get::<_, Vec<u8>>(0),
-        )
-        .optional()?;
-    raw.map(|profile_id| {
-        Ok(HoldBinding {
-            profile_id: Uuid::from_bytes(wire::id(profile_id)?),
-        })
-    })
-    .transpose()
-}
-
-fn load_recovery_by_request(
-    connection: &Connection,
-    workspace_id: WorkspaceId,
-    request_id: Uuid,
-    replayed: bool,
-) -> Result<Option<LegacySlotRecoveryReceipt>, OperationsError> {
-    let raw = connection
-        .query_row(
-            "SELECT decision_id,ordinal,approval_request_id,team_id,expected_team_revision,
-                    capacity_revision,leadership_revision,target_profile_id,target_participation_id,
-                    actor_activity_id,actor_agent_id,actor_session_id,actor_participation_id,
-                    actor_profile_id,actor_participant_id,actor_display_name,recorded_at_ms
-             FROM ops_team_expansion_legacy_slot_recoveries
-             WHERE workspace_id=?1 AND request_id=?2",
-            params![workspace_id.into_uuid().as_bytes(), request_id.as_bytes()],
-            |row| {
-                Ok((
-                    row.get::<_, Vec<u8>>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, Vec<u8>>(2)?,
-                    row.get::<_, Vec<u8>>(3)?,
-                    row.get::<_, i64>(4)?,
-                    row.get::<_, i64>(5)?,
-                    row.get::<_, i64>(6)?,
-                    row.get::<_, Vec<u8>>(7)?,
-                    row.get::<_, Vec<u8>>(8)?,
-                    row.get::<_, Vec<u8>>(9)?,
-                    row.get::<_, Vec<u8>>(10)?,
-                    row.get::<_, Vec<u8>>(11)?,
-                    row.get::<_, Vec<u8>>(12)?,
-                    row.get::<_, Vec<u8>>(13)?,
-                    row.get::<_, Vec<u8>>(14)?,
-                    row.get::<_, String>(15)?,
-                    row.get::<_, i64>(16)?,
-                ))
-            },
-        )
-        .optional()?;
-    raw.map(|raw| decode_recovery(request_id, workspace_id, replayed, raw))
-        .transpose()
-}
-
-fn decode_recovery(
-    request_id: Uuid,
-    workspace_id: WorkspaceId,
-    replayed: bool,
-    raw: RawRecoveryTuple,
-) -> Result<LegacySlotRecoveryReceipt, OperationsError> {
-    let intent = LegacySlotRecoveryIntent {
-        request_id,
-        slot: TeamExpansionSlotRef::new(
-            Uuid::from_bytes(wire::id(raw.0)?),
-            u8::try_from(raw.1).map_err(|_| OperationsError::Corrupt("recovery ordinal"))?,
-        ),
-        workspace_id,
-        team_id: Uuid::from_bytes(wire::id(raw.3)?),
-        expected_team_revision: u64::try_from(raw.4)
-            .map_err(|_| OperationsError::Corrupt("recovery Team revision"))?,
-        expected_capacity_revision: u64::try_from(raw.5)
-            .map_err(|_| OperationsError::Corrupt("recovery capacity revision"))?,
-        target_profile_id: Uuid::from_bytes(wire::id(raw.7)?),
-        target_participation_id: crate::WorkspaceParticipationId::from_uuid(Uuid::from_bytes(
-            wire::id(raw.8)?,
-        ))?,
-    };
-    Ok(LegacySlotRecoveryReceipt {
-        intent,
-        approval_request_id: Uuid::from_bytes(wire::id(raw.2)?),
-        leadership_revision: raw.6,
-        actor: TeamExpansionActor {
-            activity_id: forge_domain::ActivityId::from_uuid(Uuid::from_bytes(wire::id(raw.9)?)),
-            agent_id: forge_domain::AgentInstanceId::from_uuid(Uuid::from_bytes(wire::id(raw.10)?)),
-            session_id: forge_domain::AgentSessionId::from_uuid(Uuid::from_bytes(wire::id(
-                raw.11,
-            )?)),
-            participation_id: crate::WorkspaceParticipationId::from_uuid(Uuid::from_bytes(
-                wire::id(raw.12)?,
-            ))?,
-            profile_id: Uuid::from_bytes(wire::id(raw.13)?),
-            participant_id: Uuid::from_bytes(wire::id(raw.14)?),
-            display_name: raw.15,
-        },
-        recorded_at: TimestampMillis::new(raw.16)
-            .map_err(|_| OperationsError::Corrupt("recovery timestamp"))?,
-        replayed,
-    })
-}
-
-fn recovery_request_exists(
-    connection: &Connection,
-    request_id: Uuid,
-) -> Result<bool, OperationsError> {
-    connection
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM ops_team_expansion_legacy_slot_recoveries WHERE request_id=?1)",
-            params![request_id.as_bytes()],
-            |row| row.get(0),
-        )
-        .map_err(Into::into)
-}
-
-fn recovery_matches_intent(
-    receipt: &LegacySlotRecoveryReceipt,
-    intent: LegacySlotRecoveryIntent,
-) -> bool {
-    receipt.intent == intent
 }
 
 fn validate_workspace_hold_history(
@@ -1808,11 +1156,6 @@ fn validate_workspace_hold_history(
         params![workspace_id.into_uuid().as_bytes()],
         |row| row.get(0),
     )?;
-    let orphan_binding: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM ops_team_expansion_workspace_hold_bindings AS binding LEFT JOIN ops_team_expansion_workspace_hold_plans AS plan ON plan.workspace_id=binding.workspace_id AND plan.decision_id=binding.decision_id AND plan.ordinal=binding.ordinal WHERE binding.workspace_id=?1 AND plan.decision_id IS NULL)",
-        params![workspace_id.into_uuid().as_bytes()],
-        |row| row.get(0),
-    )?;
     let orphan_manifest: bool = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM ops_team_expansion_workspace_hold_manifests AS manifest LEFT JOIN ops_team_expansion_decisions AS decision ON decision.workspace_id=manifest.workspace_id AND decision.team_id=manifest.team_id AND decision.decision_id=manifest.decision_id AND decision.request_id=manifest.request_id WHERE manifest.workspace_id=?1 AND decision.decision_id IS NULL)",
         params![workspace_id.into_uuid().as_bytes()],
@@ -1823,9 +1166,7 @@ fn validate_workspace_hold_history(
             SELECT 1 FROM ops_team_expansion_decisions AS decision
             LEFT JOIN ops_team_expansion_workspace_hold_manifests AS manifest
               ON manifest.workspace_id=decision.workspace_id AND manifest.team_id=decision.team_id AND manifest.decision_id=decision.decision_id AND manifest.request_id=decision.request_id
-            LEFT JOIN ops_team_expansion_workspace_hold_pre_hold_decisions AS legacy
-              ON legacy.workspace_id=decision.workspace_id AND legacy.team_id=decision.team_id AND legacy.decision_id=decision.decision_id AND legacy.request_id=decision.request_id
-            WHERE decision.workspace_id=?1 AND decision.state='APPROVED' AND manifest.decision_id IS NULL AND legacy.decision_id IS NULL
+            WHERE decision.workspace_id=?1 AND decision.state='APPROVED' AND manifest.decision_id IS NULL
               AND (?2 IS NULL OR decision.decision_id<>?2)
         )",
         params![
@@ -1836,34 +1177,7 @@ fn validate_workspace_hold_history(
         ],
         |row| row.get(0),
     )?;
-    let doubly_classified: bool = connection.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM ops_team_expansion_workspace_hold_manifests AS manifest
-            JOIN ops_team_expansion_workspace_hold_pre_hold_decisions AS legacy
-              ON legacy.workspace_id=manifest.workspace_id AND legacy.team_id=manifest.team_id AND legacy.decision_id=manifest.decision_id
-            WHERE manifest.workspace_id=?1
-        )",
-        params![workspace_id.into_uuid().as_bytes()],
-        |row| row.get(0),
-    )?;
-    let mismatched_legacy: bool = connection.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM ops_team_expansion_workspace_hold_pre_hold_decisions AS legacy
-            LEFT JOIN ops_team_expansion_decisions AS decision
-              ON decision.workspace_id=legacy.workspace_id AND decision.team_id=legacy.team_id AND decision.decision_id=legacy.decision_id AND decision.request_id=legacy.request_id
-            WHERE legacy.workspace_id=?1 AND (decision.decision_id IS NULL OR decision.state<>legacy.decision_state OR legacy.classification<>'PRE_HOLD')
-        )",
-        params![workspace_id.into_uuid().as_bytes()],
-        |row| row.get(0),
-    )?;
-    if incomplete
-        || orphan_plan
-        || orphan_binding
-        || orphan_manifest
-        || unclassified_approval
-        || doubly_classified
-        || mismatched_legacy
-    {
+    if incomplete || orphan_plan || orphan_manifest || unclassified_approval {
         return Err(OperationsError::Corrupt(
             "Team expansion Workspace hold history incomplete",
         ));
@@ -1877,7 +1191,7 @@ fn validate_consumed_hold_targets(
     workspace_id: WorkspaceId,
 ) -> Result<(), OperationsError> {
     let mut statement = connection.prepare(
-        "SELECT plan.decision_id,plan.ordinal,plan.target_kind,plan.target_profile_id,plan.target_participation_id,binding.profile_id,slot_use.join_request_id,slot_use.profile_id,slot_use.participation_id
+        "SELECT plan.decision_id,plan.ordinal,plan.target_kind,plan.target_profile_id,plan.target_participation_id,slot_use.join_request_id,slot_use.profile_id,slot_use.participation_id
          FROM ops_team_expansion_workspace_hold_manifests AS manifest
          JOIN ops_team_expansion_decisions AS decision
            ON decision.workspace_id=manifest.workspace_id AND decision.team_id=manifest.team_id AND decision.decision_id=manifest.decision_id AND decision.request_id=manifest.request_id
@@ -1887,8 +1201,6 @@ fn validate_consumed_hold_targets(
            ON slot.workspace_id=plan.workspace_id AND slot.team_id=plan.team_id AND slot.decision_id=plan.decision_id AND slot.ordinal=plan.ordinal
          JOIN ops_team_expansion_slot_uses AS slot_use
            ON slot_use.workspace_id=slot.workspace_id AND slot_use.team_id=slot.team_id AND slot_use.decision_id=slot.decision_id AND slot_use.ordinal=slot.ordinal
-         LEFT JOIN ops_team_expansion_workspace_hold_bindings AS binding
-           ON binding.workspace_id=plan.workspace_id AND binding.decision_id=plan.decision_id AND binding.ordinal=plan.ordinal
          WHERE manifest.workspace_id=?1 AND decision.state='APPROVED'
          ORDER BY plan.decision_id,plan.ordinal",
     )?;
@@ -1899,10 +1211,9 @@ fn validate_consumed_hold_targets(
             row.get::<_, i64>(2)?,
             row.get::<_, Option<Vec<u8>>>(3)?,
             row.get::<_, Option<Vec<u8>>>(4)?,
-            row.get::<_, Option<Vec<u8>>>(5)?,
+            row.get::<_, Vec<u8>>(5)?,
             row.get::<_, Vec<u8>>(6)?,
             row.get::<_, Vec<u8>>(7)?,
-            row.get::<_, Vec<u8>>(8)?,
         ))
     })?;
     for row in rows {
@@ -1912,7 +1223,6 @@ fn validate_consumed_hold_targets(
             target_kind,
             target_profile,
             target_participation,
-            bound_profile,
             join_request_raw,
             used_profile_raw,
             used_participation_raw,
@@ -1929,23 +1239,12 @@ fn validate_consumed_hold_targets(
         }
         let (planned_profile, planned_participation) =
             parse_target(target_kind, target_profile, target_participation)?;
-        let bound_profile = bound_profile
-            .map(|bytes| wire::id(bytes).map(Uuid::from_bytes))
-            .transpose()?;
         let used_profile = Uuid::from_bytes(wire::id(used_profile_raw)?);
         let used_participation = Uuid::from_bytes(wire::id(used_participation_raw)?);
-        let expected_profile = match (planned_profile, bound_profile) {
-            (Some(profile), None) | (None, Some(profile)) => profile,
-            (None, None) => {
-                return Err(OperationsError::Corrupt(
-                    "unbound Team expansion slot was consumed",
-                ));
-            }
-            (Some(_), Some(_)) => {
-                return Err(OperationsError::Corrupt(
-                    "fixed Team expansion target has a second Profile binding",
-                ));
-            }
+        let Some(expected_profile) = planned_profile else {
+            return Err(OperationsError::Corrupt(
+                "unbound Team expansion slot was consumed",
+            ));
         };
         if used_profile != expected_profile
             || planned_participation.is_some_and(|value| value != used_participation)
@@ -2000,9 +1299,4 @@ struct HoldKeyRaw {
     target_kind: i64,
     target_profile: Option<Vec<u8>>,
     target_participation: Option<Vec<u8>>,
-    bound_profile: Option<Vec<u8>>,
-}
-
-struct HoldBinding {
-    profile_id: Uuid,
 }

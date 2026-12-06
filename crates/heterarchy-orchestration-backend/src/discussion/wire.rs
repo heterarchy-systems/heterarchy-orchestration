@@ -2835,6 +2835,7 @@ impl DiscussionFrozenPromptBundle {
             .map(|item| item.content.as_str())
     }
 
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn parse_and_verify(raw_json: &str) -> StoredPromptBundleState {
         let Ok(bundle) = serde_json::from_str::<Self>(raw_json) else {
@@ -2842,7 +2843,12 @@ impl DiscussionFrozenPromptBundle {
                 "Saved session prompt snapshot JSON is malformed; fork to a new branch instead.",
             );
         };
-        if bundle.snapshot_id.trim().is_empty() || bundle.bundle_version.trim().is_empty() {
+        bundle.verify()
+    }
+
+    #[must_use]
+    pub(crate) fn verify(self) -> StoredPromptBundleState {
+        if self.snapshot_id.trim().is_empty() || self.bundle_version.trim().is_empty() {
             return StoredPromptBundleState::Corrupt(
                 "Saved session prompt snapshot identity is incomplete; fork to a new branch instead.",
             );
@@ -2853,12 +2859,12 @@ impl DiscussionFrozenPromptBundle {
             "moderator.md",
             "research-assistant.md",
         ];
-        if bundle.assets.len() != expected_ids.len() {
+        if self.assets.len() != expected_ids.len() {
             return StoredPromptBundleState::Corrupt(
                 "Saved session prompt snapshot asset list is incomplete; fork to a new branch instead.",
             );
         }
-        for (asset, expected_id) in bundle.assets.iter().zip(expected_ids) {
+        for (asset, expected_id) in self.assets.iter().zip(expected_ids) {
             if asset.asset_id != expected_id
                 || asset.content.trim().is_empty()
                 || sha256_hex(&asset.content) != asset.sha256
@@ -2868,22 +2874,22 @@ impl DiscussionFrozenPromptBundle {
                 );
             }
         }
-        if compute_prompt_bundle_sha256(&bundle) != bundle.bundle_sha256 {
+        if compute_prompt_bundle_sha256(&self) != self.bundle_sha256 {
             return StoredPromptBundleState::Corrupt(
                 "Saved session prompt bundle digest verification failed; fork to a new branch instead.",
             );
         }
-        if bundle.encoding_version != PROMPT_BUNDLE_ENCODING_VERSION
-            || bundle.assembler_version != SUPPORTED_PROMPT_ASSEMBLER_VERSION
-            || bundle.output_schema_version != SUPPORTED_OUTPUT_SCHEMA_VERSION
+        if self.encoding_version != PROMPT_BUNDLE_ENCODING_VERSION
+            || self.assembler_version != SUPPORTED_PROMPT_ASSEMBLER_VERSION
+            || self.output_schema_version != SUPPORTED_OUTPUT_SCHEMA_VERSION
         {
             return StoredPromptBundleState::UnsupportedVersion {
-                encoding_version: bundle.encoding_version,
-                assembler_version: bundle.assembler_version,
-                output_schema_version: bundle.output_schema_version,
+                encoding_version: self.encoding_version,
+                assembler_version: self.assembler_version,
+                output_schema_version: self.output_schema_version,
             };
         }
-        StoredPromptBundleState::Verified(Box::new(bundle))
+        StoredPromptBundleState::Verified(Box::new(self))
     }
 }
 

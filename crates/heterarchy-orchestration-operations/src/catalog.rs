@@ -4,10 +4,9 @@ mod sql;
 
 use crate::operational_messages;
 use crate::{
-    OperationsError, activation, adoption, agent_provision, agent_request,
-    agent_request_resolution, approval, binding_rejection, cursor, departure, effect_binding,
-    effect_fact, election_subject, events, inbox, leadership, members, membership, node_team,
-    presence, registration, replacement_registration, session_replacement, teams, wire,
+    OperationsError, activation, agent_request, approval, binding_rejection, cursor, departure,
+    effect_binding, effect_fact, election_subject, events, inbox, leadership, members, membership,
+    node_team, presence, registration, replacement_registration, session_replacement, teams, wire,
     work_credit, work_credit_subject, workspace_participation,
 };
 use forge_domain::WorkspaceId;
@@ -23,7 +22,7 @@ use uuid::Uuid;
 const APPLICATION_ID: i64 = 0x484F_4F50;
 
 /// Single canonical SQLite `PRAGMA user_version` for the Operations catalog.
-pub const OPERATIONS_SCHEMA_VERSION: i64 = 5;
+pub const OPERATIONS_SCHEMA_VERSION: i64 = 6;
 pub(crate) const VERSION: i64 = OPERATIONS_SCHEMA_VERSION;
 
 use sql::{
@@ -486,21 +485,29 @@ fn initialize_catalog_inner(
             crate::team_expansion::migrate_v2_team_capacity_hard_cap(&tx)?;
             crate::assignment_execution_snapshot::schema::migrate_v3_provider_model_receipt(&tx)?;
             crate::assignment_execution_snapshot::schema::migrate_v4_claude_engine_constraint(&tx)?;
+            migrate_v5_drop_retired_tables(&tx)?;
             tx.pragma_update(None, "user_version", VERSION)?;
         }
         2 => {
             crate::team_expansion::migrate_v2_team_capacity_hard_cap(&tx)?;
             crate::assignment_execution_snapshot::schema::migrate_v3_provider_model_receipt(&tx)?;
             crate::assignment_execution_snapshot::schema::migrate_v4_claude_engine_constraint(&tx)?;
+            migrate_v5_drop_retired_tables(&tx)?;
             tx.pragma_update(None, "user_version", VERSION)?;
         }
         3 => {
             crate::assignment_execution_snapshot::schema::migrate_v3_provider_model_receipt(&tx)?;
             crate::assignment_execution_snapshot::schema::migrate_v4_claude_engine_constraint(&tx)?;
+            migrate_v5_drop_retired_tables(&tx)?;
             tx.pragma_update(None, "user_version", VERSION)?;
         }
         4 => {
             crate::assignment_execution_snapshot::schema::migrate_v4_claude_engine_constraint(&tx)?;
+            migrate_v5_drop_retired_tables(&tx)?;
+            tx.pragma_update(None, "user_version", VERSION)?;
+        }
+        5 => {
+            migrate_v5_drop_retired_tables(&tx)?;
             tx.pragma_update(None, "user_version", VERSION)?;
         }
         VERSION => {}
@@ -520,6 +527,36 @@ fn initialize_catalog_inner(
         })
 }
 
+fn migrate_v5_drop_retired_tables(tx: &Transaction<'_>) -> Result<(), OperationsError> {
+    crate::team_create_source::migrate_v5_drop_legacy_source_triggers(tx)?;
+    tx.execute_batch(
+        "DROP TABLE IF EXISTS ops_team_expansion_workspace_hold_bindings;
+         DROP TABLE IF EXISTS ops_team_expansion_legacy_slot_recoveries;
+         DROP TABLE IF EXISTS ops_team_expansion_workspace_hold_pre_hold_decisions;
+         DROP TABLE IF EXISTS ops_leadership_work_exchanges;
+         DROP TABLE IF EXISTS ops_legacy_adoptions;
+         DROP TABLE IF EXISTS ops_team_create_source_legacy;
+         DROP TABLE IF EXISTS ops_home_acceptance_work_reservations;
+         DROP TABLE IF EXISTS ops_home_acceptance_resolutions;
+         DROP TABLE IF EXISTS ops_home_acceptance_admissions;
+         DROP TABLE IF EXISTS ops_home_acceptance_intents;
+         DROP TABLE IF EXISTS ops_leadership_work_roster_sessions;
+         DROP TABLE IF EXISTS ops_leadership_work_roster_barriers;
+         DROP TABLE IF EXISTS ops_leadership_work_rosters;
+         DROP TABLE IF EXISTS ops_binding_rejection_attempt_resolutions;
+         DROP TABLE IF EXISTS ops_agent_provision_uncertainty_retirements;
+         DROP TABLE IF EXISTS ops_agent_provision_failures;
+         DROP TABLE IF EXISTS ops_agent_provision_operations;
+         DROP TABLE IF EXISTS ops_agent_request_fulfillments;
+         DROP TABLE IF EXISTS ops_agent_request_resolutions;
+         DROP TABLE IF EXISTS ops_provider_message_unknown_isolations;
+         DROP TABLE IF EXISTS ops_governance_invitations;
+         DROP TABLE IF EXISTS ops_provider_message_outbox;
+         DROP TABLE IF EXISTS ops_provider_message_routes;",
+    )?;
+    Ok(())
+}
+
 fn create_canonical_core_schema(tx: &Transaction<'_>) -> Result<(), OperationsError> {
     for (_, _, sql) in base_objects() {
         tx.execute_batch(sql)?;
@@ -533,7 +570,6 @@ fn create_canonical_core_schema(tx: &Transaction<'_>) -> Result<(), OperationsEr
     presence::create_schema(tx)?;
     inbox::create_schema(tx)?;
     effect_binding::create_schema(tx)?;
-    adoption::create_schema(tx)?;
     departure::create_schema(tx)?;
     effect_fact::create_schema(tx)?;
     work_credit::create_schema(tx)?;
@@ -546,25 +582,17 @@ fn create_canonical_core_schema(tx: &Transaction<'_>) -> Result<(), OperationsEr
     session_replacement::create_schema(tx)?;
     replacement_registration::create_schema(tx)?;
     agent_request::create_schema(tx)?;
-    agent_request_resolution::create_schema(tx)?;
-    agent_provision::create_schema(tx)?;
-    agent_provision::create_failure_schema(tx)?;
-    agent_provision::create_uncertainty_retirement_schema(tx)?;
-    agent_request::create_fulfillment_schema(tx)?;
     Ok(())
 }
 
 fn create_canonical_governance_schema(tx: &Transaction<'_>) -> Result<(), OperationsError> {
     teams::create_schema(tx)?;
     operational_messages::create_schema(tx)?;
-    operational_messages::create_unknown_isolation_schema(tx)?;
     crate::import_handoff::create_schema(tx)?;
     crate::team_assignment::create_schema(tx)?;
     node_team::create_schema(tx)?;
     leadership::governance::create_schema(tx)?;
-    leadership::work_exchange::create_schema(tx)?;
     crate::registration_profile::create_schema(tx)?;
-    leadership::work_roster::create_schema(tx)?;
     crate::mission_evaluation::create_schema(tx)?;
     crate::mission_evaluation::create_checkpoint_schema(tx)?;
     crate::mission_evidence::create_schema(tx)?;
@@ -575,13 +603,11 @@ fn create_canonical_governance_schema(tx: &Transaction<'_>) -> Result<(), Operat
     crate::team_expansion::create_schema(tx)?;
     crate::team_create_source::create_schema(tx)?;
     crate::team_expansion::create_workspace_hold_schema(tx)?;
-    crate::team_expansion::create_legacy_slot_recovery_schema(tx)?;
     crate::team_expansion::create_existing_home_transfer_schema(tx)?;
     crate::team_permanent_transfer::schema::create_schema(tx)?;
     crate::team_permanent_transfer::generation::create_schema(tx)?;
     crate::team_permanent_transfer::preparation::schema::create_schema(tx)?;
     crate::team_permanent_transfer::source::schema::create_schema(tx)?;
-    crate::home_acceptance::schema::create_schema(tx)?;
     Ok(())
 }
 
@@ -767,7 +793,6 @@ fn append_core_schema_objects(objects: &mut Vec<(&'static str, &'static str, Str
     extend_owned(objects, presence::schema_objects());
     extend_owned(objects, inbox::schema_objects());
     extend_owned(objects, effect_binding::schema_objects());
-    extend_owned(objects, adoption::schema_objects());
     extend_owned(objects, departure::schema_objects());
     objects.extend(effect_fact::schema_objects_owned());
     extend_owned(objects, work_credit::schema_objects());
@@ -780,29 +805,19 @@ fn append_core_schema_objects(objects: &mut Vec<(&'static str, &'static str, Str
     extend_owned(objects, session_replacement::schema_objects());
     extend_owned(objects, replacement_registration::schema_objects());
     extend_owned(objects, agent_request::schema_objects());
-    extend_owned(objects, agent_request_resolution::schema_objects());
-    extend_owned(objects, agent_provision::schema_objects());
-    extend_owned(objects, agent_provision::failure_schema_objects());
-    extend_owned(
-        objects,
-        agent_provision::uncertainty_retirement_schema_objects(),
-    );
 }
 
 fn append_governance_schema_objects(objects: &mut Vec<(&'static str, &'static str, String)>) {
     extend_owned(objects, teams::schema_objects());
-    extend_owned(objects, operational_messages::schema_objects());
     extend_owned(
         objects,
-        operational_messages::unknown_isolation_schema_objects(),
+        operational_messages::schema_objects().iter().copied(),
     );
     extend_owned(objects, crate::import_handoff::schema_objects());
     extend_owned(objects, crate::team_assignment::schema_objects());
     extend_owned(objects, node_team::schema_objects());
     extend_owned(objects, leadership::governance::schema_objects());
-    extend_owned(objects, leadership::work_exchange::schema_objects());
     extend_owned(objects, crate::registration_profile::schema_objects());
-    extend_owned(objects, leadership::work_roster::schema_objects());
     extend_owned(objects, crate::mission_evaluation::schema_objects());
     extend_owned(
         objects,
@@ -842,12 +857,6 @@ fn append_governance_schema_objects(objects: &mut Vec<(&'static str, &'static st
     );
     extend_owned(
         objects,
-        crate::team_expansion::legacy_slot_recovery_schema_objects()
-            .iter()
-            .copied(),
-    );
-    extend_owned(
-        objects,
         crate::team_expansion::existing_home_transfer_schema_objects()
             .iter()
             .copied(),
@@ -876,7 +885,6 @@ fn append_governance_schema_objects(objects: &mut Vec<(&'static str, &'static st
             .iter()
             .copied(),
     );
-    extend_owned(objects, crate::home_acceptance::schema::schema_objects());
 }
 
 fn validate_schema(c: &Connection) -> Result<(), OperationsError> {
@@ -925,11 +933,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fresh_open_initializes_canonical_schema_version_five_and_reopens_idempotently()
+    fn fresh_open_initializes_canonical_schema_version_six_and_reopens_idempotently()
     -> Result<(), Box<dyn std::error::Error>> {
-        assert_eq!(OPERATIONS_SCHEMA_VERSION, 5);
-        assert_eq!(VERSION, 5);
-        let root = std::env::temp_dir().join(format!("operations-canonical-v1-{}", Uuid::now_v7()));
+        assert_eq!(OPERATIONS_SCHEMA_VERSION, 6);
+        assert_eq!(VERSION, 6);
+        let root = std::env::temp_dir().join(format!("operations-canonical-v6-{}", Uuid::now_v7()));
         std::fs::create_dir(&root)?;
         let path = root.join("operations.sqlite3");
         let destination = Uuid::now_v7();
@@ -949,6 +957,12 @@ mod tests {
             OPERATIONS_SCHEMA_VERSION
         );
         validate_schema(&catalog.connection)?;
+        let table_count: i64 = catalog.connection.query_row(
+            "SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(table_count, 137);
         drop(catalog);
 
         let reopened = OperationsCatalog::open(&path, destination)?;
@@ -961,6 +975,68 @@ mod tests {
         validate_schema(&reopened.connection)?;
         drop(reopened);
 
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn open_migrates_version_five_catalog_by_dropping_retired_tables_and_rebuilding_triggers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!("operations-v5-migration-{}", Uuid::now_v7()));
+        std::fs::create_dir(&root)?;
+        let path = root.join("operations.sqlite3");
+        let destination = Uuid::now_v7();
+        drop(OperationsCatalog::open(&path, destination)?);
+
+        let raw = Connection::open(&path)?;
+        raw.pragma_update(None, "foreign_keys", false)?;
+        raw.execute_batch(
+            "CREATE TABLE ops_team_expansion_workspace_hold_bindings(id INTEGER PRIMARY KEY);
+             CREATE TABLE ops_team_expansion_legacy_slot_recoveries(id INTEGER PRIMARY KEY);
+             CREATE TABLE ops_team_expansion_workspace_hold_pre_hold_decisions(id INTEGER PRIMARY KEY);
+             CREATE TABLE ops_leadership_work_exchanges(id INTEGER PRIMARY KEY);
+             CREATE TABLE ops_legacy_adoptions(id INTEGER PRIMARY KEY);
+             CREATE TABLE ops_team_create_source_legacy(request_id BLOB PRIMARY KEY, workspace_id BLOB NOT NULL, team_id BLOB NOT NULL);
+             CREATE TABLE ops_home_acceptance_intents(id INTEGER PRIMARY KEY);
+             CREATE TABLE ops_home_acceptance_admissions(id INTEGER PRIMARY KEY);
+             CREATE TABLE ops_home_acceptance_resolutions(id INTEGER PRIMARY KEY);
+             CREATE TABLE ops_home_acceptance_work_reservations(id INTEGER PRIMARY KEY);
+             CREATE TABLE ops_leadership_work_rosters(id INTEGER PRIMARY KEY);
+             CREATE TABLE ops_leadership_work_roster_barriers(id INTEGER PRIMARY KEY);
+             CREATE TABLE ops_leadership_work_roster_sessions(id INTEGER PRIMARY KEY);
+             CREATE TABLE ops_binding_rejection_attempt_resolutions(id INTEGER PRIMARY KEY);
+             CREATE TABLE ops_agent_provision_operations(id INTEGER PRIMARY KEY);
+             CREATE TABLE ops_agent_provision_failures(id INTEGER PRIMARY KEY);
+             CREATE TABLE ops_agent_provision_uncertainty_retirements(id INTEGER PRIMARY KEY);
+             CREATE TABLE ops_agent_request_fulfillments(id INTEGER PRIMARY KEY);
+             CREATE TABLE ops_agent_request_resolutions(id INTEGER PRIMARY KEY);
+             CREATE TABLE ops_provider_message_routes(id INTEGER PRIMARY KEY);
+             CREATE TABLE ops_provider_message_outbox(id INTEGER PRIMARY KEY);
+             CREATE TABLE ops_provider_message_unknown_isolations(id INTEGER PRIMARY KEY);
+             CREATE TABLE ops_governance_invitations(id INTEGER PRIMARY KEY);
+             DROP TRIGGER ops_team_create_roster_insert_closed;
+             DROP TRIGGER ops_team_member_events_insert_closed;
+             CREATE TRIGGER ops_team_create_roster_insert_closed BEFORE INSERT ON ops_team_create_roster BEGIN SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM ops_team_create_source_legacy WHERE request_id=NEW.request_id) THEN RAISE(ABORT,'legacy') END; END;
+             CREATE TRIGGER ops_team_member_events_insert_closed BEFORE INSERT ON ops_team_member_events WHEN NEW.event_kind='CREATE' BEGIN SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM ops_team_create_source_legacy WHERE request_id=NEW.request_id) THEN RAISE(ABORT,'legacy') END; END;",
+        )?;
+        raw.pragma_update(None, "user_version", 5_i64)?;
+        drop(raw);
+
+        let migrated = OperationsCatalog::open(&path, destination)?;
+        assert_eq!(
+            migrated
+                .connection
+                .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
+            OPERATIONS_SCHEMA_VERSION
+        );
+        validate_schema(&migrated.connection)?;
+        let table_count: i64 = migrated.connection.query_row(
+            "SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(table_count, 137);
+        drop(migrated);
         std::fs::remove_dir_all(root)?;
         Ok(())
     }

@@ -84,26 +84,6 @@ pub(super) const AGENT_PROFILE_LOGICAL_SESSIONS_TABLE_SQL: &str = StaticSql::ddl
 )
 .as_str();
 
-pub(super) const AGENT_PROFILE_RUNTIME_SESSIONS_TABLE_SQL: &str = StaticSql::ddl(
-    "CREATE TABLE IF NOT EXISTS agent_profile_runtime_sessions (
-    runtime_session_id BYTEA PRIMARY KEY NOT NULL CHECK(octet_length(runtime_session_id) = 16 AND runtime_session_id <> '\\x00000000000000000000000000000000'::bytea),
-    request_id BYTEA NOT NULL UNIQUE CHECK(octet_length(request_id) = 16 AND request_id <> '\\x00000000000000000000000000000000'::bytea),
-    profile_id BYTEA NOT NULL CHECK(octet_length(profile_id) = 16 AND profile_id <> '\\x00000000000000000000000000000000'::bytea),
-    provider_family BIGINT NOT NULL CHECK(provider_family = 1),
-    provider_conversation_id TEXT CHECK(provider_conversation_id IS NULL OR octet_length(provider_conversation_id) BETWEEN 1 AND 512),
-    state BIGINT NOT NULL CHECK(state BETWEEN 1 AND 8),
-    opened_at_ms BIGINT NOT NULL CHECK(opened_at_ms >= 0),
-    last_seen_at_ms BIGINT NOT NULL CHECK(last_seen_at_ms >= opened_at_ms),
-    closed_at_ms BIGINT CHECK(closed_at_ms IS NULL OR closed_at_ms >= opened_at_ms),
-    revision BIGINT NOT NULL CHECK(revision > 0),
-    FOREIGN KEY(profile_id) REFERENCES agent_profiles(profile_id),
-    UNIQUE(provider_family, provider_conversation_id),
-    CHECK((state = 8 AND closed_at_ms IS NOT NULL) OR (state <> 8 AND closed_at_ms IS NULL)),
-    CHECK((state IN (2, 3, 4, 5, 6) AND provider_conversation_id IS NOT NULL) OR state IN (1, 7, 8))
-);",
-)
-.as_str();
-
 pub(super) const AGENT_PROFILE_MUTATION_RECEIPTS_TABLE_SQL: &str = StaticSql::ddl(
     "CREATE TABLE IF NOT EXISTS agent_profile_mutation_receipts (
     request_id BYTEA PRIMARY KEY NOT NULL CHECK(octet_length(request_id) = 16 AND request_id <> '\\x00000000000000000000000000000000'::bytea),
@@ -135,6 +115,40 @@ pub(super) const AGENT_PROFILE_MUTATION_CAPABILITIES_TABLE_SQL: &str = StaticSql
     PRIMARY KEY(request_id, capability),
     FOREIGN KEY(request_id) REFERENCES agent_profile_mutation_receipts(request_id)
 );",
+)
+.as_str();
+
+pub(super) const MIGRATE_V1_TO_V2_SQL: &str = StaticSql::ddl(
+    "DROP TRIGGER IF EXISTS agent_profiles_home_acceptance_mutation_guard ON agent_profiles;
+DROP TRIGGER IF EXISTS agent_profile_capabilities_home_acceptance_insert_guard ON agent_profile_capabilities;
+DROP TRIGGER IF EXISTS agent_profile_capabilities_home_acceptance_update_guard ON agent_profile_capabilities;
+DROP TRIGGER IF EXISTS agent_profile_capabilities_home_acceptance_delete_guard ON agent_profile_capabilities;
+DROP TRIGGER IF EXISTS agent_profile_execution_preferences_home_acceptance_insert_guard ON agent_profile_execution_preferences;
+DROP TRIGGER IF EXISTS agent_profile_execution_preferences_home_acceptance_update_guard ON agent_profile_execution_preferences;
+DROP TRIGGER IF EXISTS agent_profile_execution_preferences_home_acceptance_delete_guard ON agent_profile_execution_preferences;
+DROP TRIGGER IF EXISTS agent_profile_execution_capabilities_home_acceptance_insert_guard ON agent_profile_execution_capabilities;
+DROP TRIGGER IF EXISTS agent_profile_execution_capabilities_home_acceptance_update_guard ON agent_profile_execution_capabilities;
+DROP TRIGGER IF EXISTS agent_profile_execution_capabilities_home_acceptance_delete_guard ON agent_profile_execution_capabilities;
+DROP TRIGGER IF EXISTS agent_profile_home_acceptance_transition_guard ON agent_profile_home_acceptance_pins;
+DROP TRIGGER IF EXISTS agent_profile_home_acceptance_no_delete ON agent_profile_home_acceptance_pins;
+DROP FUNCTION IF EXISTS agent_profiles_home_acceptance_mutation_guard_fn();
+DROP FUNCTION IF EXISTS agent_profile_caps_home_insert_guard_fn();
+DROP FUNCTION IF EXISTS agent_profile_caps_home_update_guard_fn();
+DROP FUNCTION IF EXISTS agent_profile_caps_home_delete_guard_fn();
+DROP FUNCTION IF EXISTS agent_profile_exec_prefs_home_insert_guard_fn();
+DROP FUNCTION IF EXISTS agent_profile_exec_prefs_home_update_guard_fn();
+DROP FUNCTION IF EXISTS agent_profile_exec_prefs_home_delete_guard_fn();
+DROP FUNCTION IF EXISTS agent_profile_exec_caps_home_insert_guard_fn();
+DROP FUNCTION IF EXISTS agent_profile_exec_caps_home_update_guard_fn();
+DROP FUNCTION IF EXISTS agent_profile_exec_caps_home_delete_guard_fn();
+DROP FUNCTION IF EXISTS agent_profile_home_acceptance_transition_guard_fn();
+DROP FUNCTION IF EXISTS agent_profile_home_acceptance_no_delete_fn();
+DROP TABLE IF EXISTS agent_profile_deletion_runtime_entries;
+DROP TABLE IF EXISTS agent_profile_deletion_manifests;
+DROP TABLE IF EXISTS agent_profile_deletion_requests;
+DROP TABLE IF EXISTS agent_profile_resolution_claims;
+DROP TABLE IF EXISTS agent_profile_runtime_sessions;
+DROP TABLE IF EXISTS agent_profile_home_acceptance_pins;",
 )
 .as_str();
 
@@ -191,38 +205,6 @@ FROM agent_profile_logical_sessions WHERE session_id = $1",
 )
 .as_str();
 
-pub(super) const SELECT_RUNTIME_SESSION_ID_BY_REQUEST_SQL: &str = StaticSql::dml(
-    "SELECT runtime_session_id FROM agent_profile_runtime_sessions WHERE request_id = $1",
-)
-.as_str();
-
-pub(super) const SELECT_RUNTIME_SESSION_BY_ID_SQL: &str = StaticSql::dml(
-    "SELECT runtime_session_id, request_id, profile_id, provider_family,
-       provider_conversation_id, state, opened_at_ms, last_seen_at_ms,
-       closed_at_ms, revision
-FROM agent_profile_runtime_sessions WHERE runtime_session_id = $1",
-)
-.as_str();
-
-pub(super) const SELECT_RUNTIME_SESSION_HISTORY_SQL: &str = StaticSql::dml(
-    "SELECT runtime_session_id, request_id, profile_id, provider_family,
-       provider_conversation_id, state, opened_at_ms, last_seen_at_ms,
-       closed_at_ms, revision
-FROM agent_profile_runtime_sessions
-WHERE profile_id = $1 ORDER BY opened_at_ms DESC, runtime_session_id DESC LIMIT $2",
-)
-.as_str();
-
-pub(super) const SELECT_RUNTIME_SESSIONS_PAGE_SQL: &str = StaticSql::dml(
-    "SELECT runtime_session_id, request_id, profile_id, provider_family,
-       provider_conversation_id, state, opened_at_ms, last_seen_at_ms,
-       closed_at_ms, revision
-FROM agent_profile_runtime_sessions
-WHERE profile_id = $1 AND ($2::bytea IS NULL OR runtime_session_id > $2::bytea)
-ORDER BY runtime_session_id ASC LIMIT $3",
-)
-.as_str();
-
 pub(super) const SELECT_PROFILE_MUTATION_RECEIPT_SQL: &str = StaticSql::dml(
     "SELECT request_id, profile_id, operation_kind, expected_revision,
        creation_request_id, stable_name, display_name, provider_family,
@@ -250,12 +232,6 @@ pub(super) const INSERT_PROFILE_MUTATION_RECEIPT_SQL: &str = StaticSql::dml(
 
 pub(super) const INSERT_PROFILE_MUTATION_CAPABILITY_SQL: &str = StaticSql::dml(
     "INSERT INTO agent_profile_mutation_capabilities(request_id, capability) VALUES($1, $2)",
-)
-.as_str();
-
-pub(super) const COUNT_LIVE_RUNTIME_SESSIONS_SQL: &str = StaticSql::dml(
-    "SELECT COUNT(*) FROM agent_profile_runtime_sessions
-WHERE profile_id = $1 AND state IN (1, 2, 3, 4, 6)",
 )
 .as_str();
 

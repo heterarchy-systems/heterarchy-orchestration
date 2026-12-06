@@ -374,13 +374,13 @@ async fn ac03_ac04_frozen_bundle_resume_digest_stability_rejection_and_fork_cont
     std::fs::remove_file(&custom_harness_path)?;
     let db_path = dir.path().join("discussions.sqlite3");
     let initial_bundle_sha = {
-        let conn = Connection::open(&db_path)?;
-        let raw_bundle: String = conn.query_row(
-            "SELECT prompt_bundle_json FROM discussion_sessions WHERE session_id = ?1",
-            [&sid],
-            |r| r.get(0),
-        )?;
-        let mut bundle: DiscussionFrozenPromptBundle = serde_json::from_str(&raw_bundle)?;
+        let store = DiscussionStore::open(dir.path(), 1_799_999_999_999)?;
+        let rec = store.get_session(&sid)?.ok_or("missing paused session")?;
+        let mut bundle = rec
+            .frozen_prompt_bundle()
+            .ok_or("expected frozen bundle")?
+            .clone();
+        drop(store);
         let sha_before = bundle.bundle_sha256.clone();
         for asset in &mut bundle.assets {
             if asset.asset_id == "moderator.md" {
@@ -392,9 +392,14 @@ async fn ac03_ac04_frozen_bundle_resume_digest_stability_rejection_and_fork_cont
             }
         }
         bundle.bundle_sha256 = compute_prompt_bundle_sha256(&bundle);
+        let conn = Connection::open(&db_path)?;
         conn.execute(
-            "UPDATE discussion_sessions SET prompt_bundle_json = ?1 WHERE session_id = ?2",
-            rusqlite::params![serde_json::to_string(&bundle)?, &sid],
+            "INSERT OR REPLACE INTO discussion_prompt_bundles (bundle_sha256, bundle_json, created_at_ms) VALUES (?1, ?2, ?3)",
+            rusqlite::params![&bundle.bundle_sha256, serde_json::to_string(&bundle)?, 1_800_000_000_000_i64],
+        )?;
+        conn.execute(
+            "UPDATE discussion_sessions SET prompt_bundle_sha256 = ?1 WHERE session_id = ?2",
+            rusqlite::params![&bundle.bundle_sha256, &sid],
         )?;
         assert_ne!(sha_before, bundle.bundle_sha256);
         bundle.bundle_sha256
@@ -471,6 +476,14 @@ async fn ac03_ac04_frozen_bundle_resume_digest_stability_rejection_and_fork_cont
         );
         assert!(!child_bundle.bundle_upgraded_on_fork);
         assert_eq!(child_bundle.bundle_sha256, initial_bundle_sha);
+        // Verify parent & inherited fork deduplicate to a single content-addressed bundle row.
+        let conn = Connection::open(&db_path)?;
+        let matching_bundle_rows: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM discussion_prompt_bundles WHERE bundle_sha256 = ?1",
+            [&initial_bundle_sha],
+            |r| r.get(0),
+        )?;
+        assert_eq!(matching_bundle_rows, 1);
     }
 
     // AC04 (Corrupt & Unsupported & Irreproducible Legacy):
@@ -482,7 +495,11 @@ async fn ac03_ac04_frozen_bundle_resume_digest_stability_rejection_and_fork_cont
     {
         let conn = Connection::open(&db_path)?;
         conn.execute(
-            "UPDATE discussion_sessions SET status = 'partial', prompt_bundle_json = '{\"bad\":true}' WHERE session_id = ?1",
+            "INSERT OR REPLACE INTO discussion_prompt_bundles (bundle_sha256, bundle_json, created_at_ms) VALUES (?1, ?2, ?3)",
+            rusqlite::params!["corrupt-bundle-sha", "{\"bad\":true}", 1_800_000_000_001_i64],
+        )?;
+        conn.execute(
+            "UPDATE discussion_sessions SET status = 'partial', prompt_bundle_sha256 = 'corrupt-bundle-sha', prompt_bundle_meta_json = NULL WHERE session_id = ?1",
             [&child_sid],
         )?;
     }
@@ -517,8 +534,12 @@ async fn ac03_ac04_frozen_bundle_resume_digest_stability_rejection_and_fork_cont
         future_bundle.assembler_version = 99;
         future_bundle.bundle_sha256 = compute_prompt_bundle_sha256(&future_bundle);
         conn.execute(
-            "UPDATE discussion_sessions SET prompt_bundle_json = ?1 WHERE session_id = ?2",
-            rusqlite::params![serde_json::to_string(&future_bundle)?, &child_sid],
+            "INSERT OR REPLACE INTO discussion_prompt_bundles (bundle_sha256, bundle_json, created_at_ms) VALUES (?1, ?2, ?3)",
+            rusqlite::params![&future_bundle.bundle_sha256, serde_json::to_string(&future_bundle)?, 1_800_000_000_002_i64],
+        )?;
+        conn.execute(
+            "UPDATE discussion_sessions SET prompt_bundle_sha256 = ?1, prompt_bundle_meta_json = NULL WHERE session_id = ?2",
+            rusqlite::params![&future_bundle.bundle_sha256, &child_sid],
         )?;
     }
     let (unsup_st, unsup_err) = http_json(
@@ -536,7 +557,7 @@ async fn ac03_ac04_frozen_bundle_resume_digest_stability_rejection_and_fork_cont
     {
         let conn = Connection::open(&db_path)?;
         conn.execute(
-            "UPDATE discussion_sessions SET prompt_bundle_json = NULL, harness_version = '2024.01.0' WHERE session_id = ?1",
+            "UPDATE discussion_sessions SET prompt_bundle_sha256 = NULL, prompt_bundle_meta_json = NULL, harness_version = '2024.01.0' WHERE session_id = ?1",
             [&child_sid],
         )?;
         let store = DiscussionStore::open(dir.path(), 1_800_000_000_002)?;
@@ -1416,16 +1437,23 @@ async fn ac08_ac09_ac10_ac11_multiparty_assistants_privacy_budget_and_lifecycle(
         );
     }
 
-    // Verify private briefs ARE stored internally in SQLite table (never exposed publicly):
+    // Verify the write-only `discussion_private_assistant_briefs` table is absent in schema v8
+    // and private assistant briefs never leak into persisted session or attempt rows:
     {
         let db_path = dir.path().join("discussions.sqlite3");
         let conn = Connection::open(db_path)?;
-        let private_count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM discussion_private_assistant_briefs WHERE session_id = ?1",
+        let briefs_table_exists: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'discussion_private_assistant_briefs'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(briefs_table_exists, 0);
+        let settled_attempts: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM discussion_assistant_attempts WHERE session_id = ?1 AND settled = 1",
             [sid],
             |r| r.get(0),
         )?;
-        assert_eq!(private_count, 4);
+        assert_eq!(settled_attempts, 4);
     }
 
     // Verify plan-handoff & adr-draft also never leak private briefs:
@@ -1789,7 +1817,7 @@ async fn ac08_ac09_ac10_ac11_multiparty_assistants_privacy_budget_and_lifecycle(
             expected_input_sha256: "hash-WRONG",
             final_status: DiscussionAssistantRunStatus::Completed,
             reason_code: None,
-            private_report: Some("SHOULD_NOT_STORE"),
+            has_private_report: true,
             latency_ms: Some(42),
             now_ms: 1010,
         })?,
@@ -1807,7 +1835,7 @@ async fn ac08_ac09_ac10_ac11_multiparty_assistants_privacy_budget_and_lifecycle(
             expected_input_sha256: "hash-expected",
             final_status: DiscussionAssistantRunStatus::Completed,
             reason_code: None,
-            private_report: Some("DUPLICATE_LATE_REPORT"),
+            has_private_report: true,
             latency_ms: Some(50),
             now_ms: 1020,
         })?,
@@ -2625,5 +2653,305 @@ fn capture_input_baseline_skips_symlinks_and_oversized_files() -> TestResult {
     );
     assert_eq!(baseline.auto_instruction_hashes.len(), 1);
     assert!(baseline.auto_instruction_hashes[0].starts_with("AGENTS.md:"));
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn v8_prompt_bundle_digest_rejection_orphan_gc_and_legacy_prose_preservation() -> TestResult {
+    use crate::discussion::store::{
+        AttemptIdentity, AttemptMutationOutcome, DiscussionStore, DiscussionStoreError,
+        FencedTurnCommit, ForkSessionRecord, MultiPartyStatePatch, NewSessionRecord, NewTurnRecord,
+    };
+    use crate::discussion::wire::{
+        DiscussionFrozenPromptBundle, DiscussionModelsWire, DiscussionParticipantFailureWire,
+        DiscussionRole, DiscussionStatus, DiscussionTurnAttributionWire,
+    };
+    use rusqlite::Connection;
+
+    let dir = TempDir::create("v8-store-hardening")?;
+    let mut store = DiscussionStore::open(dir.path(), 1_700_000_000_000)?;
+    let harness = load_default_preset(None)?;
+    let models: DiscussionModelsWire =
+        serde_json::from_value(sample_create_payload("v8 정합성 테스트")["models"].clone())?;
+    let steps = crate::discussion::prompt::build_initial_steps(&harness, "v8 정합성 테스트");
+    let created = store.create_session(&NewSessionRecord {
+        session_id: "v8-parent",
+        request_id: "req-v8-parent",
+        title: "v8 정합성 테스트",
+        goal: "v8 정합성 테스트",
+        preset_id: &harness.active_preset_id,
+        harness_version: &harness.version,
+        workspace_id: None,
+        workspace_name: None,
+        workspace_path: None,
+        models: &models,
+        attached_skills: &[],
+        skill_instructions: &[],
+        image_paths: &[],
+        enable_web_search: false,
+        enable_ui_mockups: false,
+        round_counter: 1,
+        max_rounds: 3,
+        round1_mode: None,
+        steps: &steps,
+        personas: &DiscussionAppliedPersonasWire::default(),
+        now_ms: 1_700_000_000_000,
+    })?;
+
+    // 1. Fail-closed bundle_sha256 verification on empty and mismatched digests.
+    let valid_bundle = DiscussionFrozenPromptBundle::capture_current(&harness, None, false, 1_000);
+    let mut empty_sha_bundle = valid_bundle.clone();
+    empty_sha_bundle.bundle_sha256 = "   ".to_owned();
+    assert!(matches!(
+        store.set_initial_multi_party_state(
+            "v8-parent",
+            &MultiPartyStatePatch {
+                prompt_bundle: Some(empty_sha_bundle),
+                ..MultiPartyStatePatch::default()
+            },
+            1_700_000_000_001,
+        ),
+        Err(DiscussionStoreError::InvalidPromptBundleDigest)
+    ));
+
+    let mut mismatched_bundle = valid_bundle.clone();
+    mismatched_bundle.bundle_sha256 = "00".repeat(32);
+    assert!(matches!(
+        store.set_initial_multi_party_state(
+            "v8-parent",
+            &MultiPartyStatePatch {
+                prompt_bundle: Some(mismatched_bundle),
+                ..MultiPartyStatePatch::default()
+            },
+            1_700_000_000_002,
+        ),
+        Err(DiscussionStoreError::InvalidPromptBundleDigest)
+    ));
+
+    let db_path = dir.path().join("discussions.sqlite3");
+    {
+        let conn = Connection::open(&db_path)?;
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM discussion_prompt_bundles",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(count, 0);
+    }
+
+    // Commit three turns:
+    // - seq 1: envelope_valid=true with clean trailer (proseText omitted on disk, rehydrated on read)
+    // - seq 2: envelope_valid=false with preserved legacy prose_text (must survive patch & fork)
+    // - seq 3: envelope_valid=true with prose_text=None and malformed trailing text after trailer fence
+    //          (rehydration must strip the fence rather than leaking raw JSON trailer)
+    let fence = created.run_fence();
+    let raw_turns = [
+        (
+            0usize,
+            DiscussionRole::A,
+            "run-v8-1",
+            "정상 검증 본문\n\n```heterarchy-discussion-json\n{\"schemaVersion\":1}\n```",
+        ),
+        (
+            1usize,
+            DiscussionRole::B,
+            "run-v8-2",
+            "원문과 다른 레거시 원시 텍스트",
+        ),
+        (
+            2usize,
+            DiscussionRole::Moderator,
+            "run-v8-3",
+            "깨진 꼬리말 앞 본문\n\n```heterarchy-discussion-json\n{\"leakedSecret\":true}\n```\nTRAILING_TEXT",
+        ),
+    ];
+    for (step_idx, role, run_id, text) in raw_turns {
+        let attempt = AttemptIdentity {
+            step_id: created.step_ids[step_idx].clone(),
+            run_id: run_id.to_owned(),
+            runner_instance_id: "runner-v8".to_owned(),
+        };
+        assert!(matches!(
+            store.register_attempt(&fence, &attempt, None, 1_700_000_000_010)?,
+            AttemptMutationOutcome::Applied(_)
+        ));
+        assert!(matches!(
+            store.commit_step_attempts(
+                &fence,
+                &[FencedTurnCommit {
+                    attempt: &attempt,
+                    turn: NewTurnRecord {
+                        role,
+                        model: "gpt-6.1-sol",
+                        text,
+                        reasoning_summary: None,
+                        job_id: run_id,
+                        round_index: 1,
+                        step_label: Some("1R"),
+                        is_steering: false,
+                        events: &[],
+                        latency_ms: Some(10),
+                        created_at_ms: 1_700_000_000_011,
+                    },
+                }],
+                1_700_000_000_011,
+            )?,
+            AttemptMutationOutcome::Applied(_)
+        ));
+    }
+
+    let initial_attrs = vec![
+        DiscussionTurnAttributionWire {
+            turn_seq: 1,
+            participant_id: "seat-1".to_owned(),
+            step_id: Some(created.step_ids[0].0.clone()),
+            phase_id: Some("epoch-1:phase_1_opening".to_owned()),
+            baseline_id: None,
+            legacy_triad: false,
+            envelope_valid: true,
+            prose_text: Some("정상 검증 본문".to_owned()),
+            format_repaired: false,
+        },
+        DiscussionTurnAttributionWire {
+            turn_seq: 2,
+            participant_id: "seat-2".to_owned(),
+            step_id: Some(created.step_ids[1].0.clone()),
+            phase_id: Some("epoch-1:phase_1_opening".to_owned()),
+            baseline_id: None,
+            legacy_triad: true,
+            envelope_valid: false,
+            prose_text: Some("보존된 레거시 산문".to_owned()),
+            format_repaired: false,
+        },
+        DiscussionTurnAttributionWire {
+            turn_seq: 3,
+            participant_id: "moderator".to_owned(),
+            step_id: Some(created.step_ids[2].0.clone()),
+            phase_id: Some("epoch-1:phase_2_issue_structuring".to_owned()),
+            baseline_id: None,
+            legacy_triad: false,
+            envelope_valid: true,
+            prose_text: None,
+            format_repaired: false,
+        },
+    ];
+    let seeded = store.set_initial_multi_party_state(
+        "v8-parent",
+        &MultiPartyStatePatch {
+            turn_attributions: Some(initial_attrs),
+            prompt_bundle: Some(valid_bundle.clone()),
+            ..MultiPartyStatePatch::default()
+        },
+        1_700_000_000_020,
+    )?;
+    assert_eq!(
+        seeded.response.turn_attributions[0].prose_text.as_deref(),
+        Some("정상 검증 본문")
+    );
+    assert_eq!(
+        seeded.response.turn_attributions[1].prose_text.as_deref(),
+        Some("보존된 레거시 산문")
+    );
+    let seq3_prose = seeded.response.turn_attributions[2]
+        .prose_text
+        .as_deref()
+        .ok_or("expected rehydrated seq 3 prose")?;
+    assert_eq!(seq3_prose, "깨진 꼬리말 앞 본문");
+    assert!(!seq3_prose.contains("heterarchy-discussion-json"));
+    assert!(!seq3_prose.contains("leakedSecret"));
+
+    // Subsequent multi-party patch + pause must NOT erase `!envelope_valid` prose_text.
+    let paused = store
+        .record_participant_failures_and_pause(
+            &fence,
+            &[DiscussionParticipantFailureWire {
+                participant_id: "seat-2".to_owned(),
+                step_id: created.step_ids[1].0.clone(),
+                phase_id: Some("epoch-1:phase_1_opening".to_owned()),
+                required: true,
+                reason_code: "envelope_parse_failed".to_owned(),
+                message: "invalid envelope".to_owned(),
+                retryable: true,
+                quota_exhausted: false,
+                failed_at_ms: 1_700_000_000_025,
+            }],
+            "review_required",
+            "paused for test",
+            None,
+            Some(&MultiPartyStatePatch {
+                turn_attributions: Some(seeded.response.turn_attributions.clone()),
+                ..MultiPartyStatePatch::default()
+            }),
+            1_700_000_000_025,
+        )?
+        .ok_or("expected paused parent record")?;
+    assert_eq!(
+        paused.response.turn_attributions[1].prose_text.as_deref(),
+        Some("보존된 레거시 산문")
+    );
+
+    // Forking the session reuses the bundle (dedup hit) and preserves `!envelope_valid` prose_text.
+    let forked = store.create_fork_session(&ForkSessionRecord {
+        session_id: "v8-child",
+        request_id: "req-v8-child",
+        title: "v8 포크 브랜치",
+        goal: "v8 정합성 테스트",
+        preset_id: &harness.active_preset_id,
+        harness_version: &harness.version,
+        status: DiscussionStatus::Partial,
+        workspace_id: None,
+        workspace_name: None,
+        workspace_path: None,
+        models: &models,
+        attached_skills: &[],
+        skill_instructions: &[],
+        personas: &DiscussionAppliedPersonasWire::default(),
+        parent_session_id: "v8-parent",
+        forked_from_turn_seq: 3,
+        branch_label: "fork-branch",
+        enable_web_search: false,
+        enable_ui_mockups: false,
+        round_counter: 1,
+        max_rounds: 3,
+        round1_mode: None,
+        steps: &paused.response.steps,
+        copied_turns: &paused.response.turns,
+        compactions: &[],
+        now_ms: 1_700_000_000_030,
+    })?;
+    assert_eq!(
+        forked.response.turn_attributions[1].prose_text.as_deref(),
+        Some("보존된 레거시 산문")
+    );
+
+    // Orphan bundle GC: deleting parent keeps shared bundle alive for child; deleting child removes it.
+    assert!(store.delete_session("v8-parent")?);
+    {
+        let conn = Connection::open(&db_path)?;
+        let count_after_first_delete: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM discussion_prompt_bundles WHERE bundle_sha256 = ?1",
+            [&valid_bundle.bundle_sha256],
+            |row| row.get(0),
+        )?;
+        assert_eq!(count_after_first_delete, 1);
+    }
+    assert!(
+        store
+            .get_session("v8-child")?
+            .and_then(|rec| rec.frozen_prompt_bundle().cloned())
+            .is_some()
+    );
+
+    assert!(store.delete_session("v8-child")?);
+    {
+        let conn = Connection::open(&db_path)?;
+        let count_after_last_delete: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM discussion_prompt_bundles WHERE bundle_sha256 = ?1",
+            [&valid_bundle.bundle_sha256],
+            |row| row.get(0),
+        )?;
+        assert_eq!(count_after_last_delete, 0);
+    }
     Ok(())
 }

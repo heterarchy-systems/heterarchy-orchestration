@@ -186,7 +186,7 @@ pub type SnapshotCommittedHook =
 pub struct SwarmRuntimeDispatcher<R = LocalProcessRunner> {
     pub(super) operations: Arc<Mutex<OperationsCatalog>>,
     pub(super) profiles: Arc<Mutex<AgentProfileCatalog>>,
-    owner_pin: Option<Arc<Mutex<rusqlite::Connection>>>,
+    owner_pin: Option<Arc<std::fs::File>>,
     pub(super) supervisor: ExecutionSupervisor<R>,
     total_dispatch_slots: Arc<Semaphore>,
     parent_spawner_slots: Arc<Semaphore>,

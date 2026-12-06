@@ -119,7 +119,14 @@ fn valid_snapshot(
         AdmissionRequestStateWire::ResolutionPending => {
             snapshot.resolution.is_none() && snapshot.operations.is_empty()
         }
-        AdmissionRequestStateWire::ResolutionReserved | AdmissionRequestStateWire::Fulfilled => {
+        AdmissionRequestStateWire::ResolutionReserved => match snapshot.resolution.as_ref() {
+            None => snapshot.operations.is_empty(),
+            Some(resolution) => {
+                valid_resolution(resolution, receipt)
+                    && valid_operations(&snapshot.operations, resolution, receipt.request_id)
+            }
+        },
+        AdmissionRequestStateWire::Fulfilled => {
             let Some(resolution) = snapshot.resolution.as_ref() else {
                 return false;
             };
@@ -220,10 +227,7 @@ fn valid_operations(
         if !valid_operation(operation)
             || operation.request_id != request_id
             || operation.operation_id
-                != heterarchy_orchestration_operations::AgentProvisionOperation::identity_for_slot(
-                    request_id,
-                    operation.slot_ordinal,
-                )
+                != provision_operation_identity_for_slot(request_id, operation.slot_ordinal)
             || !operation_ids.insert(operation.operation_id)
             || previous_slot.is_some_and(|previous| previous >= operation.slot_ordinal)
         {
@@ -238,6 +242,23 @@ fn valid_operations(
         }
     }
     true
+}
+
+fn provision_operation_identity_for_slot(request_id: Uuid, slot_ordinal: u8) -> Uuid {
+    use sha2::{Digest as _, Sha256};
+
+    const AGENT_PROVISION_OPERATION_DOMAIN: &[u8] =
+        b"heterarchy.orchestration.agent-provision.operation.v1\0";
+    let mut hasher = Sha256::new();
+    hasher.update(AGENT_PROVISION_OPERATION_DOMAIN);
+    hasher.update(request_id.as_bytes());
+    hasher.update([slot_ordinal]);
+    let digest = hasher.finalize();
+    let mut bytes = [0_u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x80;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(bytes)
 }
 
 fn valid_operation_for_slot(
@@ -380,11 +401,7 @@ mod tests {
             }],
         };
         let partial_operation = ProvisionOperationWire {
-            operation_id:
-                heterarchy_orchestration_operations::AgentProvisionOperation::identity_for_slot(
-                    request.request_id,
-                    0,
-                ),
+            operation_id: provision_operation_identity_for_slot(request.request_id, 0),
             request_id: request.request_id,
             slot_ordinal: 0,
             effect_kind: "provision_new".to_owned(),
@@ -425,6 +442,62 @@ mod tests {
             &[wrong_slot],
             &resolution,
             request.request_id
+        ));
+    }
+
+    #[test]
+    fn recovery_accepts_post_v6_resolution_reserved_without_resolution_rows() {
+        let request = request();
+        let migrated_reserved = AgentRequestAdmissionRecoverResponse {
+            request: request.clone(),
+            snapshot: Some(AgentRequestAdmissionSnapshotWire {
+                receipt: receipt(AdmissionRequestStateWire::ResolutionReserved, 2),
+                resolution: None,
+                operations: Vec::new(),
+            }),
+        };
+        assert!(valid_recovery_response(&migrated_reserved, &request));
+
+        let orphan_operation = ProvisionOperationWire {
+            operation_id: provision_operation_identity_for_slot(request.request_id, 0),
+            request_id: request.request_id,
+            slot_ordinal: 0,
+            effect_kind: "provision_new".to_owned(),
+            provider_family: "chatgpt".to_owned(),
+            profile_id: None,
+            runtime_session_id: None,
+            state: "prepared".to_owned(),
+            provider_conversation_id: None,
+            reported_failure_code: None,
+            prepared_at_ms: 10,
+            updated_at_ms: 10,
+            revision: 1,
+            uncertainty_retirement: None,
+        };
+        let reserved_with_orphan_ops = AgentRequestAdmissionRecoverResponse {
+            request: request.clone(),
+            snapshot: Some(AgentRequestAdmissionSnapshotWire {
+                receipt: receipt(AdmissionRequestStateWire::ResolutionReserved, 2),
+                resolution: None,
+                operations: vec![orphan_operation],
+            }),
+        };
+        assert!(!valid_recovery_response(
+            &reserved_with_orphan_ops,
+            &request
+        ));
+
+        let fulfilled_without_resolution = AgentRequestAdmissionRecoverResponse {
+            request: request.clone(),
+            snapshot: Some(AgentRequestAdmissionSnapshotWire {
+                receipt: receipt(AdmissionRequestStateWire::Fulfilled, 3),
+                resolution: None,
+                operations: Vec::new(),
+            }),
+        };
+        assert!(!valid_recovery_response(
+            &fulfilled_without_resolution,
+            &request
         ));
     }
 }

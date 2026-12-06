@@ -7,6 +7,7 @@ use std::path::Path;
 
 use heterarchy_orchestration_runtime::execution_supervisor::{CliRunEvent, RunnerActionKind};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::discussion_harness::DiscussionParticipantRole;
@@ -46,7 +47,7 @@ use super::wire::{
 
 const DB_FILENAME: &str = "discussions.sqlite3";
 const APPLICATION_ID: i32 = 0x4844_5343; // "HDSC"
-const SCHEMA_VERSION: i32 = 7;
+const SCHEMA_VERSION: i32 = 8;
 /// Round index of a multi-party follow-up human turn (it opens the next epoch's Phase 2).
 pub(crate) const MULTI_PARTY_FOLLOWUP_ROUND: u32 = 2;
 /// Step label of a multi-party follow-up human turn.
@@ -62,6 +63,8 @@ pub(crate) enum DiscussionStoreError {
     InvalidPath,
     #[error("discussion store database schema mismatch")]
     CorruptDatabase,
+    #[error("prompt bundle sha256 digest is missing or mismatched")]
+    InvalidPromptBundleDigest,
     #[error("no matching saved implementation plan was found")]
     PlanNotFound,
     #[error("requested moderator system prompt was not found")]
@@ -2175,7 +2178,10 @@ impl DiscussionStore {
                     Some(1_i64),
                     Some(serde_json::to_string(&spec)?),
                     budget,
-                    Some(serde_json::to_string(&attrs)?),
+                    Some(encode_turn_attributions_for_storage(
+                        &attrs,
+                        &HashMap::new(),
+                    )?),
                 )
             } else if !is_multi_party
                 && models.is_some()
@@ -2713,10 +2719,30 @@ impl DiscussionStore {
         &mut self,
         session_id: &str,
     ) -> Result<bool, DiscussionStoreError> {
-        let changed = self.conn.execute(
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let bundle_sha256: Option<String> = tx
+            .query_row(
+                "SELECT prompt_bundle_sha256 FROM discussion_sessions WHERE session_id = ?1",
+                params![session_id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
+        let changed = tx.execute(
             "DELETE FROM discussion_sessions WHERE session_id = ?1",
             params![session_id],
         )?;
+        if changed > 0
+            && let Some(bundle_sha) = bundle_sha256.as_deref()
+        {
+            tx.execute(
+                "DELETE FROM discussion_prompt_bundles WHERE bundle_sha256 = ?1 AND NOT EXISTS (SELECT 1 FROM discussion_sessions WHERE prompt_bundle_sha256 = ?1)",
+                params![bundle_sha],
+            )?;
+        }
+        tx.commit()?;
         checkpoint_wal_passive(&self.conn);
         Ok(changed > 0)
     }
@@ -2988,15 +3014,27 @@ fn configure_connection(conn: &mut Connection, now_ms: i64) -> Result<(), Discus
             migrate_to_v4(conn)?;
             ensure_v5_schema(conn)?;
             ensure_v6_schema(conn)?;
+            ensure_v7_schema(conn)?;
+            ensure_v8_schema(conn, now_ms)?;
         }
         (APPLICATION_ID, 4 | 5) => {
             ensure_v5_schema(conn)?;
             ensure_v6_schema(conn)?;
+            ensure_v7_schema(conn)?;
+            ensure_v8_schema(conn, now_ms)?;
         }
-        (APPLICATION_ID, 6 | SCHEMA_VERSION) => ensure_v6_schema(conn)?,
+        (APPLICATION_ID, 6) => {
+            ensure_v6_schema(conn)?;
+            ensure_v7_schema(conn)?;
+            ensure_v8_schema(conn, now_ms)?;
+        }
+        (APPLICATION_ID, 7) => {
+            ensure_v7_schema(conn)?;
+            ensure_v8_schema(conn, now_ms)?;
+        }
+        (APPLICATION_ID, SCHEMA_VERSION) => {}
         _ => return Err(DiscussionStoreError::CorruptDatabase),
     }
-    ensure_v7_schema(conn)?;
 
     reconcile_interrupted_sessions(conn, now_ms)
 }
@@ -3116,16 +3154,14 @@ fn v6_tables_ddl() -> &'static str {
     );
     CREATE INDEX IF NOT EXISTS idx_discussion_assistant_attempts_session
         ON discussion_assistant_attempts (session_id, run_generation);
-    CREATE TABLE IF NOT EXISTS discussion_private_assistant_briefs (
-        reservation_id TEXT PRIMARY KEY,
-        session_id TEXT NOT NULL REFERENCES discussion_sessions(session_id) ON DELETE CASCADE,
-        run_generation INTEGER NOT NULL,
-        phase_id TEXT NOT NULL,
-        participant_id TEXT NOT NULL,
-        step_id TEXT NOT NULL,
-        assistant_index INTEGER NOT NULL,
-        input_sha256 TEXT NOT NULL,
-        report_text TEXT NOT NULL,
+    "
+}
+
+fn v8_tables_ddl() -> &'static str {
+    r"
+    CREATE TABLE IF NOT EXISTS discussion_prompt_bundles (
+        bundle_sha256 TEXT PRIMARY KEY,
+        bundle_json TEXT NOT NULL,
         created_at_ms INTEGER NOT NULL
     );
     "
@@ -3198,12 +3234,6 @@ fn ensure_v6_schema(conn: &mut Connection) -> Result<(), DiscussionStoreError> {
         "discussion_sessions",
         "step_attributions_json",
         "TEXT NOT NULL DEFAULT '[]'",
-    )?;
-    ensure_column_in_tx(
-        &tx,
-        "discussion_sessions",
-        "prompt_bundle_json",
-        "TEXT NULL",
     )?;
     ensure_column_in_tx(
         &tx,
@@ -3307,6 +3337,108 @@ fn ensure_v7_schema(conn: &mut Connection) -> Result<(), DiscussionStoreError> {
             params![fingerprint, session_id, request_id],
         )?;
     }
+    tx.pragma_update(None, "user_version", 7)?;
+    tx.commit()?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+fn ensure_v8_schema(conn: &mut Connection, now_ms: i64) -> Result<(), DiscussionStoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute_batch("DROP TABLE IF EXISTS discussion_private_assistant_briefs;")?;
+    tx.execute_batch(v8_tables_ddl())?;
+    ensure_column_in_tx(
+        &tx,
+        "discussion_sessions",
+        "prompt_bundle_sha256",
+        "TEXT NULL REFERENCES discussion_prompt_bundles(bundle_sha256)",
+    )?;
+    ensure_column_in_tx(
+        &tx,
+        "discussion_sessions",
+        "prompt_bundle_meta_json",
+        "TEXT NULL",
+    )?;
+
+    if table_has_column_in_tx(&tx, "discussion_sessions", "prompt_bundle_json")? {
+        let rows: Vec<(String, String, i64)> = {
+            let mut stmt = tx.prepare(
+                "SELECT session_id, prompt_bundle_json, created_at_ms FROM discussion_sessions WHERE prompt_bundle_json IS NOT NULL",
+            )?;
+            stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        for (session_id, raw_json, created_at_ms) in rows {
+            let bundle_created_at = if created_at_ms > 0 {
+                created_at_ms
+            } else {
+                now_ms
+            };
+            if let Ok(bundle) =
+                serde_json::from_str::<super::wire::DiscussionFrozenPromptBundle>(&raw_json)
+                && !bundle.bundle_sha256.trim().is_empty()
+                && super::wire::compute_prompt_bundle_sha256(&bundle) == bundle.bundle_sha256
+            {
+                let (bundle_sha256, meta_json) =
+                    store_prompt_bundle_in_tx(&tx, &bundle, bundle_created_at)?;
+                tx.execute(
+                    "UPDATE discussion_sessions SET prompt_bundle_sha256 = ?1, prompt_bundle_meta_json = ?2 WHERE session_id = ?3",
+                    params![bundle_sha256, meta_json, session_id],
+                )?;
+            } else {
+                let corrupt_key = format!("corrupt:{}", sha256_hex(&raw_json));
+                tx.execute(
+                    "INSERT OR IGNORE INTO discussion_prompt_bundles (bundle_sha256, bundle_json, created_at_ms) VALUES (?1, ?2, ?3)",
+                    params![corrupt_key, raw_json, bundle_created_at],
+                )?;
+                tx.execute(
+                    "UPDATE discussion_sessions SET prompt_bundle_sha256 = ?1, prompt_bundle_meta_json = NULL WHERE session_id = ?2",
+                    params![corrupt_key, session_id],
+                )?;
+            }
+        }
+        tx.execute_batch("ALTER TABLE discussion_sessions DROP COLUMN prompt_bundle_json;")?;
+    }
+
+    let attr_rows: Vec<(String, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT session_id, turn_attributions_json FROM discussion_sessions WHERE turn_attributions_json != '[]'",
+        )?;
+        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    {
+        let mut turns_stmt = tx.prepare(
+            "SELECT turn_seq, text FROM discussion_turns WHERE session_id = ?1 ORDER BY turn_seq ASC",
+        )?;
+        for (session_id, raw_attrs) in attr_rows {
+            let Ok(attrs) = serde_json::from_str::<Vec<DiscussionTurnAttributionWire>>(&raw_attrs)
+            else {
+                continue;
+            };
+            if !attrs.iter().any(|attr| attr.prose_text.is_some()) {
+                continue;
+            }
+            let turn_text_by_seq: HashMap<u32, String> = {
+                let mut map = HashMap::new();
+                let mut rows = turns_stmt.query(params![session_id])?;
+                while let Some(row) = rows.next()? {
+                    let seq = u32_from_i64(row.get(0)?)?;
+                    let text: String = row.get(1)?;
+                    map.insert(seq, text);
+                }
+                map
+            };
+            let encoded = encode_turn_attributions_for_storage(&attrs, &turn_text_by_seq)?;
+            if encoded != raw_attrs {
+                tx.execute(
+                    "UPDATE discussion_sessions SET turn_attributions_json = ?1 WHERE session_id = ?2",
+                    params![encoded, session_id],
+                )?;
+            }
+        }
+    }
+
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()?;
     Ok(())
@@ -3328,13 +3460,7 @@ fn ensure_v5_schema(conn: &mut Connection) -> Result<(), DiscussionStoreError> {
     Ok(())
 }
 
-fn init_fresh_schema(conn: &Connection) -> Result<(), DiscussionStoreError> {
-    let tables_ddl = v4_tables_ddl();
-    let step_tables = v5_tables_ddl();
-    let v6_tables = v6_tables_ddl();
-    let init_sql = format!(
-        r"
-        BEGIN IMMEDIATE;
+const FRESH_V8_CORE_TABLES_DDL: &str = r"
         CREATE TABLE discussion_sessions (
             session_id TEXT PRIMARY KEY,
             request_id TEXT NOT NULL,
@@ -3362,7 +3488,7 @@ fn init_fresh_schema(conn: &Connection) -> Result<(), DiscussionStoreError> {
             step_started_at_ms INTEGER NULL,
             created_at_ms INTEGER NOT NULL,
             updated_at_ms INTEGER NOT NULL,
-            personas_json TEXT NOT NULL DEFAULT '{{}}',
+            personas_json TEXT NOT NULL DEFAULT '{}',
             parent_session_id TEXT NULL,
             forked_from_turn_seq INTEGER NULL,
             branch_label TEXT NULL,
@@ -3386,11 +3512,13 @@ fn init_fresh_schema(conn: &Connection) -> Result<(), DiscussionStoreError> {
             pause_reason TEXT NULL,
             turn_attributions_json TEXT NOT NULL DEFAULT '[]',
             step_attributions_json TEXT NOT NULL DEFAULT '[]',
-            prompt_bundle_json TEXT NULL,
+            prompt_bundle_sha256 TEXT NULL REFERENCES discussion_prompt_bundles(bundle_sha256),
+            prompt_bundle_meta_json TEXT NULL,
             assistant_receipts_json TEXT NOT NULL DEFAULT '[]',
             image_paths_json TEXT NOT NULL DEFAULT '[]',
             epoch_archives_json TEXT NOT NULL DEFAULT '[]',
             enable_ui_mockups INTEGER NOT NULL DEFAULT 0,
+            intervention_admission_closed INTEGER NOT NULL DEFAULT 0,
             round1_mode TEXT NULL
         );
         CREATE INDEX idx_discussion_sessions_updated
@@ -3414,17 +3542,60 @@ fn init_fresh_schema(conn: &Connection) -> Result<(), DiscussionStoreError> {
             step_id TEXT NULL,
             PRIMARY KEY (session_id, turn_seq)
         );
-        {tables_ddl}
-        {step_tables}
-        {v6_tables}
-        ALTER TABLE discussion_interventions ADD COLUMN kind TEXT NOT NULL DEFAULT 'general';
-        ALTER TABLE discussion_interventions ADD COLUMN premise_override_mode TEXT NOT NULL DEFAULT 'after_current_phase';
-        ALTER TABLE discussion_interventions ADD COLUMN lifecycle TEXT NOT NULL DEFAULT 'accepted';
-        ALTER TABLE discussion_interventions ADD COLUMN expected_boundary TEXT NULL;
-        PRAGMA application_id = {APPLICATION_ID};
-        PRAGMA user_version = {SCHEMA_VERSION};
-        COMMIT;
-        "
+        CREATE TABLE discussion_epoch_completions (
+            session_id TEXT NOT NULL REFERENCES discussion_sessions(session_id) ON DELETE CASCADE,
+            epoch_number INTEGER NOT NULL,
+            conclusion_turn_seq INTEGER NOT NULL,
+            ended_at_ms INTEGER NOT NULL,
+            termination_reason TEXT NOT NULL,
+            consensus_outcome TEXT NOT NULL,
+            has_concrete_disagreement INTEGER NOT NULL,
+            summary_headline TEXT NOT NULL,
+            PRIMARY KEY (session_id, epoch_number)
+        );
+        CREATE INDEX idx_discussion_completion_cursor
+            ON discussion_epoch_completions (ended_at_ms DESC, session_id DESC, epoch_number DESC);
+        CREATE TABLE discussion_interventions (
+            session_id TEXT NOT NULL REFERENCES discussion_sessions(session_id) ON DELETE CASCADE,
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            request_id TEXT NOT NULL,
+            text TEXT NOT NULL,
+            assigned_epoch INTEGER NOT NULL,
+            disposition TEXT NOT NULL,
+            committed_at_ms INTEGER NOT NULL,
+            summary_headline TEXT NOT NULL,
+            consumed_at_ms INTEGER NULL,
+            consumed_turn_seq INTEGER NULL,
+            kind TEXT NOT NULL DEFAULT 'general',
+            premise_override_mode TEXT NOT NULL DEFAULT 'after_current_phase',
+            lifecycle TEXT NOT NULL DEFAULT 'accepted',
+            expected_boundary TEXT NULL,
+            request_fingerprint TEXT NULL,
+            UNIQUE (session_id, request_id)
+        );
+        CREATE INDEX idx_discussion_interventions_pending
+            ON discussion_interventions (session_id, disposition, consumed_at_ms, seq);
+        CREATE TABLE discussion_plan_history (
+            session_id TEXT NOT NULL REFERENCES discussion_sessions(session_id) ON DELETE CASCADE,
+            plan_id TEXT PRIMARY KEY,
+            plan_title TEXT NOT NULL,
+            plan_prompt TEXT NOT NULL,
+            recommended_mode TEXT NOT NULL,
+            moderator_model TEXT NOT NULL,
+            cited_paths_json TEXT NOT NULL,
+            generated_at_ms INTEGER NOT NULL,
+            launches_json TEXT NOT NULL DEFAULT '[]'
+        );
+        CREATE INDEX idx_discussion_plan_history_session
+            ON discussion_plan_history (session_id, generated_at_ms DESC);
+";
+
+fn init_fresh_schema(conn: &Connection) -> Result<(), DiscussionStoreError> {
+    let step_tables = v5_tables_ddl();
+    let v6_tables = v6_tables_ddl();
+    let v8_tables = v8_tables_ddl();
+    let init_sql = format!(
+        "BEGIN IMMEDIATE;\n{v8_tables}\n{FRESH_V8_CORE_TABLES_DDL}\n{step_tables}\n{v6_tables}\nPRAGMA application_id = {APPLICATION_ID};\nPRAGMA user_version = {SCHEMA_VERSION};\nCOMMIT;\n"
     );
     execute_schema_batch(conn, &init_sql)
 }
@@ -3477,30 +3648,300 @@ fn migrate_to_v4(conn: &mut Connection) -> Result<(), DiscussionStoreError> {
     Ok(())
 }
 
+fn table_has_column_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    table: &str,
+    column: &str,
+) -> Result<bool, DiscussionStoreError> {
+    let pragma_sql = format!("PRAGMA table_info({table})");
+    let mut stmt = tx.prepare(&pragma_sql)?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn ensure_column_in_tx(
     tx: &rusqlite::Transaction<'_>,
     table: &str,
     column: &str,
     column_def: &str,
 ) -> Result<(), DiscussionStoreError> {
-    let pragma_sql = format!("PRAGMA table_info({table})");
-    let mut stmt = tx.prepare(&pragma_sql)?;
-    let mut rows = stmt.query([])?;
-    let mut exists = false;
-    while let Some(row) = rows.next()? {
-        let name: String = row.get(1)?;
-        if name == column {
-            exists = true;
-            break;
-        }
-    }
-    drop(rows);
-    drop(stmt);
-    if !exists {
+    if !table_has_column_in_tx(tx, table, column)? {
         let alter_sql = format!("ALTER TABLE {table} ADD COLUMN {column} {column_def}");
         tx.execute(&alter_sql, [])?;
     }
     Ok(())
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredPromptBundleContent {
+    encoding_version: u32,
+    bundle_version: String,
+    assembler_version: u32,
+    output_schema_version: u32,
+    assets: Vec<super::wire::DiscussionPromptAssetSnapshot>,
+    harness_snapshot: crate::discussion_harness::DiscussionHarnessResponse,
+    timeouts_snapshot: super::wire::DiscussionTurnTimeoutsSnapshot,
+    bundle_sha256: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredPromptBundleContentRef<'a> {
+    encoding_version: u32,
+    bundle_version: &'a str,
+    assembler_version: u32,
+    output_schema_version: u32,
+    assets: &'a [super::wire::DiscussionPromptAssetSnapshot],
+    harness_snapshot: &'a crate::discussion_harness::DiscussionHarnessResponse,
+    timeouts_snapshot: super::wire::DiscussionTurnTimeoutsSnapshot,
+    bundle_sha256: &'a str,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredPromptBundleSessionMeta {
+    snapshot_id: String,
+    #[serde(default)]
+    parent_snapshot_id: Option<String>,
+    #[serde(default)]
+    bundle_upgraded_on_fork: bool,
+    frozen_at_ms: i64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredPromptBundleSessionMetaRef<'a> {
+    snapshot_id: &'a str,
+    parent_snapshot_id: Option<&'a str>,
+    bundle_upgraded_on_fork: bool,
+    frozen_at_ms: i64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredTurnAttributionRef<'a> {
+    turn_seq: u32,
+    participant_id: &'a str,
+    step_id: Option<&'a str>,
+    phase_id: Option<&'a str>,
+    baseline_id: Option<&'a str>,
+    legacy_triad: bool,
+    envelope_valid: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prose_text: Option<&'a str>,
+    format_repaired: bool,
+}
+
+fn can_reproduce_verified_prose(raw_text: &str, expected_prose: &str) -> bool {
+    super::prompt::split_structured_trailer(raw_text)
+        .is_ok_and(|(prose, _)| prose == expected_prose)
+}
+
+fn encode_turn_attributions_for_storage(
+    attrs: &[DiscussionTurnAttributionWire],
+    turn_text_by_seq: &HashMap<u32, String>,
+) -> Result<String, serde_json::Error> {
+    let compact: Vec<StoredTurnAttributionRef<'_>> = attrs
+        .iter()
+        .map(|attr| {
+            let preserved_prose = attr.prose_text.as_deref().filter(|existing_prose| {
+                !attr.envelope_valid
+                    || !turn_text_by_seq
+                        .get(&attr.turn_seq)
+                        .is_some_and(|raw_text| {
+                            can_reproduce_verified_prose(raw_text, existing_prose)
+                        })
+            });
+            StoredTurnAttributionRef {
+                turn_seq: attr.turn_seq,
+                participant_id: &attr.participant_id,
+                step_id: attr.step_id.as_deref(),
+                phase_id: attr.phase_id.as_deref(),
+                baseline_id: attr.baseline_id.as_deref(),
+                legacy_triad: attr.legacy_triad,
+                envelope_valid: attr.envelope_valid,
+                prose_text: preserved_prose,
+                format_repaired: attr.format_repaired,
+            }
+        })
+        .collect();
+    serde_json::to_string(&compact)
+}
+
+fn encode_turn_attributions_for_storage_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    session_id: &str,
+    attrs: &[DiscussionTurnAttributionWire],
+) -> Result<String, DiscussionStoreError> {
+    let turn_text_by_seq = if attrs
+        .iter()
+        .any(|attr| attr.envelope_valid && attr.prose_text.is_some())
+    {
+        let mut stmt = tx.prepare(
+            "SELECT turn_seq, text FROM discussion_turns WHERE session_id = ?1 ORDER BY turn_seq ASC",
+        )?;
+        let mut map = HashMap::new();
+        let mut rows = stmt.query(params![session_id])?;
+        while let Some(row) = rows.next()? {
+            let seq = u32_from_i64(row.get(0)?)?;
+            let text: String = row.get(1)?;
+            map.insert(seq, text);
+        }
+        map
+    } else {
+        HashMap::new()
+    };
+    Ok(encode_turn_attributions_for_storage(
+        attrs,
+        &turn_text_by_seq,
+    )?)
+}
+
+fn rehydrated_prose_from_turn_text(raw_text: &str) -> String {
+    if let Ok((prose, _)) = super::prompt::split_structured_trailer(raw_text) {
+        return prose;
+    }
+    let mut offset = 0usize;
+    for line in raw_text.split_inclusive('\n') {
+        if line
+            .trim_start()
+            .starts_with(super::prompt::DISCUSSION_JSON_FENCE_OPEN)
+        {
+            return raw_text[..offset].trim_end().to_owned();
+        }
+        offset += line.len();
+    }
+    if let Some(idx) = raw_text.find(super::prompt::DISCUSSION_JSON_FENCE_OPEN) {
+        return raw_text[..idx].trim_end().to_owned();
+    }
+    raw_text.to_owned()
+}
+
+fn rehydrate_turn_attribution_prose(
+    turn_attributions: &mut [DiscussionTurnAttributionWire],
+    turns: &[DiscussionTurnWire],
+) {
+    if !turn_attributions
+        .iter()
+        .any(|attr| attr.prose_text.is_none() && attr.envelope_valid)
+    {
+        return;
+    }
+    let turn_text_by_seq: HashMap<u32, &str> = turns
+        .iter()
+        .map(|turn| (turn.turn_seq, turn.text.as_str()))
+        .collect();
+    for attr in turn_attributions {
+        if attr.prose_text.is_none()
+            && attr.envelope_valid
+            && let Some(raw_text) = turn_text_by_seq.get(&attr.turn_seq)
+        {
+            attr.prose_text = Some(rehydrated_prose_from_turn_text(raw_text));
+        }
+    }
+}
+
+fn store_prompt_bundle_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    bundle: &super::wire::DiscussionFrozenPromptBundle,
+    now_ms: i64,
+) -> Result<(String, String), DiscussionStoreError> {
+    if bundle.bundle_sha256.trim().is_empty()
+        || super::wire::compute_prompt_bundle_sha256(bundle) != bundle.bundle_sha256
+    {
+        return Err(DiscussionStoreError::InvalidPromptBundleDigest);
+    }
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM discussion_prompt_bundles WHERE bundle_sha256 = ?1)",
+        params![bundle.bundle_sha256],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        let content = StoredPromptBundleContentRef {
+            encoding_version: bundle.encoding_version,
+            bundle_version: &bundle.bundle_version,
+            assembler_version: bundle.assembler_version,
+            output_schema_version: bundle.output_schema_version,
+            assets: &bundle.assets,
+            harness_snapshot: &bundle.harness_snapshot,
+            timeouts_snapshot: bundle.timeouts_snapshot,
+            bundle_sha256: &bundle.bundle_sha256,
+        };
+        let content_json = serde_json::to_string(&content)?;
+        tx.execute(
+            "INSERT INTO discussion_prompt_bundles (bundle_sha256, bundle_json, created_at_ms) VALUES (?1, ?2, ?3)",
+            params![bundle.bundle_sha256, content_json, now_ms],
+        )?;
+    }
+    let meta = StoredPromptBundleSessionMetaRef {
+        snapshot_id: &bundle.snapshot_id,
+        parent_snapshot_id: bundle.parent_snapshot_id.as_deref(),
+        bundle_upgraded_on_fork: bundle.bundle_upgraded_on_fork,
+        frozen_at_ms: bundle.frozen_at_ms,
+    };
+    let meta_json = serde_json::to_string(&meta)?;
+    Ok((bundle.bundle_sha256.clone(), meta_json))
+}
+
+fn decode_prompt_bundle_state(
+    prompt_bundle_sha256: Option<&str>,
+    prompt_bundle_meta_json: Option<&str>,
+    bundle_json: Option<&str>,
+) -> super::wire::StoredPromptBundleState {
+    let Some(ref_sha) = prompt_bundle_sha256 else {
+        return super::wire::StoredPromptBundleState::LegacyAbsent;
+    };
+    let Some(raw_bundle) = bundle_json else {
+        return super::wire::StoredPromptBundleState::Corrupt(
+            "Saved session prompt snapshot is missing from bundle store; fork to a new branch instead.",
+        );
+    };
+    let bundle = if let Some(meta_raw) = prompt_bundle_meta_json {
+        let (Ok(content), Ok(meta)) = (
+            serde_json::from_str::<StoredPromptBundleContent>(raw_bundle),
+            serde_json::from_str::<StoredPromptBundleSessionMeta>(meta_raw),
+        ) else {
+            return super::wire::StoredPromptBundleState::Corrupt(
+                "Saved session prompt snapshot JSON is malformed; fork to a new branch instead.",
+            );
+        };
+        super::wire::DiscussionFrozenPromptBundle {
+            encoding_version: content.encoding_version,
+            snapshot_id: meta.snapshot_id,
+            bundle_version: content.bundle_version,
+            assembler_version: content.assembler_version,
+            output_schema_version: content.output_schema_version,
+            assets: content.assets,
+            harness_snapshot: content.harness_snapshot,
+            timeouts_snapshot: content.timeouts_snapshot,
+            parent_snapshot_id: meta.parent_snapshot_id,
+            bundle_upgraded_on_fork: meta.bundle_upgraded_on_fork,
+            frozen_at_ms: meta.frozen_at_ms,
+            bundle_sha256: content.bundle_sha256,
+        }
+    } else {
+        let Ok(full) =
+            serde_json::from_str::<super::wire::DiscussionFrozenPromptBundle>(raw_bundle)
+        else {
+            return super::wire::StoredPromptBundleState::Corrupt(
+                "Saved session prompt snapshot JSON is malformed; fork to a new branch instead.",
+            );
+        };
+        full
+    };
+    if bundle.bundle_sha256 != ref_sha {
+        return super::wire::StoredPromptBundleState::Corrupt(
+            "Saved session prompt bundle digest verification failed; fork to a new branch instead.",
+        );
+    }
+    bundle.verify()
 }
 
 fn step_identity_matches(left: &DiscussionStepWire, right: &DiscussionStepWire) -> bool {
@@ -4095,6 +4536,8 @@ struct RawSessionRow {
     pause_reason: Option<String>,
     turn_attributions_json: String,
     step_attributions_json: String,
+    prompt_bundle_sha256: Option<String>,
+    prompt_bundle_meta_json: Option<String>,
     prompt_bundle_json: Option<String>,
     assistant_receipts_json: String,
     image_paths_json: String,
@@ -4110,22 +4553,24 @@ fn query_session_row(
     conn.query_row(
         r"
         SELECT
-            session_id, request_id, title, goal, preset_id, harness_version,
-            status, workspace_id, workspace_name, workspace_path,
-            models_json, attached_skills_json, skill_instructions_json,
-            enable_web_search, round_counter, max_rounds, steps_json,
-            active_step_json, unavailable_message, stopped_by_user, favorite,
-            revision, started_at_ms, step_started_at_ms, created_at_ms, updated_at_ms,
-            personas_json, parent_session_id, forked_from_turn_seq, branch_label,
-            quota_exhausted_role, adr_receipt_json, compactions_json, pending_extension_json,
-            run_generation, spec_revision, spec_json, current_phase, current_baseline_json,
-            budget_json, issues_json, phase_plans_json, resolution_drafts_json,
-            final_stances_json, participant_failures_json, outcome_axes_json,
-            pause_reason, turn_attributions_json, step_attributions_json, prompt_bundle_json,
-            assistant_receipts_json, image_paths_json, epoch_archives_json, enable_ui_mockups,
-            round1_mode
-        FROM discussion_sessions
-        WHERE session_id = ?1
+            s.session_id, s.request_id, s.title, s.goal, s.preset_id, s.harness_version,
+            s.status, s.workspace_id, s.workspace_name, s.workspace_path,
+            s.models_json, s.attached_skills_json, s.skill_instructions_json,
+            s.enable_web_search, s.round_counter, s.max_rounds, s.steps_json,
+            s.active_step_json, s.unavailable_message, s.stopped_by_user, s.favorite,
+            s.revision, s.started_at_ms, s.step_started_at_ms, s.created_at_ms, s.updated_at_ms,
+            s.personas_json, s.parent_session_id, s.forked_from_turn_seq, s.branch_label,
+            s.quota_exhausted_role, s.adr_receipt_json, s.compactions_json, s.pending_extension_json,
+            s.run_generation, s.spec_revision, s.spec_json, s.current_phase, s.current_baseline_json,
+            s.budget_json, s.issues_json, s.phase_plans_json, s.resolution_drafts_json,
+            s.final_stances_json, s.participant_failures_json, s.outcome_axes_json,
+            s.pause_reason, s.turn_attributions_json, s.step_attributions_json,
+            s.prompt_bundle_sha256, s.prompt_bundle_meta_json, b.bundle_json,
+            s.assistant_receipts_json, s.image_paths_json, s.epoch_archives_json,
+            s.enable_ui_mockups, s.round1_mode
+        FROM discussion_sessions s
+        LEFT JOIN discussion_prompt_bundles b ON b.bundle_sha256 = s.prompt_bundle_sha256
+        WHERE s.session_id = ?1
         ",
         params![session_id],
         |row| {
@@ -4179,12 +4624,14 @@ fn query_session_row(
                 pause_reason: row.get(46)?,
                 turn_attributions_json: row.get(47)?,
                 step_attributions_json: row.get(48)?,
-                prompt_bundle_json: row.get(49)?,
-                assistant_receipts_json: row.get(50)?,
-                image_paths_json: row.get(51)?,
-                epoch_archives_json: row.get(52)?,
-                enable_ui_mockups: row.get(53)?,
-                round1_mode: row.get(54)?,
+                prompt_bundle_sha256: row.get(49)?,
+                prompt_bundle_meta_json: row.get(50)?,
+                prompt_bundle_json: row.get(51)?,
+                assistant_receipts_json: row.get(52)?,
+                image_paths_json: row.get(53)?,
+                epoch_archives_json: row.get(54)?,
+                enable_ui_mockups: row.get(55)?,
+                round1_mode: row.get(56)?,
             })
         },
     )
@@ -4307,8 +4754,9 @@ fn load_record_in_conn(
         .as_deref()
         .map(serde_json::from_str)
         .transpose()?;
-    let turn_attributions: Vec<DiscussionTurnAttributionWire> =
+    let mut turn_attributions: Vec<DiscussionTurnAttributionWire> =
         serde_json::from_str(&data.turn_attributions_json)?;
+    rehydrate_turn_attribution_prose(&mut turn_attributions, &turns);
     let step_attributions: Vec<DiscussionStepAttributionWire> =
         serde_json::from_str(&data.step_attributions_json)?;
     let assistant_receipts: Vec<super::wire::DiscussionAssistantReceiptWire> =
@@ -4321,10 +4769,11 @@ fn load_record_in_conn(
         .as_deref()
         .map(str_to_round1_mode)
         .transpose()?;
-    let prompt_bundle_state = match data.prompt_bundle_json.as_deref() {
-        None => super::wire::StoredPromptBundleState::LegacyAbsent,
-        Some(raw) => super::wire::DiscussionFrozenPromptBundle::parse_and_verify(raw),
-    };
+    let prompt_bundle_state = decode_prompt_bundle_state(
+        data.prompt_bundle_sha256.as_deref(),
+        data.prompt_bundle_meta_json.as_deref(),
+        data.prompt_bundle_json.as_deref(),
+    );
 
     Ok(Some(StoredDiscussionRecord {
         response: DiscussionSessionResponse {
@@ -6048,7 +6497,7 @@ pub(crate) struct AssistantSettlementParams<'a> {
     pub expected_input_sha256: &'a str,
     pub final_status: super::wire::DiscussionAssistantRunStatus,
     pub reason_code: Option<&'a str>,
-    pub private_report: Option<&'a str>,
+    pub has_private_report: bool,
     pub latency_ms: Option<u64>,
     pub now_ms: i64,
 }
@@ -6708,7 +7157,7 @@ impl DiscussionStore {
 
         let (effective_status, effective_reason, accepted) = if identity_matches
             && params.final_status == super::wire::DiscussionAssistantRunStatus::Completed
-            && params.private_report.is_some()
+            && params.has_private_report
         {
             (
                 super::wire::DiscussionAssistantRunStatus::Completed,
@@ -6749,29 +7198,6 @@ impl DiscussionStore {
         )?;
         if changed != 1 {
             return Ok(AssistantSettlementOutcome::AlreadySettled);
-        }
-
-        if accepted && let Some(report) = params.private_report {
-            tx.execute(
-                r"
-                INSERT OR REPLACE INTO discussion_private_assistant_briefs (
-                    reservation_id, session_id, run_generation, phase_id, participant_id,
-                    step_id, assistant_index, input_sha256, report_text, created_at_ms
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-                ",
-                params![
-                    params.reservation_id,
-                    params.expected_fence.session_id,
-                    gen_raw,
-                    row_phase,
-                    row_pid,
-                    row_step,
-                    row_idx,
-                    row_hash,
-                    report,
-                    params.now_ms,
-                ],
-            )?;
         }
 
         update_settled_assistant_receipt_in_tx(
@@ -7749,19 +8175,21 @@ fn apply_multi_party_patch_in_tx(
         .transpose()?;
     let turn_attrs_json = patch
         .turn_attributions
-        .as_ref()
-        .map(serde_json::to_string)
+        .as_deref()
+        .map(|attrs| encode_turn_attributions_for_storage_in_tx(tx, session_id, attrs))
         .transpose()?;
     let step_attrs_json = patch
         .step_attributions
         .as_ref()
         .map(serde_json::to_string)
         .transpose()?;
-    let prompt_bundle_json = patch
-        .prompt_bundle
-        .as_ref()
-        .map(serde_json::to_string)
-        .transpose()?;
+    let (prompt_bundle_sha256, prompt_bundle_meta_json) = match patch.prompt_bundle.as_ref() {
+        Some(bundle) => {
+            let (sha, meta) = store_prompt_bundle_in_tx(tx, bundle, now_ms)?;
+            (Some(sha), Some(meta))
+        }
+        None => (None, None),
+    };
     let assistant_receipts_json = patch
         .assistant_receipts
         .as_ref()
@@ -7788,11 +8216,12 @@ fn apply_multi_party_patch_in_tx(
                 pause_reason = CASE WHEN ?12 = 1 THEN ?13 ELSE pause_reason END,
                 turn_attributions_json = COALESCE(?14, turn_attributions_json),
                 step_attributions_json = COALESCE(?15, step_attributions_json),
-                prompt_bundle_json = COALESCE(?16, prompt_bundle_json),
-                assistant_receipts_json = COALESCE(?17, assistant_receipts_json),
-                updated_at_ms = ?18,
+                prompt_bundle_sha256 = COALESCE(?16, prompt_bundle_sha256),
+                prompt_bundle_meta_json = COALESCE(?17, prompt_bundle_meta_json),
+                assistant_receipts_json = COALESCE(?18, assistant_receipts_json),
+                updated_at_ms = ?19,
                 revision = revision + 1
-            WHERE session_id = ?19 AND run_generation = ?20 AND status = 'running'
+            WHERE session_id = ?20 AND run_generation = ?21 AND status = 'running'
             ",
             params![
                 spec_rev,
@@ -7810,7 +8239,8 @@ fn apply_multi_party_patch_in_tx(
                 pause_val,
                 turn_attrs_json,
                 step_attrs_json,
-                prompt_bundle_json,
+                prompt_bundle_sha256,
+                prompt_bundle_meta_json,
                 assistant_receipts_json,
                 now_ms,
                 session_id,
@@ -7836,11 +8266,12 @@ fn apply_multi_party_patch_in_tx(
                 pause_reason = CASE WHEN ?12 = 1 THEN ?13 ELSE pause_reason END,
                 turn_attributions_json = COALESCE(?14, turn_attributions_json),
                 step_attributions_json = COALESCE(?15, step_attributions_json),
-                prompt_bundle_json = COALESCE(?16, prompt_bundle_json),
-                assistant_receipts_json = COALESCE(?17, assistant_receipts_json),
-                updated_at_ms = ?18,
+                prompt_bundle_sha256 = COALESCE(?16, prompt_bundle_sha256),
+                prompt_bundle_meta_json = COALESCE(?17, prompt_bundle_meta_json),
+                assistant_receipts_json = COALESCE(?18, assistant_receipts_json),
+                updated_at_ms = ?19,
                 revision = revision + 1
-            WHERE session_id = ?19
+            WHERE session_id = ?20
             ",
             params![
                 spec_rev,
@@ -7858,7 +8289,8 @@ fn apply_multi_party_patch_in_tx(
                 pause_val,
                 turn_attrs_json,
                 step_attrs_json,
-                prompt_bundle_json,
+                prompt_bundle_sha256,
+                prompt_bundle_meta_json,
                 assistant_receipts_json,
                 now_ms,
                 session_id,

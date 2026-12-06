@@ -333,7 +333,7 @@ fn schema_v2_migrates_in_place_to_v3_and_synthesizes_compactions_on_load() -> Te
     let store = DiscussionStore::open(dir.path(), 1_700_000_500_000)?;
     let verify_conn = Connection::open(&db_path)?;
     let ver: i32 = verify_conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    assert_eq!(ver, 7);
+    assert_eq!(ver, 8);
 
     let done = store
         .get_session("disc-v2-done")?

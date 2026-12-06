@@ -432,7 +432,7 @@ impl OperationsCatalog {
         // may already be admitted or committed with its response still pending.
         // Serialize abort against that commit before deleting imported state.
         let membership_committed: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM ops_logical_bindings WHERE migration_id=?1 UNION ALL SELECT 1 FROM ops_legacy_adoptions WHERE migration_id=?1)",
+            "SELECT EXISTS(SELECT 1 FROM ops_logical_bindings WHERE migration_id=?1)",
             params![migration.as_bytes()],
             |row| row.get(0),
         )?;

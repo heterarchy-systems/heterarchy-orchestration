@@ -698,7 +698,9 @@ impl ScratchDir {
 
     fn new_non_ssd(prefix: &str) -> TestResult<Self> {
         let base = std::env::var_os("HETERARCHY_TEST_WORKTREE_ROOT")
-            .map_or_else(std::env::temp_dir, PathBuf::from);
+            .map(PathBuf::from)
+            .filter(|path| !path.starts_with("/Volumes/256.SSD/RustBuild"))
+            .unwrap_or_else(|| PathBuf::from("/var/tmp"));
         let path = base.join(format!("{prefix}-{}", Uuid::now_v7()));
         fs::create_dir_all(&path)?;
         Ok(Self { path })

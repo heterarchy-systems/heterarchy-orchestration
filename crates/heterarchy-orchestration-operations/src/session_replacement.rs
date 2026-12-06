@@ -355,22 +355,6 @@ impl OperationsCatalog {
             return Ok(existing);
         }
 
-        crate::leadership::work_roster::ensure_profile_admission_open(
-            &tx,
-            command.workspace_id(),
-            profile_link.profile_id(),
-        )?;
-        crate::leadership::work_roster::ensure_session_admission_open(
-            &tx,
-            command.workspace_id(),
-            command.expected_previous_session_id(),
-        )?;
-        crate::leadership::work_roster::ensure_session_admission_open(
-            &tx,
-            command.workspace_id(),
-            verified_new_session.id(),
-        )?;
-
         let participation = crate::workspace_participation::load_participation(
             &tx,
             command.workspace_id(),

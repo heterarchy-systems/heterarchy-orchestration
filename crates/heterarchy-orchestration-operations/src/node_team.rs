@@ -712,7 +712,6 @@ fn set_node_team_binding(
             "node binding requires legacy admission reconciliation",
         ));
     }
-    crate::home_acceptance::ensure_node_admission_open(&tx, &command.scope)?;
     if crate::team_assignment::has_pending_or_active_affinity_for_scope(&tx, command.scope)? {
         return Err(OperationsError::Conflict(
             "node binding has a pending or active assignment",
@@ -723,13 +722,6 @@ fn set_node_team_binding(
     if current_revision != command.expected_revision {
         return Err(OperationsError::Conflict("node binding revision"));
     }
-    let current_team = current.as_ref().and_then(NodeTeamBinding::team_id);
-    crate::leadership::work_roster::ensure_team_node_mapping_open(
-        &tx,
-        command.scope.workspace_id,
-        current_team,
-        command.team_id,
-    )?;
     let revision = command.expected_revision.map_or(Ok(1_i64), |value| {
         let current =
             i64::try_from(value).map_err(|_| OperationsError::Bounds("node binding revision"))?;

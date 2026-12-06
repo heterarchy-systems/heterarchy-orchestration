@@ -330,13 +330,6 @@ impl OperationsCatalog {
 
         let workspace = import.workspace;
         let binding = request.binding();
-        crate::leadership::work_roster::ensure_identity_admission_open(
-            &transaction,
-            workspace,
-            binding.session_id(),
-            profile_link
-                .map(heterarchy_orchestration_sessions::AgentProfileLogicalSessionLink::profile_id),
-        )?;
         ensure_agent_identity_available(&transaction, workspace, binding.agent_id())?;
         ensure_activity_session_available(
             &transaction,

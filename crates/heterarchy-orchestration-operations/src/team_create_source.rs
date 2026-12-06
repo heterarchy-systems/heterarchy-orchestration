@@ -31,32 +31,17 @@ CREATE TABLE ops_team_create_source_receipts (
     FOREIGN KEY(workspace_id,team_id) REFERENCES ops_teams(workspace_id,team_id)
 );
 ";
-const LEGACY_SQL: &str = r"
-CREATE TABLE ops_team_create_source_legacy (
-    request_id BLOB PRIMARY KEY NOT NULL
-        CHECK(length(request_id)=16 AND request_id != zeroblob(16)),
-    workspace_id BLOB NOT NULL CHECK(length(workspace_id)=16),
-    team_id BLOB NOT NULL CHECK(length(team_id)=16 AND team_id != zeroblob(16)),
-    migrated_from_version INTEGER NOT NULL CHECK(migrated_from_version=58),
-    UNIQUE(workspace_id,team_id,request_id),
-    FOREIGN KEY(request_id) REFERENCES ops_team_requests(request_id),
-    FOREIGN KEY(workspace_id,team_id) REFERENCES ops_teams(workspace_id,team_id)
-);
-";
 const RECEIPTS_NO_UPDATE: &str = "CREATE TRIGGER ops_team_create_source_receipts_no_update BEFORE UPDATE ON ops_team_create_source_receipts BEGIN SELECT RAISE(ABORT,'Team create source receipts are immutable'); END";
 const RECEIPTS_NO_DELETE: &str = "CREATE TRIGGER ops_team_create_source_receipts_no_delete BEFORE DELETE ON ops_team_create_source_receipts BEGIN SELECT RAISE(ABORT,'Team create source receipts are retained'); END";
-const LEGACY_NO_UPDATE: &str = "CREATE TRIGGER ops_team_create_source_legacy_no_update BEFORE UPDATE ON ops_team_create_source_legacy BEGIN SELECT RAISE(ABORT,'Team create legacy source markers are immutable'); END";
-const LEGACY_NO_DELETE: &str = "CREATE TRIGGER ops_team_create_source_legacy_no_delete BEFORE DELETE ON ops_team_create_source_legacy BEGIN SELECT RAISE(ABORT,'Team create legacy source markers are retained'); END";
 const ROSTER_NO_UPDATE: &str = "CREATE TRIGGER ops_team_create_roster_no_update BEFORE UPDATE ON ops_team_create_roster BEGIN SELECT RAISE(ABORT,'Team create roster source is immutable'); END";
 const ROSTER_NO_DELETE: &str = "CREATE TRIGGER ops_team_create_roster_no_delete BEFORE DELETE ON ops_team_create_roster BEGIN SELECT RAISE(ABORT,'Team create roster source is retained'); END";
 const EVENTS_NO_UPDATE: &str = "CREATE TRIGGER ops_team_member_events_no_update BEFORE UPDATE ON ops_team_member_events BEGIN SELECT RAISE(ABORT,'Team membership events are immutable'); END";
 const EVENTS_NO_DELETE: &str = "CREATE TRIGGER ops_team_member_events_no_delete BEFORE DELETE ON ops_team_member_events BEGIN SELECT RAISE(ABORT,'Team membership events are retained'); END";
-const ROSTER_INSERT_CLOSED: &str = "CREATE TRIGGER ops_team_create_roster_insert_closed BEFORE INSERT ON ops_team_create_roster WHEN EXISTS(SELECT 1 FROM ops_team_create_source_receipts WHERE request_id=NEW.request_id) OR EXISTS(SELECT 1 FROM ops_team_create_source_legacy WHERE request_id=NEW.request_id) BEGIN SELECT RAISE(ABORT,'Team create roster source is closed'); END";
-const EVENTS_INSERT_CLOSED: &str = "CREATE TRIGGER ops_team_member_events_insert_closed BEFORE INSERT ON ops_team_member_events WHEN EXISTS(SELECT 1 FROM ops_team_create_source_receipts WHERE request_id=NEW.request_id) OR EXISTS(SELECT 1 FROM ops_team_create_source_legacy WHERE request_id=NEW.request_id) BEGIN SELECT RAISE(ABORT,'Team create membership event source is closed'); END";
+const ROSTER_INSERT_CLOSED: &str = "CREATE TRIGGER ops_team_create_roster_insert_closed BEFORE INSERT ON ops_team_create_roster WHEN EXISTS(SELECT 1 FROM ops_team_create_source_receipts WHERE request_id=NEW.request_id) BEGIN SELECT RAISE(ABORT,'Team create roster source is closed'); END";
+const EVENTS_INSERT_CLOSED: &str = "CREATE TRIGGER ops_team_member_events_insert_closed BEFORE INSERT ON ops_team_member_events WHEN EXISTS(SELECT 1 FROM ops_team_create_source_receipts WHERE request_id=NEW.request_id) BEGIN SELECT RAISE(ABORT,'Team create membership event source is closed'); END";
 
 const SCHEMA_OBJECTS: &[(&str, &str, &str)] = &[
     ("table", "ops_team_create_source_receipts", RECEIPTS_SQL),
-    ("table", "ops_team_create_source_legacy", LEGACY_SQL),
     (
         "trigger",
         "ops_team_create_source_receipts_no_update",
@@ -66,16 +51,6 @@ const SCHEMA_OBJECTS: &[(&str, &str, &str)] = &[
         "trigger",
         "ops_team_create_source_receipts_no_delete",
         RECEIPTS_NO_DELETE,
-    ),
-    (
-        "trigger",
-        "ops_team_create_source_legacy_no_update",
-        LEGACY_NO_UPDATE,
-    ),
-    (
-        "trigger",
-        "ops_team_create_source_legacy_no_delete",
-        LEGACY_NO_DELETE,
     ),
     (
         "trigger",
@@ -122,42 +97,16 @@ pub(crate) fn create_schema(connection: &Connection) -> Result<(), OperationsErr
     Ok(())
 }
 
-/// Test-only reconstruction of a source-less schema-58 CREATE. Production
-/// code never deletes a verified receipt or converts its provenance class.
-#[cfg(test)]
-pub(crate) fn replace_verified_with_legacy_fixture(
-    connection: &mut Connection,
-    request_id: Uuid,
-    workspace_id: WorkspaceId,
-    team_id: Uuid,
+pub(crate) fn migrate_v5_drop_legacy_source_triggers(
+    tx: &Transaction<'_>,
 ) -> Result<(), OperationsError> {
-    let transaction = connection.transaction()?;
-    transaction.execute_batch("DROP TRIGGER ops_team_create_source_receipts_no_delete;")?;
-    let deleted = transaction.execute(
-        "DELETE FROM ops_team_create_source_receipts
-         WHERE request_id=?1 AND workspace_id=?2 AND team_id=?3",
-        params![
-            request_id.as_bytes(),
-            workspace_id.into_uuid().as_bytes(),
-            team_id.as_bytes(),
-        ],
+    tx.execute_batch(
+        "DROP TRIGGER IF EXISTS ops_team_create_roster_insert_closed;
+         DROP TRIGGER IF EXISTS ops_team_member_events_insert_closed;
+         DROP TABLE IF EXISTS ops_team_create_source_legacy;",
     )?;
-    if deleted != 1 {
-        return Err(OperationsError::Corrupt(
-            "Team create source fixture receipt",
-        ));
-    }
-    transaction.execute(
-        "INSERT INTO ops_team_create_source_legacy(request_id,workspace_id,team_id,migrated_from_version)
-         VALUES(?1,?2,?3,58)",
-        params![
-            request_id.as_bytes(),
-            workspace_id.into_uuid().as_bytes(),
-            team_id.as_bytes(),
-        ],
-    )?;
-    transaction.execute_batch(RECEIPTS_NO_DELETE)?;
-    transaction.commit()?;
+    tx.execute_batch(ROSTER_INSERT_CLOSED)?;
+    tx.execute_batch(EVENTS_INSERT_CLOSED)?;
     Ok(())
 }
 
@@ -172,11 +121,6 @@ pub(crate) fn record_verified(
     team_id: Uuid,
     recorded_at: TimestampMillis,
 ) -> Result<(), OperationsError> {
-    if legacy_marker_exists(transaction, request_id, workspace_id, team_id)? {
-        return Err(OperationsError::Corrupt(
-            "new Team create has legacy source marker",
-        ));
-    }
     let computed = compute_source(transaction, request_id, workspace_id, team_id)?;
     if computed.recorded_at != recorded_at.get() {
         return Err(OperationsError::Corrupt("Team create source timestamp"));
@@ -203,51 +147,40 @@ pub(crate) fn record_verified(
 }
 
 /// Revalidate a stored source receipt against its complete persisted roster and
-/// initial membership events. Schema-58 creates retain their historical replay
-/// behavior but are never reported as verified source.
+/// initial membership events.
 pub(crate) fn validate(
     connection: &Connection,
     request_id: Uuid,
     workspace_id: WorkspaceId,
     team_id: Uuid,
 ) -> Result<TeamCreateSourceStatus, OperationsError> {
-    let receipt = load_receipt(connection, request_id, workspace_id, team_id)?;
-    let legacy = legacy_marker_exists(connection, request_id, workspace_id, team_id)?;
-    match (receipt, legacy) {
-        (Some(_), true) => Err(OperationsError::Corrupt(
-            "Team create source has verified and legacy markers",
-        )),
-        (None, true) => Ok(TeamCreateSourceStatus::LegacyUnverified),
-        (None, false) => Err(OperationsError::Corrupt(
+    let Some(receipt) = load_receipt(connection, request_id, workspace_id, team_id)? else {
+        return Err(OperationsError::Corrupt(
             "Team create source receipt missing",
-        )),
-        (Some(receipt), false) => {
-            let computed = compute_source(connection, request_id, workspace_id, team_id)?;
-            if receipt.source_version != SOURCE_VERSION
-                || receipt.member_count != computed.member_count
-                || receipt.recorded_at != computed.recorded_at
-                || receipt.digest != computed.digest
-            {
-                return Err(OperationsError::Corrupt(
-                    "Team create source receipt mismatch",
-                ));
-            }
-            Ok(TeamCreateSourceStatus::Verified)
-        }
+        ));
+    };
+    let computed = compute_source(connection, request_id, workspace_id, team_id)?;
+    if receipt.source_version != SOURCE_VERSION
+        || receipt.member_count != computed.member_count
+        || receipt.recorded_at != computed.recorded_at
+        || receipt.digest != computed.digest
+    {
+        return Err(OperationsError::Corrupt(
+            "Team create source receipt mismatch",
+        ));
     }
+    Ok(TeamCreateSourceStatus::Verified)
 }
 
-/// Preserve source-less schema-58 readback while still validating any durable
-/// v59 marker that exists. New capped creates call [`validate`] directly.
+/// Preserve source-less readback while still validating any durable receipt
+/// that exists. New capped creates call [`validate`] directly.
 pub(crate) fn validate_legacy_or_absent(
     connection: &Connection,
     request_id: Uuid,
     workspace_id: WorkspaceId,
     team_id: Uuid,
 ) -> Result<TeamCreateSourceStatus, OperationsError> {
-    if load_receipt(connection, request_id, workspace_id, team_id)?.is_some()
-        || legacy_marker_exists(connection, request_id, workspace_id, team_id)?
-    {
+    if load_receipt(connection, request_id, workspace_id, team_id)?.is_some() {
         validate(connection, request_id, workspace_id, team_id)
     } else {
         Ok(TeamCreateSourceStatus::LegacyUnverified)
@@ -307,28 +240,6 @@ fn load_receipt(
             })
         })
         .transpose()
-}
-
-fn legacy_marker_exists(
-    connection: &Connection,
-    request_id: Uuid,
-    workspace_id: WorkspaceId,
-    team_id: Uuid,
-) -> Result<bool, OperationsError> {
-    connection
-        .query_row(
-            "SELECT EXISTS(
-                SELECT 1 FROM ops_team_create_source_legacy
-                WHERE request_id=?1 AND workspace_id=?2 AND team_id=?3
-             )",
-            params![
-                request_id.as_bytes(),
-                workspace_id.into_uuid().as_bytes(),
-                team_id.as_bytes(),
-            ],
-            |row| row.get(0),
-        )
-        .map_err(Into::into)
 }
 
 fn compute_source(

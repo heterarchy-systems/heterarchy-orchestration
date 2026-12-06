@@ -1,19 +1,14 @@
-//! Durable Workspace conversation history and historical provider delivery records.
+//! Durable Workspace conversation history.
 //!
 //! This module owns the small native persistence boundary used by the
-//! Workbench. Generic internal messages remain writable. Provider outbox
-//! records remain readable for history and recovery, while provider write and
-//! dispatch entrypoints are retired.
+//! Workbench for generic internal Workspace messages.
 
 use forge_domain::{
     ActivityId, AgentSessionId, DagNodeId, DagRevisionNumber, GoalId, GoalRevision,
     TimestampMillis, WorkspaceId,
 };
-use heterarchy_orchestration_sessions::{
-    AgentProfileId, AgentProfileProviderFamily, AgentProfileRuntimeSessionId,
-};
+use heterarchy_orchestration_sessions::AgentProfileId;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
-use std::fmt::Write as _;
 use uuid::Uuid;
 
 use crate::{
@@ -21,20 +16,7 @@ use crate::{
     operational_actor::{ResolvedOperationalActor, resolve_actor},
 };
 
-pub(crate) mod governance;
-mod provider_observation;
-pub use provider_observation::{ProviderMessageInFlightPage, ProviderTurnObservation};
 mod node_route;
-mod unknown_isolation;
-
-pub use unknown_isolation::{
-    ProviderMessageUnknownIsolationCommand, ProviderMessageUnknownIsolationReason,
-    ProviderMessageUnknownIsolationReceipt,
-};
-pub(crate) use unknown_isolation::{
-    create_schema as create_unknown_isolation_schema,
-    schema_objects as unknown_isolation_schema_objects,
-};
 
 pub use node_route::{NodeMessageRouteTarget, NodeMessageRouteWitness};
 
@@ -52,23 +34,6 @@ const MAX_PROVIDER_SOURCE_LABEL_BYTES: usize = 256;
 /// Caller-stable message/request identity.  It is intentionally the same
 /// opaque UUID used as the durable message primary key.
 pub type MessageId = Uuid;
-
-const PROVIDER_ROUTES_SQL: &str = r"
-CREATE TABLE ops_provider_message_routes (
-    provider_family INTEGER NOT NULL CHECK(provider_family=1),
-    runtime_session_id BLOB NOT NULL CHECK(length(runtime_session_id)=16 AND runtime_session_id != zeroblob(16)),
-    provider_conversation_id TEXT NOT NULL CHECK(length(CAST(provider_conversation_id AS BLOB)) BETWEEN 1 AND 512),
-    workspace_id BLOB NOT NULL CHECK(length(workspace_id)=16),
-    recipient_profile_id BLOB NOT NULL CHECK(length(recipient_profile_id)=16 AND recipient_profile_id != zeroblob(16)),
-    recipient_participation_id BLOB NOT NULL CHECK(length(recipient_participation_id)=16 AND recipient_participation_id != zeroblob(16)),
-    created_at_ms INTEGER NOT NULL CHECK(created_at_ms>=0),
-    PRIMARY KEY(provider_family,runtime_session_id,provider_conversation_id),
-    UNIQUE(provider_family,runtime_session_id),
-    UNIQUE(provider_family,provider_conversation_id),
-    FOREIGN KEY(workspace_id,recipient_profile_id) REFERENCES ops_workspace_participations(workspace_id,agent_profile_id),
-    FOREIGN KEY(workspace_id,recipient_participation_id) REFERENCES ops_workspace_participations(workspace_id,participation_id)
-);
-";
 
 const WORKSPACE_MESSAGES_SQL: &str = r"
 CREATE TABLE ops_workspace_messages (
@@ -108,32 +73,6 @@ CREATE TABLE ops_workspace_messages (
     CHECK(dag_revision IS NOT NULL OR node_id IS NULL)
 );
 ";
-
-const PROVIDER_OUTBOX_SQL: &str = r"
-CREATE TABLE ops_provider_message_outbox (
-    message_id BLOB PRIMARY KEY NOT NULL REFERENCES ops_workspace_messages(message_id) CHECK(length(message_id)=16 AND message_id != zeroblob(16)),
-    workspace_id BLOB NOT NULL CHECK(length(workspace_id)=16),
-    recipient_profile_id BLOB NOT NULL CHECK(length(recipient_profile_id)=16 AND recipient_profile_id != zeroblob(16)),
-    recipient_participation_id BLOB NOT NULL CHECK(length(recipient_participation_id)=16 AND recipient_participation_id != zeroblob(16)),
-    provider_family INTEGER NOT NULL CHECK(provider_family=1),
-    runtime_session_id BLOB NOT NULL CHECK(length(runtime_session_id)=16 AND runtime_session_id != zeroblob(16)),
-    provider_conversation_id TEXT NOT NULL CHECK(length(CAST(provider_conversation_id AS BLOB)) BETWEEN 1 AND 512),
-    state INTEGER NOT NULL CHECK(state BETWEEN 1 AND 5),
-    queued_at_ms INTEGER NOT NULL CHECK(queued_at_ms>=0),
-    last_dispatch_at_ms INTEGER NOT NULL CHECK(last_dispatch_at_ms>=0),
-    updated_at_ms INTEGER NOT NULL CHECK(updated_at_ms>=queued_at_ms),
-    revision INTEGER NOT NULL CHECK(revision>=1),
-    provider_turn_id TEXT CHECK(provider_turn_id IS NULL OR length(CAST(provider_turn_id AS BLOB)) BETWEEN 1 AND 512),
-    provider_body TEXT CHECK(provider_body IS NULL OR length(CAST(provider_body AS BLOB)) BETWEEN 1 AND 16384),
-    node_route_witness BLOB CHECK(node_route_witness IS NULL OR (typeof(node_route_witness)='blob' AND length(node_route_witness) BETWEEN 1 AND 2048)),
-    CHECK((state=3 AND provider_turn_id IS NOT NULL AND provider_body IS NOT NULL) OR (state!=3 AND provider_turn_id IS NULL AND provider_body IS NULL)),
-    FOREIGN KEY(workspace_id, recipient_profile_id) REFERENCES ops_workspace_participations(workspace_id, agent_profile_id),
-    FOREIGN KEY(workspace_id, recipient_participation_id) REFERENCES ops_workspace_participations(workspace_id, participation_id),
-    FOREIGN KEY(provider_family,runtime_session_id,provider_conversation_id) REFERENCES ops_provider_message_routes(provider_family,runtime_session_id,provider_conversation_id)
-);
-";
-
-const OUTBOX_TARGET_INDEX: &str = "CREATE INDEX ops_provider_message_outbox_queue_idx ON ops_provider_message_outbox(state,last_dispatch_at_ms,queued_at_ms,message_id)";
 
 /// The public conversation channel.  Team/review channels are intentionally
 /// outside this bounded packet and can reuse the private channel primitives.
@@ -312,29 +251,6 @@ pub struct AppendWorkspaceMessageCommand {
     pub context: MessageContext,
 }
 
-/// Trusted native command for one immutable provider outbox target.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EnqueueProviderMessageCommand {
-    pub message_id: MessageId,
-    pub target: ProviderMessageTarget,
-    pub queued_at: TimestampMillis,
-    pub node_route_witness: Option<NodeMessageRouteWitness>,
-}
-
-/// Trusted native command for one incoming provider public turn.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RecordIncomingProviderMessageCommand {
-    pub message_id: MessageId,
-    pub workspace_id: WorkspaceId,
-    pub channel: MessageChannel,
-    pub target: ProviderMessageTarget,
-    pub source: ProviderMessageSource,
-    pub provider_turn_id: String,
-    pub body: String,
-    pub submitted_at: TimestampMillis,
-    pub context: MessageContext,
-}
-
 /// Immutable source attribution for an incoming provider public turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProviderMessageSource {
@@ -381,98 +297,6 @@ impl ProviderMessageSource {
             Self::Known { display_name, .. } => display_name,
             Self::Unknown { label } => label,
         }
-    }
-}
-
-/// Immutable provider target captured before external I/O.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProviderMessageTarget {
-    workspace_id: WorkspaceId,
-    profile_id: AgentProfileId,
-    participation_id: WorkspaceParticipationId,
-    provider_family: AgentProfileProviderFamily,
-    runtime_session_id: AgentProfileRuntimeSessionId,
-    provider_conversation_id: String,
-}
-
-impl ProviderMessageTarget {
-    /// Construct and validate an exact Workspace/Profile/Participation/
-    /// RuntimeSession/provider-conversation target.
-    ///
-    /// # Errors
-    /// Rejects a nil Workspace or an empty/oversized provider conversation ID.
-    pub fn new(
-        workspace_id: WorkspaceId,
-        profile_id: AgentProfileId,
-        participation_id: WorkspaceParticipationId,
-        runtime_session_id: AgentProfileRuntimeSessionId,
-        provider_conversation_id: String,
-    ) -> Result<Self, OperationsError> {
-        Self::new_with_provider_family(
-            workspace_id,
-            profile_id,
-            participation_id,
-            AgentProfileProviderFamily::ChatGpt,
-            runtime_session_id,
-            provider_conversation_id,
-        )
-    }
-
-    /// Construct a target with an explicit provider family route key.
-    ///
-    /// # Errors
-    /// Rejects a nil Workspace or an empty/oversized provider conversation ID.
-    pub fn new_with_provider_family(
-        workspace_id: WorkspaceId,
-        profile_id: AgentProfileId,
-        participation_id: WorkspaceParticipationId,
-        provider_family: AgentProfileProviderFamily,
-        runtime_session_id: AgentProfileRuntimeSessionId,
-        provider_conversation_id: String,
-    ) -> Result<Self, OperationsError> {
-        if provider_family == AgentProfileProviderFamily::Unbound {
-            return Err(OperationsError::ProviderRetired);
-        }
-        validate_workspace_id(workspace_id)?;
-        validate_provider_id(&provider_conversation_id, "provider conversation identity")?;
-        Ok(Self {
-            workspace_id,
-            profile_id,
-            participation_id,
-            provider_family,
-            runtime_session_id,
-            provider_conversation_id,
-        })
-    }
-
-    #[must_use]
-    pub const fn workspace_id(&self) -> WorkspaceId {
-        self.workspace_id
-    }
-
-    #[must_use]
-    pub const fn profile_id(&self) -> AgentProfileId {
-        self.profile_id
-    }
-
-    #[must_use]
-    pub const fn participation_id(&self) -> WorkspaceParticipationId {
-        self.participation_id
-    }
-
-    #[must_use]
-    pub const fn provider_family(&self) -> AgentProfileProviderFamily {
-        self.provider_family
-    }
-
-    #[must_use]
-    pub const fn runtime_session_id(&self) -> AgentProfileRuntimeSessionId {
-        self.runtime_session_id
-    }
-
-    #[must_use]
-    pub fn provider_conversation_id(&self) -> &str {
-        &self.provider_conversation_id
     }
 }
 
@@ -574,17 +398,6 @@ impl WorkspaceMessage {
     }
 }
 
-/// Format one stored internal message for the provider adapter.  The stored
-/// Workspace message remains unchanged; only the provider-facing body carries
-/// the exact opaque Forge context when present.
-///
-/// # Errors
-/// Rejects the final UTF-8 or JSON-encoded provider body when it exceeds the
-/// bounded bridge limits.
-pub fn provider_message_text(message: &WorkspaceMessage) -> Result<String, OperationsError> {
-    format_provider_message_text(message.workspace_id, message.body(), message.context)
-}
-
 /// Result of an idempotent message append.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MessageAppendOutcome {
@@ -639,207 +452,6 @@ pub enum ProviderMessageState {
     Unknown,
 }
 
-/// Durable provider receipt required to advance an outbox row to Delivered.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProviderMessageDeliveryReceipt {
-    target: ProviderMessageTarget,
-    provider_turn_id: String,
-    body: String,
-}
-
-impl ProviderMessageDeliveryReceipt {
-    /// Construct a receipt from trusted provider readback.
-    ///
-    /// # Errors
-    /// Rejects empty/oversized provider turn IDs and bodies outside the public
-    /// message bound.
-    pub fn new(
-        target: ProviderMessageTarget,
-        provider_turn_id: String,
-        body: String,
-    ) -> Result<Self, OperationsError> {
-        validate_provider_id(&provider_turn_id, "provider turn identity")?;
-        validate_body(&body)?;
-        Ok(Self {
-            target,
-            provider_turn_id,
-            body,
-        })
-    }
-
-    #[must_use]
-    pub fn target(&self) -> &ProviderMessageTarget {
-        &self.target
-    }
-
-    #[must_use]
-    pub fn provider_turn_id(&self) -> &str {
-        &self.provider_turn_id
-    }
-
-    #[must_use]
-    pub fn body(&self) -> &str {
-        &self.body
-    }
-}
-
-/// Durable provider outbox row.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProviderMessageOutbox {
-    message_id: MessageId,
-    target: ProviderMessageTarget,
-    state: ProviderMessageState,
-    queued_at: TimestampMillis,
-    last_dispatch_at: TimestampMillis,
-    updated_at: TimestampMillis,
-    revision: u64,
-    receipt: Option<ProviderMessageDeliveryReceipt>,
-    node_route_witness: Option<NodeMessageRouteWitness>,
-}
-
-impl ProviderMessageOutbox {
-    #[must_use]
-    pub const fn message_id(&self) -> Uuid {
-        self.message_id
-    }
-
-    #[must_use]
-    pub fn target(&self) -> &ProviderMessageTarget {
-        &self.target
-    }
-
-    #[must_use]
-    pub const fn state(&self) -> ProviderMessageState {
-        self.state
-    }
-
-    #[must_use]
-    pub const fn queued_at(&self) -> TimestampMillis {
-        self.queued_at
-    }
-
-    #[must_use]
-    pub const fn updated_at(&self) -> TimestampMillis {
-        self.updated_at
-    }
-
-    #[must_use]
-    pub const fn last_dispatch_at(&self) -> TimestampMillis {
-        self.last_dispatch_at
-    }
-
-    #[must_use]
-    pub const fn revision(&self) -> u64 {
-        self.revision
-    }
-
-    #[must_use]
-    pub fn receipt(&self) -> Option<&ProviderMessageDeliveryReceipt> {
-        self.receipt.as_ref()
-    }
-
-    #[must_use]
-    pub fn node_route_witness(&self) -> Option<&NodeMessageRouteWitness> {
-        self.node_route_witness.as_ref()
-    }
-}
-
-/// Result of idempotently queueing an internal message for provider delivery.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProviderMessageQueueOutcome {
-    outbox: ProviderMessageOutbox,
-    created: bool,
-}
-
-impl ProviderMessageQueueOutcome {
-    #[must_use]
-    pub fn outbox(&self) -> &ProviderMessageOutbox {
-        &self.outbox
-    }
-
-    #[must_use]
-    pub const fn created(&self) -> bool {
-        self.created
-    }
-}
-
-/// Provider bridge action.  `Execute` is released by one exact CAS only;
-/// `Inspect` is the sole action after a pending or unknown outcome.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProviderMessageDispatchAction {
-    Execute,
-    Inspect,
-}
-
-/// Opaque dispatch fence returned to the provider adapter.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProviderMessageDispatch {
-    message_id: MessageId,
-    revision: u64,
-    action: ProviderMessageDispatchAction,
-    target: ProviderMessageTarget,
-}
-
-impl ProviderMessageDispatch {
-    #[must_use]
-    pub const fn message_id(&self) -> Uuid {
-        self.message_id
-    }
-
-    #[must_use]
-    pub const fn revision(&self) -> u64 {
-        self.revision
-    }
-
-    #[must_use]
-    pub const fn action(&self) -> ProviderMessageDispatchAction {
-        self.action
-    }
-
-    #[must_use]
-    pub fn target(&self) -> &ProviderMessageTarget {
-        &self.target
-    }
-}
-
-/// Dispatch and durable readback together.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProviderMessageDispatchOutcome {
-    outbox: ProviderMessageOutbox,
-    dispatch: ProviderMessageDispatch,
-}
-
-impl ProviderMessageDispatchOutcome {
-    #[must_use]
-    pub fn outbox(&self) -> &ProviderMessageOutbox {
-        &self.outbox
-    }
-
-    #[must_use]
-    pub fn dispatch(&self) -> &ProviderMessageDispatch {
-        &self.dispatch
-    }
-}
-
-/// Result of an incoming provider turn deduplication attempt.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IncomingProviderMessageOutcome {
-    message: WorkspaceMessage,
-    created: bool,
-}
-
-impl IncomingProviderMessageOutcome {
-    #[must_use]
-    pub fn message(&self) -> &WorkspaceMessage {
-        &self.message
-    }
-
-    #[must_use]
-    pub const fn created(&self) -> bool {
-        self.created
-    }
-}
-
 impl OperationsCatalog {
     /// Append an internal public Workspace message under a stable caller ID.
     ///
@@ -865,22 +477,6 @@ impl OperationsCatalog {
             .commit()
             .map_err(|source| operation_commit_unconfirmed(workspace_id, message_id, source))?;
         Ok(outcome)
-    }
-
-    /// Retired provider message append-and-enqueue entrypoint.
-    ///
-    /// # Errors
-    /// Always returns [`OperationsError::ProviderRetired`] without reading or
-    /// writing the catalog. Use [`Self::append_workspace_message`] for generic
-    /// internal Workspace history.
-    pub fn append_and_enqueue_provider_message(
-        &mut self,
-        command: AppendWorkspaceMessageCommand,
-        target: ProviderMessageTarget,
-        node_route_witness: Option<NodeMessageRouteWitness>,
-    ) -> Result<ProviderMessageQueueOutcome, OperationsError> {
-        let _ = (command, target, node_route_witness);
-        Err(OperationsError::ProviderRetired)
     }
 
     /// Read a stable sequence page for a channel or an exact node thread.
@@ -1092,195 +688,6 @@ impl OperationsCatalog {
         catalog_commit_read(transaction, self.destination)?;
         Ok(message)
     }
-
-    /// Retired provider outbox enqueue entrypoint.
-    ///
-    /// # Errors
-    /// Always returns [`OperationsError::ProviderRetired`] without reading or
-    /// writing the catalog.
-    pub fn enqueue_provider_message(
-        &mut self,
-        _command: EnqueueProviderMessageCommand,
-    ) -> Result<ProviderMessageQueueOutcome, OperationsError> {
-        Err(OperationsError::ProviderRetired)
-    }
-
-    /// Read an outbox row by stable message identity.
-    ///
-    /// # Errors
-    /// Rejects a nil identity, an unverified stored Workspace, malformed rows,
-    /// or SQLite failures.
-    pub fn provider_message_outbox(
-        &self,
-        message_id: MessageId,
-    ) -> Result<Option<ProviderMessageOutbox>, OperationsError> {
-        validate_message_id(message_id)?;
-        let transaction = self.connection.unchecked_transaction()?;
-        let outbox = load_outbox(&transaction, message_id)?;
-        if let Some(outbox) = &outbox {
-            require_verified_workspace(&transaction, outbox.target.workspace_id, self.destination)?;
-        }
-        catalog_commit_read(transaction, self.destination)?;
-        Ok(outbox)
-    }
-
-    /// Retired provider message dispatch entrypoint.
-    ///
-    /// # Errors
-    /// Always returns [`OperationsError::ProviderRetired`] without reading or
-    /// writing the catalog.
-    pub fn next_provider_message_dispatch(
-        &mut self,
-        observed_at: TimestampMillis,
-    ) -> Result<Option<ProviderMessageDispatchOutcome>, OperationsError> {
-        let _ = observed_at;
-        Err(OperationsError::ProviderRetired)
-    }
-
-    /// Retired direct provider message dispatch entrypoint.
-    ///
-    /// # Errors
-    /// Always returns [`OperationsError::ProviderRetired`] without reading or
-    /// writing the catalog.
-    pub fn provider_message_dispatch(
-        &mut self,
-        message_id: MessageId,
-        observed_at: TimestampMillis,
-    ) -> Result<Option<ProviderMessageDispatchOutcome>, OperationsError> {
-        let _ = (message_id, observed_at);
-        Err(OperationsError::ProviderRetired)
-    }
-
-    /// Retired provider outcome update entrypoint.
-    ///
-    /// # Errors
-    /// Always returns [`OperationsError::ProviderRetired`] without reading or
-    /// writing the catalog.
-    pub fn mark_provider_message_effect_unknown(
-        &mut self,
-        message_id: MessageId,
-        expected_revision: u64,
-        target: &ProviderMessageTarget,
-        observed_at: TimestampMillis,
-    ) -> Result<ProviderMessageOutbox, OperationsError> {
-        let _ = (message_id, expected_revision, target, observed_at);
-        Err(OperationsError::ProviderRetired)
-    }
-
-    /// Retired provider delivery confirmation entrypoint.
-    ///
-    /// # Errors
-    /// Always returns [`OperationsError::ProviderRetired`] without reading or
-    /// writing the catalog.
-    pub fn confirm_provider_message_delivery(
-        &mut self,
-        message_id: MessageId,
-        expected_revision: u64,
-        receipt: &ProviderMessageDeliveryReceipt,
-        observed_at: TimestampMillis,
-    ) -> Result<ProviderMessageOutbox, OperationsError> {
-        let _ = (message_id, expected_revision, receipt, observed_at);
-        Err(OperationsError::ProviderRetired)
-    }
-
-    /// Retired provider failure update entrypoint.
-    ///
-    /// # Errors
-    /// Always returns [`OperationsError::ProviderRetired`] without reading or
-    /// writing the catalog.
-    pub fn fail_provider_message_delivery(
-        &mut self,
-        message_id: MessageId,
-        expected_revision: u64,
-        target: &ProviderMessageTarget,
-        observed_at: TimestampMillis,
-    ) -> Result<ProviderMessageOutbox, OperationsError> {
-        let _ = (message_id, expected_revision, target, observed_at);
-        Err(OperationsError::ProviderRetired)
-    }
-
-    /// Cancel an undispatched Queued provider message, permanently excluding it
-    /// from outbox dispatch and marking it Failed.
-    ///
-    /// # Errors
-    /// Rejects a nil message identity, mismatched target, non-queued / already dispatched state,
-    /// stale revision/time, or CAS conflicts.
-    pub fn cancel_queued_provider_message(
-        &mut self,
-        message_id: MessageId,
-        expected_revision: u64,
-        target: &ProviderMessageTarget,
-        observed_at: TimestampMillis,
-    ) -> Result<ProviderMessageOutbox, OperationsError> {
-        validate_message_id(message_id)?;
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let existing = load_outbox(&transaction, message_id)?
-            .ok_or(OperationsError::Conflict("provider cancel message missing"))?;
-        ensure_target(&existing.target, target)?;
-        require_verified_workspace(&transaction, existing.target.workspace_id, self.destination)?;
-        validate_recipient(&transaction, &existing.target)?;
-        if existing.state == ProviderMessageState::Failed {
-            if existing.last_dispatch_at.get() != 0 {
-                return Err(OperationsError::Conflict(
-                    "provider cancel already dispatched",
-                ));
-            }
-            if expected_revision != existing.revision
-                && expected_revision.checked_add(1) != Some(existing.revision)
-            {
-                return Err(OperationsError::Conflict("provider message revision fence"));
-            }
-            if observed_at < existing.updated_at {
-                return Err(OperationsError::Conflict(
-                    "provider message timestamp fence",
-                ));
-            }
-            transaction.commit()?;
-            return Ok(existing);
-        }
-        if existing.state != ProviderMessageState::Queued {
-            return Err(OperationsError::Conflict("provider cancel state"));
-        }
-        if existing.last_dispatch_at.get() != 0 {
-            return Err(OperationsError::Conflict(
-                "provider cancel already dispatched",
-            ));
-        }
-        validate_revision_and_time(&existing, expected_revision, observed_at)?;
-        let revision = next_revision(existing.revision)?;
-        let changed = transaction.execute(
-            "UPDATE ops_provider_message_outbox SET state=4,updated_at_ms=?1,revision=?2 WHERE message_id=?3 AND revision=?4 AND state=1",
-            params![
-                observed_at.get(),
-                signed_revision(revision)?,
-                message_id.as_bytes(),
-                signed_revision(expected_revision)?,
-            ],
-        )?;
-        if changed != 1 {
-            return Err(OperationsError::Conflict("provider cancel CAS"));
-        }
-        let outbox = load_outbox(&transaction, message_id)?
-            .ok_or(OperationsError::Corrupt("provider cancel readback"))?;
-        transaction.commit().map_err(|source| {
-            operation_commit_unconfirmed(target.workspace_id, message_id, source)
-        })?;
-        Ok(outbox)
-    }
-
-    /// Retired provider incoming-message entrypoint.
-    ///
-    /// # Errors
-    /// Always returns [`OperationsError::ProviderRetired`] without reading or
-    /// writing the catalog. Historical provider messages remain readable.
-    pub fn record_incoming_provider_message(
-        &mut self,
-        _command: RecordIncomingProviderMessageCommand,
-    ) -> Result<IncomingProviderMessageOutcome, OperationsError> {
-        Err(OperationsError::ProviderRetired)
-    }
 }
 
 fn append_workspace_message_in_transaction(
@@ -1332,25 +739,14 @@ fn append_workspace_message_in_transaction(
     })
 }
 /// Schema hooks are intentionally exposed for Main's catalog integration.
-pub(crate) fn schema_objects() -> Vec<(&'static str, &'static str, &'static str)> {
-    let mut objects = vec![
-        ("table", "ops_provider_message_routes", PROVIDER_ROUTES_SQL),
-        ("table", "ops_workspace_messages", WORKSPACE_MESSAGES_SQL),
-        ("table", "ops_provider_message_outbox", PROVIDER_OUTBOX_SQL),
-        (
-            "index",
-            "ops_provider_message_outbox_queue_idx",
-            OUTBOX_TARGET_INDEX,
-        ),
-    ];
-    objects.extend(governance::schema_objects());
-    objects
+pub(crate) const fn schema_objects() -> &'static [(&'static str, &'static str, &'static str)] {
+    &[("table", "ops_workspace_messages", WORKSPACE_MESSAGES_SQL)]
 }
 
-/// Create the message/outbox tables in an already initialized Operations
+/// Create the Workspace messages table in an already initialized Operations
 /// catalog.
 pub(crate) fn create_schema(connection: &Connection) -> Result<(), OperationsError> {
-    for (_, _, sql) in schema_objects() {
+    for &(_, _, sql) in schema_objects() {
         connection.execute_batch(sql)?;
     }
     Ok(())
@@ -1418,38 +814,6 @@ fn validate_channel(
     Ok(())
 }
 
-fn validate_recipient(
-    connection: &Connection,
-    target: &ProviderMessageTarget,
-) -> Result<(), OperationsError> {
-    let present: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM ops_workspace_participations WHERE workspace_id=?1 AND agent_profile_id=?2 AND participation_id=?3)",
-        params![
-            target.workspace_id.into_uuid().as_bytes(),
-            target.profile_id.into_uuid().as_bytes(),
-            target.participation_id.into_uuid().as_bytes(),
-        ],
-        |row| row.get(0),
-    )?;
-    if present {
-        Ok(())
-    } else {
-        Err(OperationsError::Conflict(
-            "provider recipient Workspace/Participation",
-        ))
-    }
-}
-fn ensure_target(
-    existing: &ProviderMessageTarget,
-    requested: &ProviderMessageTarget,
-) -> Result<(), OperationsError> {
-    if existing == requested {
-        Ok(())
-    } else {
-        Err(OperationsError::Conflict("provider message target changed"))
-    }
-}
-
 fn validate_message_id(value: Uuid) -> Result<(), OperationsError> {
     if value.is_nil() {
         Err(OperationsError::Conflict("workspace message identity"))
@@ -1490,50 +854,6 @@ pub fn validate_chat_text(value: &str) -> Result<(), OperationsError> {
     Ok(())
 }
 
-fn format_provider_message_text(
-    workspace_id: WorkspaceId,
-    body: &str,
-    context: MessageContext,
-) -> Result<String, OperationsError> {
-    let formatted = if context.goal_id().is_none()
-        && context.goal_created_at().is_none()
-        && context.dag_revision().is_none()
-        && context.dag_base_goal_revision().is_none()
-        && context.node_id().is_none()
-    {
-        body.to_owned()
-    } else {
-        let mut prefix = format!("[Heterarchy context]\nWorkspace: {workspace_id}");
-        if let Some(goal_id) = context.goal_id() {
-            let _ = write!(prefix, "\nGoal: {goal_id}");
-        }
-        if let Some(goal_created_at) = context.goal_created_at() {
-            let _ = write!(prefix, "\nGoal created at (ms): {}", goal_created_at.get());
-        }
-        if let Some(dag_revision) = context.dag_revision() {
-            let _ = write!(prefix, "\nDAG revision: {}", dag_revision.get());
-        }
-        if let Some(base_goal_revision) = context.dag_base_goal_revision() {
-            let _ = write!(
-                prefix,
-                "\nDAG base Goal revision: {}",
-                base_goal_revision.get()
-            );
-        }
-        if let Some(node_id) = context.node_id() {
-            let _ = write!(prefix, "\nNode: {node_id}");
-        }
-        prefix.push_str("\n\n");
-        prefix.push_str(body);
-        prefix
-    };
-    validate_body(&formatted)?;
-    if serde_json::to_vec(&formatted)?.len() > MAX_PROVIDER_MESSAGE_JSON_BYTES {
-        return Err(OperationsError::Bounds("provider message JSON body"));
-    }
-    Ok(formatted)
-}
-
 fn validate_display_name(value: &str) -> Result<(), OperationsError> {
     if value.is_empty() || value.len() > MAX_DISPLAY_NAME_BYTES {
         Err(OperationsError::Bounds("message display name"))
@@ -1550,14 +870,6 @@ fn validate_source_label(value: &str) -> Result<(), OperationsError> {
     }
 }
 
-fn validate_provider_id(value: &str, field: &'static str) -> Result<(), OperationsError> {
-    if value.is_empty() || value.len() > MAX_PROVIDER_ID_BYTES {
-        Err(OperationsError::Bounds(field))
-    } else {
-        Ok(())
-    }
-}
-
 fn validate_page_limit(limit: usize) -> Result<(), OperationsError> {
     if (1..=MAX_MESSAGE_PAGE_SIZE).contains(&limit) {
         Ok(())
@@ -1568,16 +880,6 @@ fn validate_page_limit(limit: usize) -> Result<(), OperationsError> {
 
 fn signed_counter(value: u64) -> Result<i64, OperationsError> {
     i64::try_from(value).map_err(|_| OperationsError::Bounds("message sequence cursor"))
-}
-
-fn signed_revision(value: u64) -> Result<i64, OperationsError> {
-    i64::try_from(value).map_err(|_| OperationsError::Bounds("provider message revision"))
-}
-
-fn next_revision(value: u64) -> Result<u64, OperationsError> {
-    value
-        .checked_add(1)
-        .ok_or(OperationsError::Bounds("provider message revision"))
 }
 
 fn next_sequence(
@@ -1743,52 +1045,6 @@ fn load_message(
             decode_message_row,
         )
         .optional()?)
-}
-
-fn load_provider_turn(
-    connection: &Connection,
-    workspace_id: WorkspaceId,
-    conversation_id: &str,
-    turn_id: &str,
-) -> Result<Option<WorkspaceMessage>, OperationsError> {
-    Ok(connection
-        .query_row(
-            "SELECT substr(message_id,1,17),substr(workspace_id,1,17),channel_kind,substr(channel_participation_id,1,17),author_kind,substr(author_participation_id,1,17),substr(author_profile_id,1,17),substr(author_participant_id,1,17),substr(author_session_id,1,17),substr(CAST(author_display_name AS BLOB),1,129),origin_kind,substr(CAST(body AS BLOB),1,16385),sequence,submitted_at_ms,substr(activity_id,1,17),substr(goal_id,1,17),dag_revision,substr(node_id,1,17),substr(CAST(provider_conversation_id AS BLOB),1,513),substr(CAST(provider_turn_id AS BLOB),1,513),provider_source_kind,substr(provider_source_profile_id,1,17),substr(provider_source_participation_id,1,17),substr(CAST(provider_source_label AS BLOB),1,257),goal_created_at_ms,dag_base_goal_revision FROM ops_workspace_messages WHERE workspace_id=?1 AND provider_conversation_id=?2 AND provider_turn_id=?3",
-            params![workspace_id.into_uuid().as_bytes(), conversation_id, turn_id],
-            decode_message_row,
-        )
-        .optional()?)
-}
-
-fn load_delivered_provider_turn(
-    connection: &Connection,
-    target: &ProviderMessageTarget,
-    turn_id: &str,
-) -> Result<Option<(WorkspaceMessage, String)>, OperationsError> {
-    let raw: Option<(Vec<u8>, Vec<u8>)> = connection
-        .query_row(
-            "SELECT substr(message_id,1,17),substr(CAST(provider_body AS BLOB),1,16385) FROM ops_provider_message_outbox WHERE workspace_id=?1 AND recipient_profile_id=?2 AND recipient_participation_id=?3 AND provider_family=?4 AND runtime_session_id=?5 AND provider_conversation_id=?6 AND provider_turn_id=?7 AND state=3",
-            params![
-                target.workspace_id.into_uuid().as_bytes(),
-                target.profile_id.into_uuid().as_bytes(),
-                target.participation_id.into_uuid().as_bytes(),
-                encode_provider_family(target.provider_family)?,
-                target.runtime_session_id.into_uuid().as_bytes(),
-                target.provider_conversation_id(),
-                turn_id,
-            ],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
-    raw.map(|(message_id, body)| {
-        let message_id = decode_uuid(message_id, "provider delivered message")?;
-        let body = decode_string(body, "provider delivered body")?;
-        let message = load_message(connection, message_id)?.ok_or(OperationsError::Corrupt(
-            "provider delivered source message",
-        ))?;
-        Ok((message, body))
-    })
-    .transpose()
 }
 
 #[allow(clippy::too_many_lines)]
@@ -2028,207 +1284,6 @@ fn decode_source(
     }
 }
 
-struct RawProviderMessageOutbox {
-    message_id: Vec<u8>,
-    workspace_id: Vec<u8>,
-    profile_id: Vec<u8>,
-    participation_id: Vec<u8>,
-    provider_family: i64,
-    runtime_session_id: Vec<u8>,
-    provider_conversation_id: Vec<u8>,
-    state: i64,
-    queued_at_ms: i64,
-    last_dispatch_at_ms: i64,
-    updated_at_ms: i64,
-    revision: i64,
-    provider_turn_id: Option<Vec<u8>>,
-    provider_body: Option<Vec<u8>>,
-    node_route_witness: Option<Vec<u8>>,
-}
-
-fn decode_outbox_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProviderMessageOutbox> {
-    let raw = RawProviderMessageOutbox {
-        message_id: row.get(0)?,
-        workspace_id: row.get(1)?,
-        profile_id: row.get(2)?,
-        participation_id: row.get(3)?,
-        provider_family: row.get(4)?,
-        runtime_session_id: row.get(5)?,
-        provider_conversation_id: row.get(6)?,
-        state: row.get(7)?,
-        queued_at_ms: row.get(8)?,
-        last_dispatch_at_ms: row.get(9)?,
-        updated_at_ms: row.get(10)?,
-        revision: row.get(11)?,
-        provider_turn_id: row.get(12)?,
-        provider_body: row.get(13)?,
-        node_route_witness: row.get(14)?,
-    };
-    decode_provider_message_outbox(&raw)
-}
-
-fn decode_provider_message_outbox(
-    raw: &RawProviderMessageOutbox,
-) -> rusqlite::Result<ProviderMessageOutbox> {
-    let message_id = decode_uuid(raw.message_id.clone(), "provider message id")?;
-    let target = decode_provider_message_target(raw)?;
-    let state = decode_state(raw.state)?;
-    let queued_at = decode_provider_message_time(raw.queued_at_ms, "provider queued time")?;
-    let last_dispatch_at =
-        decode_provider_message_time(raw.last_dispatch_at_ms, "provider dispatch time")?;
-    let updated_at = decode_provider_message_time(raw.updated_at_ms, "provider updated time")?;
-    if updated_at < queued_at {
-        return Err(to_sqlite_error(OperationsError::Corrupt(
-            "provider timestamp order",
-        )));
-    }
-    let revision = decode_counter(raw.revision, "provider revision")?;
-    let receipt = decode_provider_message_receipt(raw, &target)?;
-    let node_route_witness = raw
-        .node_route_witness
-        .as_deref()
-        .map(|bytes| NodeMessageRouteWitness::decode(bytes).map_err(to_sqlite_error))
-        .transpose()?;
-    Ok(ProviderMessageOutbox {
-        message_id,
-        target,
-        state,
-        queued_at,
-        last_dispatch_at,
-        updated_at,
-        revision,
-        receipt,
-        node_route_witness,
-    })
-}
-
-fn decode_provider_message_target(
-    raw: &RawProviderMessageOutbox,
-) -> rusqlite::Result<ProviderMessageTarget> {
-    let workspace_id =
-        WorkspaceId::from_uuid(decode_uuid(raw.workspace_id.clone(), "provider Workspace")?);
-    let profile_id =
-        AgentProfileId::from_uuid(decode_uuid(raw.profile_id.clone(), "recipient profile")?)
-            .map_err(|_| to_sqlite_error(OperationsError::Corrupt("recipient profile")))?;
-    let participation_id = WorkspaceParticipationId::from_uuid(decode_uuid(
-        raw.participation_id.clone(),
-        "recipient participation",
-    )?)
-    .map_err(to_sqlite_error)?;
-    let provider_family = decode_provider_family(raw.provider_family)?;
-    let runtime_session_id = AgentProfileRuntimeSessionId::from_uuid(decode_uuid(
-        raw.runtime_session_id.clone(),
-        "runtime session",
-    )?)
-    .map_err(|_| to_sqlite_error(OperationsError::Corrupt("runtime session")))?;
-    let provider_conversation_id = decode_string(
-        raw.provider_conversation_id.clone(),
-        "provider conversation",
-    )?;
-    validate_provider_id(&provider_conversation_id, "provider conversation identity")
-        .map_err(to_sqlite_error)?;
-    Ok(ProviderMessageTarget {
-        workspace_id,
-        profile_id,
-        participation_id,
-        provider_family,
-        runtime_session_id,
-        provider_conversation_id,
-    })
-}
-
-fn decode_provider_message_receipt(
-    raw: &RawProviderMessageOutbox,
-    target: &ProviderMessageTarget,
-) -> rusqlite::Result<Option<ProviderMessageDeliveryReceipt>> {
-    let provider_turn_id = raw
-        .provider_turn_id
-        .clone()
-        .map(|value| decode_string(value, "provider turn"))
-        .transpose()?;
-    let provider_body = raw
-        .provider_body
-        .clone()
-        .map(|value| decode_string(value, "provider body"))
-        .transpose()?;
-    if let Some(body) = &provider_body {
-        validate_body(body).map_err(to_sqlite_error)?;
-    }
-    match (provider_turn_id, provider_body) {
-        (None, None) => Ok(None),
-        (Some(provider_turn_id), Some(body)) => Ok(Some(ProviderMessageDeliveryReceipt {
-            target: target.clone(),
-            provider_turn_id,
-            body,
-        })),
-        _ => Err(to_sqlite_error(OperationsError::Corrupt(
-            "provider receipt shape",
-        ))),
-    }
-}
-
-fn decode_provider_message_time(
-    value: i64,
-    field: &'static str,
-) -> rusqlite::Result<TimestampMillis> {
-    TimestampMillis::new(value).map_err(|_| to_sqlite_error(OperationsError::Corrupt(field)))
-}
-
-fn load_outbox(
-    connection: &Connection,
-    message_id: MessageId,
-) -> Result<Option<ProviderMessageOutbox>, OperationsError> {
-    Ok(connection
-        .query_row(
-            "SELECT substr(outbox.message_id,1,17),substr(outbox.workspace_id,1,17),substr(outbox.recipient_profile_id,1,17),substr(outbox.recipient_participation_id,1,17),outbox.provider_family,substr(outbox.runtime_session_id,1,17),substr(CAST(outbox.provider_conversation_id AS BLOB),1,513),outbox.state,outbox.queued_at_ms,outbox.last_dispatch_at_ms,outbox.updated_at_ms,outbox.revision,substr(CAST(outbox.provider_turn_id AS BLOB),1,513),substr(CAST(outbox.provider_body AS BLOB),1,16385),substr(outbox.node_route_witness,1,2049) FROM ops_provider_message_outbox AS outbox WHERE outbox.message_id=?1",
-            params![message_id.as_bytes()],
-            decode_outbox_row,
-        )
-        .optional()?)
-}
-fn validate_revision_and_time(
-    existing: &ProviderMessageOutbox,
-    expected_revision: u64,
-    observed_at: TimestampMillis,
-) -> Result<(), OperationsError> {
-    if expected_revision == 0 || existing.revision != expected_revision {
-        return Err(OperationsError::Conflict("provider message revision fence"));
-    }
-    if observed_at < existing.updated_at {
-        return Err(OperationsError::Conflict(
-            "provider message timestamp fence",
-        ));
-    }
-    Ok(())
-}
-
-fn decode_state(value: i64) -> rusqlite::Result<ProviderMessageState> {
-    match value {
-        1 => Ok(ProviderMessageState::Queued),
-        2 => Ok(ProviderMessageState::EffectPending),
-        3 => Ok(ProviderMessageState::Delivered),
-        4 => Ok(ProviderMessageState::Failed),
-        5 => Ok(ProviderMessageState::Unknown),
-        _ => Err(to_sqlite_error(OperationsError::Corrupt(
-            "provider message state",
-        ))),
-    }
-}
-
-fn encode_provider_family(value: AgentProfileProviderFamily) -> Result<i64, OperationsError> {
-    match value {
-        AgentProfileProviderFamily::ChatGpt => Ok(1),
-        AgentProfileProviderFamily::Unbound => Err(OperationsError::ProviderRetired),
-    }
-}
-
-fn decode_provider_family(value: i64) -> rusqlite::Result<AgentProfileProviderFamily> {
-    match value {
-        1 => Ok(AgentProfileProviderFamily::ChatGpt),
-        _ => Err(to_sqlite_error(OperationsError::Corrupt("provider family"))),
-    }
-}
-
 fn decode_uuid(value: Vec<u8>, field: &'static str) -> rusqlite::Result<Uuid> {
     let bytes: [u8; 16] = value
         .try_into()
@@ -2260,8 +1315,8 @@ mod tests {
     use std::error::Error;
     use std::fs;
 
-    use forge_domain::{AuthenticatedPrincipal, TimestampMillis, WorkspaceId};
-    use heterarchy_orchestration_sessions::{AgentProfileId, AgentProfileRuntimeSessionId};
+    use forge_domain::{TimestampMillis, WorkspaceId};
+    use heterarchy_orchestration_sessions::AgentProfileId;
     use rusqlite::params;
 
     use super::*;
@@ -2271,22 +1326,10 @@ mod tests {
         path: std::path::PathBuf,
         destination: Uuid,
         workspace: WorkspaceId,
-        profile_id: AgentProfileId,
         participation_id: WorkspaceParticipationId,
-        runtime_session_id: AgentProfileRuntimeSessionId,
     }
 
     impl Fixture {
-        fn target(&self) -> Result<ProviderMessageTarget, OperationsError> {
-            ProviderMessageTarget::new(
-                self.workspace,
-                self.profile_id,
-                self.participation_id,
-                self.runtime_session_id,
-                "conversation-1".to_owned(),
-            )
-        }
-
         fn cleanup(self) -> Result<(), Box<dyn Error>> {
             drop(self.catalog);
             fs::remove_file(self.path)?;
@@ -2299,7 +1342,6 @@ mod tests {
         let workspace = WorkspaceId::from_uuid(Uuid::now_v7());
         let profile_id = AgentProfileId::from_uuid(Uuid::now_v7())?;
         let participation_id = WorkspaceParticipationId::from_uuid(Uuid::now_v7())?;
-        let runtime_session_id = AgentProfileRuntimeSessionId::from_uuid(Uuid::now_v7())?;
         let path = std::env::temp_dir().join(format!("operational-messages-{}", Uuid::now_v7()));
         let catalog = OperationsCatalog::open(&path, destination)?;
         catalog.connection.execute(
@@ -2324,9 +1366,7 @@ mod tests {
             path,
             destination,
             workspace,
-            profile_id,
             participation_id,
-            runtime_session_id,
         })
     }
 
@@ -2372,67 +1412,6 @@ mod tests {
         })
     }
 
-    fn insert_recipient(
-        fixture: &Fixture,
-    ) -> Result<
-        (
-            AgentProfileId,
-            WorkspaceParticipationId,
-            AgentProfileRuntimeSessionId,
-        ),
-        Box<dyn Error>,
-    > {
-        let profile_id = AgentProfileId::from_uuid(Uuid::now_v7())?;
-        let participation_id = WorkspaceParticipationId::from_uuid(Uuid::now_v7())?;
-        let runtime_session_id = AgentProfileRuntimeSessionId::from_uuid(Uuid::now_v7())?;
-        fixture.catalog.connection.execute(
-            "INSERT INTO ops_workspace_participations(workspace_id,agent_profile_id,participation_id,created_at_ms,revision) VALUES(?1,?2,?3,0,1)",
-            params![
-                fixture.workspace.into_uuid().as_bytes(),
-                profile_id.into_uuid().as_bytes(),
-                participation_id.into_uuid().as_bytes(),
-            ],
-        )?;
-        Ok((profile_id, participation_id, runtime_session_id))
-    }
-
-    fn seed_outbox_row(
-        fixture: &Fixture,
-        message_id: MessageId,
-        target: &ProviderMessageTarget,
-        state: i64,
-        revision: i64,
-        last_dispatch_at_ms: i64,
-        updated_at_ms: i64,
-    ) -> Result<(), Box<dyn Error>> {
-        fixture.catalog.connection.execute(
-            "INSERT INTO ops_provider_message_routes(provider_family,runtime_session_id,provider_conversation_id,workspace_id,recipient_profile_id,recipient_participation_id,created_at_ms) VALUES(1,?1,?2,?3,?4,?5,10)",
-            params![
-                target.runtime_session_id().into_uuid().as_bytes(),
-                target.provider_conversation_id(),
-                target.workspace_id().into_uuid().as_bytes(),
-                target.profile_id().into_uuid().as_bytes(),
-                target.participation_id().into_uuid().as_bytes(),
-            ],
-        )?;
-        fixture.catalog.connection.execute(
-            "INSERT INTO ops_provider_message_outbox(message_id,workspace_id,recipient_profile_id,recipient_participation_id,provider_family,runtime_session_id,provider_conversation_id,state,queued_at_ms,last_dispatch_at_ms,updated_at_ms,revision,provider_turn_id,provider_body,node_route_witness) VALUES(?1,?2,?3,?4,1,?5,?6,?7,10,?8,?9,?10,NULL,NULL,NULL)",
-            params![
-                message_id.as_bytes(),
-                target.workspace_id().into_uuid().as_bytes(),
-                target.profile_id().into_uuid().as_bytes(),
-                target.participation_id().into_uuid().as_bytes(),
-                target.runtime_session_id().into_uuid().as_bytes(),
-                target.provider_conversation_id(),
-                state,
-                last_dispatch_at_ms,
-                updated_at_ms,
-                revision,
-            ],
-        )?;
-        Ok(())
-    }
-
     #[test]
     fn append_replay_and_reopen_round_trip() -> Result<(), Box<dyn Error>> {
         let mut fixture = fixture()?;
@@ -2463,353 +1442,6 @@ mod tests {
         assert_eq!(stored.sequence(), 1);
         drop(reopened);
         fs::remove_file(fixture.path)?;
-        Ok(())
-    }
-
-    fn assert_retired_enqueue_dispatch_writers(
-        fixture: &mut Fixture,
-        historical_message_id: MessageId,
-        new_message_id: MessageId,
-        target: &ProviderMessageTarget,
-    ) -> Result<(), Box<dyn Error>> {
-        assert!(matches!(
-            fixture.catalog.append_and_enqueue_provider_message(
-                AppendWorkspaceMessageCommand {
-                    message_id: new_message_id,
-                    workspace_id: fixture.workspace,
-                    channel: MessageChannel::Workspace,
-                    actor: OperationalActor::LocalOperator,
-                    body: "must not append or enqueue".to_owned(),
-                    submitted_at: time(20)?,
-                    context: MessageContext::default(),
-                },
-                target.clone(),
-                None,
-            ),
-            Err(OperationsError::ProviderRetired)
-        ));
-        assert!(matches!(
-            fixture
-                .catalog
-                .enqueue_provider_message(EnqueueProviderMessageCommand {
-                    node_route_witness: None,
-                    message_id: historical_message_id,
-                    target: target.clone(),
-                    queued_at: time(20)?,
-                }),
-            Err(OperationsError::ProviderRetired)
-        ));
-        assert!(matches!(
-            fixture.catalog.next_provider_message_dispatch(time(20)?),
-            Err(OperationsError::ProviderRetired)
-        ));
-        assert!(matches!(
-            fixture
-                .catalog
-                .provider_message_dispatch(historical_message_id, time(20)?),
-            Err(OperationsError::ProviderRetired)
-        ));
-        Ok(())
-    }
-
-    fn assert_retired_provider_receipt_writers(
-        fixture: &mut Fixture,
-        historical_message_id: MessageId,
-        target: &ProviderMessageTarget,
-    ) -> Result<(), Box<dyn Error>> {
-        assert!(matches!(
-            fixture.catalog.mark_provider_message_effect_unknown(
-                historical_message_id,
-                7,
-                target,
-                time(20)?,
-            ),
-            Err(OperationsError::ProviderRetired)
-        ));
-        let receipt = ProviderMessageDeliveryReceipt::new(
-            target.clone(),
-            "turn-retired".to_owned(),
-            "body-retired".to_owned(),
-        )?;
-        assert!(matches!(
-            fixture.catalog.confirm_provider_message_delivery(
-                historical_message_id,
-                7,
-                &receipt,
-                time(20)?,
-            ),
-            Err(OperationsError::ProviderRetired)
-        ));
-        assert!(matches!(
-            fixture.catalog.fail_provider_message_delivery(
-                historical_message_id,
-                7,
-                target,
-                time(20)?,
-            ),
-            Err(OperationsError::ProviderRetired)
-        ));
-        assert!(matches!(
-            fixture.catalog.record_incoming_provider_message(
-                RecordIncomingProviderMessageCommand {
-                    message_id: Uuid::now_v7(),
-                    workspace_id: fixture.workspace,
-                    channel: MessageChannel::Workspace,
-                    target: target.clone(),
-                    source: ProviderMessageSource::unknown("retired".to_owned())?,
-                    provider_turn_id: "turn-incoming".to_owned(),
-                    body: "must not append".to_owned(),
-                    submitted_at: time(20)?,
-                    context: MessageContext::default(),
-                },
-            ),
-            Err(OperationsError::ProviderRetired)
-        ));
-        let isolation = ProviderMessageUnknownIsolationCommand::new(
-            Uuid::now_v7(),
-            historical_message_id,
-            7,
-            target.clone(),
-            ProviderMessageUnknownIsolationReason::OperatorAcknowledgedUnknown,
-            AuthenticatedPrincipal::TrustedStdio,
-            time(20)?,
-        )?;
-        assert!(matches!(
-            fixture.catalog.isolate_unknown_provider_message(&isolation),
-            Err(OperationsError::ProviderRetired)
-        ));
-        assert!(matches!(
-            fixture.catalog.cancel_queued_provider_message(
-                historical_message_id,
-                7,
-                target,
-                time(20)?,
-            ),
-            Err(OperationsError::Conflict("provider cancel state"))
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn retired_provider_writers_preserve_unknown_outbox_and_generic_history()
-    -> Result<(), Box<dyn Error>> {
-        let mut fixture = fixture()?;
-        let target = fixture.target()?;
-        let historical_message_id = Uuid::now_v7();
-        append(
-            &mut fixture.catalog,
-            fixture.workspace,
-            historical_message_id,
-            "historical internal message",
-            10,
-        )?;
-        seed_outbox_row(&fixture, historical_message_id, &target, 5, 7, 15, 15)?;
-        let before_outbox = fixture
-            .catalog
-            .provider_message_outbox(historical_message_id)?
-            .ok_or("historical UNKNOWN outbox missing")?;
-        assert_eq!(before_outbox.state(), ProviderMessageState::Unknown);
-        assert_eq!(before_outbox.revision(), 7);
-        let before_routes: i64 = fixture.catalog.connection.query_row(
-            "SELECT COUNT(*) FROM ops_provider_message_routes",
-            [],
-            |row| row.get(0),
-        )?;
-
-        let new_message_id = Uuid::now_v7();
-        assert_retired_enqueue_dispatch_writers(
-            &mut fixture,
-            historical_message_id,
-            new_message_id,
-            &target,
-        )?;
-        assert_retired_provider_receipt_writers(&mut fixture, historical_message_id, &target)?;
-
-        let generic_message_id = Uuid::now_v7();
-        append(
-            &mut fixture.catalog,
-            fixture.workspace,
-            generic_message_id,
-            "generic internal message still appends",
-            21,
-        )?;
-        let rows_after: i64 = fixture.catalog.connection.query_row(
-            "SELECT COUNT(*) FROM ops_provider_message_routes",
-            [],
-            |row| row.get(0),
-        )?;
-        assert_eq!(rows_after, before_routes);
-        assert!(fixture.catalog.workspace_message(new_message_id)?.is_none());
-        assert_eq!(
-            fixture
-                .catalog
-                .provider_message_outbox(historical_message_id)?,
-            Some(before_outbox)
-        );
-        assert_eq!(
-            fixture
-                .catalog
-                .workspace_message(historical_message_id)?
-                .ok_or("historical message missing")?
-                .body(),
-            "historical internal message"
-        );
-        assert_eq!(
-            fixture
-                .catalog
-                .workspace_message(generic_message_id)?
-                .ok_or("generic message missing")?
-                .body(),
-            "generic internal message still appends"
-        );
-        fixture.cleanup()?;
-        Ok(())
-    }
-
-    #[test]
-    fn queued_provider_message_can_only_be_cancelled_before_dispatch() -> Result<(), Box<dyn Error>>
-    {
-        let mut fixture = fixture()?;
-        let message_id = Uuid::now_v7();
-        let target = fixture.target()?;
-        append(
-            &mut fixture.catalog,
-            fixture.workspace,
-            message_id,
-            "queued history",
-            10,
-        )?;
-        seed_outbox_row(&fixture, message_id, &target, 1, 1, 0, 10)?;
-
-        let cancelled =
-            fixture
-                .catalog
-                .cancel_queued_provider_message(message_id, 1, &target, time(20)?)?;
-        assert_eq!(cancelled.state(), ProviderMessageState::Failed);
-        assert_eq!(cancelled.revision(), 2);
-        assert_eq!(cancelled.last_dispatch_at().get(), 0);
-        assert_eq!(
-            fixture
-                .catalog
-                .workspace_message(message_id)?
-                .ok_or("message missing")?
-                .body(),
-            "queued history"
-        );
-        assert!(matches!(
-            fixture.catalog.next_provider_message_dispatch(time(25)?),
-            Err(OperationsError::ProviderRetired)
-        ));
-        assert_eq!(
-            fixture.catalog.provider_message_outbox(message_id)?,
-            Some(cancelled)
-        );
-        fixture.cleanup()?;
-        Ok(())
-    }
-
-    #[test]
-    #[allow(
-        clippy::too_many_lines,
-        reason = "Checks generic message context formatting readback."
-    )]
-    fn provider_text_formatter_preserves_plain_body_and_adds_exact_context()
-    -> Result<(), Box<dyn Error>> {
-        let mut fixture = fixture()?;
-        let plain_id = Uuid::now_v7();
-        append(
-            &mut fixture.catalog,
-            fixture.workspace,
-            plain_id,
-            "plain",
-            10,
-        )?;
-        let plain = fixture
-            .catalog
-            .workspace_message(plain_id)?
-            .ok_or("plain message missing")?;
-        assert_eq!(provider_message_text(&plain)?, "plain");
-        assert!(MessageContext::new(None, None, Some(time(1)?), None, None, None).is_err());
-        assert!(
-            MessageContext::new(None, None, None, None, Some(GoalRevision::INITIAL), None).is_err()
-        );
-
-        let goal = GoalId::from_uuid(Uuid::from_u128(0xAA01));
-        let node = DagNodeId::from_uuid(Uuid::from_u128(0xAA02));
-        let activity = ActivityId::from_uuid(Uuid::from_u128(0xAA03));
-        let goal_created_at = time(123)?;
-        let context = MessageContext::new(
-            Some(activity),
-            Some(goal),
-            Some(goal_created_at),
-            Some(DagRevisionNumber::INITIAL),
-            Some(GoalRevision::INITIAL),
-            Some(node),
-        )?;
-        let contextual_id = Uuid::now_v7();
-        append(
-            &mut fixture.catalog,
-            fixture.workspace,
-            contextual_id,
-            "body",
-            11,
-        )?;
-        fixture.catalog.connection.execute(
-            "UPDATE ops_workspace_messages SET activity_id=?1, goal_id=?2, dag_revision=?3, node_id=?4, goal_created_at_ms=?5, dag_base_goal_revision=?6 WHERE message_id=?7",
-            params![
-                context.activity_id().map(|id| id.into_uuid().into_bytes()),
-                context.goal_id().map(|id| id.into_uuid().into_bytes()),
-                context.dag_revision().map(DagRevisionNumber::get),
-                context.node_id().map(|id| id.into_uuid().into_bytes()),
-                context.goal_created_at().map(TimestampMillis::get),
-                context.dag_base_goal_revision().map(GoalRevision::get),
-                contextual_id.as_bytes(),
-            ],
-        )?;
-        let contextual = fixture
-            .catalog
-            .workspace_message(contextual_id)?
-            .ok_or("contextual message missing")?;
-        assert_eq!(
-            provider_message_text(&contextual)?,
-            format!(
-                "[Heterarchy context]\nWorkspace: {}\nGoal: {}\nGoal created at (ms): {}\nDAG revision: 1\nDAG base Goal revision: 1\nNode: {}\n\nbody",
-                fixture.workspace,
-                goal,
-                goal_created_at.get(),
-                node
-            )
-        );
-        let without_generation = MessageContext::new(
-            Some(activity),
-            Some(goal),
-            None,
-            Some(DagRevisionNumber::INITIAL),
-            None,
-            Some(node),
-        )?;
-        let without_generation_id = Uuid::now_v7();
-        append_with_context(
-            &mut fixture.catalog,
-            fixture.workspace,
-            without_generation_id,
-            "legacy context",
-            MessageChannel::Workspace,
-            without_generation,
-            12,
-        )?;
-        let without_generation = fixture
-            .catalog
-            .workspace_message(without_generation_id)?
-            .ok_or("generation-free context missing")?;
-        assert_eq!(
-            provider_message_text(&without_generation)?,
-            format!(
-                "[Heterarchy context]\nWorkspace: {}\nGoal: {}\nDAG revision: 1\nNode: {}\n\nlegacy context",
-                fixture.workspace, goal, node
-            )
-        );
-        fixture.cleanup()?;
         Ok(())
     }
 
@@ -2910,6 +1542,10 @@ mod tests {
     #[test]
     fn latest_messages_filter_exact_context_before_paging() -> Result<(), Box<dyn Error>> {
         let mut fixture = fixture()?;
+        assert!(MessageContext::new(None, None, Some(time(1)?), None, None, None).is_err());
+        assert!(
+            MessageContext::new(None, None, None, None, Some(GoalRevision::INITIAL), None).is_err()
+        );
         let activity = ActivityId::from_uuid(Uuid::from_u128(0xC001));
         let goal = GoalId::from_uuid(Uuid::from_u128(0xC002));
         let other_goal = GoalId::from_uuid(Uuid::from_u128(0xC003));
@@ -2977,7 +1613,15 @@ mod tests {
             Some(node),
         )?;
 
-        let (_, next_participation, _) = insert_recipient(&fixture)?;
+        let next_participation = WorkspaceParticipationId::from_uuid(Uuid::now_v7())?;
+        fixture.catalog.connection.execute(
+            "INSERT INTO ops_workspace_participations(workspace_id,agent_profile_id,participation_id,created_at_ms,revision) VALUES(?1,?2,?3,0,1)",
+            params![
+                fixture.workspace.into_uuid().as_bytes(),
+                Uuid::now_v7().as_bytes(),
+                next_participation.into_uuid().as_bytes(),
+            ],
+        )?;
         let previous_channel = MessageChannel::Direct(fixture.participation_id);
         let next_channel = MessageChannel::Direct(next_participation);
         for (id, body, context, submitted_at, channel) in [

@@ -1021,11 +1021,6 @@ pub(crate) fn retire_team(
         command.workspace_id,
         command.team_id,
     )?;
-    crate::home_acceptance::ensure_team_mutation_open(
-        &transaction,
-        command.workspace_id,
-        command.team_id,
-    )?;
     let row = load_team_row(&transaction, command.workspace_id, command.team_id)?
         .ok_or(OperationsError::Conflict("team workspace scope"))?;
     if row.revision != command.expected_team_revision {
@@ -1355,11 +1350,6 @@ fn mutate_membership(
         );
     }
     if let Some(profile_id) = actor.profile_id() {
-        crate::home_acceptance::ensure_profile_mutation_open(
-            &transaction,
-            command.workspace_id(),
-            profile_id,
-        )?;
         crate::team_permanent_transfer::preparation::ensure_profile_open(
             &transaction,
             command.workspace_id(),
@@ -2941,7 +2931,6 @@ pub(crate) mod tests {
             crate::team_permanent_transfer::schema::create_schema(&connection)?;
             crate::team_permanent_transfer::generation::create_schema(&connection)?;
             crate::team_permanent_transfer::preparation::schema::create_schema(&connection)?;
-            crate::home_acceptance::schema::create_schema(&connection)?;
             seed_workspace(&connection, workspace(WORKSPACE))?;
             seed_workspace(&connection, workspace(WORKSPACE_TWO))?;
             seed_participant(&connection, workspace(WORKSPACE))?;

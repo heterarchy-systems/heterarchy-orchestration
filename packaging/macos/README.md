@@ -37,7 +37,7 @@ secrets in environment variables.
 
 The `HETERARCHY_ORCHESTRATION_DATA_DIR` setting selects the daemon's
 user-owned local operational data root (`agent-operations.sqlite3`,
-`runtime-owner.sqlite3`, and `discussions.sqlite3`). Authoritative MCP tokens,
+`runtime-owner.lock`, and `discussions.sqlite3`). Authoritative MCP tokens,
 logical sessions, and agent profiles are stored exclusively in PostgreSQL via
 `HETERARCHY_ORCHESTRATION_DATABASE_URL`, while the token pepper remains owned
 by the native auth runtime. The launchd template rendered by the package uses

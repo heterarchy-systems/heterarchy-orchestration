@@ -1,7 +1,7 @@
 //! Scoped Agent provision operation query/cancellation contracts.
 
 use forge_domain::AuthenticatedPrincipal;
-use heterarchy_orchestration_operations::AgentProvisionUncertaintyRetirement;
+use heterarchy_orchestration_runtime::provisioning::operations::ProvisionOperationUncertaintyRetirementSummary;
 use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
 
@@ -79,19 +79,21 @@ pub struct ProvisionOperationQueryResponse {
     pub operation: Option<ProvisionOperationWire>,
 }
 
-impl From<&AgentProvisionUncertaintyRetirement> for ProvisionOperationUncertaintyRetirementWire {
-    fn from(value: &AgentProvisionUncertaintyRetirement) -> Self {
+impl From<&ProvisionOperationUncertaintyRetirementSummary>
+    for ProvisionOperationUncertaintyRetirementWire
+{
+    fn from(value: &ProvisionOperationUncertaintyRetirementSummary) -> Self {
         Self {
-            retirement_id: value.retirement_id(),
-            operation_id: value.operation_id(),
-            workspace_id: value.workspace_id().into_uuid(),
-            requester_session_id: value.requester_session_id().into_uuid(),
-            expected_unknown_revision: value.expected_unknown_revision(),
-            retired_operation_revision: value.retired_revision(),
-            recovery_version: value.recovery_version(),
-            retired_at_ms: value.retired_at().get(),
-            actor_principal: principal_wire(value.actor_principal()),
-            intent_digest: hex(&value.intent_digest()),
+            retirement_id: value.retirement_id,
+            operation_id: value.operation_id,
+            workspace_id: value.workspace_id,
+            requester_session_id: value.requester_session_id,
+            expected_unknown_revision: value.expected_unknown_revision,
+            retired_operation_revision: value.retired_revision,
+            recovery_version: value.recovery_version,
+            retired_at_ms: value.retired_at_ms,
+            actor_principal: principal_wire(value.actor_principal),
+            intent_digest: hex(&value.intent_digest),
         }
     }
 }

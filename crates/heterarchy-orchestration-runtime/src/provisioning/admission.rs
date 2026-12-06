@@ -72,24 +72,10 @@ impl OrchestrationRuntime {
         if !record.matches_intent(&expected) {
             return Err(RuntimeError::Conflict);
         }
-        let resolution = catalog.agent_request_resolution(request_id)?;
-        let mut operations = Vec::with_capacity(usize::from(record.count()));
-        if let Some(resolution) = &resolution {
-            for slot in resolution.slots() {
-                if let Some(operation) = catalog.agent_provision_operation_for_request_slot(
-                    request_id,
-                    slot.selection().slot_ordinal(),
-                )? {
-                    operations.push(super::operations::full_summary(&operation));
-                }
-            }
-        }
         Ok(Some(AgentRequestAdmissionSnapshot {
             receipt: AgentRequestSubmitSummary::from_record(&record, false),
-            resolution: resolution
-                .as_ref()
-                .map(|value| AgentRequestResolutionSummary::from_resolution(value, false)),
-            operations,
+            resolution: None,
+            operations: Vec::new(),
         }))
     }
 }

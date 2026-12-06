@@ -833,7 +833,7 @@ pub struct BootRecoveryReport {
 /// [`ExecutionRunner`] without holding catalog locks across waits or `.await`.
 pub struct ExecutionSupervisor<R = LocalProcessRunner> {
     operations: Arc<Mutex<OperationsCatalog>>,
-    owner_pin: Option<Arc<Mutex<rusqlite::Connection>>>,
+    owner_pin: Option<Arc<std::fs::File>>,
     runner: Arc<R>,
     supervision_slots: Arc<Semaphore>,
 }

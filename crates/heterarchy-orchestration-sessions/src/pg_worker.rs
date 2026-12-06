@@ -9,18 +9,12 @@ use std::fmt;
 use std::sync::{Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 
-use forge_domain::TimestampMillis;
 use postgres::{Client, Config, NoTls, error::SqlState};
 use thiserror::Error;
 
 const WORKER_QUEUE_CAPACITY: usize = 16;
 
 type PgJob = Box<dyn FnOnce(&mut Client) + Send + 'static>;
-
-enum ClockStep<T, E> {
-    NeedClock(mpsc::SyncSender<Result<TimestampMillis, E>>),
-    Done(Result<T, E>),
-}
 
 /// Low-level PostgreSQL worker transport failure.
 #[derive(Debug, Error)]
@@ -134,60 +128,6 @@ impl PgWorker {
         reply_rx
             .recv()
             .map_err(|_| E::from(PgWorkerError::Disconnected))?
-    }
-
-    pub(crate) fn exec_with_clock<T, E, C, F>(&self, sample_clock: C, job: F) -> Result<T, E>
-    where
-        T: Send + 'static,
-        E: From<PgWorkerError> + Send + 'static,
-        C: FnOnce() -> Result<TimestampMillis, E>,
-        F: FnOnce(&mut Client, &mut dyn FnMut() -> Result<TimestampMillis, E>) -> Result<T, E>
-            + Send
-            + 'static,
-    {
-        let (step_tx, step_rx) = mpsc::sync_channel::<ClockStep<T, E>>(1);
-        let boxed: PgJob = Box::new(move |client| {
-            let step_tx_for_clock = step_tx.clone();
-            let mut clock_cb = move || -> Result<TimestampMillis, E> {
-                let (clock_tx, clock_rx) = mpsc::sync_channel::<Result<TimestampMillis, E>>(1);
-                step_tx_for_clock
-                    .send(ClockStep::NeedClock(clock_tx))
-                    .map_err(|_| E::from(PgWorkerError::Disconnected))?;
-                clock_rx
-                    .recv()
-                    .map_err(|_| E::from(PgWorkerError::Disconnected))?
-            };
-            let outcome = job(client, &mut clock_cb);
-            let _ = step_tx.send(ClockStep::Done(outcome));
-        });
-        let guard = self
-            .sender
-            .lock()
-            .map_err(|_| E::from(PgWorkerError::Disconnected))?;
-        let Some(sender) = guard.as_ref() else {
-            return Err(E::from(PgWorkerError::Disconnected));
-        };
-        sender
-            .send(boxed)
-            .map_err(|_| E::from(PgWorkerError::Disconnected))?;
-        drop(guard);
-
-        let mut sample_clock = Some(sample_clock);
-        loop {
-            match step_rx
-                .recv()
-                .map_err(|_| E::from(PgWorkerError::Disconnected))?
-            {
-                ClockStep::NeedClock(reply_tx) => {
-                    let result = match sample_clock.take() {
-                        Some(sampler) => sampler(),
-                        None => Err(E::from(PgWorkerError::Disconnected)),
-                    };
-                    let _ = reply_tx.send(result);
-                }
-                ClockStep::Done(result) => return result,
-            }
-        }
     }
 }
 

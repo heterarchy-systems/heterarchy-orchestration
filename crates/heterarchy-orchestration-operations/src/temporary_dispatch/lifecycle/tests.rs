@@ -110,7 +110,6 @@ fn fixture_from_connection(
     crate::teams::tests::ensure_team_expansion_schema(&connection)?;
     let transaction = connection.unchecked_transaction()?;
     crate::team_expansion::create_workspace_hold_schema(&transaction)?;
-    crate::team_expansion::create_legacy_slot_recovery_schema(&transaction)?;
     transaction.commit()?;
     crate::teams::tests::ensure_test_workspace_orchestrator(&connection)?;
     let actors = [

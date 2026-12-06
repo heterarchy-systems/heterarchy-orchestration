@@ -869,7 +869,7 @@ fn decision_matches_command(
 
 fn decision_source_matches(
     connection: &Connection,
-    receipt: &TeamExpansionDecisionReceipt,
+    _receipt: &TeamExpansionDecisionReceipt,
     command: &TeamExpansionDecisionCommand,
     source: DecisionSource<'_>,
 ) -> Result<bool, OperationsError> {
@@ -877,15 +877,7 @@ fn decision_source_matches(
         TeamExpansionDecision::Reject => Ok(source_is_empty(source)),
         TeamExpansionDecision::Approve { approved_count } => {
             let (plans, transfers) = match source {
-                DecisionSource::Legacy => {
-                    return workspace_hold::is_legacy_approval(
-                        connection,
-                        receipt.workspace_id,
-                        receipt.team_id,
-                        receipt.decision_id,
-                        receipt.request_id,
-                    );
-                }
+                DecisionSource::Legacy => return Ok(false),
                 DecisionSource::V2(plans) => {
                     if existing_home_transfer::has_manifest(
                         connection,
@@ -1034,12 +1026,6 @@ fn ensure_source_time_not_regressed(
         params![workspace_id.into_uuid().as_bytes(), team_id.as_bytes()],
         |row| row.get(0),
     )?;
-    let recovery_latest: Option<i64> = connection.query_row(
-        "SELECT MAX(recorded_at_ms) FROM ops_team_expansion_legacy_slot_recoveries WHERE workspace_id=?1 AND team_id=?2",
-        params![workspace_id.into_uuid().as_bytes(), team_id.as_bytes()],
-        |row| row.get(0),
-    )?;
-    let latest = latest.into_iter().chain(recovery_latest).max();
     if latest.is_some_and(|latest| observed_at.get() < latest) {
         return Err(OperationsError::Conflict(
             "Team expansion trusted clock regressed",

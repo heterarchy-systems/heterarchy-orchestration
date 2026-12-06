@@ -2996,7 +2996,9 @@ async fn ui_mockup_mode_persists_inherits_on_fork_and_migrates_idempotently() ->
     let db_path = dir.path().join("discussions.sqlite3");
     {
         let conn = rusqlite::Connection::open(&db_path)?;
-        conn.execute_batch("ALTER TABLE discussion_sessions DROP COLUMN enable_ui_mockups;")?;
+        conn.execute_batch(
+            "ALTER TABLE discussion_sessions DROP COLUMN enable_ui_mockups; PRAGMA user_version = 6;",
+        )?;
     }
     let migrated_store = DiscussionStore::open(dir.path(), 1_700_000_000_000)?;
     let migrated_row = migrated_store

@@ -6,16 +6,17 @@
 
 mod node;
 
-pub use node::{ChatNodeTarget, ChatSourceAssignment, ChatSourceObservation};
+pub use node::{ChatNodeTarget, ChatSourceObservation};
 
 use forge_domain::{
     ActivityId, AgentInstanceId, AgentSessionId, AuthenticatedPrincipal, TimestampMillis,
     WorkspaceId,
 };
+#[cfg(test)]
+use heterarchy_orchestration_operations::NodeMessageRouteWitness;
 use heterarchy_orchestration_operations::{
-    MessageAuthor, MessageChannel, MessageContext, MessageId, MessageReadScope,
-    NodeMessageRouteWitness, OperationalActor, OperationsCatalog, OperationsError,
-    ProviderMessageState, ProviderMessageTarget, WorkspaceMessage, validate_chat_text,
+    MessageChannel, MessageContext, MessageId, MessageReadScope, OperationalActor,
+    OperationsCatalog, OperationsError, ProviderMessageState, WorkspaceMessage, validate_chat_text,
 };
 use heterarchy_orchestration_sessions::AgentProfileId;
 use thiserror::Error;
@@ -168,7 +169,6 @@ mod auth_tests {
             submitted_at: TimestampMillis::new(10)?,
             context: MessageContext::default(),
         })?;
-        assert!(catalog.provider_message_outbox(message_id)?.is_none());
         drop(catalog);
 
         let query = ChatQuery {
@@ -314,9 +314,10 @@ struct ResolvedChat {
 }
 
 struct PreparedSend {
-    workspace_id: WorkspaceId,
     message_id: MessageId,
+    #[cfg(test)]
     context: MessageContext,
+    #[cfg(test)]
     witness: Option<NodeMessageRouteWitness>,
 }
 
@@ -390,22 +391,6 @@ impl OrchestrationRuntime {
         self.require_participation(target, principal)?;
         let catalog = catalog_guard(self.catalog())?;
         require_ready_sender_binding(&catalog, target)
-    }
-
-    /// Recover one exact operator message receipt without resolving current routes.
-    ///
-    /// # Errors
-    /// Returns invalid replay identities, Operations failures, or owner failures.
-    pub fn recover_chat_operator(
-        &self,
-        principal: AuthenticatedPrincipal,
-        request: &ChatSend,
-    ) -> Result<Option<ChatReceipt>, ChatError> {
-        self.require_operator(principal)?;
-        let actor = OperationalActor::LocalOperator;
-        let prepared = prepare_send(request, actor, None)?;
-        let catalog = catalog_guard(self.catalog())?;
-        recover_in_catalog(&catalog, request, actor, &prepared)
     }
 
     /// Recover one exact participant message receipt without requiring a current
@@ -533,7 +518,7 @@ fn prepare_send(
     actor: OperationalActor,
     sender_leadership_revision: Option<i64>,
 ) -> Result<PreparedSend, ChatError> {
-    let workspace_id = validate_query(&request.query)?;
+    let _workspace_id = validate_query(&request.query)?;
     if request.message_id.is_nil()
         || request.query.before_sequence.is_some()
         || request.query.node_scope.is_some() != request.target_fence.node_target.is_some()
@@ -582,10 +567,13 @@ fn prepare_send(
         Err(OperationsError::Bounds(_)) => return Err(ChatError::BodyLimit),
         Err(error) => return Err(ChatError::Operations(error)),
     }
+    #[cfg(not(test))]
+    let _ = (&context, &witness);
     Ok(PreparedSend {
-        workspace_id,
         message_id: request.message_id,
+        #[cfg(test)]
         context,
+        #[cfg(test)]
         witness,
     })
 }
@@ -637,54 +625,14 @@ fn validate_fence(fence: &ChatTargetFence) -> Result<(), ChatError> {
 
 fn recover_in_catalog(
     catalog: &OperationsCatalog,
-    request: &ChatSend,
-    actor: OperationalActor,
+    _request: &ChatSend,
+    _actor: OperationalActor,
     prepared: &PreparedSend,
 ) -> Result<Option<ChatReceipt>, ChatError> {
-    let Some(message) = catalog.workspace_message(prepared.message_id)? else {
-        return Ok(None);
-    };
-    let outbox = catalog
-        .provider_message_outbox(prepared.message_id)?
-        .ok_or(ChatError::ReplayConflict)?;
-    let same_actor = match (actor, message.author()) {
-        (OperationalActor::LocalOperator, MessageAuthor::Operator) => true,
-        (
-            OperationalActor::Participant { session_id, .. },
-            MessageAuthor::Participant {
-                session_id: original,
-                ..
-            },
-        )
-        | (
-            OperationalActor::Participant { session_id, .. },
-            MessageAuthor::NativeParticipant {
-                session_id: original,
-                ..
-            },
-        ) => session_id == *original,
-        _ => false,
-    };
-    if message.workspace_id() != prepared.workspace_id
-        || outbox.target().workspace_id() != prepared.workspace_id
-        || message.body() != request.text
-        || !same_actor
-        || message.context() != prepared.context
-        || outbox.node_route_witness() != prepared.witness.as_ref()
-        || request.query.node_scope.is_some() != request.target_fence.node_target.is_some()
-        || !target_matches_fence(outbox.target(), &request.target_fence)
-        || !channel_matches_query(message.channel(), &request.query, &request.target_fence)
-        || request
-            .query
-            .runtime
-            .is_some_and(|runtime| runtime != request.target_fence.runtime_session_id)
-    {
+    if catalog.workspace_message(prepared.message_id)?.is_some() {
         return Err(ChatError::ReplayConflict);
     }
-    Ok(Some(ChatReceipt {
-        message_id: prepared.message_id,
-        provider_state: outbox.state(),
-    }))
+    Ok(None)
 }
 
 fn resolve_for_read(
@@ -743,13 +691,7 @@ fn snapshot_from_resolved(
         .transpose()?;
     let entries = page
         .as_ref()
-        .map(|page| {
-            page.messages()
-                .iter()
-                .map(|message| message_entry(catalog, message))
-                .collect()
-        })
-        .transpose()?
+        .map(|page| page.messages().iter().map(message_entry).collect())
         .unwrap_or_default();
     Ok(ChatSnapshot {
         query: query.clone(),
@@ -763,42 +705,10 @@ fn snapshot_from_resolved(
     })
 }
 
-fn message_entry(
-    catalog: &OperationsCatalog,
-    message: &WorkspaceMessage,
-) -> Result<ChatEntry, ChatError> {
-    let outbox = catalog.provider_message_outbox(message.message_id())?;
-    Ok(ChatEntry {
+fn message_entry(message: &WorkspaceMessage) -> ChatEntry {
+    ChatEntry {
         message: message.clone(),
-        provider_state: outbox
-            .as_ref()
-            .map(heterarchy_orchestration_operations::ProviderMessageOutbox::state),
-    })
-}
-
-fn target_matches_fence(target: &ProviderMessageTarget, fence: &ChatTargetFence) -> bool {
-    target.profile_id().into_uuid() == fence.profile_id
-        && target.participation_id().into_uuid() == fence.participation_id
-        && target.runtime_session_id().into_uuid() == fence.runtime_session_id
-        && target.provider_conversation_id() == fence.provider_conversation_id
-}
-
-fn channel_matches_query(
-    channel: MessageChannel,
-    query: &ChatQuery,
-    fence: &ChatTargetFence,
-) -> bool {
-    if query.node_scope.is_some() {
-        return query.agent_profile_id.is_none()
-            && matches!(channel, MessageChannel::Direct(participation) if participation.into_uuid() == fence.participation_id);
-    }
-    match (channel, query.agent_profile_id) {
-        (MessageChannel::Workspace, None) => true,
-        (MessageChannel::Direct(participation), Some(profile)) => {
-            participation.into_uuid() == fence.participation_id
-                && profile.into_uuid() == fence.profile_id
-        }
-        _ => false,
+        provider_state: None,
     }
 }
 

@@ -1,16 +1,10 @@
 //! Immutable observed routing facts for exact node-message replay.
 //! These facts never grant work or replace fresh admission checks.
 
-use forge_domain::{ActivityId, AgentInstanceId, AgentSessionId};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{OperationalActor, OperationsError};
-
-/// Revalidate Operations-owned routing facts inside the append/enqueue transaction.
-/// Forge assignment state and Profile runtime state are ingress observations;
-/// this transaction does not claim atomicity with either of those owners.
-pub(super) const MAX_NODE_ROUTE_WITNESS_BYTES: usize = 2048;
 
 /// Exactly one node responsibility destination. Team-owned nodes cannot use
 /// the Agent variant to bypass the Team leader.
@@ -72,18 +66,6 @@ pub struct NodeMessageRouteWitness {
     target: NodeMessageRouteTarget,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RouteWire {
-    version: u8,
-    operation_id: Uuid,
-    participation_revision: u64,
-    runtime_revision: i64,
-    sender_leadership_revision: Option<i64>,
-    sender: RouteSender,
-    target: NodeMessageRouteTarget,
-}
-
 impl NodeMessageRouteWitness {
     /// Construct observed routing facts; this does not validate live authority.
     ///
@@ -108,52 +90,6 @@ impl NodeMessageRouteWitness {
         };
         value.validate()?;
         Ok(value)
-    }
-
-    #[must_use]
-    pub const fn operation_id(&self) -> Uuid {
-        self.operation_id
-    }
-
-    #[must_use]
-    pub const fn participation_revision(&self) -> u64 {
-        self.participation_revision
-    }
-
-    #[must_use]
-    pub const fn runtime_revision(&self) -> i64 {
-        self.runtime_revision
-    }
-
-    #[must_use]
-    pub const fn sender_leadership_revision(&self) -> Option<i64> {
-        self.sender_leadership_revision
-    }
-
-    #[must_use]
-    pub const fn target(&self) -> NodeMessageRouteTarget {
-        self.target
-    }
-
-    #[must_use]
-    pub fn sender_actor(&self) -> OperationalActor {
-        match self.sender {
-            RouteSender::Operator => OperationalActor::LocalOperator,
-            RouteSender::Participant {
-                activity_id,
-                agent_id,
-                session_id,
-            } => OperationalActor::Participant {
-                activity_id: ActivityId::from_uuid(activity_id),
-                agent_id: AgentInstanceId::from_uuid(agent_id),
-                session_id: AgentSessionId::from_uuid(session_id),
-            },
-        }
-    }
-
-    #[must_use]
-    pub fn matches_actor(&self, actor: OperationalActor) -> bool {
-        self.sender == RouteSender::from(actor)
     }
 
     fn validate(&self) -> Result<(), OperationsError> {
@@ -203,36 +139,5 @@ impl NodeMessageRouteWitness {
             return Err(OperationsError::Conflict("node message route witness"));
         }
         Ok(())
-    }
-
-    pub(super) fn decode(bytes: &[u8]) -> Result<Self, OperationsError> {
-        if bytes.is_empty() || bytes.len() > MAX_NODE_ROUTE_WITNESS_BYTES {
-            return Err(OperationsError::Corrupt("node message route size"));
-        }
-        let value: RouteWire = serde_json::from_slice(bytes)
-            .map_err(|_| OperationsError::Corrupt("node message route encoding"))?;
-        if value.version != 1 {
-            return Err(OperationsError::Corrupt("node message route version"));
-        }
-        Self::new(
-            value.operation_id,
-            value.participation_revision,
-            value.runtime_revision,
-            match value.sender {
-                RouteSender::Operator => OperationalActor::LocalOperator,
-                RouteSender::Participant {
-                    activity_id,
-                    agent_id,
-                    session_id,
-                } => OperationalActor::Participant {
-                    activity_id: ActivityId::from_uuid(activity_id),
-                    agent_id: AgentInstanceId::from_uuid(agent_id),
-                    session_id: AgentSessionId::from_uuid(session_id),
-                },
-            },
-            value.sender_leadership_revision,
-            value.target,
-        )
-        .map_err(|_| OperationsError::Corrupt("node message route witness"))
     }
 }

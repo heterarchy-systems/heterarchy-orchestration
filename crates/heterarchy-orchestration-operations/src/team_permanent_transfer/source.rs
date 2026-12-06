@@ -8,8 +8,6 @@ mod model;
 pub(crate) mod schema;
 mod store;
 
-pub(crate) use store::load_home_preparation_for_handoff_in_transaction;
-
 pub use model::{
     TeamPermanentTransferSourceDispatchCommand, TeamPermanentTransferSourceDispatchOutcome,
     TeamPermanentTransferSourceDispatchPermit, TeamPermanentTransferSourceDispatchReadback,

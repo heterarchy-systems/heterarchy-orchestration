@@ -102,16 +102,9 @@ fn validate_current_state(
             "transfer preparation generation changed",
         ));
     }
-    let profile =
-        heterarchy_orchestration_sessions::AgentProfileId::from_uuid(intent.target_profile_id)
-            .map_err(|_| OperationsError::Corrupt("transfer preparation target Profile"))?;
-    if !preparation_barrier_is_held {
-        crate::leadership::work_roster::ensure_profile_admission_open(
-            tx,
-            intent.workspace_id,
-            profile,
-        )?;
-    }
+    let _ = preparation_barrier_is_held;
+    let _ = heterarchy_orchestration_sessions::AgentProfileId::from_uuid(intent.target_profile_id)
+        .map_err(|_| OperationsError::Corrupt("transfer preparation target Profile"))?;
     let mut high_water = intent.recorded_at.get();
     for (id, kind) in [
         (current.source_leader_consent_id, Kind::SourceHomeLeader),

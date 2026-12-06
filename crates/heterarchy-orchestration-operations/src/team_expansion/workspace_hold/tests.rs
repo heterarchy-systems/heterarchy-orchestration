@@ -307,46 +307,6 @@ fn post_hold_approval_without_manifest_or_pre_hold_marker_fails_closed() -> Test
 }
 
 #[test]
-fn pre_hold_marker_remains_valid_after_cooldown_anchor_is_added() -> TestResult<()> {
-    let (connection, workspace_id, decision_id, request_id, team_id) = hold_catalog()?;
-    insert_decision(
-        &connection,
-        workspace_id,
-        team_id,
-        decision_id,
-        request_id,
-        "APPROVED",
-    )?;
-    connection.execute(
-        "INSERT INTO ops_team_expansion_workspace_hold_pre_hold_decisions(decision_id,request_id,workspace_id,team_id,decision_state,classification) VALUES(?1,?2,?3,?4,'APPROVED','PRE_HOLD')",
-        params![
-            decision_id.as_bytes(),
-            request_id.as_bytes(),
-            workspace_id.into_uuid().as_bytes(),
-            team_id.as_bytes(),
-        ],
-    )?;
-    connection.execute(
-        "INSERT INTO ops_team_expansion_cooldown_anchors(decision_id,request_id,workspace_id,team_id,cooldown_until_ms) VALUES(?1,?2,?3,?4,60000)",
-        params![
-            decision_id.as_bytes(),
-            request_id.as_bytes(),
-            workspace_id.into_uuid().as_bytes(),
-            team_id.as_bytes(),
-        ],
-    )?;
-
-    validate_workspace_hold_history(&connection, workspace_id, None)?;
-    let persisted_state: String = connection.query_row(
-        "SELECT state FROM ops_team_expansion_decisions WHERE decision_id=?1",
-        params![decision_id.as_bytes()],
-        |row| row.get(0),
-    )?;
-    assert_eq!(persisted_state, "APPROVED");
-    Ok(())
-}
-
-#[test]
 fn departed_existing_target_keeps_its_hold_without_blocking_other_capacity_reads() -> TestResult<()>
 {
     let (connection, workspace_id, decision_id, request_id, team_id) = hold_catalog()?;
@@ -448,53 +408,6 @@ fn new_rejected_decision_needs_no_workspace_hold() -> TestResult<()> {
     Ok(())
 }
 
-#[test]
-fn legacy_marker_cannot_certify_a_decision_with_a_new_hold_manifest() -> TestResult<()> {
-    let (connection, workspace_id, decision_id, request_id, team_id) = hold_catalog()?;
-    insert_decision(
-        &connection,
-        workspace_id,
-        team_id,
-        decision_id,
-        request_id,
-        "APPROVED",
-    )?;
-    connection.execute(
-        "INSERT INTO ops_team_expansion_workspace_hold_pre_hold_decisions(decision_id,request_id,workspace_id,team_id,decision_state,classification) VALUES(?1,?2,?3,?4,'APPROVED','PRE_HOLD')",
-        params![
-            decision_id.as_bytes(),
-            request_id.as_bytes(),
-            workspace_id.into_uuid().as_bytes(),
-            team_id.as_bytes(),
-        ],
-    )?;
-    connection.execute(
-        "INSERT INTO ops_team_expansion_workspace_hold_manifests(decision_id,request_id,workspace_id,team_id,plan_version,slot_count,recorded_at_ms) VALUES(?1,?2,?3,?4,1,1,100)",
-        params![
-            decision_id.as_bytes(),
-            request_id.as_bytes(),
-            workspace_id.into_uuid().as_bytes(),
-            team_id.as_bytes(),
-        ],
-    )?;
-    connection.execute(
-        "INSERT INTO ops_team_expansion_workspace_hold_plans(decision_id,ordinal,workspace_id,team_id,target_kind) VALUES(?1,0,?2,?3,2)",
-        params![
-            decision_id.as_bytes(),
-            workspace_id.into_uuid().as_bytes(),
-            team_id.as_bytes(),
-        ],
-    )?;
-
-    assert!(matches!(
-        validate_workspace_hold_history(&connection, workspace_id, None),
-        Err(OperationsError::Corrupt(
-            "Team expansion Workspace hold history incomplete"
-        ))
-    ));
-    Ok(())
-}
-
 fn hold_catalog() -> TestResult<(Connection, WorkspaceId, Uuid, Uuid, Uuid)> {
     hold_catalog_at(None)
 }
@@ -543,7 +456,6 @@ fn hold_catalog_at(path: Option<&Path>) -> TestResult<(Connection, WorkspaceId, 
     )?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     schema::create_schema(&transaction)?;
-    schema::create_recovery_schema(&transaction)?;
     transaction.commit()?;
     Ok((
         connection,

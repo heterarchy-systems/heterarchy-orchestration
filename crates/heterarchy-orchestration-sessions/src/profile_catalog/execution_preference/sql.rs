@@ -46,125 +46,6 @@ pub(super) const MUTATION_CAPABILITIES_TABLE_SQL: &str = StaticSql::ddl(
 )
 .as_str();
 
-pub(super) const PREFERENCES_INSERT_GUARD_SQL: &str = StaticSql::ddl(
-    "CREATE OR REPLACE FUNCTION agent_profile_exec_prefs_home_insert_guard_fn()
-RETURNS TRIGGER LANGUAGE plpgsql AS $$
-BEGIN
-    IF EXISTS(SELECT 1 FROM agent_profile_home_acceptance_pins h
-              WHERE h.profile_id = NEW.profile_id AND h.state = 1) THEN
-        RAISE EXCEPTION 'Profile execution preference is pinned by a Home acceptance';
-    END IF;
-    RETURN NEW;
-END;
-$$;
-DROP TRIGGER IF EXISTS agent_profile_execution_preferences_home_acceptance_insert_guard ON agent_profile_execution_preferences;
-CREATE TRIGGER agent_profile_execution_preferences_home_acceptance_insert_guard
-BEFORE INSERT ON agent_profile_execution_preferences
-FOR EACH ROW EXECUTE FUNCTION agent_profile_exec_prefs_home_insert_guard_fn();",
-)
-.as_str();
-
-pub(super) const PREFERENCES_UPDATE_GUARD_SQL: &str = StaticSql::ddl(
-    "CREATE OR REPLACE FUNCTION agent_profile_exec_prefs_home_update_guard_fn()
-RETURNS TRIGGER LANGUAGE plpgsql AS $$
-BEGIN
-    IF (NEW.profile_id IS DISTINCT FROM OLD.profile_id
-        OR NEW.cli_engine IS DISTINCT FROM OLD.cli_engine
-        OR NEW.preferred_model IS DISTINCT FROM OLD.preferred_model
-        OR NEW.preferred_reasoning IS DISTINCT FROM OLD.preferred_reasoning
-        OR NEW.role_prompt_digest IS DISTINCT FROM OLD.role_prompt_digest)
-      AND (EXISTS(SELECT 1 FROM agent_profile_home_acceptance_pins h
-                  WHERE h.profile_id = OLD.profile_id AND h.state = 1)
-        OR EXISTS(SELECT 1 FROM agent_profile_home_acceptance_pins h
-                  WHERE h.profile_id = NEW.profile_id AND h.state = 1)) THEN
-        RAISE EXCEPTION 'Profile execution preference is pinned by a Home acceptance';
-    END IF;
-    RETURN NEW;
-END;
-$$;
-DROP TRIGGER IF EXISTS agent_profile_execution_preferences_home_acceptance_update_guard ON agent_profile_execution_preferences;
-CREATE TRIGGER agent_profile_execution_preferences_home_acceptance_update_guard
-BEFORE UPDATE ON agent_profile_execution_preferences
-FOR EACH ROW EXECUTE FUNCTION agent_profile_exec_prefs_home_update_guard_fn();",
-)
-.as_str();
-
-pub(super) const PREFERENCES_DELETE_GUARD_SQL: &str = StaticSql::ddl(
-    "CREATE OR REPLACE FUNCTION agent_profile_exec_prefs_home_delete_guard_fn()
-RETURNS TRIGGER LANGUAGE plpgsql AS $$
-BEGIN
-    IF EXISTS(SELECT 1 FROM agent_profile_home_acceptance_pins h
-              WHERE h.profile_id = OLD.profile_id AND h.state = 1) THEN
-        RAISE EXCEPTION 'Profile execution preference is pinned by a Home acceptance';
-    END IF;
-    RETURN OLD;
-END;
-$$;
-DROP TRIGGER IF EXISTS agent_profile_execution_preferences_home_acceptance_delete_guard ON agent_profile_execution_preferences;
-CREATE TRIGGER agent_profile_execution_preferences_home_acceptance_delete_guard
-BEFORE DELETE ON agent_profile_execution_preferences
-FOR EACH ROW EXECUTE FUNCTION agent_profile_exec_prefs_home_delete_guard_fn();",
-)
-.as_str();
-
-pub(super) const CAPABILITIES_INSERT_GUARD_SQL: &str = StaticSql::ddl(
-    "CREATE OR REPLACE FUNCTION agent_profile_exec_caps_home_insert_guard_fn()
-RETURNS TRIGGER LANGUAGE plpgsql AS $$
-BEGIN
-    IF EXISTS(SELECT 1 FROM agent_profile_home_acceptance_pins h
-              WHERE h.profile_id = NEW.profile_id AND h.state = 1) THEN
-        RAISE EXCEPTION 'Profile execution capabilities are pinned by a Home acceptance';
-    END IF;
-    RETURN NEW;
-END;
-$$;
-DROP TRIGGER IF EXISTS agent_profile_execution_capabilities_home_acceptance_insert_guard ON agent_profile_execution_capabilities;
-CREATE TRIGGER agent_profile_execution_capabilities_home_acceptance_insert_guard
-BEFORE INSERT ON agent_profile_execution_capabilities
-FOR EACH ROW EXECUTE FUNCTION agent_profile_exec_caps_home_insert_guard_fn();",
-)
-.as_str();
-
-pub(super) const CAPABILITIES_UPDATE_GUARD_SQL: &str = StaticSql::ddl(
-    "CREATE OR REPLACE FUNCTION agent_profile_exec_caps_home_update_guard_fn()
-RETURNS TRIGGER LANGUAGE plpgsql AS $$
-BEGIN
-    IF (NEW.profile_id IS DISTINCT FROM OLD.profile_id
-        OR NEW.capability IS DISTINCT FROM OLD.capability)
-      AND (EXISTS(SELECT 1 FROM agent_profile_home_acceptance_pins h
-                  WHERE h.profile_id = OLD.profile_id AND h.state = 1)
-        OR EXISTS(SELECT 1 FROM agent_profile_home_acceptance_pins h
-                  WHERE h.profile_id = NEW.profile_id AND h.state = 1)) THEN
-        RAISE EXCEPTION 'Profile execution capabilities are pinned by a Home acceptance';
-    END IF;
-    RETURN NEW;
-END;
-$$;
-DROP TRIGGER IF EXISTS agent_profile_execution_capabilities_home_acceptance_update_guard ON agent_profile_execution_capabilities;
-CREATE TRIGGER agent_profile_execution_capabilities_home_acceptance_update_guard
-BEFORE UPDATE ON agent_profile_execution_capabilities
-FOR EACH ROW EXECUTE FUNCTION agent_profile_exec_caps_home_update_guard_fn();",
-)
-.as_str();
-
-pub(super) const CAPABILITIES_DELETE_GUARD_SQL: &str = StaticSql::ddl(
-    "CREATE OR REPLACE FUNCTION agent_profile_exec_caps_home_delete_guard_fn()
-RETURNS TRIGGER LANGUAGE plpgsql AS $$
-BEGIN
-    IF EXISTS(SELECT 1 FROM agent_profile_home_acceptance_pins h
-              WHERE h.profile_id = OLD.profile_id AND h.state = 1) THEN
-        RAISE EXCEPTION 'Profile execution capabilities are pinned by a Home acceptance';
-    END IF;
-    RETURN OLD;
-END;
-$$;
-DROP TRIGGER IF EXISTS agent_profile_execution_capabilities_home_acceptance_delete_guard ON agent_profile_execution_capabilities;
-CREATE TRIGGER agent_profile_execution_capabilities_home_acceptance_delete_guard
-BEFORE DELETE ON agent_profile_execution_capabilities
-FOR EACH ROW EXECUTE FUNCTION agent_profile_exec_caps_home_delete_guard_fn();",
-)
-.as_str();
-
 pub(super) const INSERT_PROFILE_PREFERENCE_SQL: &str = StaticSql::dml(
     "INSERT INTO agent_profile_execution_preferences(
     profile_id, cli_engine, preferred_model, preferred_reasoning, role_prompt_digest
@@ -239,17 +120,11 @@ WHERE request_id = $1 ORDER BY capability",
 )
 .as_str();
 
-pub(super) const DDL_STATEMENTS: [&str; 10] = [
+pub(super) const DDL_STATEMENTS: [&str; 4] = [
     PREFERENCES_TABLE_SQL,
     CAPABILITIES_TABLE_SQL,
     MUTATION_PREFERENCES_TABLE_SQL,
     MUTATION_CAPABILITIES_TABLE_SQL,
-    PREFERENCES_INSERT_GUARD_SQL,
-    PREFERENCES_UPDATE_GUARD_SQL,
-    PREFERENCES_DELETE_GUARD_SQL,
-    CAPABILITIES_INSERT_GUARD_SQL,
-    CAPABILITIES_UPDATE_GUARD_SQL,
-    CAPABILITIES_DELETE_GUARD_SQL,
 ];
 
 pub(super) const TABLE_NAMES: [&str; 4] = [

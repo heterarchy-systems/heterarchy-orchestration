@@ -672,155 +672,6 @@ impl TeamExpansionDecisionV2Command {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LegacySlotRecoveryIntent {
-    request_id: Uuid,
-    slot: TeamExpansionSlotRef,
-    workspace_id: WorkspaceId,
-    team_id: Uuid,
-    expected_team_revision: u64,
-    expected_capacity_revision: u64,
-    target_profile_id: Uuid,
-    target_participation_id: WorkspaceParticipationId,
-}
-
-impl LegacySlotRecoveryIntent {
-    #[must_use]
-    pub const fn new(
-        request_id: Uuid,
-        slot: TeamExpansionSlotRef,
-        scope: TeamExpansionScope,
-        revisions: TeamExpansionRevisions,
-        target_profile_id: Uuid,
-        target_participation_id: WorkspaceParticipationId,
-    ) -> Self {
-        Self::from_recovery_identity(
-            request_id,
-            slot,
-            scope,
-            revisions.team,
-            revisions.capacity,
-            target_profile_id,
-            target_participation_id,
-        )
-    }
-
-    /// Construct the exact persisted recovery identity without inventing an
-    /// approval-time or current leadership revision.
-    #[must_use]
-    pub const fn from_recovery_identity(
-        request_id: Uuid,
-        slot: TeamExpansionSlotRef,
-        scope: TeamExpansionScope,
-        expected_team_revision: u64,
-        expected_capacity_revision: u64,
-        target_profile_id: Uuid,
-        target_participation_id: WorkspaceParticipationId,
-    ) -> Self {
-        Self {
-            request_id,
-            slot,
-            workspace_id: scope.workspace_id,
-            team_id: scope.team_id,
-            expected_team_revision,
-            expected_capacity_revision,
-            target_profile_id,
-            target_participation_id,
-        }
-    }
-    #[must_use]
-    pub const fn request_id(self) -> Uuid {
-        self.request_id
-    }
-    #[must_use]
-    pub const fn slot(self) -> TeamExpansionSlotRef {
-        self.slot
-    }
-    #[must_use]
-    pub const fn workspace_id(self) -> WorkspaceId {
-        self.workspace_id
-    }
-    #[must_use]
-    pub const fn team_id(self) -> Uuid {
-        self.team_id
-    }
-    #[must_use]
-    pub const fn expected_team_revision(self) -> u64 {
-        self.expected_team_revision
-    }
-    #[must_use]
-    pub const fn expected_capacity_revision(self) -> u64 {
-        self.expected_capacity_revision
-    }
-    #[must_use]
-    pub const fn target_profile_id(self) -> Uuid {
-        self.target_profile_id
-    }
-    #[must_use]
-    pub const fn target_participation_id(self) -> WorkspaceParticipationId {
-        self.target_participation_id
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LegacySlotRecoveryCommand {
-    intent: LegacySlotRecoveryIntent,
-    expected_leadership_revision: i64,
-    actor: OperationalActor,
-}
-
-impl LegacySlotRecoveryCommand {
-    #[must_use]
-    pub const fn new(
-        intent: LegacySlotRecoveryIntent,
-        expected_leadership_revision: i64,
-        actor: OperationalActor,
-    ) -> Self {
-        Self {
-            intent,
-            expected_leadership_revision,
-            actor,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LegacySlotRecoveryReceipt {
-    intent: LegacySlotRecoveryIntent,
-    approval_request_id: Uuid,
-    leadership_revision: i64,
-    actor: TeamExpansionActor,
-    recorded_at: TimestampMillis,
-    replayed: bool,
-}
-
-impl LegacySlotRecoveryReceipt {
-    #[must_use]
-    pub const fn intent(&self) -> LegacySlotRecoveryIntent {
-        self.intent
-    }
-    #[must_use]
-    pub const fn approval_request_id(&self) -> Uuid {
-        self.approval_request_id
-    }
-    #[must_use]
-    pub const fn leadership_revision(&self) -> i64 {
-        self.leadership_revision
-    }
-    #[must_use]
-    pub const fn actor(&self) -> &TeamExpansionActor {
-        &self.actor
-    }
-    #[must_use]
-    pub const fn recorded_at(&self) -> TimestampMillis {
-        self.recorded_at
-    }
-    #[must_use]
-    pub const fn replayed(&self) -> bool {
-        self.replayed
-    }
-}
-
 /// The only allowed decision result. Rejection carries no cooldown; approval
 /// names the amount the Orchestrator can actually authorize now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1438,32 +1289,6 @@ impl OperationsCatalog {
         )
     }
 
-    /// Reserve one current Workspace target for an unused `PRE_HOLD` approval slot.
-    ///
-    /// # Errors
-    /// Rejects non-Orchestrators, nonlegacy/used slots, stale revisions,
-    /// ineligible targets, capacity conflicts, replay drift, and unknown commits.
-    pub fn recover_legacy_team_expansion_slot(
-        &mut self,
-        command: &LegacySlotRecoveryCommand,
-        trusted_now: impl FnOnce() -> Result<TimestampMillis, OperationsError>,
-    ) -> Result<LegacySlotRecoveryReceipt, OperationsError> {
-        workspace_hold::recover_legacy_slot(&mut self.connection, command, trusted_now)
-    }
-
-    /// Read one exact legacy-slot recovery intent as its original issuer or the
-    /// current Workspace Orchestrator.
-    ///
-    /// # Errors
-    /// Rejects changed authorized intent and corrupt source history.
-    pub fn legacy_team_expansion_slot_recovery(
-        &self,
-        intent: &LegacySlotRecoveryIntent,
-        reader: OperationalActor,
-    ) -> Result<Option<LegacySlotRecoveryReceipt>, OperationsError> {
-        workspace_hold::read_legacy_slot_recovery(&self.connection, intent, reader)
-    }
-
     /// Bind one approved held slot to an exact Ready Profile selected by the
     /// current Workspace Orchestrator. This creates no registration or
     /// membership itself.
@@ -1524,17 +1349,6 @@ pub(crate) fn create_workspace_hold_schema(
 pub(crate) const fn workspace_hold_schema_objects()
 -> &'static [(&'static str, &'static str, &'static str)] {
     workspace_hold::workspace_hold_schema_objects()
-}
-
-pub(crate) fn create_legacy_slot_recovery_schema(
-    transaction: &Transaction<'_>,
-) -> Result<(), OperationsError> {
-    workspace_hold::create_recovery_schema(transaction)
-}
-
-pub(crate) const fn legacy_slot_recovery_schema_objects()
--> &'static [(&'static str, &'static str, &'static str)] {
-    workspace_hold::recovery_schema_objects()
 }
 
 pub(crate) fn create_existing_home_transfer_schema(
@@ -2508,12 +2322,6 @@ fn ensure_source_time_not_regressed(
         params![workspace_id.into_uuid().as_bytes(), team_id.as_bytes()],
         |row| row.get(0),
     )?;
-    let recovery_latest: Option<i64> = connection.query_row(
-        "SELECT MAX(recorded_at_ms) FROM ops_team_expansion_legacy_slot_recoveries WHERE workspace_id=?1 AND team_id=?2",
-        params![workspace_id.into_uuid().as_bytes(), team_id.as_bytes()],
-        |row| row.get(0),
-    )?;
-    let latest = latest.into_iter().chain(recovery_latest).max();
     if latest.is_some_and(|latest| observed_at.get() < latest) {
         return Err(OperationsError::Conflict(
             "Team expansion trusted clock regressed",

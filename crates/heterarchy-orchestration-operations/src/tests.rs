@@ -30,14 +30,12 @@ use uuid::Uuid;
 
 use crate::{
     BindingActivationObservation, BindingRejectionAttemptDisposition,
-    BindingRejectionAttemptRequest, BindingRejectionObservation,
-    BindingRejectionSourceRequestPolicy, BindingReservationObservation, ImportPhase,
-    ImportProgress, LegacyBindingRejectionEnvelopePolicy, LogicalDepartureKind,
-    LogicalDetachCommand, LogicalHandoffCommand, LogicalInboxAck, LogicalInboxEntry,
-    LogicalInboxQuery, LogicalInboxTarget, LogicalPresenceTarget, LogicalPresenceTouch,
-    OperationsCatalog, OperationsError, RegistrationPhase, RegistrationRequest,
-    ResolveBindingRejectionAttempt, TrustedLegacyBindingRejectionDeployment,
-    WorkspaceParticipationId, WorkspaceParticipationReplacementActivationReceipt,
+    BindingRejectionAttemptRequest, BindingRejectionObservation, BindingReservationObservation,
+    ImportPhase, ImportProgress, LogicalDepartureKind, LogicalDetachCommand, LogicalHandoffCommand,
+    LogicalInboxAck, LogicalInboxEntry, LogicalInboxQuery, LogicalInboxTarget,
+    LogicalPresenceTarget, LogicalPresenceTouch, OperationsCatalog, OperationsError,
+    RegistrationPhase, RegistrationRequest, WorkspaceParticipationId,
+    WorkspaceParticipationReplacementActivationReceipt,
     WorkspaceParticipationReplacementCommitReceipt, WorkspaceParticipationSessionRebindCommand,
 };
 
@@ -151,247 +149,10 @@ fn binding_rejection_attempt_is_readback_only_and_preserves_membership_history()
         },
     )?;
     assert_eq!(reopened_attempt, attempt_before_resolution);
-    assert!(
-        catalog
-            .registration_binding_rejection_attempt_resolution(binding.request_id())?
-            .is_none(),
-        "a reopened uncertain attempt without an explicit resolution remains readback-only"
-    );
     assert_eq!(
         catalog.prepare_registration_binding_rejection_attempt(&attempt)?,
         BindingRejectionAttemptDisposition::ReadbackRequired
     );
-    let resolution_request_id = Uuid::from_u128(0xEB26);
-    let resolution = ResolveBindingRejectionAttempt {
-        request_id: binding.request_id(),
-        resolution_request_id,
-        expected_attempt_request_digest: attempt.request_digest(),
-        expected_legacy_client_artifact_digest: [0x94; 32],
-        source_get_observed_at: timestamp(1_360)?,
-        operator_principal: principal,
-        resolved_at: timestamp(1_361)?,
-    };
-    let trusted_deployment = TrustedLegacyBindingRejectionDeployment::new(
-        [0x94; 32],
-        LegacyBindingRejectionEnvelopePolicy::GeneratedUuidV7,
-        8,
-        BindingRejectionSourceRequestPolicy::BodyEqualsEnvelope,
-    )?;
-    let untrusted_deployment = TrustedLegacyBindingRejectionDeployment::new(
-        [0x95; 32],
-        LegacyBindingRejectionEnvelopePolicy::GeneratedUuidV7,
-        8,
-        BindingRejectionSourceRequestPolicy::BodyEqualsEnvelope,
-    )?;
-    assert!(matches!(
-        catalog.resolve_registration_binding_rejection_attempt(&resolution, untrusted_deployment),
-        Err(OperationsError::Conflict(
-            "binding rejection resolution identity"
-        ))
-    ));
-    let proof =
-        catalog.resolve_registration_binding_rejection_attempt(&resolution, trusted_deployment)?;
-    assert_eq!(
-        proof.envelope_policy(),
-        LegacyBindingRejectionEnvelopePolicy::GeneratedUuidV7
-    );
-    assert_eq!(proof.durable_uuid_version(), 8);
-    assert_eq!(
-        proof.source_request_policy(),
-        BindingRejectionSourceRequestPolicy::BodyEqualsEnvelope
-    );
-    assert_eq!(
-        catalog.resolve_registration_binding_rejection_attempt(&resolution, trusted_deployment)?,
-        proof
-    );
-    let mut changed_resolution = resolution.clone();
-    changed_resolution.expected_legacy_client_artifact_digest = [0x95; 32];
-    assert!(matches!(
-        catalog.resolve_registration_binding_rejection_attempt(
-            &changed_resolution,
-            trusted_deployment
-        ),
-        Err(OperationsError::Conflict(_))
-    ));
-    drop(catalog);
-    let mut reopened = OperationsCatalog::open(&catalog_path, destination)?;
-    assert_eq!(
-        reopened.resolve_registration_binding_rejection_attempt(&resolution, trusted_deployment)?,
-        proof
-    );
-    for (column, corrupt, original) in [
-        (
-            "attempt_request_digest",
-            vec![0x96_u8; 32],
-            attempt.request_digest().to_vec(),
-        ),
-        (
-            "legacy_client_artifact_digest",
-            vec![0x97_u8; 32],
-            trusted_deployment.artifact_digest().to_vec(),
-        ),
-        (
-            "operator_principal_id",
-            Uuid::from_u128(0xEB27).as_bytes().to_vec(),
-            Uuid::from_u128(0xEB20).as_bytes().to_vec(),
-        ),
-    ] {
-        reopened.connection.execute(
-            &format!("UPDATE ops_binding_rejection_attempt_resolutions SET {column}=?1 WHERE request_id=?2"),
-            params![corrupt, binding.request_id().as_bytes()],
-        )?;
-        assert!(matches!(
-            reopened.consume_registration_binding_rejection_resolution(
-                binding.request_id(),
-                principal,
-                trusted_deployment,
-                timestamp(1_362)?,
-            ),
-            Err(OperationsError::Corrupt(_))
-        ));
-        reopened.connection.execute(
-            &format!("UPDATE ops_binding_rejection_attempt_resolutions SET {column}=?1 WHERE request_id=?2"),
-            params![original, binding.request_id().as_bytes()],
-        )?;
-    }
-    reopened
-        .connection
-        .pragma_update(None, "ignore_check_constraints", true)?;
-    reopened.connection.execute(
-        "UPDATE ops_binding_rejection_attempt_resolutions SET resolved_at_ms=1359 WHERE request_id=?1",
-        params![binding.request_id().as_bytes()],
-    )?;
-    assert!(matches!(
-        reopened.consume_registration_binding_rejection_resolution(
-            binding.request_id(),
-            principal,
-            trusted_deployment,
-            timestamp(1_362)?,
-        ),
-        Err(OperationsError::Corrupt(_))
-    ));
-    reopened.connection.execute(
-        "UPDATE ops_binding_rejection_attempt_resolutions SET resolved_at_ms=1361,consume_request_id=?1,consumed_at_ms=1360 WHERE request_id=?2",
-        params![resolution_request_id.as_bytes(), binding.request_id().as_bytes()],
-    )?;
-    assert!(matches!(
-        reopened.consume_registration_binding_rejection_resolution(
-            binding.request_id(),
-            principal,
-            trusted_deployment,
-            timestamp(1_362)?,
-        ),
-        Err(OperationsError::Corrupt(_))
-    ));
-    reopened.connection.execute(
-        "UPDATE ops_binding_rejection_attempt_resolutions SET consume_request_id=NULL,consumed_at_ms=NULL WHERE request_id=?1",
-        params![binding.request_id().as_bytes()],
-    )?;
-    reopened.connection.execute(
-        "UPDATE ops_binding_rejection_attempt_resolutions SET source_get_observed_at_ms=1299 WHERE request_id=?1",
-        params![binding.request_id().as_bytes()],
-    )?;
-    assert!(matches!(
-        reopened.consume_registration_binding_rejection_resolution(
-            binding.request_id(),
-            principal,
-            trusted_deployment,
-            timestamp(1_362)?,
-        ),
-        Err(OperationsError::Corrupt(_))
-    ));
-    reopened.connection.execute(
-        "UPDATE ops_binding_rejection_attempt_resolutions SET source_get_observed_at_ms=1360,consume_request_id=?1,consumed_at_ms=1362 WHERE request_id=?2",
-        params![Uuid::from_u128(0xEB28).as_bytes(), binding.request_id().as_bytes()],
-    )?;
-    assert!(matches!(
-        reopened.consume_registration_binding_rejection_resolution(
-            binding.request_id(),
-            principal,
-            trusted_deployment,
-            timestamp(1_362)?,
-        ),
-        Err(OperationsError::Corrupt(_))
-    ));
-    reopened.connection.execute(
-        "UPDATE ops_binding_rejection_attempt_resolutions SET consume_request_id=NULL,consumed_at_ms=NULL WHERE request_id=?1",
-        params![binding.request_id().as_bytes()],
-    )?;
-    reopened
-        .connection
-        .pragma_update(None, "ignore_check_constraints", false)?;
-    drop(reopened);
-
-    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
-    let consumers = [1_362_i64, 1_363_i64].map(|at| {
-        let path = catalog_path.clone();
-        let barrier = std::sync::Arc::clone(&barrier);
-        std::thread::spawn(move || -> Result<_, String> {
-            let mut catalog =
-                OperationsCatalog::open(&path, destination).map_err(|error| error.to_string())?;
-            barrier.wait();
-            catalog
-                .consume_registration_binding_rejection_resolution(
-                    binding_request_id,
-                    principal,
-                    trusted_deployment,
-                    TimestampMillis::new(at).map_err(|error| error.to_string())?,
-                )
-                .map_err(|error| error.to_string())
-        })
-    });
-    let mut dispositions = Vec::with_capacity(consumers.len());
-    for consumer in consumers {
-        dispositions.push(consumer.join().map_err(|_| "consumer panicked")??);
-    }
-    dispositions.sort_by_key(|disposition| match disposition {
-        BindingRejectionAttemptDisposition::DispatchAllowed => 0,
-        BindingRejectionAttemptDisposition::ReadbackRequired => 1,
-        BindingRejectionAttemptDisposition::Recorded(_) => 2,
-    });
-    assert!(matches!(
-        dispositions.as_slice(),
-        [
-            BindingRejectionAttemptDisposition::DispatchAllowed,
-            BindingRejectionAttemptDisposition::ReadbackRequired
-        ]
-    ));
-    let mut catalog = OperationsCatalog::open(&catalog_path, destination)?;
-    catalog
-        .connection
-        .pragma_update(None, "ignore_check_constraints", true)?;
-    for (column, corrupt, original) in [
-        ("envelope_policy", 9_i64, 0_i64),
-        ("durable_uuid_version", 7_i64, 8_i64),
-        ("source_contract", 9_i64, 0_i64),
-    ] {
-        catalog.connection.execute(
-            &format!("UPDATE ops_binding_rejection_attempt_resolutions SET {column}=?1 WHERE request_id=?2"),
-            params![corrupt, binding.request_id().as_bytes()],
-        )?;
-        assert!(matches!(
-            catalog.resolve_registration_binding_rejection_attempt(&resolution, trusted_deployment),
-            Err(OperationsError::Corrupt(_))
-        ));
-        catalog.connection.execute(
-            &format!("UPDATE ops_binding_rejection_attempt_resolutions SET {column}=?1 WHERE request_id=?2"),
-            params![original, binding.request_id().as_bytes()],
-        )?;
-    }
-    catalog
-        .connection
-        .pragma_update(None, "ignore_check_constraints", false)?;
-    let attempt_after_resolution: Vec<rusqlite::types::Value> = catalog.connection.query_row(
-        "SELECT * FROM ops_binding_rejection_attempts WHERE request_id=?1",
-        params![binding.request_id().as_bytes()],
-        |row| {
-            (0..row.as_ref().column_count())
-                .map(|index| row.get(index))
-                .collect()
-        },
-    )?;
-    assert_eq!(attempt_after_resolution, attempt_before_resolution);
-
     let root_fingerprint = WorkspaceRootFingerprint::from_bytes([0x31; 16]);
     let binding_digest = [0x32; 32];
     let delegation_digest = [0x33; 32];
@@ -979,7 +740,7 @@ fn source_legacy_operational_counts(source: &SourceFixture) -> Result<[i64; 4], 
         count_workspace_rows(&connection, "agent_presence", source.workspace)?,
         count_workspace_rows(&connection, "agent_events", source.workspace)?,
         count_workspace_rows(&connection, "agent_inbox", source.workspace)?,
-        count_workspace_rows(&connection, "agent_effect_outbox_entries", source.workspace)?,
+        count_workspace_rows(&connection, "agent_focus_events", source.workspace)?,
     ])
 }
 
@@ -1630,11 +1391,6 @@ fn ready_native_participant_appends_and_reads_generic_workspace_history()
     let node_replay = reopened.append_workspace_message(node_command.clone())?;
     assert!(!node_replay.created());
     assert_eq!(node_replay.message(), node_first.message());
-    assert!(
-        reopened
-            .provider_message_outbox(node_command.message_id)?
-            .is_none()
-    );
 
     drop(reopened);
     let reopened = OperationsCatalog::open(&catalog_path, destination)?;
@@ -1642,23 +1398,12 @@ fn ready_native_participant_appends_and_reads_generic_workspace_history()
         .workspace_message(node_command.message_id)?
         .ok_or("generic node history missing after reopen")?;
     assert_eq!(node_message, *node_first.message());
-    assert!(
-        reopened
-            .provider_message_outbox(node_command.message_id)?
-            .is_none()
-    );
     let message_count: i64 = reopened.connection.query_row(
         "SELECT count(*) FROM ops_workspace_messages WHERE message_id=?1",
         rusqlite::params![node_command.message_id.as_bytes()],
         |row| row.get(0),
     )?;
-    let outbox_count: i64 = reopened.connection.query_row(
-        "SELECT count(*) FROM ops_provider_message_outbox WHERE message_id=?1",
-        rusqlite::params![node_command.message_id.as_bytes()],
-        |row| row.get(0),
-    )?;
     assert_eq!(message_count, 1);
-    assert_eq!(outbox_count, 0);
     drop(reopened);
     source.cleanup()?;
     fs::remove_dir_all(catalog_root)?;

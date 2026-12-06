@@ -120,7 +120,7 @@ fn fresh_store_has_v5_generation_and_stable_step_identities() -> TestResult {
 
     let conn = Connection::open(dir.path().join(DB_FILENAME))?;
     let version: i32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    assert_eq!(version, 7);
+    assert_eq!(version, 8);
     Ok(())
 }
 
@@ -151,7 +151,7 @@ fn v4_upgrade_adds_generation_and_step_identity_tables_without_losing_sessions()
     assert_eq!(record.response.status, DiscussionStatus::Unavailable);
     let conn = Connection::open(db_path)?;
     let version: i32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    assert_eq!(version, 7);
+    assert_eq!(version, 8);
     Ok(())
 }
 
@@ -2470,5 +2470,203 @@ fn extension_approval_rejects_unresolved_attempts_without_mutating_session() -> 
         before_registered.response.steps
     );
     assert_eq!(after_registered.step_ids, before_registered.step_ids);
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn v7_to_v8_migration_drops_briefs_deduplicates_bundles_and_rehydrates_prose() -> TestResult {
+    use super::super::wire::{DiscussionFrozenPromptBundle, StoredPromptBundleState};
+    use crate::discussion_harness::load_default_preset;
+
+    let dir = TempDir::new("discussion-store-v7-v8")?;
+    let mut store = DiscussionStore::open(dir.path(), 1_700_000_000_000)?;
+    let rec_a = create_session(&mut store, "v7-sess-a")?;
+    let rec_b = create_session(&mut store, "v7-sess-b")?;
+    let rec_corrupt = create_session(&mut store, "v7-sess-corrupt")?;
+
+    let turn_reply =
+        "핵심 분석 본문입니다.\n\n```heterarchy-discussion-json\n{\"schemaVersion\":1}\n```";
+    let attempt_a = AttemptIdentity {
+        step_id: rec_a.step_ids[0].clone(),
+        run_id: "run-v7-a".to_owned(),
+        runner_instance_id: "runner-1".to_owned(),
+    };
+    let fence_a = rec_a.run_fence();
+    assert!(matches!(
+        store.register_attempt(&fence_a, &attempt_a, None, 1_700_000_000_001)?,
+        AttemptMutationOutcome::Applied(_)
+    ));
+    let committed_a = store.commit_step_attempts(
+        &fence_a,
+        &[FencedTurnCommit {
+            attempt: &attempt_a,
+            turn: NewTurnRecord {
+                role: DiscussionRole::A,
+                model: "gpt-6.1-sol",
+                text: turn_reply,
+                reasoning_summary: None,
+                job_id: "run-v7-a",
+                round_index: 1,
+                step_label: Some("1R A"),
+                is_steering: false,
+                events: &[],
+                latency_ms: Some(12),
+                created_at_ms: 1_700_000_000_002,
+            },
+        }],
+        1_700_000_000_002,
+    )?;
+    let AttemptMutationOutcome::Applied(rec_a) = committed_a else {
+        return Err("expected committed turn".into());
+    };
+    let committed_seq = rec_a
+        .response
+        .turns
+        .last()
+        .ok_or("missing committed turn")?
+        .turn_seq;
+
+    let harness = load_default_preset(None)?;
+    let bundle_a = DiscussionFrozenPromptBundle::capture_current(&harness, None, false, 100);
+    let bundle_b = bundle_a.fork_inherited(200);
+    assert_eq!(bundle_a.bundle_sha256, bundle_b.bundle_sha256);
+    assert_ne!(bundle_a.snapshot_id, bundle_b.snapshot_id);
+
+    let attr_with_prose = vec![DiscussionTurnAttributionWire {
+        turn_seq: committed_seq,
+        participant_id: "seat-1".to_owned(),
+        step_id: Some(rec_a.step_ids[0].0.clone()),
+        phase_id: Some("epoch-1:phase_1_opening".to_owned()),
+        baseline_id: Some("b-1".to_owned()),
+        legacy_triad: false,
+        envelope_valid: true,
+        prose_text: Some("핵심 분석 본문입니다.".to_owned()),
+        format_repaired: false,
+    }];
+
+    // Write via v8 store first and confirm proseText is omitted on disk while rehydrated on read.
+    store.set_initial_multi_party_state(
+        "v7-sess-a",
+        &MultiPartyStatePatch {
+            turn_attributions: Some(attr_with_prose.clone()),
+            prompt_bundle: Some(bundle_a.clone()),
+            ..MultiPartyStatePatch::default()
+        },
+        1_700_000_000_003,
+    )?;
+    let reloaded_v8 = store
+        .get_session("v7-sess-a")?
+        .ok_or("missing v8 session")?;
+    assert_eq!(
+        reloaded_v8.response.turn_attributions[0]
+            .prose_text
+            .as_deref(),
+        Some("핵심 분석 본문입니다.")
+    );
+    let raw_v8_attrs: String = store.conn.query_row(
+        "SELECT turn_attributions_json FROM discussion_sessions WHERE session_id = 'v7-sess-a'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert!(
+        !raw_v8_attrs.contains("proseText"),
+        "v8 storage must not duplicate proseText in turn_attributions_json"
+    );
+    drop(store);
+
+    // Downgrade the SQLite DB to v7 layout (legacy `prompt_bundle_json`, `discussion_private_assistant_briefs`,
+    // and duplicated `proseText` in `turn_attributions_json`) and verify clean v7 -> v8 upgrade.
+    let db_path = dir.path().join(DB_FILENAME);
+    {
+        let conn = Connection::open(&db_path)?;
+        conn.execute_batch(
+            r"
+            CREATE TABLE discussion_private_assistant_briefs (
+                reservation_id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                run_generation INTEGER NOT NULL,
+                phase_id TEXT NOT NULL,
+                participant_id TEXT NOT NULL,
+                step_id TEXT NOT NULL,
+                assistant_index INTEGER NOT NULL,
+                input_sha256 TEXT NOT NULL,
+                report_text TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL
+            );
+            INSERT INTO discussion_private_assistant_briefs VALUES (
+                'res-legacy', 'v7-sess-a', 1, 'p1', 'seat-1', 'step-1', 1, 'h1', 'secret', 100
+            );
+            ALTER TABLE discussion_sessions ADD COLUMN prompt_bundle_json TEXT NULL;
+            UPDATE discussion_sessions SET prompt_bundle_sha256 = NULL, prompt_bundle_meta_json = NULL;
+            DROP TABLE discussion_prompt_bundles;
+            ",
+        )?;
+        conn.execute(
+            "UPDATE discussion_sessions SET prompt_bundle_json = ?1, turn_attributions_json = ?2 WHERE session_id = 'v7-sess-a'",
+            params![
+                serde_json::to_string(&bundle_a)?,
+                serde_json::to_string(&attr_with_prose)?,
+            ],
+        )?;
+        conn.execute(
+            "UPDATE discussion_sessions SET prompt_bundle_json = ?1 WHERE session_id = 'v7-sess-b'",
+            params![serde_json::to_string(&bundle_b)?],
+        )?;
+        conn.execute(
+            "UPDATE discussion_sessions SET prompt_bundle_json = '{\"bad\":true}' WHERE session_id = 'v7-sess-corrupt'",
+            [],
+        )?;
+        conn.pragma_update(None, "user_version", 7)?;
+    }
+
+    let migrated = DiscussionStore::open(dir.path(), 1_700_000_000_010)?;
+    let verify_conn = Connection::open(&db_path)?;
+    let ver: i32 = verify_conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    assert_eq!(ver, 8);
+    let briefs_exists: i64 = verify_conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'discussion_private_assistant_briefs'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(briefs_exists, 0);
+    let has_legacy_col: i64 = verify_conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('discussion_sessions') WHERE name = 'prompt_bundle_json'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(has_legacy_col, 0);
+    let dedup_valid_rows: i64 = verify_conn.query_row(
+        "SELECT COUNT(*) FROM discussion_prompt_bundles WHERE bundle_sha256 = ?1",
+        params![&bundle_a.bundle_sha256],
+        |row| row.get(0),
+    )?;
+    assert_eq!(dedup_valid_rows, 1);
+    let migrated_raw_attrs: String = verify_conn.query_row(
+        "SELECT turn_attributions_json FROM discussion_sessions WHERE session_id = 'v7-sess-a'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert!(!migrated_raw_attrs.contains("proseText"));
+
+    let loaded_a = migrated
+        .get_session("v7-sess-a")?
+        .ok_or("missing migrated a")?;
+    let loaded_b = migrated
+        .get_session(&rec_b.response.session_id)?
+        .ok_or("missing migrated b")?;
+    let loaded_corrupt = migrated
+        .get_session(&rec_corrupt.response.session_id)?
+        .ok_or("missing migrated corrupt")?;
+    assert_eq!(loaded_a.frozen_prompt_bundle(), Some(&bundle_a));
+    assert_eq!(loaded_b.frozen_prompt_bundle(), Some(&bundle_b));
+    assert!(matches!(
+        loaded_corrupt.prompt_bundle_state,
+        StoredPromptBundleState::Corrupt(_)
+    ));
+    assert_eq!(
+        loaded_a.response.turn_attributions[0].prose_text.as_deref(),
+        Some("핵심 분석 본문입니다.")
+    );
     Ok(())
 }
