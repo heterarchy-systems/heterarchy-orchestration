@@ -853,6 +853,7 @@ async fn commit_graph_handoff_intent(
     .await;
     match outcome {
         Ok(result) if result.is_committed() => {
+            ctx.award_settlement_work_credits_if_settled().await;
             ctx.state
                 .dag_run_drivers
                 .set_lifecycle_state(ctx.dag_run_id, None);

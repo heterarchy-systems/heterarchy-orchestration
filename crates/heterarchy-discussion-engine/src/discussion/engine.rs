@@ -125,6 +125,7 @@ pub enum DiscussionError {
         message: &'static str,
     },
     Capacity,
+    CliProviderDisabled(RunnerProvider),
     RunnerUnconfigured,
     Unavailable,
 }
@@ -691,13 +692,15 @@ impl DiscussionManager {
     ) -> Result<DiscussionSessionResponse, DiscussionError> {
         let session_id = format!("disc-{}", Uuid::now_v7());
         let mut guard = self.claim_activation(&session_id)?;
-        let runner_addr = process_runner
-            .runner_addr()
-            .ok_or(DiscussionError::RunnerUnconfigured)?;
         let normalized_bundle = normalize_create_request(request, &harness)?;
         let normalized = normalized_bundle.request;
         let models = normalized_bundle.models;
         let mut participants = normalized_bundle.participants;
+        ensure_models_enabled(&process_runner, &models)?;
+        ensure_participants_enabled(&process_runner, &participants)?;
+        let runner_addr = process_runner
+            .runner_addr()
+            .ok_or(DiscussionError::RunnerUnconfigured)?;
         let budget = normalized_bundle.budget;
         let context_preset = normalized_bundle.context_preset;
         let max_concurrency = normalized_bundle.max_concurrency;
@@ -1002,6 +1005,10 @@ impl DiscussionManager {
         let participant_swaps = validated_resume.participant_model_swaps;
         let extra_call_budget = validated_resume.extra_call_budget;
         let pause_resolution = validated_resume.pause_resolution;
+        if let Some(ref replacement) = new_models {
+            ensure_models_enabled(&process_runner, replacement)?;
+        }
+        ensure_participant_swaps_enabled(&process_runner, &participant_swaps)?;
         self.flush_orphan_if_needed(session_id).await?;
         let mut guard = self.claim_activation(session_id)?;
 
@@ -1080,6 +1087,10 @@ impl DiscussionManager {
         }
 
         let effective_models = new_models.as_ref().unwrap_or(&existing.response.models);
+        ensure_models_enabled(&process_runner, effective_models)?;
+        if let Some(ref spec) = existing.response.spec {
+            ensure_participants_enabled(&process_runner, &spec.participants)?;
+        }
         let roundtable_awaiting_called_round = !is_multi_party
             && effective_models.is_roundtable()
             && existing.response.steps.last().is_some_and(|step| {
@@ -1290,12 +1301,16 @@ impl DiscussionManager {
         // The store freezes the effective roster, instructions and copied protocol
         // state in the same transaction as the child. Dispatch receives that record.
         let models = if let Some(participants) = req.participants.as_ref() {
+            ensure_participants_enabled(&process_runner, participants)?;
             legacy_models_from_participants(participants)?
         } else {
             req.models
                 .clone()
                 .unwrap_or_else(|| parent.response.models.clone())
         };
+        if req.models.is_some() || req.steering_prompt.is_some() {
+            ensure_models_enabled(&process_runner, &models)?;
+        }
 
         if let Some(steering_text) = req.steering_prompt.clone() {
             return Box::pin(self.start_steering_fork(
@@ -1869,6 +1884,10 @@ impl DiscussionManager {
                     "Discussion session uses a retired model; swap seats before running follow-up.",
                 ));
             }
+            ensure_models_enabled(&process_runner, &existing.models)?;
+            if let Some(ref spec) = existing.spec {
+                ensure_participants_enabled(&process_runner, &spec.participants)?;
+            }
             let runner_addr = process_runner
                 .runner_addr()
                 .ok_or(DiscussionError::RunnerUnconfigured)?;
@@ -2218,6 +2237,12 @@ impl DiscussionManager {
             return Err(DiscussionError::InvalidInput(
                 "Discussion session uses a retired model; swap seats before extending.",
             ));
+        }
+        if request.approve {
+            ensure_models_enabled(&process_runner, &existing.models)?;
+            if let Some(ref spec) = existing.spec {
+                ensure_participants_enabled(&process_runner, &spec.participants)?;
+            }
         }
 
         let harness =
@@ -6119,6 +6144,55 @@ fn handle_runner_stream_event(
             });
         }
     }
+}
+
+pub(super) fn ensure_provider_enabled(
+    process_runner: &LocalProcessRunner,
+    provider: RunnerProvider,
+) -> Result<(), DiscussionError> {
+    let resolver = process_runner
+        .current_resolver()
+        .map_err(|_| DiscussionError::Unavailable)?;
+    if !resolver.is_runner_provider_enabled(provider) {
+        return Err(DiscussionError::CliProviderDisabled(provider));
+    }
+    Ok(())
+}
+
+fn ensure_models_enabled(
+    process_runner: &LocalProcessRunner,
+    models: &DiscussionModelsWire,
+) -> Result<(), DiscussionError> {
+    for (_, seat) in models.active_seats() {
+        ensure_provider_enabled(process_runner, seat.provider)?;
+        if let Some(ref assistant) = seat.assistant {
+            ensure_provider_enabled(process_runner, assistant.provider)?;
+        }
+    }
+    Ok(())
+}
+
+fn ensure_participants_enabled(
+    process_runner: &LocalProcessRunner,
+    participants: &[DiscussionParticipantSpecWire],
+) -> Result<(), DiscussionError> {
+    for seat in participants {
+        ensure_provider_enabled(process_runner, seat.provider)?;
+        if let Some(ref assistant) = seat.assistant {
+            ensure_provider_enabled(process_runner, assistant.provider)?;
+        }
+    }
+    Ok(())
+}
+
+fn ensure_participant_swaps_enabled(
+    process_runner: &LocalProcessRunner,
+    swaps: &[super::wire::ParticipantModelSwapWire],
+) -> Result<(), DiscussionError> {
+    for swap in swaps {
+        ensure_provider_enabled(process_runner, swap.provider)?;
+    }
+    Ok(())
 }
 
 fn resolve_binary_override(

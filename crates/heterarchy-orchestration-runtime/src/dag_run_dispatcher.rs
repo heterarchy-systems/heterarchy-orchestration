@@ -49,6 +49,9 @@ pub use quota_and_recovery::{
     DagRunBootRecoveryReport, DagRunModelSwitchOutcome, DagRunModelSwitchTarget,
     SwitchDagRunMemberModelCommand,
 };
+pub use runtime_facade::{
+    TeamDagRunMemberCandidate, TeamDagRunStaffingContext, TeamDagRunStaffingSnapshot,
+};
 
 /// Default total concurrent `CLI` executions supervised by [`DagRunRuntimeDispatcher`].
 pub const DEFAULT_DAG_RUN_SUPERVISION_SLOTS: usize = 8;

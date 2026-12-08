@@ -21,29 +21,33 @@ use heterarchy_execution_substrate::{
     ExecutionSubstrateMode, SubstrateResumeRoute, classify_resume_route,
 };
 use heterarchy_orchestration_operations::{
-    AddDagRunMemberCommand, CreateDagRunCommand, DagRunCommitOid, DagRunError, DagRunEventAuthor,
-    DagRunEventAuthorKind, DagRunEventRecord, DagRunMemberRecord, DagRunMemberState, DagRunRecord,
-    DagRunRoleKind, DagRunWorkspaceMode, ExecutionPermissions, ForgeDagRunCreateSpec,
-    ForgeWorktreeRef, MAX_DAG_RUN_EVENTS_PAGE_SIZE, MAX_DAG_RUN_ROSTER_NAME_BYTES,
-    MAX_DAG_RUN_TITLE_BYTES, MAX_DAG_RUN_VERIFIER_QUORUM, MAX_EXCLUDED_MODEL_ID_BYTES,
-    MAX_EXCLUDED_MODELS, PostDagRunEventCommand, ReadDagRunEventsQuery,
+    AddDagRunMemberCommand, BindDagRunOrganizationCommand, CreateDagRunCommand, DagRunCommitOid,
+    DagRunError, DagRunEventAuthor, DagRunEventAuthorKind, DagRunEventRecord, DagRunMemberRecord,
+    DagRunMemberState, DagRunRecord, DagRunRoleKind, DagRunWorkspaceMode, ExecutionPermissions,
+    ForgeDagRunCreateSpec, ForgeWorktreeRef, MAX_DAG_RUN_EVENTS_PAGE_SIZE,
+    MAX_DAG_RUN_ROSTER_NAME_BYTES, MAX_DAG_RUN_TITLE_BYTES, MAX_DAG_RUN_VERIFIER_QUORUM,
+    MAX_EXCLUDED_MODEL_ID_BYTES, MAX_EXCLUDED_MODELS, PostDagRunEventCommand,
+    ReadDagRunEventsQuery,
 };
 use heterarchy_orchestration_runtime::RuntimeError;
 use heterarchy_orchestration_runtime::dag_run_autonomous::{
     DagRunProfileSlotSpec, MAX_EVENT_CHUNK_BYTES, MAX_EVENT_CHUNKS, MAX_EVENT_TOTAL_BYTES,
     ResolveModelPolicyLabelsParams, active_model_catalog, append_autonomous_dag_coordinator_brief,
-    clamp_utf8_text, detect_available_cli_providers, has_dag_harness_marker,
-    is_excluded_benchmark_model_id_in, migrate_retired_benchmark_model_id_in,
-    required_verifier_quorum_for_authors, resolve_active_model_policy_labels_in,
-    resolve_or_create_dag_run_profiles, sanitize_excluded_model_prescriptions_in,
-    split_event_body_into_chunks, unwrap_and_sanitize_dag_run_prompt_in,
+    clamp_utf8_text, detect_available_cli_providers, disabled_cli_provider_model_ids,
+    has_dag_harness_marker, is_excluded_benchmark_model_id_in,
+    migrate_retired_benchmark_model_id_in, required_verifier_quorum_for_authors,
+    resolve_active_model_policy_labels_in, resolve_or_create_dag_run_profiles,
+    sanitize_excluded_model_prescriptions_in, split_event_body_into_chunks,
+    unwrap_and_sanitize_dag_run_prompt_in,
 };
+use heterarchy_orchestration_runtime::execution_supervisor::CliExecutableResolver;
 use heterarchy_orchestration_sessions::{AgentProfileId, CliEngine};
 use uuid::Uuid;
 
 use super::error_mapping::{DagRunReply, map_dag_run_error};
 use super::forge_bridge::map_coordinator_bridge_error;
 use super::projections::{project_member_wires, resolve_dag_run_driver_projection};
+use super::team_staffing::{TeamBindingInput, TeamStaffingInputs, resolve_team_staffing};
 use super::{
     DAG_RUN_ABORT_TERMINATION_WAIT, authorize_run_scope, authorize_workspace_scope,
     preflight_forge_dag_run_create, require_forge_dag_run_create_access,
@@ -51,7 +55,8 @@ use super::{
 use crate::coordinator_authority::ForgeDagRunProvisionInput;
 use crate::dag_run_driver::anchor::{capture_worktree_anchor_async, derive_readonly_path_anchor};
 use crate::dag_run_driver::context::{
-    DagRunDriverContext, DriverMemberSlot, build_member_identity, extract_owned_files_from_brief,
+    DagRunDriverContext, DriverMemberSlot, build_member_identity_with_participant,
+    extract_owned_files_from_brief,
 };
 use crate::dag_run_driver::dag_graph::{
     run_autonomous_graph_lifecycle, run_manual_graph_lifecycle,
@@ -85,6 +90,8 @@ struct ParsedManualSlot {
     objective: String,
     allow_subagents: bool,
     write_files: Vec<String>,
+    bound_profile_id: Option<AgentProfileId>,
+    bound_participant_id: Option<Uuid>,
 }
 
 struct ValidatedLaunchInput {
@@ -108,6 +115,7 @@ struct ValidatedLaunchInput {
     scope: Option<WorkspaceQueryScope>,
     forge_session_id: Option<Uuid>,
     base_participant_id: Uuid,
+    team_binding: Option<TeamBindingInput>,
     start_from_wave_index: usize,
     prior_wave_context: Option<String>,
     reused_roster_names: Vec<String>,
@@ -160,6 +168,22 @@ pub(super) async fn launch_autonomous_dag_run(
         }
     }
 
+    if let Some(binding) = validated.team_binding {
+        let bind_cmd = BindDagRunOrganizationCommand {
+            dag_run_id: run.dag_run_id(),
+            workspace_id,
+            team_id: binding.team_id,
+            leader_participant_id: binding.leader_participant_id,
+            leadership_revision: binding.leadership_revision,
+            bound_at_ms: current_timestamp_millis()?,
+        };
+        let _ = state
+            .run_operator_mutation(principal, move |runtime| {
+                runtime.bind_dag_run_organization(&bind_cmd)
+            })
+            .await?;
+    }
+
     let (driver_members, member_wires) = match bootstrap_launch_roster_and_events(
         &state,
         principal,
@@ -183,10 +207,13 @@ pub(super) async fn launch_autonomous_dag_run(
     let (driver_status, _) = state
         .dag_run_drivers
         .status_and_disposition(run.dag_run_id(), run.state());
+    let bound_team_id = validated.team_binding.map(|binding| binding.team_id);
     Ok(DagRunReply::Success(
         StatusCode::CREATED,
         LaunchAutonomousDagRunResponse {
-            run: state.dag_run_drivers.project_run_wire(&run),
+            run: state
+                .dag_run_drivers
+                .project_run_wire_with_team(&run, bound_team_id),
             members: member_wires,
             driver_status: driver_status.as_str().to_owned(),
             replayed: false,
@@ -340,6 +367,23 @@ pub(super) async fn resume_autonomous_dag_run(
         ));
     }
 
+    let resolver = state.process_runner.current_resolver().unwrap_or_default();
+    if let Some(disabled_engine) = snapshot
+        .members()
+        .iter()
+        .filter(|m| m.member_state() != DagRunMemberState::Killed)
+        .filter_map(|m| preferences.get(&m.identity().profile_id()))
+        .map(heterarchy_orchestration_sessions::ExecutionPreference::cli_engine)
+        .find(|engine| !resolver.is_engine_enabled(*engine))
+    {
+        return Ok(cli_provider_disabled_reply(disabled_engine));
+    }
+
+    let catalog = load_effective_model_catalog(&state).await;
+    let mut resume_excluded_set: BTreeSet<String> = request.excluded_models.into_iter().collect();
+    resume_excluded_set.extend(disabled_cli_provider_model_ids(&catalog, &resolver));
+    let resume_excluded: Vec<String> = resume_excluded_set.into_iter().collect();
+
     let (current_status, _) = state
         .dag_run_drivers
         .status_and_disposition(dag_run_id, run.state());
@@ -352,7 +396,7 @@ pub(super) async fn resume_autonomous_dag_run(
             &preferences,
             permissions,
             default_worktree,
-            request.excluded_models,
+            resume_excluded,
             forge_session_id,
         )
         .await?;
@@ -382,7 +426,10 @@ async fn load_driver_control_response(
                 Err(err) => return Ok(Err(err)),
             };
             let members = project_member_wires(runtime, snapshot.members())?;
-            let run_wire = drivers.project_run_wire(snapshot.run());
+            let team_id = runtime
+                .get_dag_run_organization_binding(workspace_id, dag_run_id)?
+                .map(heterarchy_orchestration_operations::DagRunOrganizationBindingRecord::team_id);
+            let run_wire = drivers.project_run_wire_with_team(snapshot.run(), team_id);
             Ok(Ok(Some(DagRunDriverControlResponse {
                 run: run_wire,
                 members,
@@ -419,7 +466,10 @@ async fn try_build_launch_replay_response(
             let members = project_member_wires(runtime, snapshot.members())?;
             let (driver_status, _) =
                 drivers.status_and_disposition(dag_run_id, snapshot.run().state());
-            let mut run_wire = drivers.project_run_wire(snapshot.run());
+            let team_id = runtime
+                .get_dag_run_organization_binding(workspace_id, dag_run_id)?
+                .map(heterarchy_orchestration_operations::DagRunOrganizationBindingRecord::team_id);
+            let mut run_wire = drivers.project_run_wire_with_team(snapshot.run(), team_id);
             run_wire.replayed = true;
             Ok(Ok(Some(LaunchAutonomousDagRunResponse {
                 run: run_wire,
@@ -531,10 +581,15 @@ async fn validate_launch_request(
         return Err(ApiError::Runtime(RuntimeError::InvalidInput));
     }
 
-    let base_participant_id = match request.participant_id.as_deref() {
+    let mut base_participant_id = match request.participant_id.as_deref() {
         Some(raw) => canonical_uuid(raw)?,
         None => Uuid::now_v7(),
     };
+    let requested_team_id = request.team_id.as_deref().map(canonical_uuid).transpose()?;
+
+    let resolver = state.process_runner.current_resolver().unwrap_or_default();
+    let catalog = load_effective_model_catalog(state).await;
+    let disabled_models = disabled_cli_provider_model_ids(&catalog, &resolver);
 
     let ws_excluded = state
         .run_catalog(move |runtime| runtime.get_workspace_excluded_models(workspace_id))
@@ -543,17 +598,20 @@ async fn validate_launch_request(
     let mut combined_excluded_set: BTreeSet<String> =
         request.excluded_models.iter().cloned().collect();
     combined_excluded_set.extend(ws_excluded);
+    combined_excluded_set.extend(disabled_models.iter().cloned());
     let combined_excluded: Vec<String> = combined_excluded_set.into_iter().collect();
 
-    let catalog = match state.model_catalog_store.clone() {
-        Some(store) => tokio::task::spawn_blocking(move || store.refresh_blocking())
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or_else(active_model_catalog),
-        None => active_model_catalog(),
-    };
+    let mut run_excluded_set: BTreeSet<String> = request.excluded_models.iter().cloned().collect();
+    run_excluded_set.extend(disabled_models);
+    let effective_request_excluded: Vec<String> = run_excluded_set
+        .into_iter()
+        .take(MAX_EXCLUDED_MODELS)
+        .collect();
+
     let mut coordinator_provider = parse_cli_engine(&request.coordinator_provider)?;
+    if !resolver.is_engine_enabled(coordinator_provider) {
+        return Ok(Err(cli_provider_disabled_reply(coordinator_provider)));
+    }
     let mut coordinator_model_id = migrate_retired_benchmark_model_id_in(
         &catalog,
         request.coordinator_model_id.trim(),
@@ -573,11 +631,16 @@ async fn validate_launch_request(
     }
     let mut coordinator_effect = normalize_effect(&request.coordinator_effect)?;
 
-    let (coord_override, manual_slots) =
-        match parse_manual_agent_slots(&catalog, &request.agent_slots, &combined_excluded)? {
-            Ok(parsed) => parsed,
-            Err(rejected) => return Ok(Err(rejected)),
-        };
+    let (coord_override, mut manual_slots) = match parse_manual_agent_slots(
+        &catalog,
+        &resolver,
+        &request.agent_slots,
+        &combined_excluded,
+    )? {
+        Ok(parsed) => parsed,
+        Err(rejected) => return Ok(Err(rejected)),
+    };
+    let has_coord_override = coord_override.is_some();
     let mut coordinator_objective_override = None;
     if let Some(coord_slot) = coord_override {
         coordinator_provider = coord_slot.provider;
@@ -586,11 +649,54 @@ async fn validate_launch_request(
         coordinator_objective_override = Some(coord_slot.objective);
     }
 
-    let available_providers = state
-        .process_runner
-        .current_resolver()
-        .map(|resolver| detect_available_cli_providers(&resolver))
-        .unwrap_or_default();
+    let available_providers = detect_available_cli_providers(&resolver);
+    let mut team_binding: Option<TeamBindingInput> = None;
+    let mut sole_leader_team_note: Option<String> = None;
+    if let Some(team_id) = requested_team_id {
+        let inputs = TeamStaffingInputs {
+            workspace_id,
+            team_id,
+            explicit_staffing,
+            has_manual_agent_slots: !request.agent_slots.is_empty(),
+            catalog: &catalog,
+            resolver: &resolver,
+            combined_excluded: &combined_excluded,
+            available_providers: &available_providers,
+        };
+        let staffing = match resolve_team_staffing(state, &inputs).await? {
+            Ok(staffing_plan) => staffing_plan,
+            Err(rejected) => return Ok(Err(rejected)),
+        };
+        team_binding = Some(staffing.binding);
+        base_participant_id = staffing.binding.leader_participant_id;
+        sole_leader_team_note = staffing.sole_leader_team_note;
+        if !has_coord_override {
+            coordinator_provider = staffing.coordinator_provider;
+            coordinator_model_id = staffing.coordinator_model_id;
+            coordinator_effect = staffing.coordinator_effect;
+            if coordinator_objective_override.is_none() {
+                coordinator_objective_override = staffing.coordinator_objective_override;
+            }
+        }
+        if manual_slots.is_empty() && !staffing.seeded_slots.is_empty() {
+            manual_slots = staffing
+                .seeded_slots
+                .into_iter()
+                .map(|slot| ParsedManualSlot {
+                    roster_name: slot.roster_name,
+                    role_kind: slot.role_kind,
+                    provider: slot.provider,
+                    model_id: slot.model_id,
+                    effect: slot.effect,
+                    objective: slot.objective,
+                    allow_subagents: false,
+                    write_files: Vec::new(),
+                    bound_profile_id: slot.bound_profile_id,
+                    bound_participant_id: slot.bound_participant_id,
+                })
+                .collect();
+        }
+    }
     let explicit_worker_model = manual_slots
         .iter()
         .find(|s| matches!(s.role_kind, DagRunRoleKind::Worker | DagRunRoleKind::Helper))
@@ -629,6 +735,9 @@ async fn validate_launch_request(
         ) || has_dag_harness_marker(&sanitized.prompt));
     let substrate_mode = match explicit_staffing {
         Some(staffing) => ExecutionSubstrateMode::new(ExecutionPlanKind::Graph, staffing),
+        None if !manual_slots.is_empty() => {
+            ExecutionSubstrateMode::new(ExecutionPlanKind::Graph, StaffingPolicyKind::Manual)
+        }
         None => ExecutionSubstrateMode::classify_launch(style, is_autonomous_dag),
     };
     let roster_budget = match substrate_mode.validate_roster_budget(request.count) {
@@ -698,11 +807,16 @@ async fn validate_launch_request(
         })
         .filter(|ctx| !ctx.is_empty());
 
+    let prompt_with_team = match sole_leader_team_note {
+        Some(note) => format!("{note}\n\n{}", sanitized.prompt),
+        None => sanitized.prompt,
+    };
+
     Ok(Ok(ValidatedLaunchInput {
         workspace_id,
         request_id,
         title,
-        prompt: sanitized.prompt,
+        prompt: prompt_with_team,
         substrate_mode,
         max_members,
         max_spawn_depth,
@@ -713,12 +827,13 @@ async fn validate_launch_request(
         coordinator_effect,
         coordinator_objective_override,
         manual_slots,
-        excluded_models: request.excluded_models,
+        excluded_models: effective_request_excluded,
         permissions,
         default_worktree,
         scope: request.scope,
         forge_session_id,
         base_participant_id,
+        team_binding,
         start_from_wave_index,
         prior_wave_context,
         reused_roster_names: request.reused_roster_names,
@@ -730,9 +845,33 @@ type ParsedManualSlotsOutcome = Result<
     DagRunReply<LaunchAutonomousDagRunResponse>,
 >;
 
+fn cli_provider_disabled_reply<T>(engine: CliEngine) -> DagRunReply<T> {
+    DagRunReply::DomainRejected(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        DagRunErrorResponse::permanent(
+            "CLI_PROVIDER_DISABLED",
+            format!("CLI provider '{engine}' is disabled by operator configuration"),
+        ),
+    )
+}
+
+async fn load_effective_model_catalog(
+    state: &BackendState,
+) -> Arc<heterarchy_orchestration_runtime::dag_run_autonomous::ModelCatalog> {
+    match state.model_catalog_store.clone() {
+        Some(store) => tokio::task::spawn_blocking(move || store.refresh_blocking())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_else(active_model_catalog),
+        None => active_model_catalog(),
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn parse_manual_agent_slots(
     catalog: &heterarchy_orchestration_runtime::dag_run_autonomous::ModelCatalog,
+    resolver: &CliExecutableResolver,
     raw_slots: &[LaunchDagRunAgentSlotWire],
     combined_excluded: &[String],
 ) -> Result<ParsedManualSlotsOutcome, ApiError> {
@@ -745,6 +884,9 @@ fn parse_manual_agent_slots(
     for slot in raw_slots {
         let role_kind = parse_dag_run_role_kind(slot.role.trim())?;
         let provider = parse_cli_engine(&slot.provider)?;
+        if !resolver.is_engine_enabled(provider) {
+            return Ok(Err(cli_provider_disabled_reply(provider)));
+        }
         let model_id =
             migrate_retired_benchmark_model_id_in(catalog, slot.model_id.trim(), Some(provider));
         if model_id.is_empty() {
@@ -817,6 +959,8 @@ fn parse_manual_agent_slots(
                 objective,
                 allow_subagents: slot.allow_subagents,
                 write_files: Vec::new(),
+                bound_profile_id: None,
+                bound_participant_id: None,
             });
             continue;
         }
@@ -857,6 +1001,8 @@ fn parse_manual_agent_slots(
             objective,
             allow_subagents: slot.allow_subagents,
             write_files,
+            bound_profile_id: None,
+            bound_participant_id: None,
         });
     }
     Ok(Ok((coord_override, parsed)))
@@ -1081,25 +1227,37 @@ async fn bootstrap_launch_roster_and_events(
             })
     };
 
+    let mut prebound_profiles: BTreeMap<Uuid, AgentProfileId> = BTreeMap::new();
+    let mut prebound_used_ids: BTreeSet<AgentProfileId> = BTreeSet::new();
     let mut slot_specs = Vec::with_capacity(validated.manual_slots.len() + 1);
-    slot_specs.push(DagRunProfileSlotSpec {
-        member_id: coordinator_member_id,
-        role_kind: DagRunRoleKind::Coordinator,
-        provider: validated.coordinator_provider,
-        model_id: validated.coordinator_model_id.clone(),
-        effect: validated.coordinator_effect.clone(),
-    });
+    if let Some(leader_profile_id) = validated.team_binding.and_then(|b| b.leader_profile_id) {
+        prebound_profiles.insert(coordinator_member_id, leader_profile_id);
+        prebound_used_ids.insert(leader_profile_id);
+    } else {
+        slot_specs.push(DagRunProfileSlotSpec {
+            member_id: coordinator_member_id,
+            role_kind: DagRunRoleKind::Coordinator,
+            provider: validated.coordinator_provider,
+            model_id: validated.coordinator_model_id.clone(),
+            effect: validated.coordinator_effect.clone(),
+        });
+    }
 
     let mut manual_with_ids = Vec::with_capacity(validated.manual_slots.len());
     for slot in &validated.manual_slots {
         let member_id = Uuid::now_v7();
-        slot_specs.push(DagRunProfileSlotSpec {
-            member_id,
-            role_kind: slot.role_kind,
-            provider: slot.provider,
-            model_id: slot.model_id.clone(),
-            effect: slot.effect.clone(),
-        });
+        if let Some(bound_pid) = slot.bound_profile_id {
+            prebound_profiles.insert(member_id, bound_pid);
+            prebound_used_ids.insert(bound_pid);
+        } else {
+            slot_specs.push(DagRunProfileSlotSpec {
+                member_id,
+                role_kind: slot.role_kind,
+                provider: slot.provider,
+                model_id: slot.model_id.clone(),
+                effect: slot.effect.clone(),
+            });
+        }
         manual_with_ids.push((member_id, slot));
     }
 
@@ -1111,7 +1269,7 @@ async fn bootstrap_launch_roster_and_events(
             let resolved = resolve_or_create_dag_run_profiles(
                 runtime,
                 &specs_for_resolve,
-                &BTreeSet::new(),
+                &prebound_used_ids,
                 now_ms,
             )?;
             for entry in resolved.values() {
@@ -1128,17 +1286,34 @@ async fn bootstrap_launch_roster_and_events(
         })
         .await?;
 
-    let mut add_commands = Vec::with_capacity(slot_specs.len());
-    let mut driver_members = Vec::with_capacity(slot_specs.len());
+    let mut add_commands = Vec::with_capacity(manual_with_ids.len() + 1);
+    let mut driver_members = Vec::with_capacity(manual_with_ids.len() + 1);
 
-    let coord_resolved = resolved_profiles
-        .get(&coordinator_member_id)
-        .ok_or(ApiError::Unavailable)?;
-    let coord_identity = build_member_identity(
+    let (coord_profile_id, coord_provider, coord_model_id, coord_effect) =
+        if let Some(&pid) = prebound_profiles.get(&coordinator_member_id) {
+            (
+                pid,
+                validated.coordinator_provider,
+                validated.coordinator_model_id.clone(),
+                validated.coordinator_effect.clone(),
+            )
+        } else {
+            let coord_resolved = resolved_profiles
+                .get(&coordinator_member_id)
+                .ok_or(ApiError::Unavailable)?;
+            (
+                coord_resolved.profile_id,
+                coord_resolved.provider,
+                coord_resolved.model_id.clone(),
+                coord_resolved.effect.clone(),
+            )
+        };
+    let coord_identity = build_member_identity_with_participant(
         dag_run_id,
         DagRunRoleKind::Coordinator,
-        coord_resolved.profile_id,
+        coord_profile_id,
         0,
+        validated.team_binding.map(|b| b.leader_participant_id),
         validated.base_participant_id,
         principal,
     )?;
@@ -1158,25 +1333,42 @@ async fn bootstrap_launch_roster_and_events(
         member_id: coordinator_member_id,
         roster_name: "coordinator".to_owned(),
         role: DagRunRoleKind::Coordinator,
-        profile_id: coord_resolved.profile_id,
-        provider: coord_resolved.provider,
-        model_id: coord_resolved.model_id.clone(),
-        effect: coord_resolved.effect.clone(),
+        profile_id: coord_profile_id,
+        provider: coord_provider,
+        model_id: coord_model_id,
+        effect: coord_effect,
         objective: coordinator_objective,
         allow_subagents: false,
         write_files: Vec::new(),
     });
 
     for (idx, (member_id, slot)) in manual_with_ids.iter().enumerate() {
-        let resolved = resolved_profiles
-            .get(member_id)
-            .ok_or(ApiError::Unavailable)?;
+        let (member_profile_id, member_provider, member_model_id, member_effect) =
+            if let Some(&pid) = prebound_profiles.get(member_id) {
+                (
+                    pid,
+                    slot.provider,
+                    slot.model_id.clone(),
+                    slot.effect.clone(),
+                )
+            } else {
+                let resolved = resolved_profiles
+                    .get(member_id)
+                    .ok_or(ApiError::Unavailable)?;
+                (
+                    resolved.profile_id,
+                    resolved.provider,
+                    resolved.model_id.clone(),
+                    resolved.effect.clone(),
+                )
+            };
         let seat_ordinal = u32::try_from(idx.saturating_add(1)).unwrap_or(1);
-        let identity = build_member_identity(
+        let identity = build_member_identity_with_participant(
             dag_run_id,
             slot.role_kind,
-            resolved.profile_id,
+            member_profile_id,
             seat_ordinal,
+            slot.bound_participant_id,
             validated.base_participant_id,
             principal,
         )?;
@@ -1202,10 +1394,10 @@ async fn bootstrap_launch_roster_and_events(
             member_id: *member_id,
             roster_name: slot.roster_name.clone(),
             role: slot.role_kind,
-            profile_id: resolved.profile_id,
-            provider: resolved.provider,
-            model_id: resolved.model_id.clone(),
-            effect: resolved.effect.clone(),
+            profile_id: member_profile_id,
+            provider: member_provider,
+            model_id: member_model_id,
+            effect: member_effect,
             objective: slot.objective.clone(),
             allow_subagents: slot.allow_subagents,
             write_files: slot.write_files.clone(),
@@ -1364,7 +1556,7 @@ fn spawn_launched_graph_driver(
         .spawn_driver(dag_run_id, move |token| async move {
             let mut ctx = base_ctx;
             ctx.cancellation = token;
-            if is_auto {
+            if is_auto && driver_members.len() <= 1 {
                 let coordinator = driver_members.into_iter().next()?;
                 Box::pin(run_autonomous_graph_lifecycle(ctx, coordinator)).await
             } else {

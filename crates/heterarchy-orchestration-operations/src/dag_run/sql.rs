@@ -23,6 +23,16 @@ pub(super) const DAG_RUN_EXECUTION_PLANS_SQL: &str = StaticSql::ddl(
 )
 .as_str();
 
+pub(super) const DAG_RUN_ORGANIZATION_BINDINGS_SQL: &str = StaticSql::ddl(
+    "CREATE TABLE ops_dag_run_organization_bindings (dag_run_id BLOB PRIMARY KEY NOT NULL REFERENCES ops_dag_runs(dag_run_id) CHECK(length(dag_run_id)=16 AND dag_run_id!=zeroblob(16)), workspace_id BLOB NOT NULL CHECK(length(workspace_id)=16 AND workspace_id!=zeroblob(16)), team_id BLOB NOT NULL CHECK(length(team_id)=16 AND team_id!=zeroblob(16)), leader_participant_id BLOB NOT NULL CHECK(length(leader_participant_id)=16 AND leader_participant_id!=zeroblob(16)), leadership_revision INTEGER NOT NULL CHECK(leadership_revision>=1), bound_at_ms INTEGER NOT NULL CHECK(bound_at_ms>=0))",
+)
+.as_str();
+
+pub(super) const DAG_RUN_ORGANIZATION_BINDINGS_IF_NOT_EXISTS_SQL: &str = StaticSql::ddl(
+    "CREATE TABLE IF NOT EXISTS ops_dag_run_organization_bindings (dag_run_id BLOB PRIMARY KEY NOT NULL REFERENCES ops_dag_runs(dag_run_id) CHECK(length(dag_run_id)=16 AND dag_run_id!=zeroblob(16)), workspace_id BLOB NOT NULL CHECK(length(workspace_id)=16 AND workspace_id!=zeroblob(16)), team_id BLOB NOT NULL CHECK(length(team_id)=16 AND team_id!=zeroblob(16)), leader_participant_id BLOB NOT NULL CHECK(length(leader_participant_id)=16 AND leader_participant_id!=zeroblob(16)), leadership_revision INTEGER NOT NULL CHECK(leadership_revision>=1), bound_at_ms INTEGER NOT NULL CHECK(bound_at_ms>=0))",
+)
+.as_str();
+
 pub(super) const INSERT_DAG_RUN_EXECUTION_PLAN_SQL: &str = StaticSql::dml(
     "INSERT INTO ops_dag_run_execution_plans(dag_run_id,execution_plan,staffing_policy,created_at_ms) VALUES(?1,?2,?3,?4)",
 )
@@ -304,5 +314,45 @@ pub(super) const SELECT_DAG_RUN_VERDICT_BY_REQUEST_ID_SQL: &str = StaticSql::dml
 
 pub(super) const SELECT_DAG_RUN_VERDICTS_BY_PANEL_SQL: &str = StaticSql::dml(
     "SELECT substr(verdict_id,1,17),substr(request_id,1,17),substr(payload_digest,1,33),substr(panel_id,1,17),substr(dag_run_id,1,17),substr(verifier_member_id,1,17),outcome,substr(reviewed_diff_digest,1,33),substr(CAST(rationale AS BLOB),1,8193),recorded_at_ms FROM ops_dag_run_verdicts WHERE panel_id=?1 ORDER BY recorded_at_ms ASC, verdict_id ASC LIMIT ?2",
+)
+.as_str();
+
+// --- DML: Organization Team Bindings & Settlement WorkCredit ---
+
+pub(super) const SELECT_DAG_RUN_STATE_SQL: &str =
+    StaticSql::dml("SELECT state FROM ops_dag_runs WHERE workspace_id=?1 AND dag_run_id=?2")
+        .as_str();
+
+pub(super) const SELECT_TEAM_EXISTS_IN_WORKSPACE_SQL: &str =
+    StaticSql::dml("SELECT EXISTS(SELECT 1 FROM ops_teams WHERE workspace_id=?1 AND team_id=?2)")
+        .as_str();
+
+pub(super) const INSERT_DAG_RUN_ORGANIZATION_BINDING_SQL: &str = StaticSql::dml(
+    "INSERT INTO ops_dag_run_organization_bindings(dag_run_id,workspace_id,team_id,leader_participant_id,leadership_revision,bound_at_ms) VALUES(?1,?2,?3,?4,?5,?6)",
+)
+.as_str();
+
+pub(super) const SELECT_DAG_RUN_ORGANIZATION_BINDING_SQL: &str = StaticSql::dml(
+    "SELECT substr(dag_run_id,1,17),substr(workspace_id,1,17),substr(team_id,1,17),substr(leader_participant_id,1,17),leadership_revision,bound_at_ms FROM ops_dag_run_organization_bindings WHERE workspace_id=?1 AND dag_run_id=?2",
+)
+.as_str();
+
+pub(super) const SELECT_DAG_RUN_TEAM_BINDINGS_FOR_WORKSPACE_SQL: &str = StaticSql::dml(
+    "SELECT substr(dag_run_id,1,17),substr(team_id,1,17) FROM ops_dag_run_organization_bindings WHERE workspace_id=?1",
+)
+.as_str();
+
+pub(super) const SELECT_DAG_RUN_SETTLED_CREDIT_MEMBERS_SQL: &str = StaticSql::dml(
+    "SELECT substr(member_id,1,17),role_kind,substr(participant_id,1,17) FROM ops_dag_run_members WHERE workspace_id=?1 AND dag_run_id=?2 AND member_state!='KILLED' AND turns_used>0 ORDER BY member_id ASC",
+)
+.as_str();
+
+pub(super) const EXISTS_REGISTERED_WORKSPACE_PARTICIPANT_SQL: &str = StaticSql::dml(
+    "SELECT EXISTS(SELECT 1 FROM ops_workspace_participation_mappings WHERE workspace_id=?1 AND participant_id=?2 UNION ALL SELECT 1 FROM ops_logical_members WHERE workspace_id=?1 AND participant_id=?2)",
+)
+.as_str();
+
+pub(super) const INSERT_DAG_RUN_WORK_CREDIT_ENTRY_SQL: &str = StaticSql::dml(
+    "INSERT INTO ops_work_credit_entries(credit_id,workspace_id,assignment_id,participant_id,agent_id,activity_id,goal_id,node_id,budget,award_source_sequence,evidence_execution_id,awarded_at_ms,created_digest) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13) ON CONFLICT(workspace_id,assignment_id) DO NOTHING",
 )
 .as_str();

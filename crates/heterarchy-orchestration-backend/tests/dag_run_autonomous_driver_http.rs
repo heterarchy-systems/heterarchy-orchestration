@@ -405,6 +405,7 @@ fn base_launch_request(
         scope: None,
         forge_session_id: None,
         participant_id: None,
+        team_id: None,
         start_from_wave_index: None,
         prior_wave_context: None,
         reused_roster_names: Vec::new(),

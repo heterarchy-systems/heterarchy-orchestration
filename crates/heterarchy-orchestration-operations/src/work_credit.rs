@@ -1145,7 +1145,11 @@ fn team_work_credit_participants_at(
     window_floor: i64,
 ) -> Result<Vec<WorkCreditParticipantScore>, OperationsError> {
     let mut statement = connection.prepare(
-		"SELECT a.target_participant_id,SUM(e.budget),COUNT(*) FROM ops_assignment_team_affinities a JOIN ops_work_credit_entries e ON e.workspace_id=a.workspace_id AND e.assignment_id=a.assignment_id AND e.activity_id=a.activity_id AND e.agent_id=a.target_agent_id WHERE a.workspace_id=?1 AND a.team_id=?2 AND e.awarded_at_ms>=?3 AND (e.assignment_id,e.award_source_sequence) NOT IN (SELECT assignment_id,source_sequence FROM ops_assignment_review_projection WHERE workspace_id=?1 AND target_agent_id=reviewer_agent_id) AND EXISTS (SELECT 1 FROM ops_assignment_offer_projection o WHERE o.workspace_id=a.workspace_id AND o.assignment_id=a.assignment_id AND o.activity_id=a.activity_id AND o.target_agent_id=a.target_agent_id) GROUP BY a.target_participant_id ORDER BY a.target_participant_id ASC",
+		"SELECT pid,SUM(budget),COUNT(*) FROM (\
+         SELECT a.target_participant_id AS pid,e.budget AS budget FROM ops_assignment_team_affinities a JOIN ops_work_credit_entries e ON e.workspace_id=a.workspace_id AND e.assignment_id=a.assignment_id AND e.activity_id=a.activity_id AND e.agent_id=a.target_agent_id WHERE a.workspace_id=?1 AND a.team_id=?2 AND e.awarded_at_ms>=?3 AND (e.assignment_id,e.award_source_sequence) NOT IN (SELECT assignment_id,source_sequence FROM ops_assignment_review_projection WHERE workspace_id=?1 AND target_agent_id=reviewer_agent_id) AND EXISTS (SELECT 1 FROM ops_assignment_offer_projection o WHERE o.workspace_id=a.workspace_id AND o.assignment_id=a.assignment_id AND o.activity_id=a.activity_id AND o.target_agent_id=a.target_agent_id) \
+         UNION ALL \
+         SELECT e.participant_id AS pid,e.budget AS budget FROM ops_dag_run_organization_bindings b JOIN ops_dag_runs r ON r.dag_run_id=b.dag_run_id AND r.workspace_id=b.workspace_id AND r.state='SETTLED' JOIN ops_work_credit_entries e ON e.workspace_id=b.workspace_id AND e.goal_id=b.dag_run_id WHERE b.workspace_id=?1 AND b.team_id=?2 AND e.awarded_at_ms>=?3 AND e.participant_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM ops_assignment_team_affinities a WHERE a.workspace_id=e.workspace_id AND a.assignment_id=e.assignment_id)\
+         ) AS team_credit_sources GROUP BY pid ORDER BY pid ASC",
 	)?;
     let rows = statement
         .query_map(

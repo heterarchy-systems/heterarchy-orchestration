@@ -972,4 +972,73 @@ mod tests {
         std::fs::remove_dir_all(root)?;
         Ok(())
     }
+
+    #[test]
+    fn apply_cli_config_update_toggles_engines_and_forbids_disabling_last_engine()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use heterarchy_orchestration_sessions::CliEngine;
+
+        let initial = CliExecutableResolver::new();
+        assert!(initial.is_engine_enabled(CliEngine::Codex));
+        assert!(initial.is_engine_enabled(CliEngine::Agy));
+        assert!(initial.is_engine_enabled(CliEngine::Claude));
+
+        let disable_codex = apply_cli_config_update(
+            initial,
+            &CliConfigUpdateRequest {
+                codex_binary: None,
+                agy_binary: None,
+                claude_binary: None,
+                codex_enabled: Some(false),
+                agy_enabled: None,
+                claude_enabled: None,
+                json_stream: None,
+                excluded_build_root: None,
+            },
+        )
+        .map_err(|_| "disabling codex should succeed when agy and claude remain enabled")?;
+        assert!(!disable_codex.is_engine_enabled(CliEngine::Codex));
+        assert!(disable_codex.is_engine_enabled(CliEngine::Agy));
+        assert!(disable_codex.is_engine_enabled(CliEngine::Claude));
+
+        let resp = CliConfigResponse::from_resolver(&disable_codex);
+        assert!(!resp.codex_enabled);
+        assert!(resp.agy_enabled);
+        assert!(resp.claude_enabled);
+
+        let disable_agy = apply_cli_config_update(
+            disable_codex,
+            &CliConfigUpdateRequest {
+                codex_binary: None,
+                agy_binary: None,
+                claude_binary: None,
+                codex_enabled: None,
+                agy_enabled: Some(false),
+                claude_enabled: None,
+                json_stream: None,
+                excluded_build_root: None,
+            },
+        )
+        .map_err(|_| "disabling agy should succeed when claude remains enabled")?;
+        assert!(disable_agy.is_engine_enabled(CliEngine::Claude));
+
+        let reject_last = apply_cli_config_update(
+            disable_agy,
+            &CliConfigUpdateRequest {
+                codex_binary: None,
+                agy_binary: None,
+                claude_binary: None,
+                codex_enabled: None,
+                agy_enabled: None,
+                claude_enabled: Some(false),
+                json_stream: None,
+                excluded_build_root: None,
+            },
+        );
+        assert!(matches!(
+            reject_last,
+            Err(LaneError::Runtime(RuntimeError::InvalidInput))
+        ));
+        Ok(())
+    }
 }

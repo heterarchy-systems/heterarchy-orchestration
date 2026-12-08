@@ -6,6 +6,7 @@ mod codecs;
 mod convergence;
 mod events;
 mod members_and_turns;
+mod organization;
 mod runs;
 pub(crate) mod schema;
 mod sql;
@@ -25,6 +26,9 @@ use uuid::Uuid;
 use crate::sqlite_codecs::principal_is_valid;
 use crate::{ExecutionAuthorIdentity, OperationsError};
 
+pub use organization::{
+    BindDagRunOrganizationCommand, DagRunOrganizationBindingRecord, DagRunWorkCreditAwardOutcome,
+};
 pub use types::{
     AddDagRunMemberCommand, ClaimDagRunTurnCommand, CompleteDagRunTurnCommand, CreateDagRunCommand,
     DagRunClaimedTurnBatch, DagRunEventAuthor, DagRunEventAuthorKind, DagRunEventRecord,

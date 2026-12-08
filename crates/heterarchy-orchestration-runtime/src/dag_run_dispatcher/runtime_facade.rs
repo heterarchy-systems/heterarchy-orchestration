@@ -2,16 +2,17 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use forge_domain::WorkspaceId;
 use heterarchy_orchestration_operations::{
-    AddDagRunMemberCommand, ClaimDagRunTurnCommand, CompleteDagRunTurnCommand, CreateDagRunCommand,
-    CreateDagRunVerificationPanelCommand, DagRunClaimedTurnBatch, DagRunCommitOid,
-    DagRunConvergenceGateOutcome, DagRunError, DagRunEventRecord, DagRunEventsPage,
-    DagRunMemberRecord, DagRunMemberState, DagRunRecord, DagRunSnapshot, DagRunVerdictRecord,
-    DagRunVerificationPanelRecord, FailOrSuspendDagRunTurnCommand, ForgeDagRunCreatePreflight,
-    ForgeDagRunCreateSpec, KillDagRunMemberCommand, LatestExecutionSnapshot,
-    PostDagRunEventCommand, PostDagRunEventOutcome, ReadDagRunEventsQuery,
-    RecordDagRunConvergenceCommand, RecordDagRunVerdictCommand, ReplaceWorkspaceModelPolicyCommand,
-    SettleDagRunCommand, SwitchDagRunMemberProfileCommand, WorkspaceModelPolicyMutation,
-    WorkspaceModelPolicySnapshot,
+    AddDagRunMemberCommand, BindDagRunOrganizationCommand, ClaimDagRunTurnCommand,
+    CompleteDagRunTurnCommand, CreateDagRunCommand, CreateDagRunVerificationPanelCommand,
+    DagRunClaimedTurnBatch, DagRunCommitOid, DagRunConvergenceGateOutcome, DagRunError,
+    DagRunEventRecord, DagRunEventsPage, DagRunMemberRecord, DagRunMemberState,
+    DagRunOrganizationBindingRecord, DagRunRecord, DagRunSnapshot, DagRunVerdictRecord,
+    DagRunVerificationPanelRecord, DagRunWorkCreditAwardOutcome, FailOrSuspendDagRunTurnCommand,
+    ForgeDagRunCreatePreflight, ForgeDagRunCreateSpec, KillDagRunMemberCommand,
+    LatestExecutionSnapshot, LeadershipScope, PostDagRunEventCommand, PostDagRunEventOutcome,
+    ReadDagRunEventsQuery, RecordDagRunConvergenceCommand, RecordDagRunVerdictCommand,
+    ReplaceWorkspaceModelPolicyCommand, SettleDagRunCommand, SwitchDagRunMemberProfileCommand,
+    TeamMembershipState, TeamState, WorkspaceModelPolicyMutation, WorkspaceModelPolicySnapshot,
 };
 use heterarchy_orchestration_sessions::{AgentProfileId, ExecutionPreference};
 use uuid::Uuid;
@@ -27,6 +28,52 @@ use super::{
     AutonomyOutboxBridge, DagRunModelSwitchOutcome, DagRunRuntimeDispatcher,
     SwitchDagRunMemberModelCommand,
 };
+
+/// Resolved participant + profile metadata for one Organization Team or Workspace candidate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TeamDagRunMemberCandidate {
+    pub participation_id: Option<Uuid>,
+    pub participant_id: Uuid,
+    pub profile_id: Option<AgentProfileId>,
+    pub profile_name: Option<String>,
+    pub team_role: Option<String>,
+    pub execution_preference: Option<ExecutionPreference>,
+    pub preferred_model: Option<String>,
+}
+
+/// Complete Organization Team context resolved atomically for `DagRun` launch staffing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TeamDagRunStaffingContext {
+    pub team_id: Uuid,
+    pub team_name: String,
+    pub team_purpose: String,
+    pub leadership_revision: i64,
+    pub leader: TeamDagRunMemberCandidate,
+    pub active_members: Vec<TeamDagRunMemberCandidate>,
+    pub external_workspace_participants: Vec<TeamDagRunMemberCandidate>,
+}
+
+/// Authoritative validation result when loading an Organization Team for `DagRun` staffing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TeamDagRunStaffingSnapshot {
+    TeamNotFound,
+    TeamNotActive,
+    LeadershipRequired,
+    Ready(Box<TeamDagRunStaffingContext>),
+}
+
+struct HydratedStaffingProfile {
+    display_name: String,
+    execution_preference: Option<ExecutionPreference>,
+    preferred_model: Option<String>,
+}
+
+struct RawTeamStaffingCandidate {
+    participation_id: Option<Uuid>,
+    participant_id: Uuid,
+    profile_id: Option<AgentProfileId>,
+    team_role: Option<String>,
+}
 
 fn split_dag_run_result<T>(
     outcome: Result<T, DagRunError>,
@@ -574,5 +621,269 @@ impl OrchestrationRuntime {
             dag_run_id,
             observed_at_ms,
         ))
+    }
+
+    /// Durably bind a `DagRun` to an Organization Team and confirmed Leader.
+    ///
+    /// # Errors
+    /// Returns [`RuntimeError`] on invalid identities, missing run/team, conflict, or storage error.
+    pub fn bind_dag_run_organization(
+        &self,
+        command: &BindDagRunOrganizationCommand,
+    ) -> Result<DagRunOrganizationBindingRecord, RuntimeError> {
+        Ok(self.catalog()?.bind_dag_run_organization(command)?)
+    }
+
+    /// Look up the durable Organization Team binding for one `DagRun`.
+    ///
+    /// # Errors
+    /// Returns [`RuntimeError`] on invalid identities or storage failure.
+    pub fn get_dag_run_organization_binding(
+        &self,
+        workspace_id: WorkspaceId,
+        dag_run_id: Uuid,
+    ) -> Result<Option<DagRunOrganizationBindingRecord>, RuntimeError> {
+        Ok(self
+            .catalog()?
+            .get_dag_run_organization_binding(workspace_id, dag_run_id)?)
+    }
+
+    /// Bulk-lookup `dag_run_id -> team_id` bindings for DAG runs in `workspace_id`.
+    ///
+    /// # Errors
+    /// Returns [`RuntimeError`] on invalid workspace identity or storage failure.
+    pub fn list_dag_run_team_bindings(
+        &self,
+        workspace_id: WorkspaceId,
+        dag_run_ids: &[Uuid],
+    ) -> Result<BTreeMap<Uuid, Uuid>, RuntimeError> {
+        Ok(self
+            .catalog()?
+            .list_dag_run_team_bindings(workspace_id, dag_run_ids)?)
+    }
+
+    /// Idempotently award `WorkCredit` ledger entries for participating verified members of a
+    /// `SETTLED` `DagRun`.
+    ///
+    /// # Errors
+    /// Returns [`RuntimeError`] if the run is not settled or storage fails.
+    pub fn award_dag_run_settlement_work_credits(
+        &self,
+        workspace_id: WorkspaceId,
+        dag_run_id: Uuid,
+        awarded_at_ms: i64,
+    ) -> Result<DagRunWorkCreditAwardOutcome, RuntimeError> {
+        Ok(self.catalog()?.award_dag_run_settlement_work_credits(
+            workspace_id,
+            dag_run_id,
+            awarded_at_ms,
+        )?)
+    }
+
+    /// Resolve a Team, confirmed Team/Workspace leadership, active Team members, and external
+    /// Workspace participants for Organization-staffed `DagRun` launches.
+    ///
+    /// Acquires `OperationsCatalog` and `AgentProfileCatalog` strictly sequentially (never held
+    /// simultaneously).
+    ///
+    /// # Errors
+    /// Returns [`RuntimeError`] on invalid scope or catalog failures.
+    pub fn resolve_team_dag_run_staffing_snapshot(
+        &self,
+        workspace_id: WorkspaceId,
+        team_id: Uuid,
+    ) -> Result<TeamDagRunStaffingSnapshot, RuntimeError> {
+        let raw_bundle = {
+            let catalog = self.catalog()?;
+            let Some(team) = catalog.team(workspace_id, team_id)? else {
+                return Ok(TeamDagRunStaffingSnapshot::TeamNotFound);
+            };
+            if team.state() != TeamState::Active {
+                return Ok(TeamDagRunStaffingSnapshot::TeamNotActive);
+            }
+            let authority = match catalog
+                .current_leadership_authority(LeadershipScope::team(workspace_id, team_id))?
+            {
+                Some(team_leader) => team_leader,
+                None => match catalog
+                    .current_leadership_authority(LeadershipScope::workspace(workspace_id))?
+                {
+                    Some(ws_leader) => ws_leader,
+                    None => return Ok(TeamDagRunStaffingSnapshot::LeadershipRequired),
+                },
+            };
+            let members_page = catalog.team_members(workspace_id, team_id, 64)?;
+            let participations = catalog.workspace_participations(workspace_id)?;
+            collect_raw_team_staffing(
+                team.team_id(),
+                team.name().to_owned(),
+                team.purpose().to_owned(),
+                authority.participant_id(),
+                authority.leadership_revision(),
+                members_page.items(),
+                participations.participations(),
+            )
+        };
+        let (team_name, team_purpose, leadership_revision, raw_leader, raw_members, raw_external) =
+            raw_bundle;
+        let profile_ids: BTreeSet<AgentProfileId> = std::iter::once(&raw_leader)
+            .chain(raw_members.iter())
+            .chain(raw_external.iter())
+            .filter_map(|candidate| candidate.profile_id)
+            .collect();
+        let profiles = self.load_staffing_profiles(&profile_ids)?;
+        Ok(TeamDagRunStaffingSnapshot::Ready(Box::new(
+            TeamDagRunStaffingContext {
+                team_id,
+                team_name,
+                team_purpose,
+                leadership_revision,
+                leader: hydrate_staffing_candidate(raw_leader, &profiles),
+                active_members: raw_members
+                    .into_iter()
+                    .map(|raw| hydrate_staffing_candidate(raw, &profiles))
+                    .collect(),
+                external_workspace_participants: raw_external
+                    .into_iter()
+                    .map(|raw| hydrate_staffing_candidate(raw, &profiles))
+                    .collect(),
+            },
+        )))
+    }
+
+    fn load_staffing_profiles(
+        &self,
+        profile_ids: &BTreeSet<AgentProfileId>,
+    ) -> Result<BTreeMap<AgentProfileId, HydratedStaffingProfile>, RuntimeError> {
+        let mut resolved = BTreeMap::new();
+        if profile_ids.is_empty() {
+            return Ok(resolved);
+        }
+        let guard = self.profile_catalog_guard()?;
+        for &profile_id in profile_ids {
+            if let Some(profile) = guard
+                .resolve(profile_id)
+                .map_err(crate::profile_error_to_runtime)?
+            {
+                resolved.insert(
+                    profile_id,
+                    HydratedStaffingProfile {
+                        display_name: profile.display_name().to_owned(),
+                        execution_preference: profile.execution_preference().cloned(),
+                        preferred_model: profile.preferred_model().map(str::to_owned),
+                    },
+                );
+            }
+        }
+        Ok(resolved)
+    }
+}
+
+type RawTeamStaffingBundle = (
+    String,
+    String,
+    i64,
+    RawTeamStaffingCandidate,
+    Vec<RawTeamStaffingCandidate>,
+    Vec<RawTeamStaffingCandidate>,
+);
+
+fn collect_raw_team_staffing(
+    _team_id: Uuid,
+    team_name: String,
+    team_purpose: String,
+    leader_participant_id: Uuid,
+    leadership_revision: i64,
+    team_members: &[heterarchy_orchestration_operations::TeamMemberRecord],
+    participations: &[heterarchy_orchestration_operations::WorkspaceParticipationSnapshot],
+) -> RawTeamStaffingBundle {
+    let mut by_participation: BTreeMap<Uuid, (AgentProfileId, Uuid)> = BTreeMap::new();
+    let mut by_participant: BTreeMap<Uuid, (Uuid, AgentProfileId)> = BTreeMap::new();
+    for snap in participations {
+        let pid_uuid = snap.participation_id().into_uuid();
+        if let Some(latest) = snap.session_mappings().last() {
+            by_participation.insert(pid_uuid, (snap.profile_id(), latest.participant_id()));
+        }
+        for mapping in snap.session_mappings() {
+            by_participant.insert(mapping.participant_id(), (pid_uuid, snap.profile_id()));
+        }
+    }
+
+    let leader_meta = by_participant.get(&leader_participant_id).copied();
+    let mut leader_team_role = None;
+    let mut active_members = Vec::new();
+    let mut team_participant_ids = BTreeSet::new();
+    team_participant_ids.insert(leader_participant_id);
+
+    for member in team_members
+        .iter()
+        .filter(|m| m.state() == TeamMembershipState::Joined)
+    {
+        let participation_uuid = member.participation_id().into_uuid();
+        let Some((profile_id, participant_id)) = by_participation.get(&participation_uuid).copied()
+        else {
+            continue;
+        };
+        if participant_id == leader_participant_id {
+            leader_team_role = member.role().map(str::to_owned);
+            continue;
+        }
+        if team_participant_ids.insert(participant_id) {
+            active_members.push(RawTeamStaffingCandidate {
+                participation_id: Some(participation_uuid),
+                participant_id,
+                profile_id: Some(profile_id),
+                team_role: member.role().map(str::to_owned),
+            });
+        }
+    }
+
+    let raw_leader = RawTeamStaffingCandidate {
+        participation_id: leader_meta.map(|(part, _)| part),
+        participant_id: leader_participant_id,
+        profile_id: leader_meta.map(|(_, prof)| prof),
+        team_role: leader_team_role,
+    };
+
+    let mut external_participants = Vec::new();
+    let mut seen_external = BTreeSet::new();
+    for snap in participations {
+        let Some(latest) = snap.session_mappings().last() else {
+            continue;
+        };
+        let participant_id = latest.participant_id();
+        if !team_participant_ids.contains(&participant_id) && seen_external.insert(participant_id) {
+            external_participants.push(RawTeamStaffingCandidate {
+                participation_id: Some(snap.participation_id().into_uuid()),
+                participant_id,
+                profile_id: Some(snap.profile_id()),
+                team_role: None,
+            });
+        }
+    }
+
+    (
+        team_name,
+        team_purpose,
+        leadership_revision,
+        raw_leader,
+        active_members,
+        external_participants,
+    )
+}
+
+fn hydrate_staffing_candidate(
+    raw: RawTeamStaffingCandidate,
+    profiles: &BTreeMap<AgentProfileId, HydratedStaffingProfile>,
+) -> TeamDagRunMemberCandidate {
+    let profile_info = raw.profile_id.and_then(|id| profiles.get(&id));
+    TeamDagRunMemberCandidate {
+        participation_id: raw.participation_id,
+        participant_id: raw.participant_id,
+        profile_id: raw.profile_id,
+        profile_name: profile_info.map(|info| info.display_name.clone()),
+        team_role: raw.team_role,
+        execution_preference: profile_info.and_then(|info| info.execution_preference.clone()),
+        preferred_model: profile_info.and_then(|info| info.preferred_model.clone()),
     }
 }

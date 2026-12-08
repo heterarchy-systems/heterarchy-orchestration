@@ -56,7 +56,7 @@ mod schema_tests {
             }
         }
         tx.commit()?;
-        assert_eq!(tables, 135);
+        assert_eq!(tables, 136);
         assert!(indexes > 0);
         assert!(triggers > 0);
 

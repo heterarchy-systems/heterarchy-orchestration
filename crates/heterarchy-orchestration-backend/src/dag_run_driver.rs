@@ -209,10 +209,15 @@ impl DagRunAutonomousDriverRegistry {
     }
 
     /// Project a [`DagRunRecord`] onto [`DagRunWire`], overlaying active Wave 3
-    /// `REPLAN_REQUESTED` or `HUMAN_REVIEW` driver states when the durable row is `ACTIVE`.
+    /// `REPLAN_REQUESTED` or `HUMAN_REVIEW` driver states when the durable row is `ACTIVE`,
+    /// along with any bound Organization `team_id`.
     #[must_use]
-    pub(crate) fn project_run_wire(&self, run: &DagRunRecord) -> DagRunWire {
-        let mut wire = DagRunWire::from(run);
+    pub(crate) fn project_run_wire_with_team(
+        &self,
+        run: &DagRunRecord,
+        team_id: Option<Uuid>,
+    ) -> DagRunWire {
+        let mut wire = DagRunWire::from(run).with_team_id(team_id);
         if run.state() == DagRunState::Active
             && let Ok(guard) = self.state.lock()
             && let Some(entry) = guard.runs.get(&run.dag_run_id())

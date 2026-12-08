@@ -667,6 +667,7 @@ fn initialize_catalog_once(
         }
         Some(version) if version == VERSION => {
             tx.execute_batch_raw(LEGACY_SQLITE_IMPORTS_TABLE_SQL)?;
+            crate::dag_run::schema::ensure_pg_sidecar_tables(&tx)?;
             validate_schema(&tx)?;
             let stored: Vec<u8> =
                 tx.query_row(SELECT_CATALOG_DESTINATION_SQL, [], |row| row.get(0))?;
@@ -1102,7 +1103,7 @@ mod tests {
             [],
             |row| row.get(0),
         )?;
-        assert_eq!(table_count, 135);
+        assert_eq!(table_count, 136);
         drop(catalog);
 
         let reopened = OperationsCatalog::open_postgres(pg_schema.database_url(), destination)?;
@@ -1143,7 +1144,7 @@ mod tests {
             destination,
         )?;
         let report = report.ok_or("expected legacy SQLite import report")?;
-        assert_eq!(report.table_count, 135);
+        assert_eq!(report.table_count, 136);
         assert_eq!(report.total_rows, 1);
         validate_schema(&migrated.connection)?;
         drop(migrated);

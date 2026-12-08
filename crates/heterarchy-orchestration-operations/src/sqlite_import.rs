@@ -24,6 +24,9 @@ use crate::{OperationsError, wire};
 
 const APPLICATION_ID: i64 = 0x484F_4F50;
 const CANONICAL_VERSION: i64 = 7;
+/// PostgreSQL-only sidecar tables introduced after legacy SQLite v7 that may be
+/// absent in existing on-disk v7 SQLite backups without breaking zero-loss parity.
+const PG_ONLY_OPTIONAL_TABLES: &[&str] = &["ops_dag_run_organization_bindings"];
 
 /// DDL for the one-time legacy SQLite import sentinel table.
 pub(crate) const LEGACY_SQLITE_IMPORTS_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS ops_legacy_sqlite_imports (\
@@ -548,6 +551,9 @@ fn copy_single_table(
     ensure_safe_ident(table)?;
     let columns = sqlite_table_columns(sqlite, table)?;
     if columns.is_empty() {
+        if PG_ONLY_OPTIONAL_TABLES.contains(&table) {
+            return Ok(0);
+        }
         return Err(OperationsError::Corrupt("legacy sqlite table missing"));
     }
 
@@ -696,6 +702,15 @@ mod tests {
             SqliteConnection::open_with_flags(sqlite_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let mut counts = BTreeMap::new();
         for table in tables {
+            let exists: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
+                rusqlite::params![*table],
+                |row| row.get(0),
+            )?;
+            if !exists && PG_ONLY_OPTIONAL_TABLES.contains(table) {
+                counts.insert((*table).to_owned(), 0);
+                continue;
+            }
             let sql = format!("SELECT COUNT(*) FROM {table}");
             let count: i64 = conn.query_row(&sql, [], |row| row.get(0))?;
             counts.insert((*table).to_owned(), usize::try_from(count)?);
@@ -757,7 +772,7 @@ mod tests {
             dest,
         )?;
         let report = first_report.ok_or("expected initial legacy sqlite import report")?;
-        assert_eq!(report.table_count, 135);
+        assert_eq!(report.table_count, 136);
         assert_eq!(report.total_rows, 3);
         assert_eq!(report.per_table_rows.get("ops_catalog_identity"), Some(&1));
         assert_eq!(report.per_table_rows.get("ops_imports"), Some(&1));

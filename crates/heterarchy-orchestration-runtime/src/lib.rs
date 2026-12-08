@@ -71,7 +71,8 @@ pub use dag_run_dispatcher::{
     DagRunExitClassification, DagRunExitPolicy, DagRunModelSwitchOutcome, DagRunModelSwitchTarget,
     DagRunRuntimeDispatcher, DagRunSettledFact, DagRunSettledProjectionReceipt,
     DagRunTurnDisposition, MAX_SPAWNING_PARENT_SLOTS, MIN_LEAF_HEADROOM_SLOTS,
-    SnapshotCommittedHook, SwitchDagRunMemberModelCommand, member_requires_parent_spawner_slot,
+    SnapshotCommittedHook, SwitchDagRunMemberModelCommand, TeamDagRunMemberCandidate,
+    TeamDagRunStaffingContext, TeamDagRunStaffingSnapshot, member_requires_parent_spawner_slot,
 };
 pub use heterarchy_orchestration_operations::ProviderModelReceipt;
 

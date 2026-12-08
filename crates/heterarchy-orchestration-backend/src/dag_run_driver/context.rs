@@ -909,6 +909,37 @@ impl DagRunDriverContext {
             _ => false,
         }
     }
+
+    /// Idempotently award durable `WorkCredit` rows whenever this `DagRun` has reached `SETTLED`.
+    pub(crate) async fn award_settlement_work_credits_if_settled(&self) {
+        let Ok(awarded_at_ms) = current_timestamp_millis() else {
+            return;
+        };
+        let ws = self.workspace_id;
+        let run_id = self.dag_run_id;
+        let res = self
+            .state
+            .run_operator_mutation(self.principal, move |runtime| {
+                let is_settled = matches!(
+                    runtime.get_dag_run(ws, run_id)?,
+                    Ok(Some(run)) if run.state() == DagRunState::Settled
+                );
+                if !is_settled {
+                    return Ok(None);
+                }
+                runtime
+                    .award_dag_run_settlement_work_credits(ws, run_id, awarded_at_ms)
+                    .map(Some)
+            })
+            .await;
+        if let Err(err) = res {
+            warn!(
+                dag_run_id = %self.dag_run_id,
+                ?err,
+                "failed to award settlement WorkCredit entries for settled DAG run"
+            );
+        }
+    }
 }
 
 /// Extract valid normalized relative repository paths from an `OWNED_FILES:` directive
@@ -944,13 +975,19 @@ pub(crate) fn extract_owned_files_from_brief(brief: &str) -> Vec<String> {
 /// Build a 3-axis separated [`DagRunMemberIdentity`] with deterministic run-and-seat
 /// `UUIDv5` verifier identifiers (`(dag_run_id, profile_id, seat_ordinal)`).
 ///
+/// When `explicit_verifier_participant_id` is supplied (e.g. a real registered Workspace
+/// participant acting as an independent Organization Verifier), that participant identity is
+/// preserved so `WorkCredit` attributes to the real participant while still deriving a
+/// distinct verifier principal for 3-axis lineage separation.
+///
 /// # Errors
 /// Returns [`ApiError`] if identity construction fails validation.
-pub(crate) fn build_member_identity(
+pub(crate) fn build_member_identity_with_participant(
     dag_run_id: Uuid,
     role_kind: DagRunRoleKind,
     profile_id: AgentProfileId,
     seat_ordinal: u32,
+    participant_id_override: Option<Uuid>,
     base_participant_id: Uuid,
     base_principal: AuthenticatedPrincipal,
 ) -> Result<DagRunMemberIdentity, ApiError> {
@@ -960,7 +997,8 @@ pub(crate) fn build_member_identity(
         seed[16..32].copy_from_slice(profile_id.into_uuid().as_bytes());
         seed[32..36].copy_from_slice(&seat_ordinal.to_be_bytes());
 
-        let derived_participant = Uuid::new_v5(&VERIFIER_PARTICIPANT_NAMESPACE, &seed);
+        let verifier_participant = participant_id_override
+            .unwrap_or_else(|| Uuid::new_v5(&VERIFIER_PARTICIPANT_NAMESPACE, &seed));
         let verifier_principal = match base_principal {
             AuthenticatedPrincipal::TrustedStdio => AuthenticatedPrincipal::TrustedStdio,
             AuthenticatedPrincipal::DirectToken(_) => AuthenticatedPrincipal::DirectToken(
@@ -972,12 +1010,39 @@ pub(crate) fn build_member_identity(
                 ))
             }
         };
-        (derived_participant, verifier_principal)
+        (verifier_participant, verifier_principal)
     } else {
-        (base_participant_id, base_principal)
+        (
+            participant_id_override.unwrap_or(base_participant_id),
+            base_principal,
+        )
     };
     DagRunMemberIdentity::new(profile_id, participant_id, principal)
         .map_err(|_| ApiError::InvalidIdentity)
+}
+
+/// Build a 3-axis separated [`DagRunMemberIdentity`] with deterministic run-and-seat
+/// `UUIDv5` verifier identifiers (`(dag_run_id, profile_id, seat_ordinal)`).
+///
+/// # Errors
+/// Returns [`ApiError`] if identity construction fails validation.
+pub(crate) fn build_member_identity(
+    dag_run_id: Uuid,
+    role_kind: DagRunRoleKind,
+    profile_id: AgentProfileId,
+    seat_ordinal: u32,
+    base_participant_id: Uuid,
+    base_principal: AuthenticatedPrincipal,
+) -> Result<DagRunMemberIdentity, ApiError> {
+    build_member_identity_with_participant(
+        dag_run_id,
+        role_kind,
+        profile_id,
+        seat_ordinal,
+        None,
+        base_participant_id,
+        base_principal,
+    )
 }
 
 async fn wait_cancellable(cancellation: &CancellationToken, duration: Duration) -> bool {

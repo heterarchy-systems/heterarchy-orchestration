@@ -7,6 +7,7 @@ use super::sql::{
     DAG_RUN_EVENTS_SQL, DAG_RUN_EVENTS_WORKSPACE_IDX_SQL, DAG_RUN_EXCLUDED_MODELS_SQL,
     DAG_RUN_EXECUTION_PLANS_SQL, DAG_RUN_MEMBERS_COORDINATOR_IDX_SQL,
     DAG_RUN_MEMBERS_PARENT_IDX_SQL, DAG_RUN_MEMBERS_SQL, DAG_RUN_MEMBERS_STATE_IDX_SQL,
+    DAG_RUN_ORGANIZATION_BINDINGS_IF_NOT_EXISTS_SQL, DAG_RUN_ORGANIZATION_BINDINGS_SQL,
     DAG_RUN_VERDICTS_NO_DELETE_SQL, DAG_RUN_VERDICTS_NO_UPDATE_SQL, DAG_RUN_VERDICTS_PANEL_IDX_SQL,
     DAG_RUN_VERDICTS_SQL, DAG_RUN_VERIFICATION_PANEL_SEATS_SQL,
     DAG_RUN_VERIFICATION_PANELS_RUN_IDX_SQL, DAG_RUN_VERIFICATION_PANELS_SQL, DAG_RUNS_SQL,
@@ -25,6 +26,11 @@ pub(crate) const fn schema_objects() -> &'static [(&'static str, &'static str, &
             "table",
             "ops_dag_run_execution_plans",
             DAG_RUN_EXECUTION_PLANS_SQL,
+        ),
+        (
+            "table",
+            "ops_dag_run_organization_bindings",
+            DAG_RUN_ORGANIZATION_BINDINGS_SQL,
         ),
         (
             "index",
@@ -91,5 +97,12 @@ pub(crate) fn create_schema(transaction: &Transaction<'_>) -> Result<(), Operati
     for &(_, _, sql) in schema_objects() {
         transaction.execute_batch(sql)?;
     }
+    Ok(())
+}
+
+pub(crate) fn ensure_pg_sidecar_tables(
+    transaction: &Transaction<'_>,
+) -> Result<(), OperationsError> {
+    transaction.execute_batch(DAG_RUN_ORGANIZATION_BINDINGS_IF_NOT_EXISTS_SQL)?;
     Ok(())
 }

@@ -821,6 +821,16 @@ impl CliExecutableResolver {
         }
     }
 
+    /// Returns whether `provider` is currently enabled by operator configuration.
+    #[must_use]
+    pub const fn is_runner_provider_enabled(&self, provider: super::RunnerProvider) -> bool {
+        match provider {
+            super::RunnerProvider::Codex => self.codex.enabled,
+            super::RunnerProvider::Agy => self.agy.enabled,
+            super::RunnerProvider::Claude => self.claude.enabled,
+        }
+    }
+
     #[must_use]
     pub const fn json_stream(&self) -> bool {
         self.json_stream

@@ -289,7 +289,10 @@ pub(super) fn load_full_inspection(
             .map(|d| d.as_str().to_owned()),
         projection.terminal_summary,
     );
-    response.run = drivers.project_run_wire(snapshot.run());
+    let team_id = runtime
+        .get_dag_run_organization_binding(workspace_id, dag_run_id)?
+        .map(heterarchy_orchestration_operations::DagRunOrganizationBindingRecord::team_id);
+    response.run = drivers.project_run_wire_with_team(snapshot.run(), team_id);
     Ok(Ok(Some(response)))
 }
 
@@ -360,6 +363,11 @@ pub(crate) fn execute_converge_dag_run(
             Ok(run) => run,
             Err(err) => return Ok(Err(err)),
         };
+        let _ = runtime.award_dag_run_settlement_work_credits(
+            input.workspace_id,
+            input.dag_run_id,
+            input.observed_at_ms,
+        );
         return Ok(Ok((settled_run, true, gate)));
     }
 

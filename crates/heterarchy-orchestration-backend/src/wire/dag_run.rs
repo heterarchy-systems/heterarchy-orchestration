@@ -151,6 +151,16 @@ pub struct DagRunWire {
     pub replayed: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub excluded_models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_id: Option<Uuid>,
+}
+
+impl DagRunWire {
+    #[must_use]
+    pub const fn with_team_id(mut self, team_id: Option<Uuid>) -> Self {
+        self.team_id = team_id;
+        self
+    }
 }
 
 impl From<&DagRunRecord> for DagRunWire {
@@ -180,6 +190,7 @@ impl From<&DagRunRecord> for DagRunWire {
             updated_at_ms: run.updated_at_ms(),
             replayed: run.replayed(),
             excluded_models: run.excluded_models().iter().cloned().collect(),
+            team_id: None,
         }
     }
 }

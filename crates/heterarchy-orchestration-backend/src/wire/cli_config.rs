@@ -56,7 +56,10 @@ pub struct CliConfigUpdateRequest {
     pub excluded_build_root: Option<String>,
 }
 
-#[allow(clippy::struct_excessive_bools)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "frozen camelCase HTTP wire contract exposes flat per-CLI enabled flags and jsonStream"
+)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CliConfigResponse {

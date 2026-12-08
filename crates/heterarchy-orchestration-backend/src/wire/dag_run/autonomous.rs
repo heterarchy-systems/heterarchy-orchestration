@@ -79,6 +79,8 @@ pub struct LaunchAutonomousDagRunRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub participant_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_from_wave_index: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prior_wave_context: Option<String>,

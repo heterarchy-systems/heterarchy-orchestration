@@ -783,6 +783,22 @@ fn discussion_error_response(error: &DiscussionError) -> Response {
             "The Orchestration backend has reached its bounded discussion capacity.",
             true,
         ),
+        DiscussionError::CliProviderDisabled(provider) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "CLI_PROVIDER_DISABLED",
+            match provider {
+                heterarchy_orchestration_runtime::execution_supervisor::RunnerProvider::Codex => {
+                    "CLI provider 'codex' is disabled by operator configuration."
+                }
+                heterarchy_orchestration_runtime::execution_supervisor::RunnerProvider::Agy => {
+                    "CLI provider 'agy' is disabled by operator configuration."
+                }
+                heterarchy_orchestration_runtime::execution_supervisor::RunnerProvider::Claude => {
+                    "CLI provider 'claude' is disabled by operator configuration."
+                }
+            },
+            false,
+        ),
         DiscussionError::RunnerUnconfigured => (
             StatusCode::SERVICE_UNAVAILABLE,
             "RUNNER_UNAVAILABLE",

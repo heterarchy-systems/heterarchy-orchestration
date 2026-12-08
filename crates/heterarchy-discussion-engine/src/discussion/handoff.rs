@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use crate::discussion_harness::DiscussionTurnTimeouts;
 
-use super::engine::DiscussionError;
+use super::engine::{DiscussionError, ensure_provider_enabled};
 use super::prompt::{
     build_adr_draft_prompt, build_compaction_prompt, build_plan_handoff_prompt,
     extract_cited_paths, extract_key_headline,
@@ -198,6 +198,7 @@ fn build_moderator_readonly_request(
         .runner_addr()
         .ok_or(DiscussionError::RunnerUnconfigured)?;
     let seat = &session.models.moderator;
+    ensure_provider_enabled(process_runner, seat.provider)?;
     let turn_timeout = timeouts.turn_timeout_for(&seat.effect, true);
     let runner_client = RunnerHttpClient::new(runner_addr)
         .and_then(|c| c.with_run_timeout(turn_timeout))

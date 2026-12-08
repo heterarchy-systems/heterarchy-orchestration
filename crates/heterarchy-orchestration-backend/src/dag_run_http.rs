@@ -10,6 +10,7 @@ mod autonomous;
 mod error_mapping;
 pub(crate) mod forge_bridge;
 pub(crate) mod projections;
+mod team_staffing;
 
 use std::time::Duration;
 
@@ -23,10 +24,10 @@ use forge_domain::{AuthenticatedPrincipal, WorkspaceId};
 use heterarchy_contracts::ExecutionPlanKind;
 use heterarchy_orchestration_operations::{
     AddDagRunMemberCommand, CreateDagRunCommand, CreateDagRunVerificationPanelCommand, DagRunError,
-    DagRunEventAuthor, DagRunMemberIdentity, DagRunMemberState, DagRunState, DagRunWorkspaceMode,
-    ForgeDagRunCreatePreflight, ForgeDagRunCreateSpec, KillDagRunMemberCommand,
-    MAX_DAG_RUN_EVENTS_PAGE_SIZE, MAX_EXCLUDED_MODEL_ID_BYTES, MAX_EXCLUDED_MODELS,
-    PostDagRunEventCommand, ReadDagRunEventsQuery as DomainReadEventsQuery,
+    DagRunEventAuthor, DagRunMemberIdentity, DagRunMemberState, DagRunRecord, DagRunState,
+    DagRunWorkspaceMode, ForgeDagRunCreatePreflight, ForgeDagRunCreateSpec,
+    KillDagRunMemberCommand, MAX_DAG_RUN_EVENTS_PAGE_SIZE, MAX_EXCLUDED_MODEL_ID_BYTES,
+    MAX_EXCLUDED_MODELS, PostDagRunEventCommand, ReadDagRunEventsQuery as DomainReadEventsQuery,
     RecordDagRunVerdictCommand, SettleDagRunCommand,
 };
 use heterarchy_orchestration_runtime::{RuntimeError, SwitchDagRunMemberModelCommand};
@@ -39,11 +40,11 @@ use crate::wire::autonomy_loop::{PrincipalIdentityWire, parse_review_verdict_out
 use crate::wire::dag_run::{
     AbortDagRunRequest, AddDagRunMemberRequest, ConvergeDagRunRequest, ConvergeDagRunResponse,
     CreateDagRunRequest, CreateDagRunResponse, CreateDagRunVerificationPanelRequest,
-    DagRunConvergenceGateWire, DagRunConvergenceTarget, DagRunEventsPageResponse,
-    DagRunInspectionResponse, DagRunListResponse, DagRunMemberWire, DagRunModelSwitchResponse,
-    DagRunVerdictWire, DagRunVerificationPanelWire, DagRunWire, DispatchDagRunTurnRequest,
-    DispatchDagRunTurnResponse, ForgeCreateDagRunRequest, ForgeCreateDagRunResponse,
-    KillDagRunMemberRequest, KillDagRunMemberResponse, ListDagRunsQuery,
+    DagRunConvergenceGateWire, DagRunConvergenceTarget, DagRunErrorResponse,
+    DagRunEventsPageResponse, DagRunInspectionResponse, DagRunListResponse, DagRunMemberWire,
+    DagRunModelSwitchResponse, DagRunVerdictWire, DagRunVerificationPanelWire, DagRunWire,
+    DispatchDagRunTurnRequest, DispatchDagRunTurnResponse, ForgeCreateDagRunRequest,
+    ForgeCreateDagRunResponse, KillDagRunMemberRequest, KillDagRunMemberResponse, ListDagRunsQuery,
     MAX_DAG_RUN_HTTP_BODY_BYTES, PostDagRunEventRequest, PostDagRunEventResponse,
     ReadDagRunEventsQuery, RecordDagRunVerdictRequest, SettleDagRunRequest,
     SwitchDagRunMemberModelRequest, parse_dag_run_commit_oid, parse_dag_run_convergence_target,
@@ -476,16 +477,27 @@ async fn list_dag_runs(
     let outcome = state
         .run_catalog(move |runtime| {
             runtime.require_operator(principal)?;
-            runtime.list_dag_runs(workspace_id, limit)
+            let runs = match runtime.list_dag_runs(workspace_id, limit)? {
+                Ok(runs) => runs,
+                Err(err) => return Ok(Err(err)),
+            };
+            let run_ids: Vec<Uuid> = runs.iter().map(DagRunRecord::dag_run_id).collect();
+            let team_bindings = runtime.list_dag_run_team_bindings(workspace_id, &run_ids)?;
+            Ok(Ok((runs, team_bindings)))
         })
         .await?;
     match outcome {
-        Ok(runs) => Ok(DagRunReply::Success(
+        Ok((runs, team_bindings)) => Ok(DagRunReply::Success(
             StatusCode::OK,
             DagRunListResponse {
                 runs: runs
                     .iter()
-                    .map(|run| state.dag_run_drivers.project_run_wire(run))
+                    .map(|run| {
+                        state.dag_run_drivers.project_run_wire_with_team(
+                            run,
+                            team_bindings.get(&run.dag_run_id()).copied(),
+                        )
+                    })
                     .collect(),
             },
         )),
@@ -781,6 +793,24 @@ async fn switch_member_model(
     let (workspace_id, dag_run_id, member_id) =
         authorize_member_scope(&state, principal, &workspace_path, &run_path, &member_path)?;
     let target = request.to_target()?;
+    let resolver = state.process_runner.current_resolver().unwrap_or_default();
+    if let heterarchy_orchestration_runtime::DagRunModelSwitchTarget::UpdateProfilePreference {
+        ref new_preference,
+        ..
+    } = target
+        && !resolver.is_engine_enabled(new_preference.cli_engine())
+    {
+        return Ok(DagRunReply::DomainRejected(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            DagRunErrorResponse::permanent(
+                "CLI_PROVIDER_DISABLED",
+                format!(
+                    "CLI provider '{}' is disabled by operator configuration",
+                    new_preference.cli_engine()
+                ),
+            ),
+        ));
+    }
     let updated_at_ms = current_timestamp_millis()?;
     let command = SwitchDagRunMemberModelCommand {
         workspace_id,
@@ -793,6 +823,18 @@ async fn switch_member_model(
     let ws_uuid = workspace_id.into_uuid();
     let outcome = state
         .run_operator_mutation(principal, move |runtime| {
+            if let heterarchy_orchestration_runtime::DagRunModelSwitchTarget::RebindActiveProfile {
+                new_profile_id,
+            } = command.target
+                && let Some(pref) = runtime
+                    .resolve_execution_preferences([new_profile_id])?
+                    .get(&new_profile_id)
+                && !resolver.is_engine_enabled(pref.cli_engine())
+            {
+                return Ok(Err(DagRunError::ExcludedModelForbidden {
+                    model: format!("CLI_PROVIDER_DISABLED:{}", pref.cli_engine()),
+                }));
+            }
             let switched = runtime.switch_dag_run_member_model_and_requeue(&command)?;
             match switched {
                 Ok(res) => {
@@ -810,6 +852,18 @@ async fn switch_member_model(
         .await?;
     match outcome {
         Ok(switched) => Ok(DagRunReply::Success(StatusCode::OK, switched)),
+        Err(DagRunError::ExcludedModelForbidden { model: ref raw })
+            if raw.starts_with("CLI_PROVIDER_DISABLED:") =>
+        {
+            let engine = raw.trim_start_matches("CLI_PROVIDER_DISABLED:");
+            Ok(DagRunReply::DomainRejected(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                DagRunErrorResponse::permanent(
+                    "CLI_PROVIDER_DISABLED",
+                    format!("CLI provider '{engine}' is disabled by operator configuration"),
+                ),
+            ))
+        }
         Err(err) => map_dag_run_error(err),
     }
 }
