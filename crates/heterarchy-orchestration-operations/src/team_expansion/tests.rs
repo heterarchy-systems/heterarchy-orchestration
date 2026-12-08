@@ -16,7 +16,7 @@ use heterarchy_orchestration_sessions::{
     AgentProfileLogicalSessionLink, AgentSessionCatalog, CreateAgentProfile,
     link_existing_logical_session,
 };
-use rusqlite::{Connection, params};
+use crate::pg_db::{Connection, params};
 use std::{
     cell::Cell,
     error::Error,
@@ -876,6 +876,18 @@ fn prepare_session_rebind_test_columns(connection: &Connection) -> Result<(), Bo
          ALTER TABLE ops_logical_members ADD COLUMN membership_revision INTEGER NOT NULL DEFAULT 1;
          ALTER TABLE ops_logical_members ADD COLUMN created_at_ms INTEGER NOT NULL DEFAULT 1;",
     )?;
+    for (kind, name, sql) in crate::membership::schema_objects() {
+        if name != "ops_logical_members" {
+            let exists: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type=?1 AND name=?2)",
+                params![kind, name],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                connection.execute_batch(sql)?;
+            }
+        }
+    }
     crate::activation::create_schema(connection)?;
     crate::presence::create_schema(connection)?;
     Ok(())
@@ -1312,7 +1324,7 @@ fn assign_slot_to_profile(
     Ok(catalog.assign_team_expansion_slot(&command, || timestamp(recorded_at))?)
 }
 
-fn seed_profile_session_alias(connection: &Connection) -> Result<(), rusqlite::Error> {
+fn seed_profile_session_alias(connection: &Connection) -> Result<(), crate::pg_db::Error> {
     // This synthetic mapping models one stable Profile/participation with a
     // separately bound Session. It is used only for Operations alias checks.
     let mapping_request_id = Uuid::from_u128(0xF120);
@@ -1389,13 +1401,13 @@ fn decide_command_for(
 fn replace_workspace_orchestrator(
     connection: &Connection,
     new_leader: Uuid,
-) -> Result<(), rusqlite::Error> {
+) -> Result<(), crate::pg_db::Error> {
     let updated = connection.execute(
         "UPDATE ops_leadership SET leader_participant_id=?1,leadership_revision=2,updated_at_ms=250 WHERE workspace_id=?2 AND scope_kind=0 AND activity_id IS NULL AND team_id IS NULL AND leadership_revision=1",
         params![new_leader.as_bytes(), WORKSPACE.into_uuid().as_bytes()],
     )?;
     if updated != 1 {
-        return Err(rusqlite::Error::QueryReturnedNoRows);
+        return Err(crate::pg_db::Error::QueryReturnedNoRows);
     }
     connection.execute(
         "INSERT INTO ops_leadership_receipts(workspace_id,scope_kind,activity_id,team_id,receipt_ordinal,receipt_kind,participant_id,leadership_revision,recorded_at_ms) VALUES(?1,0,zeroblob(16),zeroblob(16),2,'CONFIRMED',?2,2,250)",
@@ -1437,7 +1449,7 @@ fn seed_team_leader(
     connection: &Connection,
     team_id: Uuid,
     leader_participant_id: Uuid,
-) -> Result<(), rusqlite::Error> {
+) -> Result<(), crate::pg_db::Error> {
     // Synthetic current Team leadership rows exercise the Operations owner;
     // they are not a live Broker-backed election or confirmation.
     connection.execute(
@@ -1463,7 +1475,7 @@ fn replace_team_leader(
     connection: &Connection,
     team_id: Uuid,
     leader_participant_id: Uuid,
-) -> Result<(), rusqlite::Error> {
+) -> Result<(), crate::pg_db::Error> {
     let updated = connection.execute(
         "UPDATE ops_leadership SET leader_participant_id=?1,leadership_revision=2,updated_at_ms=510 WHERE workspace_id=?2 AND scope_kind=2 AND team_id=?3 AND leadership_revision=1",
         params![
@@ -1473,7 +1485,7 @@ fn replace_team_leader(
         ],
     )?;
     if updated != 1 {
-        return Err(rusqlite::Error::QueryReturnedNoRows);
+        return Err(crate::pg_db::Error::QueryReturnedNoRows);
     }
     connection.execute(
         "INSERT INTO ops_leadership_receipts(workspace_id,scope_kind,activity_id,team_id,receipt_ordinal,receipt_kind,participant_id,leadership_revision,recorded_at_ms) VALUES(?1,2,zeroblob(16),?2,2,'CONFIRMED',?3,2,510)",
@@ -1822,7 +1834,7 @@ fn insert_source_less_legacy_create_request(
     connection: &Connection,
     request_id: Uuid,
     team_id: Uuid,
-) -> Result<(), rusqlite::Error> {
+) -> Result<(), crate::pg_db::Error> {
     connection.execute(
         "INSERT INTO ops_team_requests(request_id,operation,workspace_id,team_id,actor_key,actor_display_name,actor_participation_id,actor_profile_id,actor_participant_id,actor_session_id,name,purpose,expected_team_revision,result_team_state,result_team_revision,result_team_updated_at_ms,result_membership_state,result_membership_participation_id,result_membership_revision,result_membership_joined_at_ms,result_membership_left_at_ms,created,observed_at_ms,request_actor_kind,request_actor_activity_id,request_actor_agent_id,request_leadership_revision,role,result_membership_role) VALUES(?1,'CREATE',?2,?3,'legacy','Legacy creator',?4,?5,?6,?7,'Legacy capacity unknown','historical fixture',NULL,'ACTIVE',1,1,NULL,NULL,NULL,NULL,NULL,1,1,NULL,NULL,NULL,NULL,NULL,NULL)",
         params![
@@ -3511,9 +3523,12 @@ fn assert_authorized_corruption_is_reported(
 ) -> TestResult {
     // Corruption is injected only after authorization fixtures are established;
     // the exact requester must receive a corruption error, never an empty result.
-    catalog.connection.execute_batch(
-        "DROP TRIGGER ops_team_expansion_requests_no_update; PRAGMA ignore_check_constraints=ON;",
-    )?;
+    catalog
+        .connection
+        .execute_batch("DROP TRIGGER ops_team_expansion_requests_no_update;")?;
+    catalog
+        .connection
+        .drop_check_constraints_for_test("ops_team_expansion_requests")?;
     let changed = catalog.connection.execute(
         "UPDATE ops_team_expansion_requests SET requested_count=0 WHERE workspace_id=?1 AND request_id=?2",
         params![WORKSPACE.into_uuid().as_bytes(), fixture.request_id.as_bytes()],
@@ -5038,7 +5053,7 @@ fn historical_team_without_a_capacity_event_is_read_as_unknown_not_as_eight() ->
 fn insert_legacy_team_without_capacity(
     connection: &Connection,
     team_id: Uuid,
-) -> Result<(), rusqlite::Error> {
+) -> Result<(), crate::pg_db::Error> {
     // Synthetic pre-schema-58 Team row. No cap is inferred or inserted.
     connection.execute(
         "INSERT INTO ops_teams(team_id,workspace_id,name,purpose,state,revision,created_by_key,created_by_display_name,created_by_participation_id,created_by_profile_id,created_by_participant_id,created_by_session_id,created_at_ms,updated_at_ms,formed_at_ms) VALUES(?1,?2,'Legacy capacity unknown','historical fixture','ACTIVE',1,'legacy','Legacy creator',?3,?4,?5,?6,1,1,1)",
@@ -5054,7 +5069,7 @@ fn insert_legacy_team_without_capacity(
     Ok(())
 }
 
-fn count_rows(connection: &Connection, table: &str) -> Result<i64, rusqlite::Error> {
+fn count_rows(connection: &Connection, table: &str) -> Result<i64, crate::pg_db::Error> {
     connection.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
         row.get(0)
     })

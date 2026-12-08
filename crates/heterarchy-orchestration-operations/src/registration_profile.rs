@@ -5,7 +5,7 @@ use forge_domain::{AgentSessionId, AgentSessionRevision, WorkspaceId};
 use heterarchy_orchestration_sessions::{
     AgentProfileId, AgentProfileLogicalSessionLink, AgentProfileRevision,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use crate::pg_db::{Connection, OptionalExtension, params};
 use uuid::Uuid;
 
 const TABLE: &str = "CREATE TABLE ops_registration_profile_scopes (request_id BLOB PRIMARY KEY NOT NULL REFERENCES ops_registration_requests(request_id) CHECK(length(request_id)=16), workspace_id BLOB NOT NULL CHECK(length(workspace_id)=16), profile_id BLOB NOT NULL CHECK(length(profile_id)=16 AND profile_id!=zeroblob(16)), link_request_id BLOB NOT NULL CHECK(length(link_request_id)=16 AND link_request_id!=zeroblob(16)), profile_revision INTEGER NOT NULL CHECK(profile_revision>0), session_id BLOB NOT NULL CHECK(length(session_id)=16 AND session_id!=zeroblob(16)), session_revision INTEGER NOT NULL CHECK(session_revision>0))";

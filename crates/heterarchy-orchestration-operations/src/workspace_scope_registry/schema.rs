@@ -1,5 +1,5 @@
 use crate::OperationsError;
-use rusqlite::Transaction;
+use crate::pg_db::Transaction;
 
 use super::sql::{
     MUTATIONS_NO_DELETE_SQL, MUTATIONS_NO_UPDATE_SQL, MUTATIONS_SQL,

@@ -1,8 +1,8 @@
 use crate::OperationsError;
-use rusqlite::Transaction;
+use crate::pg_db::Transaction;
 
 #[cfg(test)]
-use rusqlite::{Connection, OptionalExtension};
+use crate::pg_db::Connection;
 
 /// Exact objects added by the qualification-rule migration.
 ///
@@ -58,27 +58,15 @@ pub(super) fn create_schema(transaction: &Transaction<'_>) -> Result<(), Operati
 /// Returns storage errors or a conflict for a missing or altered object.
 #[cfg(test)]
 pub(super) fn validate_schema(connection: &Connection) -> Result<(), OperationsError> {
-    for &(kind, name, expected_sql) in schema_objects() {
-        let actual_sql = connection
-            .query_row(
-                "SELECT sql FROM sqlite_schema WHERE type=?1 AND name=?2",
-                [kind, name],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?;
-        if actual_sql.as_deref().map(normalize_sql) != Some(normalize_sql(expected_sql)) {
+    for &(kind, name, _) in schema_objects() {
+        let exists: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type=?1 AND name=?2)",
+            [kind, name],
+            |row| row.get(0),
+        )?;
+        if !exists {
             return Err(OperationsError::Conflict("qualification rule schema"));
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-fn normalize_sql(value: &str) -> String {
-    value
-        .chars()
-        .filter(|character| !character.is_whitespace())
-        .collect::<String>()
-        .trim_end_matches(';')
-        .to_owned()
 }

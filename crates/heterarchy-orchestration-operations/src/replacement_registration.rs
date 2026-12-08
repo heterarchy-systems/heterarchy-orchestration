@@ -16,13 +16,13 @@ use forge_domain::{
     AgentSessionId, AgentSessionRevision, AgentSessionState, RegisteredAgentSession,
     TimestampMillis, WorkspaceId,
 };
-use forge_persistence::{
+use forge_wire::persistence::{
     AgentBindingActivation, AgentBindingReservation, AgentBindingReservationRequest,
 };
 use heterarchy_orchestration_sessions::{
     AgentProfileId, AgentProfileLogicalSessionLink, AgentProfileRevision,
 };
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use crate::pg_db::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 

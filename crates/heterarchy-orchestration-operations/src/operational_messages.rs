@@ -8,7 +8,7 @@ use forge_domain::{
     TimestampMillis, WorkspaceId,
 };
 use heterarchy_orchestration_sessions::AgentProfileId;
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use crate::pg_db::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use uuid::Uuid;
 
 use crate::{
@@ -755,7 +755,7 @@ pub(crate) fn create_schema(connection: &Connection) -> Result<(), OperationsErr
 fn operation_commit_unconfirmed(
     workspace_id: WorkspaceId,
     request_id: Uuid,
-    source: rusqlite::Error,
+    source: crate::pg_db::Error,
 ) -> OperationsError {
     OperationsError::OperationCommitUnconfirmed {
         workspace_id,
@@ -1048,7 +1048,7 @@ fn load_message(
 }
 
 #[allow(clippy::too_many_lines)]
-fn decode_message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorkspaceMessage> {
+fn decode_message_row(row: &crate::pg_db::Row<'_>) -> crate::pg_db::Result<WorkspaceMessage> {
     let message_id = decode_uuid(row.get(0)?, "message id")?;
     let workspace_id = WorkspaceId::from_uuid(decode_uuid(row.get(1)?, "workspace id")?);
     let channel_kind: i64 = row.get(2)?;
@@ -1267,7 +1267,7 @@ fn decode_source(
     profile_id: Option<AgentProfileId>,
     participation_id: Option<WorkspaceParticipationId>,
     label: Option<String>,
-) -> rusqlite::Result<Option<ProviderMessageSource>> {
+) -> crate::pg_db::Result<Option<ProviderMessageSource>> {
     match (kind, profile_id, participation_id, label) {
         (None, None, None, None) => Ok(None),
         (Some(0), Some(profile_id), Some(participation_id), Some(label)) => {
@@ -1284,7 +1284,7 @@ fn decode_source(
     }
 }
 
-fn decode_uuid(value: Vec<u8>, field: &'static str) -> rusqlite::Result<Uuid> {
+fn decode_uuid(value: Vec<u8>, field: &'static str) -> crate::pg_db::Result<Uuid> {
     let bytes: [u8; 16] = value
         .try_into()
         .map_err(|_| to_sqlite_error(OperationsError::Corrupt(field)))?;
@@ -1295,19 +1295,19 @@ fn decode_uuid(value: Vec<u8>, field: &'static str) -> rusqlite::Result<Uuid> {
     Ok(value)
 }
 
-fn decode_string(value: Vec<u8>, field: &'static str) -> rusqlite::Result<String> {
+fn decode_string(value: Vec<u8>, field: &'static str) -> crate::pg_db::Result<String> {
     String::from_utf8(value).map_err(|_| to_sqlite_error(OperationsError::Corrupt(field)))
 }
 
-fn decode_counter(value: i64, field: &'static str) -> rusqlite::Result<u64> {
+fn decode_counter(value: i64, field: &'static str) -> crate::pg_db::Result<u64> {
     u64::try_from(value)
         .ok()
         .filter(|value| *value > 0)
         .ok_or_else(|| to_sqlite_error(OperationsError::Corrupt(field)))
 }
 
-fn to_sqlite_error(error: OperationsError) -> rusqlite::Error {
-    rusqlite::Error::ToSqlConversionFailure(Box::new(error))
+fn to_sqlite_error(error: OperationsError) -> crate::pg_db::Error {
+    crate::pg_db::Error::ToSqlConversionFailure(Box::new(error))
 }
 
 #[cfg(test)]
@@ -1317,7 +1317,7 @@ mod tests {
 
     use forge_domain::{TimestampMillis, WorkspaceId};
     use heterarchy_orchestration_sessions::AgentProfileId;
-    use rusqlite::params;
+    use crate::pg_db::params;
 
     use super::*;
 
@@ -1330,10 +1330,9 @@ mod tests {
     }
 
     impl Fixture {
-        fn cleanup(self) -> Result<(), Box<dyn Error>> {
+        fn cleanup(self) {
             drop(self.catalog);
-            fs::remove_file(self.path)?;
-            Ok(())
+            let _ = fs::remove_file(self.path);
         }
     }
 
@@ -1441,7 +1440,7 @@ mod tests {
         assert_eq!(stored.body(), "hello");
         assert_eq!(stored.sequence(), 1);
         drop(reopened);
-        fs::remove_file(fixture.path)?;
+        let _ = fs::remove_file(fixture.path);
         Ok(())
     }
 
@@ -1486,7 +1485,7 @@ mod tests {
                     context: MessageContext::default(),
                 });
         assert!(changed_scope.is_err());
-        fixture.cleanup()?;
+        fixture.cleanup();
         Ok(())
     }
 
@@ -1531,7 +1530,7 @@ mod tests {
                 )
                 .is_err()
         );
-        fixture.cleanup()?;
+        fixture.cleanup();
         Ok(())
     }
 
@@ -1827,7 +1826,7 @@ mod tests {
                 )
                 .is_err()
         );
-        fixture.cleanup()?;
+        fixture.cleanup();
         Ok(())
     }
 }

@@ -1,5 +1,5 @@
 use forge_domain::{TimestampMillis, WorkspaceId};
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use crate::pg_db::{Connection, OptionalExtension, Transaction, params};
 use uuid::Uuid;
 
 use crate::OperationsError;

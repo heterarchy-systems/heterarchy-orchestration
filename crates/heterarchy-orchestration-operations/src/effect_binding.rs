@@ -7,7 +7,7 @@
 
 use crate::{OperationsCatalog, OperationsError, wire};
 use forge_domain::{ActivityId, AgentInstanceId, AgentSessionId, WorkspaceId};
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use crate::pg_db::{Connection, OptionalExtension, Transaction, params};
 use uuid::Uuid;
 
 const CURRENT_EFFECT_BINDINGS_SQL: &str = "CREATE TABLE ops_current_effect_bindings (workspace_id BLOB NOT NULL CHECK(length(workspace_id)=16), participant_id BLOB NOT NULL CHECK(length(participant_id)=16 AND participant_id != zeroblob(16)), activity_id BLOB NOT NULL CHECK(length(activity_id)=16), session_id BLOB NOT NULL CHECK(length(session_id)=16 AND session_id != zeroblob(16)), agent_id BLOB NOT NULL CHECK(length(agent_id)=16 AND agent_id != zeroblob(16)), source_kind INTEGER NOT NULL CHECK(source_kind IN(0,1)), source_request_id BLOB NOT NULL CHECK(length(source_request_id)=16 AND source_request_id != zeroblob(16)), PRIMARY KEY(workspace_id,activity_id,agent_id), UNIQUE(workspace_id,agent_id), UNIQUE(workspace_id,activity_id,session_id), UNIQUE(workspace_id,participant_id,activity_id), FOREIGN KEY(workspace_id,participant_id) REFERENCES ops_logical_members(workspace_id,participant_id))";

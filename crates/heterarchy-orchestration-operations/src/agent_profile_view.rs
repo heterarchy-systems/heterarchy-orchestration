@@ -405,7 +405,7 @@ mod tests {
         AgentProfileCreationOrigin, AgentSessionCatalog, CreateAgentProfile,
         link_existing_logical_session, test_postgres::TestPostgresSchema,
     };
-    use rusqlite::params;
+    use crate::pg_db::params;
     use std::error::Error;
 
     struct Fixture {

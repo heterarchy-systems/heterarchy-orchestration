@@ -3,7 +3,7 @@ use crate::{BindingActivationObservation, BindingReservationObservation, Registr
 use forge_domain::{
     AgentDeclaredRole, AgentDisplayName, AgentTransportKind, AuthenticatedPrincipal,
 };
-use forge_persistence::AgentBindingReservationRequest;
+use forge_wire::persistence::AgentBindingReservationRequest;
 use std::{
     error::Error,
     fs,
@@ -128,7 +128,7 @@ fn fixture(path: Option<&Path>) -> Result<OperationsCatalog, Box<dyn Error>> {
     let connection = crate::teams::tests::create_connection(path.as_ref())?;
     connection.execute(
         "INSERT INTO ops_imports(migration_id,workspace_id,destination_id,phase) VALUES(?1,?2,?3,2)",
-        rusqlite::params![
+        crate::pg_db::params![
             Uuid::from_u128(0xA530).as_bytes(),
             WORKSPACE_ID.as_bytes(),
             DESTINATION_ID.as_bytes(),
@@ -206,7 +206,7 @@ fn simulated_unknown_commit_recovers_exact_receipt_without_a_second_write() -> T
     // real durable owner write and the exact request readback uses the real
     // Operations query. SQLite commit failure itself is not injected here.
     let recovered = finalize_commit(
-        Err(rusqlite::Error::ExecuteReturnedResults),
+        Err(crate::pg_db::Error::ExecuteReturnedResults),
         original.clone(),
         workspace(),
         original.request_id(),
@@ -245,7 +245,7 @@ fn unavailable_or_missing_unknown_commit_readback_remains_unconfirmed_without_re
             ..fresh.clone()
         };
         let result = finalize_commit(
-            Err(rusqlite::Error::ExecuteReturnedResults),
+            Err(crate::pg_db::Error::ExecuteReturnedResults),
             no_receipt,
             workspace(),
             request_id,
@@ -588,7 +588,7 @@ fn full_fixture(path: &Path) -> Result<OperationsCatalog, Box<dyn Error>> {
     let catalog = OperationsCatalog::open(path, DESTINATION_ID)?;
     catalog.connection.execute(
         "INSERT INTO ops_imports(migration_id,workspace_id,destination_id,source_revision,phase,next_cursor,page_count,record_count,import_digest,verified_pages,verify_digest) VALUES(?1,?2,?3,1,2,NULL,5,0,?4,5,?4)",
-        rusqlite::params![
+        crate::pg_db::params![
             Uuid::from_u128(0xA587).as_bytes(),
             WORKSPACE_ID.as_bytes(),
             DESTINATION_ID.as_bytes(),
@@ -598,7 +598,7 @@ fn full_fixture(path: &Path) -> Result<OperationsCatalog, Box<dyn Error>> {
     Ok(catalog)
 }
 
-fn count_heads(catalog: &OperationsCatalog) -> Result<i64, rusqlite::Error> {
+fn count_heads(catalog: &OperationsCatalog) -> Result<i64, crate::pg_db::Error> {
     catalog.connection.query_row(
         "SELECT COUNT(*) FROM ops_reviewer_participation_heads",
         [],
@@ -616,7 +616,7 @@ fn reused_request_id_in_another_workspace_conflicts_without_writing_or_disclosin
     )?)?;
     catalog.connection.execute(
         "INSERT INTO ops_imports(migration_id,workspace_id,destination_id,phase) VALUES(?1,?2,?3,2)",
-        rusqlite::params![
+        crate::pg_db::params![
             Uuid::from_u128(0xA570).as_bytes(),
             WORKSPACE_ID_TWO.as_bytes(),
             DESTINATION_ID.as_bytes(),
@@ -653,7 +653,7 @@ fn reused_request_id_in_another_workspace_conflicts_without_writing_or_disclosin
     assert_eq!(count_receipts(&catalog)?, 1);
     let second_workspace_heads: i64 = catalog.connection.query_row(
         "SELECT COUNT(*) FROM ops_reviewer_participation_heads WHERE workspace_id=?1",
-        rusqlite::params![WORKSPACE_ID_TWO.as_bytes()],
+        crate::pg_db::params![WORKSPACE_ID_TWO.as_bytes()],
         |row| row.get(0),
     )?;
     assert_eq!(second_workspace_heads, 0);
@@ -726,12 +726,12 @@ fn fixture_reopen(path: &Path) -> Result<OperationsCatalog, Box<dyn Error>> {
     })
 }
 
-fn seed_session_alias(catalog: &OperationsCatalog, session: Uuid) -> Result<(), rusqlite::Error> {
+fn seed_session_alias(catalog: &OperationsCatalog, session: Uuid) -> Result<(), crate::pg_db::Error> {
     let participant = Uuid::from_u128(0xA563);
     let request = Uuid::from_u128(0xA564);
     catalog.connection.execute(
         "INSERT INTO ops_workspace_participation_mappings(request_id,workspace_id,participation_id,agent_profile_id,profile_revision,profile_mapping_request_id,session_id,session_revision,participant_id,participant_membership_revision,mapped_at_ms) VALUES(?1,?2,?3,?4,1,?5,?6,1,?7,1,1)",
-        rusqlite::params![
+        crate::pg_db::params![
             request.as_bytes(),
             WORKSPACE_ID.as_bytes(),
             PARTICIPATION_ID.as_bytes(),
@@ -743,11 +743,11 @@ fn seed_session_alias(catalog: &OperationsCatalog, session: Uuid) -> Result<(), 
     )?;
     catalog.connection.execute(
         "INSERT INTO ops_logical_members(workspace_id,participant_id,session_id,display_name) VALUES(?1,?2,?3,'Participant reconnected')",
-        rusqlite::params![WORKSPACE_ID.as_bytes(), participant.as_bytes(), session.as_bytes()],
+        crate::pg_db::params![WORKSPACE_ID.as_bytes(), participant.as_bytes(), session.as_bytes()],
     )?;
     catalog.connection.execute(
         "INSERT INTO ops_current_effect_bindings(workspace_id,participant_id,activity_id,session_id,agent_id,source_kind,source_request_id) VALUES(?1,?2,?3,?4,?5,1,?6)",
-        rusqlite::params![
+        crate::pg_db::params![
             WORKSPACE_ID.as_bytes(),
             participant.as_bytes(),
             Uuid::from_u128(0xA561).as_bytes(),
@@ -759,7 +759,7 @@ fn seed_session_alias(catalog: &OperationsCatalog, session: Uuid) -> Result<(), 
     Ok(())
 }
 
-fn count_receipts(catalog: &OperationsCatalog) -> Result<i64, rusqlite::Error> {
+fn count_receipts(catalog: &OperationsCatalog) -> Result<i64, crate::pg_db::Error> {
     catalog.connection.query_row(
         "SELECT COUNT(*) FROM ops_reviewer_participation_receipts",
         [],

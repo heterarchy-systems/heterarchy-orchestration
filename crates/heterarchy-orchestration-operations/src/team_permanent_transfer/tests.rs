@@ -1,5 +1,5 @@
 use super::*;
-use rusqlite::Connection;
+use crate::pg_db::Connection;
 use std::error::Error;
 
 fn profile_actor() -> OperationalActor {
@@ -294,7 +294,7 @@ fn transfer_source_test_fixture() -> Result<(Connection, TransferSlotSource), Bo
 fn seed_transfer_source_rows(
     connection: &Connection,
     source: TransferSlotSource,
-) -> Result<(), rusqlite::Error> {
+) -> Result<(), crate::pg_db::Error> {
     let workspace_uuid = source.workspace_id.into_uuid();
     let common = params![
         workspace_uuid.as_bytes(),

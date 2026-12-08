@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 
 use forge_domain::{ActivityId, AgentInstanceId, AgentSessionId, TimestampMillis, WorkspaceId};
-use rusqlite::{
+use crate::pg_db::{
     Connection, OptionalExtension, Transaction, TransactionBehavior, params, types::Value,
 };
 use uuid::Uuid;
@@ -1816,7 +1816,7 @@ fn load_team_row(
     Ok(connection.query_row("SELECT team_id,workspace_id,name,purpose,state,revision,created_by_key,created_by_display_name,created_by_participation_id,created_by_profile_id,created_by_participant_id,created_by_session_id,created_at_ms,updated_at_ms,formed_at_ms FROM ops_teams WHERE workspace_id=?1 AND team_id=?2 LIMIT 1", params![workspace_id.into_uuid().as_bytes(), team_id.as_bytes()], decode_team_row).optional()?)
 }
 
-fn decode_team_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TeamRow> {
+fn decode_team_row(row: &crate::pg_db::Row<'_>) -> crate::pg_db::Result<TeamRow> {
     let team_id: Vec<u8> = row.get(0)?;
     let workspace_id: Vec<u8> = row.get(1)?;
     let creator = TeamCreator {
@@ -1856,7 +1856,7 @@ fn load_team_member(
     Ok(connection.query_row("SELECT m.workspace_id,m.team_id,m.participation_id,m.state,m.revision,m.joined_at_ms,m.left_at_ms,p.agent_profile_id,m.role FROM ops_team_members AS m LEFT JOIN ops_workspace_participations AS p ON p.workspace_id=m.workspace_id AND p.participation_id=m.participation_id WHERE m.workspace_id=?1 AND m.team_id=?2 AND m.participation_id=?3 LIMIT 1", params![workspace_id.into_uuid().as_bytes(), team_id.as_bytes(), participation_id.into_uuid().as_bytes()], decode_team_member_row).optional()?)
 }
 
-fn decode_team_member_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TeamMemberRecord> {
+fn decode_team_member_row(row: &crate::pg_db::Row<'_>) -> crate::pg_db::Result<TeamMemberRecord> {
     let workspace = WorkspaceId::from_uuid(Uuid::from_bytes(
         wire::id(row.get(0)?).map_err(to_sql_error)?,
     ));
@@ -1923,8 +1923,8 @@ fn decode_timestamp(value: i64) -> Result<TimestampMillis, OperationsError> {
     TimestampMillis::new(value).map_err(|_| OperationsError::Corrupt("team timestamp"))
 }
 
-fn to_sql_error(error: OperationsError) -> rusqlite::Error {
-    rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Blob, Box::new(error))
+fn to_sql_error(error: OperationsError) -> crate::pg_db::Error {
+    crate::pg_db::Error::FromSqlConversionFailure(0, crate::pg_db::types::Type::Blob, Box::new(error))
 }
 
 fn team_exists(
@@ -2050,7 +2050,7 @@ fn commit_team(
 }
 
 fn commit_team_read(transaction: Transaction<'_>) -> Result<(), OperationsError> {
-    transaction.commit().map_err(OperationsError::Sqlite)
+    transaction.commit().map_err(OperationsError::Database)
 }
 
 fn load_request(
@@ -2109,7 +2109,7 @@ fn load_request(
     Ok(Some(raw))
 }
 
-fn decode_team_request_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawRequest> {
+fn decode_team_request_row(row: &crate::pg_db::Row<'_>) -> crate::pg_db::Result<RawRequest> {
     let workspace_id = WorkspaceId::from_uuid(Uuid::from_bytes(
         wire::id(row.get(1)?).map_err(to_sql_error)?,
     ));
@@ -2166,12 +2166,12 @@ fn decode_team_request_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawReque
 }
 
 fn decode_request_membership(
-    row: &rusqlite::Row<'_>,
+    row: &crate::pg_db::Row<'_>,
     workspace_id: WorkspaceId,
     team_id: Uuid,
     actor: &TeamCreator,
     role: Option<String>,
-) -> rusqlite::Result<Option<TeamMemberRecord>> {
+) -> crate::pg_db::Result<Option<TeamMemberRecord>> {
     let membership_state: Option<String> = row.get(15)?;
     match membership_state {
         Some(state) => {
@@ -2776,7 +2776,7 @@ impl TeamRow {
 pub(crate) mod tests {
     use super::*;
     use forge_domain::{ActivityId, AgentInstanceId, AgentSessionId};
-    use rusqlite::Connection;
+    use crate::pg_db::Connection;
     use std::error::Error;
     use std::path::PathBuf;
 
@@ -2848,6 +2848,16 @@ pub(crate) mod tests {
             crate::team_expansion::create_schema(&transaction)?;
             transaction.commit()?;
         }
+        let holds_exist: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='ops_team_expansion_workspace_hold_plans')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !holds_exist {
+            let transaction = connection.unchecked_transaction()?;
+            crate::team_expansion::create_workspace_hold_schema(&transaction)?;
+            transaction.commit()?;
+        }
         let transfers_exist: bool = connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='ops_team_expansion_existing_home_transfers')",
             [],
@@ -2904,12 +2914,16 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn create_connection(path: Option<&PathBuf>) -> Result<Connection, Box<dyn Error>> {
-        let fresh = path.is_none_or(|value| !value.exists());
         let connection = match path {
             Some(path) => Connection::open(path)?,
             None => Connection::open_in_memory()?,
         };
         connection.pragma_update(None, "foreign_keys", true)?;
+        let fresh: bool = !connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='ops_catalog_identity')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?;
         if fresh {
             connection
 				.execute_batch(
@@ -2925,9 +2939,11 @@ pub(crate) mod tests {
         if fresh {
             create_schema(&connection)?;
             crate::team_create_source::create_schema(&connection)?;
+            crate::temporary_dispatch::create_schema(&connection)?;
             crate::temporary_dispatch::lifecycle::create_lifecycle_schema(&connection)?;
             crate::session_replacement::create_schema(&connection)?;
             crate::leadership::create_schema(&connection)?;
+            ensure_team_expansion_schema(&connection)?;
             crate::team_permanent_transfer::schema::create_schema(&connection)?;
             crate::team_permanent_transfer::generation::create_schema(&connection)?;
             crate::team_permanent_transfer::preparation::schema::create_schema(&connection)?;
@@ -3495,7 +3511,7 @@ pub(crate) mod tests {
                 format!("participant:{PARTICIPATION}").as_str()
             );
         }
-        std::fs::remove_file(path)?;
+        let _ = std::fs::remove_file(path);
         Ok(())
     }
 

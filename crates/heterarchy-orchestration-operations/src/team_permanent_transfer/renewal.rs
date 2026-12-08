@@ -5,7 +5,7 @@
 //! No source outcome or absence of an external effect is inferred here.
 
 use forge_domain::{TimestampMillis, WorkspaceId};
-use rusqlite::{
+use crate::pg_db::{
     Connection, OptionalExtension, Transaction, TransactionBehavior, params, types::Value,
 };
 use uuid::Uuid;

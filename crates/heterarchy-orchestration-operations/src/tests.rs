@@ -24,7 +24,7 @@ use heterarchy_orchestration_sessions::{
     AgentProfileLogicalSessionLink, AgentSessionCatalog, CreateAgentProfile,
     link_existing_logical_session,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use crate::pg_db::{Connection, params};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -122,7 +122,7 @@ fn binding_rejection_attempt_is_readback_only_and_preserves_membership_history()
             "binding rejection attempt replay"
         ))
     ));
-    let attempt_before_resolution: Vec<rusqlite::types::Value> = catalog.connection.query_row(
+    let attempt_before_resolution: Vec<crate::pg_db::types::Value> = catalog.connection.query_row(
         "SELECT * FROM ops_binding_rejection_attempts WHERE request_id=?1",
         params![binding.request_id().as_bytes()],
         |row| {
@@ -139,7 +139,7 @@ fn binding_rejection_attempt_is_readback_only_and_preserves_membership_history()
             .pragma_query_value::<i64, _>(None, "user_version", |row| row.get(0))?,
         crate::catalog::VERSION
     );
-    let reopened_attempt: Vec<rusqlite::types::Value> = catalog.connection.query_row(
+    let reopened_attempt: Vec<crate::pg_db::types::Value> = catalog.connection.query_row(
         "SELECT * FROM ops_binding_rejection_attempts WHERE request_id=?1",
         params![binding.request_id().as_bytes()],
         |row| {
@@ -392,7 +392,9 @@ pub(crate) fn insert_legacy_attached_agent(
     display_name: &str,
     observed_at: TimestampMillis,
 ) -> Result<(), Box<dyn Error>> {
-    let connection = Connection::open(layout.database_path())?;
+    use rusqlite::OptionalExtension as _;
+
+    let connection = rusqlite::Connection::open(layout.database_path())?;
     let observed = observed_at.get();
     connection.execute(
         "INSERT INTO agent_instances (
@@ -401,7 +403,7 @@ pub(crate) fn insert_legacy_attached_agent(
             focus_goal_id, focus_goal_revision, focus_dag_revision, focus_node_id,
             focus_node_revision, created_at_ms, updated_at_ms, revision, session_id
         ) VALUES (?1, ?2, ?3, ?4, 'worker', 1, 0, NULL, 0, NULL, NULL, NULL, NULL, NULL, ?5, ?5, 1, ?6)",
-        params![
+        rusqlite::params![
             agent_id.into_uuid().as_bytes(),
             workspace.into_uuid().as_bytes(),
             activity.into_uuid().as_bytes(),
@@ -416,7 +418,7 @@ pub(crate) fn insert_legacy_attached_agent(
             focus_goal_id, focus_goal_revision, focus_dag_revision, focus_node_id,
             focus_node_revision, observed_at_ms
         ) VALUES (?1, ?2, ?3, 1, 0, NULL, NULL, NULL, NULL, NULL, ?4)",
-        params![
+        rusqlite::params![
             agent_id.into_uuid().as_bytes(),
             workspace.into_uuid().as_bytes(),
             activity.into_uuid().as_bytes(),
@@ -428,7 +430,7 @@ pub(crate) fn insert_legacy_attached_agent(
             agent_id, workspace_id, activity_id, session_id,
             last_authenticated_at_ms, presence_revision
         ) VALUES (?1, ?2, ?3, ?4, ?5, 1)",
-        params![
+        rusqlite::params![
             agent_id.into_uuid().as_bytes(),
             workspace.into_uuid().as_bytes(),
             activity.into_uuid().as_bytes(),
@@ -438,14 +440,14 @@ pub(crate) fn insert_legacy_attached_agent(
     )?;
     let membership_revision: i64 = connection.query_row(
         "SELECT COALESCE(MAX(membership_revision), 0) FROM agent_events WHERE activity_id = ?1",
-        params![activity.into_uuid().as_bytes()],
+        rusqlite::params![activity.into_uuid().as_bytes()],
         |row| row.get(0),
     )?;
     let coordinator: Option<(Vec<u8>, Option<Vec<u8>>, i64)> = connection
         .query_row(
             "SELECT c.agent_id, ai.session_id, c.revision FROM activity_coordinators AS c
              JOIN agent_instances AS ai ON ai.agent_id = c.agent_id WHERE c.activity_id = ?1",
-            params![activity.into_uuid().as_bytes()],
+            rusqlite::params![activity.into_uuid().as_bytes()],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
@@ -479,7 +481,7 @@ pub(crate) fn insert_legacy_attached_agent(
         ) VALUES (?1, ?2, ?3, ?4, 0, NULL, NULL, NULL, NULL, NULL, ?5, ?6, 0, NULL, ?7,
             NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
             ?8, ?9, ?10, ?8, ?9, ?10, ?11)",
-        params![
+        rusqlite::params![
             event_id.into_uuid().as_bytes(),
             workspace.into_uuid().as_bytes(),
             activity.into_uuid().as_bytes(),
@@ -499,7 +501,7 @@ pub(crate) fn insert_legacy_attached_agent(
                 recipient_agent_id, recipient_session_id, event_id,
                 receipt_revision, acknowledged_at_ms
             ) VALUES (?1, ?2, ?3, 1, NULL)",
-            params![
+            rusqlite::params![
                 coordinator_agent.as_slice(),
                 coordinator_session.as_slice(),
                 event_id.into_uuid().as_bytes()
@@ -518,12 +520,12 @@ fn acknowledge_first_legacy_inbox_receipt(
     session: AgentSessionId,
     acknowledged_at: TimestampMillis,
 ) -> Result<(), Box<dyn Error>> {
-    let connection = Connection::open(layout.database_path())?;
+    let connection = rusqlite::Connection::open(layout.database_path())?;
     let event_id: Vec<u8> = connection.query_row(
         "SELECT event_id FROM agent_inbox WHERE recipient_agent_id = ?1
          AND recipient_session_id = ?2 AND acknowledged_at_ms IS NULL
          ORDER BY receipt_revision DESC, event_id DESC LIMIT 1",
-        params![
+        rusqlite::params![
             recipient.into_uuid().as_bytes(),
             session.into_uuid().as_bytes(),
         ],
@@ -532,7 +534,7 @@ fn acknowledge_first_legacy_inbox_receipt(
     let acknowledged = connection.execute(
         "UPDATE agent_inbox SET acknowledged_at_ms = ?1
          WHERE recipient_agent_id = ?2 AND recipient_session_id = ?3 AND event_id = ?4",
-        params![
+        rusqlite::params![
             acknowledged_at.get(),
             recipient.into_uuid().as_bytes(),
             session.into_uuid().as_bytes(),
@@ -549,7 +551,7 @@ fn insert_legacy_null_session(
     activity: ActivityId,
     agent_id: AgentInstanceId,
 ) -> Result<(), Box<dyn Error>> {
-    let connection = Connection::open(layout.database_path())?;
+    let connection = rusqlite::Connection::open(layout.database_path())?;
     connection.execute(
         "INSERT INTO agent_instances (
             agent_id, workspace_id, activity_id, display_name, declared_role,
@@ -557,7 +559,7 @@ fn insert_legacy_null_session(
             focus_goal_id, focus_goal_revision, focus_dag_revision, focus_node_id,
             focus_node_revision, created_at_ms, updated_at_ms, revision, session_id
         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, NULL, NULL, NULL, NULL, NULL, ?9, ?10, ?11, NULL)",
-        params![
+        rusqlite::params![
             agent_id.into_uuid().as_bytes(),
             workspace.into_uuid().as_bytes(),
             activity.into_uuid().as_bytes(),
@@ -734,13 +736,30 @@ fn count_workspace_rows(
     )
 }
 
+fn count_workspace_rows_sqlite(
+    connection: &rusqlite::Connection,
+    table: &str,
+    workspace: WorkspaceId,
+) -> Result<i64, Box<dyn Error>> {
+    let query = if table == "agent_inbox" {
+        "SELECT COUNT(*) FROM agent_inbox i JOIN agent_events e ON e.event_id=i.event_id WHERE e.workspace_id=?1".to_owned()
+    } else {
+        format!("SELECT COUNT(*) FROM {table} WHERE workspace_id=?1")
+    };
+    Ok(connection.query_row(
+        &query,
+        rusqlite::params![workspace.into_uuid().as_bytes()],
+        |row| row.get(0),
+    )?)
+}
+
 fn source_legacy_operational_counts(source: &SourceFixture) -> Result<[i64; 4], Box<dyn Error>> {
-    let connection = Connection::open(source.layout.database_path())?;
+    let connection = rusqlite::Connection::open(source.layout.database_path())?;
     Ok([
-        count_workspace_rows(&connection, "agent_presence", source.workspace)?,
-        count_workspace_rows(&connection, "agent_events", source.workspace)?,
-        count_workspace_rows(&connection, "agent_inbox", source.workspace)?,
-        count_workspace_rows(&connection, "agent_focus_events", source.workspace)?,
+        count_workspace_rows_sqlite(&connection, "agent_presence", source.workspace)?,
+        count_workspace_rows_sqlite(&connection, "agent_events", source.workspace)?,
+        count_workspace_rows_sqlite(&connection, "agent_inbox", source.workspace)?,
+        count_workspace_rows_sqlite(&connection, "agent_focus_events", source.workspace)?,
     ])
 }
 
@@ -839,7 +858,7 @@ fn import_resume_replay_and_verify_preserves_bounded_history() -> Result<(), Box
     assert_eq!(verified.verified_pages(), verified.page_count());
 
     drop(catalog);
-    let source_connection = Connection::open(source.layout.database_path())?;
+    let source_connection = rusqlite::Connection::open(source.layout.database_path())?;
     let destination_connection = Connection::open(&catalog_path)?;
     for (source_table, destination_table) in [
         ("agent_instances", "ops_members"),
@@ -849,7 +868,7 @@ fn import_resume_replay_and_verify_preserves_bounded_history() -> Result<(), Box
         ("activity_coordinators", "ops_activity_coordinators"),
     ] {
         assert_eq!(
-            count_workspace_rows(&source_connection, source_table, source.workspace)?,
+            count_workspace_rows_sqlite(&source_connection, source_table, source.workspace)?,
             count_workspace_rows(&destination_connection, destination_table, source.workspace)?,
             "row count mismatch for {source_table}/{destination_table}"
         );
@@ -1400,7 +1419,7 @@ fn ready_native_participant_appends_and_reads_generic_workspace_history()
     assert_eq!(node_message, *node_first.message());
     let message_count: i64 = reopened.connection.query_row(
         "SELECT count(*) FROM ops_workspace_messages WHERE message_id=?1",
-        rusqlite::params![node_command.message_id.as_bytes()],
+        crate::pg_db::params![node_command.message_id.as_bytes()],
         |row| row.get(0),
     )?;
     assert_eq!(message_count, 1);
@@ -1621,10 +1640,10 @@ fn registration_stops_at_pending_and_reserved_without_source_agent_rows()
         Err(OperationsError::Conflict("pending participant identity"))
     ));
 
-    let source_connection = Connection::open(source.layout.database_path())?;
+    let source_connection = rusqlite::Connection::open(source.layout.database_path())?;
     let before: i64 = source_connection.query_row(
         "SELECT COUNT(*) FROM agent_instances WHERE workspace_id=?1",
-        params![source.workspace.into_uuid().as_bytes()],
+        rusqlite::params![source.workspace.into_uuid().as_bytes()],
         |row| row.get(0),
     )?;
     drop(source_connection);
@@ -1656,10 +1675,10 @@ fn registration_stops_at_pending_and_reserved_without_source_agent_rows()
         Some(reserved.clone())
     );
 
-    let source_connection = Connection::open(source.layout.database_path())?;
+    let source_connection = rusqlite::Connection::open(source.layout.database_path())?;
     let after: i64 = source_connection.query_row(
         "SELECT COUNT(*) FROM agent_instances WHERE workspace_id=?1",
-        params![source.workspace.into_uuid().as_bytes()],
+        rusqlite::params![source.workspace.into_uuid().as_bytes()],
         |row| row.get(0),
     )?;
     assert_eq!(after, before, "reservation inserted a source Agent row");
@@ -3212,7 +3231,10 @@ fn assert_current_projection_survives_historical_proof_corruption(
     // Simulate a damaged database, including matching but invalid digests.
     catalog
         .connection
-        .execute_batch("PRAGMA ignore_check_constraints=ON")?;
+        .drop_check_constraints_for_test("ops_logical_bindings")?;
+    catalog
+        .connection
+        .drop_check_constraints_for_test("ops_binding_activations")?;
     catalog.connection.execute(
         "UPDATE ops_logical_bindings SET commit_digest=zeroblob(32) WHERE request_id=?1",
         params![binding.request_id().as_bytes()],
@@ -3221,9 +3243,6 @@ fn assert_current_projection_survives_historical_proof_corruption(
         "UPDATE ops_binding_activations SET membership_digest=zeroblob(32) WHERE request_id=?1",
         params![binding.request_id().as_bytes()],
     )?;
-    catalog
-        .connection
-        .execute_batch("PRAGMA ignore_check_constraints=OFF")?;
     assert_visible_projection(catalog, workspace)?;
     assert!(
         catalog
@@ -3695,7 +3714,7 @@ fn profile_session_replacement_does_not_mint_or_fragment_work_credit() -> Result
     let assignment_id = Uuid::from_u128(0xCDA0);
     fixture.catalog.connection.execute(
         "INSERT INTO ops_work_credit_entries(credit_id,workspace_id,assignment_id,participant_id,agent_id,activity_id,goal_id,node_id,budget,award_source_sequence,evidence_execution_id,awarded_at_ms,created_digest) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,3,1,?9,3500,?10)",
-        rusqlite::params![
+        crate::pg_db::params![
             Uuid::from_u128(0xCDA1).as_bytes(),
             fixture.source.workspace.into_uuid().as_bytes(),
             assignment_id.as_bytes(),
@@ -3710,7 +3729,7 @@ fn profile_session_replacement_does_not_mint_or_fragment_work_credit() -> Result
     )?;
     let before_count: i64 = fixture.catalog.connection.query_row(
         "SELECT COUNT(*) FROM ops_work_credit_entries WHERE workspace_id=?1",
-        rusqlite::params![fixture.source.workspace.into_uuid().as_bytes()],
+        crate::pg_db::params![fixture.source.workspace.into_uuid().as_bytes()],
         |row| row.get(0),
     )?;
     let before = fixture
@@ -3727,7 +3746,7 @@ fn profile_session_replacement_does_not_mint_or_fragment_work_credit() -> Result
 
     let after_count: i64 = fixture.catalog.connection.query_row(
         "SELECT COUNT(*) FROM ops_work_credit_entries WHERE workspace_id=?1",
-        rusqlite::params![fixture.source.workspace.into_uuid().as_bytes()],
+        crate::pg_db::params![fixture.source.workspace.into_uuid().as_bytes()],
         |row| row.get(0),
     )?;
     let after = fixture
@@ -4413,7 +4432,7 @@ fn logical_handoff_records_events_and_single_unacknowledged_target_receipt()
     let activity_revision_after_handoff = activity_after_handoff.leadership_revision();
 
     let (target_receipts, unacknowledged): (i64, i64) = catalog.connection.query_row(
-        "SELECT COUNT(*), COALESCE(SUM(acknowledged_at_ms IS NULL),0) FROM ops_logical_departure_receipts WHERE workspace_id=?1",
+        "SELECT COUNT(*), COALESCE(SUM(CASE WHEN acknowledged_at_ms IS NULL THEN 1 ELSE 0 END),0) FROM ops_logical_departure_receipts WHERE workspace_id=?1",
         params![source.workspace.into_uuid().as_bytes()],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;

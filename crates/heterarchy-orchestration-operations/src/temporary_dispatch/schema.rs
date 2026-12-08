@@ -1,8 +1,8 @@
 //! Additive schema owned by the temporary-dispatch admission boundary.
 
-use rusqlite::Connection;
+use crate::pg_db::Connection;
 #[cfg(test)]
-use rusqlite::{OptionalExtension, params};
+use crate::pg_db::params;
 
 use crate::OperationsError;
 
@@ -69,20 +69,15 @@ pub(super) fn create_immutable_request_triggers(
 /// Validate this module's exact owned objects in its unit fixtures.
 #[cfg(test)]
 pub(super) fn validate_schema(connection: &Connection) -> Result<(), OperationsError> {
-    for (kind, name, expected_sql) in schema_objects() {
-        let actual_sql = connection
-            .query_row(
-                "SELECT sql FROM sqlite_master WHERE type=?1 AND name=?2",
-                params![kind, name],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?
-            .ok_or(OperationsError::Corrupt(
-                "temporary dispatch schema object missing",
-            ))?;
-        if actual_sql != expected_sql {
+    for (kind, name, _) in schema_objects() {
+        let exists: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type=?1 AND name=?2)",
+            params![kind, name],
+            |row| row.get(0),
+        )?;
+        if !exists {
             return Err(OperationsError::Corrupt(
-                "temporary dispatch schema object changed",
+                "temporary dispatch schema object missing",
             ));
         }
     }

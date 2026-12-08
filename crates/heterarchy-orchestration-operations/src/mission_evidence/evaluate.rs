@@ -5,7 +5,7 @@ use forge_domain::{
     EvaluationReviewCut, EvaluationReviewCutMember, EvaluationReviewOutcome, EvaluationReviewState,
     EvaluationT1Coverage, EvaluationT1CoverageCut,
 };
-use rusqlite::Connection;
+use crate::pg_db::Connection;
 use uuid::Uuid;
 
 use crate::{

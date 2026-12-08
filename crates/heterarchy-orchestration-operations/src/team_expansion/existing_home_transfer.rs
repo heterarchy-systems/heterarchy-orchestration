@@ -4,7 +4,7 @@
 //! membership when the Workspace Orchestrator approved the destination hold.
 //! It is not consent, transfer cutover, work custody, or assignment authority.
 
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use crate::pg_db::{Connection, OptionalExtension, Transaction, params};
 use uuid::Uuid;
 
 use super::{
@@ -267,8 +267,8 @@ pub(super) fn ensure_source_time_not_regressed(
         let Some(&(team_updated_at, joined_at)) =
             times.get(&(source.source_team_id, source.participation_id.into_uuid()))
         else {
-            return Err(OperationsError::Sqlite(
-                rusqlite::Error::QueryReturnedNoRows,
+            return Err(OperationsError::Database(
+                crate::pg_db::Error::QueryReturnedNoRows,
             ));
         };
         if recorded_at.get() < team_updated_at || recorded_at.get() < joined_at {

@@ -9,7 +9,7 @@ use forge_domain::{
     ActivityId, AgentDeclaredRole, AgentDisplayName, AgentEvent, AgentInstanceId,
     AgentPresenceRevision, AgentSessionId, AgentTransportKind, TimestampMillis, WorkspaceId,
 };
-use rusqlite::{Connection, params};
+use crate::pg_db::{Connection, params};
 use std::collections::HashSet;
 use uuid::Uuid;
 

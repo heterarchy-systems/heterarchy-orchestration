@@ -1,7 +1,7 @@
 use forge_domain::{
     ActivityId, AgentInstanceId, AgentSessionId, AgentTransportKind, TimestampMillis, WorkspaceId,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use crate::pg_db::{Connection, OptionalExtension, params};
 use uuid::Uuid;
 
 use super::model::{

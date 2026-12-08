@@ -44,8 +44,8 @@ use forge_domain::{
     AgentInstanceRevision, AgentSessionId, AgentTransportKind, AuthenticatedPrincipal,
     TimestampMillis, WorkspaceId,
 };
-use forge_persistence::AgentDepartureReconciliation;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use forge_wire::persistence::AgentDepartureReconciliation;
+use crate::pg_db::{Connection, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -650,7 +650,7 @@ impl OperationsCatalog {
 }
 
 fn replay_detach(
-    transaction: &rusqlite::Connection,
+    transaction: &crate::pg_db::Connection,
     command: &LogicalDetachCommand,
     source: &DepartureObservation,
 ) -> Result<Option<LogicalDepartureReceipt>, OperationsError> {
@@ -670,7 +670,7 @@ fn replay_detach(
 }
 
 fn replay_handoff(
-    transaction: &rusqlite::Connection,
+    transaction: &crate::pg_db::Connection,
     command: &LogicalHandoffCommand,
     source: &DepartureObservation,
 ) -> Result<Option<LogicalDepartureReceipt>, OperationsError> {
@@ -778,7 +778,7 @@ struct DepartureEventRow {
 }
 
 fn insert_departure_event(
-    transaction: &rusqlite::Transaction<'_>,
+    transaction: &crate::pg_db::Transaction<'_>,
     row: &DepartureEventRow,
 ) -> Result<(), OperationsError> {
     transaction.execute(
@@ -799,7 +799,7 @@ fn insert_departure_event(
 
 /// Absence is the canonical initial presence revision 1 afterwards.
 fn clear_presence(
-    transaction: &rusqlite::Transaction<'_>,
+    transaction: &crate::pg_db::Transaction<'_>,
     workspace_id: WorkspaceId,
     participant_id: Uuid,
 ) -> Result<bool, OperationsError> {
@@ -818,7 +818,7 @@ fn clear_presence(
 /// target receipt, the source presence clearing, and the journal row. Returns
 /// the two deterministic event identities for replay validation.
 fn record_handoff_writes(
-    transaction: &rusqlite::Transaction<'_>,
+    transaction: &crate::pg_db::Transaction<'_>,
     command: &LogicalHandoffCommand,
     source: &DepartureObservation,
     committed_at: TimestampMillis,
@@ -896,7 +896,7 @@ fn record_handoff_writes(
 }
 
 fn insert_departure_journal(
-    transaction: &rusqlite::Transaction<'_>,
+    transaction: &crate::pg_db::Transaction<'_>,
     input: &DepartureJournalInput,
 ) -> Result<(), OperationsError> {
     transaction.execute(
@@ -1336,7 +1336,7 @@ fn replacement_departure_member_identity(
 }
 
 fn commit_departure(
-    transaction: rusqlite::Transaction<'_>,
+    transaction: crate::pg_db::Transaction<'_>,
     workspace_id: WorkspaceId,
     participant_id: Uuid,
 ) -> Result<(), OperationsError> {

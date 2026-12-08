@@ -2,7 +2,7 @@
 
 use crate::{ImportPhase, ImportProgress, OperationsCatalog, OperationsError, catalog};
 use forge_domain::{ForgeBackendId, OrchestrationIssuerId, WorkspaceId};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use crate::pg_db::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::str::FromStr;
 use uuid::Uuid;
 

@@ -1,7 +1,7 @@
 use std::error::Error;
 
 use forge_domain::{ActivityId, AgentInstanceId, AgentSessionId, TimestampMillis, WorkspaceId};
-use rusqlite::{Connection, params};
+use crate::pg_db::{Connection, params};
 use uuid::Uuid;
 
 mod last_seat_race;
@@ -106,11 +106,15 @@ fn fixture_from_connection(
     crate::registration::create_schema(&connection)?;
     crate::registration_profile::create_schema(&connection)?;
     crate::election_subject::create_schema(&connection)?;
-    crate::temporary_dispatch::create_schema(&connection)?;
+    let td_exists: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='ops_temporary_dispatch_requests')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !td_exists {
+        crate::temporary_dispatch::create_schema(&connection)?;
+    }
     crate::teams::tests::ensure_team_expansion_schema(&connection)?;
-    let transaction = connection.unchecked_transaction()?;
-    crate::team_expansion::create_workspace_hold_schema(&transaction)?;
-    transaction.commit()?;
     crate::teams::tests::ensure_test_workspace_orchestrator(&connection)?;
     let actors = [
         Actor::new(1),
@@ -263,7 +267,7 @@ fn seed_leadership(
     scope: WorkspaceLeadership,
     leader: Actor,
     revision: i64,
-) -> Result<(), rusqlite::Error> {
+) -> Result<(), crate::pg_db::Error> {
     let (scope_kind, team_id) = match scope {
         WorkspaceLeadership::Workspace => (0_i64, None),
         WorkspaceLeadership::Team(team_id) => (2_i64, Some(team_id)),
@@ -923,7 +927,7 @@ fn same_profile_session_alias_cross_team_request_is_pending_and_consumes_no_seco
 fn seed_profile_session_alias(
     connection: &Connection,
     alias: Actor,
-) -> Result<(), rusqlite::Error> {
+) -> Result<(), crate::pg_db::Error> {
     // Test-only logical identity fixture: this second Session/participant alias
     // shares the exact Profile and Workspace participation anchor.
     connection.execute(
@@ -946,7 +950,7 @@ fn bump_leadership_epoch(
     team_id: Uuid,
     leader: Actor,
     revision: i64,
-) -> Result<(), rusqlite::Error> {
+) -> Result<(), crate::pg_db::Error> {
     connection.execute(
         "UPDATE ops_leadership SET leadership_revision=?1,updated_at_ms=200 WHERE workspace_id=?2 AND scope_kind=2 AND team_id=?3",
         params![revision, WORKSPACE.into_uuid().as_bytes(), team_id.as_bytes()],
@@ -963,7 +967,7 @@ fn replace_team_leader(
     team_id: Uuid,
     leader: Actor,
     revision: i64,
-) -> Result<(), rusqlite::Error> {
+) -> Result<(), crate::pg_db::Error> {
     connection.execute(
         "UPDATE ops_leadership SET leader_participant_id=?1,leadership_revision=?2,updated_at_ms=250 WHERE workspace_id=?3 AND scope_kind=2 AND team_id=?4",
         params![leader.participant.as_bytes(), revision, WORKSPACE.into_uuid().as_bytes(), team_id.as_bytes()],

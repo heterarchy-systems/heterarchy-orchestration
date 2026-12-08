@@ -11,10 +11,12 @@ agent-broker-client = { path = "../../../heterarchy-broker/crates/agent-broker-c
 agent-broker-domain = { path = "../../../heterarchy-broker/crates/agent-broker-domain" }
 agent-broker-protocol = { path = "../../../heterarchy-broker/crates/agent-broker-protocol" }
 forge-domain = { path = "../../../heterarchy-forge/crates/forge-domain" }
-forge-persistence = { path = "../../../heterarchy-forge/crates/forge-persistence" }
+forge-wire = { path = "../../../heterarchy-forge/crates/forge-wire" }
+heterarchy-contracts = { path = "../heterarchy-contracts" }
 heterarchy-orchestration-sessions = { path = "../heterarchy-orchestration-sessions" }
 heterarchy-orchestration-policy = { path = "../heterarchy-orchestration-policy" }
 blake3.workspace = true
+postgres.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -23,6 +25,7 @@ thiserror.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+forge-persistence = { path = "../../../heterarchy-forge/crates/forge-persistence" }
 forge-workspace = { path = "../../../heterarchy-forge/crates/forge-workspace" }
 tokio.workspace = true
 

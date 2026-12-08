@@ -13,7 +13,7 @@ use forge_domain::{
     ActivityCoordinatorRevision, ActivityId, AgentInstanceId, AgentInstanceRevision,
     AgentSessionId, TimestampMillis, WorkspaceId,
 };
-use forge_persistence::{AgentDepartureKind, AgentDepartureReconciliation};
+use forge_wire::persistence::{AgentDepartureKind, AgentDepartureReconciliation};
 use uuid::Uuid;
 
 /// Typed fields returned by an exact Forge departure reconciliation read.

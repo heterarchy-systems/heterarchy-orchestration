@@ -517,7 +517,7 @@ fn build_preparation_plan<'a>(
 }
 
 fn prepare_partition(
-    transaction: &rusqlite::Transaction<'_>,
+    transaction: &crate::pg_db::Transaction<'_>,
     destination_id: Uuid,
     plan: &PreparationPlan<'_>,
     partition: &MissionEvidenceManifestCandidatePartition,
@@ -580,7 +580,7 @@ fn prepare_partition(
 }
 
 fn prepare_candidate_member(
-    transaction: &rusqlite::Transaction<'_>,
+    transaction: &crate::pg_db::Transaction<'_>,
     destination_id: Uuid,
     command: &MissionEvidenceManifestPreparationCommand,
     partition: &MissionEvidenceManifestCandidatePartition,

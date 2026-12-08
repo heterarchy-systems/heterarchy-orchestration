@@ -10,7 +10,7 @@ pub(crate) mod schema;
 mod store;
 
 use forge_domain::{ActivityId, AgentInstanceId, AgentSessionId, TimestampMillis, WorkspaceId};
-use rusqlite::{Connection, TransactionBehavior};
+use crate::pg_db::{Connection, TransactionBehavior};
 use uuid::Uuid;
 
 use super::{

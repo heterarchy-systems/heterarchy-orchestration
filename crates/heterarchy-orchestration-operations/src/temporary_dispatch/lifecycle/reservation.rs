@@ -1,5 +1,5 @@
 use forge_domain::{TimestampMillis, WorkspaceId};
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use crate::pg_db::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use uuid::Uuid;
 
 use crate::{
@@ -692,7 +692,7 @@ fn insert_reservation_state(
 }
 
 fn commit_reservation_write(
-    commit_result: Result<(), rusqlite::Error>,
+    commit_result: Result<(), crate::pg_db::Error>,
     connection: &Connection,
     receipt: TemporaryDispatchReservationReceipt,
     command: &TemporaryDispatchReserveCommand,

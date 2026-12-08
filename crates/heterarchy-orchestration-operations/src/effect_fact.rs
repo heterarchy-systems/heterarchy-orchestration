@@ -16,10 +16,10 @@ use forge_domain::{
     DagNodeId, DiffEvidenceState, DiffId, ExecutionId, ExecutionState, FileMutationFailureCode,
     GoalId, RuntimeInstanceId, WorkCreditBudget, WorkspaceId,
 };
-use forge_persistence::{
+use forge_wire::persistence::{
     AssignmentReviewedOutcome, AssignmentSubmittedSourceRef, EffectFact, EffectFactOutboxEntry,
 };
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use crate::pg_db::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -609,7 +609,7 @@ pub struct AssignmentSubmittedFact<'a> {
 
 fn decode_assignment_submitted<'a>(
     entry: &'a EffectFactOutboxEntry,
-    fact: &forge_persistence::AssignmentSubmittedEffectFact,
+    fact: &forge_wire::persistence::AssignmentSubmittedEffectFact,
 ) -> AssignmentSubmittedFact<'a> {
     AssignmentSubmittedFact {
         sequence: entry.sequence(),
@@ -637,7 +637,7 @@ fn decode_assignment_submitted<'a>(
 
 fn decode_dag_settled(
     entry: &EffectFactOutboxEntry,
-    fact: &forge_persistence::DagSettledEffectFact,
+    fact: &forge_wire::persistence::DagSettledEffectFact,
 ) -> DagSettledFact {
     DagSettledFact {
         sequence: entry.sequence(),
@@ -755,8 +755,8 @@ impl<'a> TryFrom<&'a EffectFactOutboxEntry> for TerminalFact<'a> {
                 decode_assignment_submitted(entry, fact),
             )),
             EffectFact::DagSettled(fact) => Ok(Self::DagSettled(decode_dag_settled(entry, fact))),
-            EffectFact::SwarmSettled(_) => Err(OperationsError::Conflict(
-                "swarm settled outbox fact is unsupported in core effect fact input",
+            EffectFact::DagRunSettled(_) => Err(OperationsError::Conflict(
+                "dag_run settled outbox fact is unsupported in core effect fact input",
             )),
         }
     }

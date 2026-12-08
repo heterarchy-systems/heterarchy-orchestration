@@ -96,8 +96,3 @@ pub(super) const SELECT_SNAPSHOT_IDS_BY_WORKSPACE_AND_RUN_SQL: &str = StaticSql:
     "SELECT substr(snapshot_id,1,17) FROM ops_assignment_execution_snapshots WHERE workspace_id=?1 AND (goal_id=?2 OR node_id=?2) ORDER BY committed_at_ms ASC, snapshot_id ASC LIMIT ?3",
 )
 .as_str();
-
-pub(super) const SELECT_SNAPSHOT_IDS_BY_WORKSPACE_AND_SCOPE_SQL: &str = StaticSql::dml(
-    "SELECT substr(snapshot_id,1,17) FROM ops_assignment_execution_snapshots WHERE workspace_id=?1 AND goal_id=?2 AND dag_revision=?3 AND node_id=?4 ORDER BY committed_at_ms ASC, snapshot_id ASC LIMIT ?5",
-)
-.as_str();

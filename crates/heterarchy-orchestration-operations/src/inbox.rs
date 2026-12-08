@@ -14,7 +14,7 @@ use forge_domain::{
     ActivityId, AgentDisplayName, AgentInstanceId, AgentSessionId, AuthenticatedPrincipal,
     InboxReceiptRevision, TimestampMillis, WorkspaceId,
 };
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use crate::pg_db::{Connection, OptionalExtension, TransactionBehavior, params};
 use uuid::Uuid;
 
 const MAX_INBOX_RESULTS: u32 = 64;
@@ -347,7 +347,7 @@ fn entry_by_event(
 }
 
 fn decode_entry(
-    row: &rusqlite::Row<'_>,
+    row: &crate::pg_db::Row<'_>,
     target: LogicalInboxTarget,
     recipient: &ReadyLogicalBinding,
 ) -> Result<LogicalInboxEntry, OperationsError> {
@@ -380,6 +380,6 @@ fn decode_entry(
     })
 }
 
-fn to_sql_error(error: OperationsError) -> rusqlite::Error {
-    rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Blob, Box::new(error))
+fn to_sql_error(error: OperationsError) -> crate::pg_db::Error {
+    crate::pg_db::Error::FromSqlConversionFailure(0, crate::pg_db::types::Type::Blob, Box::new(error))
 }

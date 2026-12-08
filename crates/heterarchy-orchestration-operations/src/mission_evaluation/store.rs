@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use forge_domain::{AgentSessionId, WorkspaceId};
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use crate::pg_db::{OptionalExtension, Transaction, TransactionBehavior, params};
 use uuid::Uuid;
 
 use crate::{
@@ -311,7 +311,7 @@ fn insert_request(
 }
 
 fn load_request(
-    connection: &rusqlite::Connection,
+    connection: &crate::pg_db::Connection,
     request_id: Uuid,
 ) -> Result<Option<RequestReceipt>, OperationsError> {
     let raw = connection
@@ -415,7 +415,7 @@ fn commit_read(tx: Transaction<'_>, destination: Uuid) -> Result<(), OperationsE
 }
 
 fn ensure_workspace(
-    tx: &rusqlite::Connection,
+    tx: &crate::pg_db::Connection,
     workspace_id: WorkspaceId,
 ) -> Result<(), OperationsError> {
     if workspace_id.into_uuid().is_nil() {
@@ -492,7 +492,7 @@ fn request_matches(
 }
 
 fn verify_stored_request(
-    connection: &rusqlite::Connection,
+    connection: &crate::pg_db::Connection,
     request_id: Uuid,
     operation: RequestOperation,
     workspace_id: WorkspaceId,
@@ -557,14 +557,14 @@ impl RawMission {
 }
 
 fn load_mission(
-    connection: &rusqlite::Connection,
+    connection: &crate::pg_db::Connection,
     mission_id: MissionId,
 ) -> Result<Option<MissionRecord>, OperationsError> {
     Ok(load_mission_with_request(connection, mission_id)?.map(|(record, _request_id)| record))
 }
 
 fn load_mission_with_request(
-    connection: &rusqlite::Connection,
+    connection: &crate::pg_db::Connection,
     mission_id: MissionId,
 ) -> Result<Option<(MissionRecord, Uuid)>, OperationsError> {
     let raw = connection
@@ -600,7 +600,7 @@ fn load_mission_with_request(
 }
 
 pub(super) fn create_mission(
-    connection: &mut rusqlite::Connection,
+    connection: &mut crate::pg_db::Connection,
     destination: Uuid,
     command: &MissionCreateCommand,
 ) -> Result<MissionCreateOutcome, OperationsError> {
@@ -691,7 +691,7 @@ pub(super) fn create_mission(
 }
 
 pub(super) fn read_mission(
-    connection: &rusqlite::Connection,
+    connection: &crate::pg_db::Connection,
     destination: Uuid,
     workspace_id: WorkspaceId,
     mission_id: MissionId,
@@ -778,7 +778,7 @@ impl RawObligation {
 }
 
 fn load_obligation(
-    connection: &rusqlite::Connection,
+    connection: &crate::pg_db::Connection,
     obligation_id: MissionObligationId,
 ) -> Result<Option<MissionObligationRecord>, OperationsError> {
     Ok(
@@ -788,7 +788,7 @@ fn load_obligation(
 }
 
 fn load_obligation_with_request(
-    connection: &rusqlite::Connection,
+    connection: &crate::pg_db::Connection,
     obligation_id: MissionObligationId,
 ) -> Result<Option<(MissionObligationRecord, Uuid)>, OperationsError> {
     let raw = connection
@@ -911,7 +911,7 @@ fn require_current_mission(
 }
 
 pub(super) fn record_obligation(
-    connection: &mut rusqlite::Connection,
+    connection: &mut crate::pg_db::Connection,
     destination: Uuid,
     command: &MissionObligationRecordCommand,
 ) -> Result<MissionObligationRecordOutcome, OperationsError> {
@@ -1020,7 +1020,7 @@ pub(super) fn record_obligation(
 }
 
 pub(super) fn read_obligation(
-    connection: &rusqlite::Connection,
+    connection: &crate::pg_db::Connection,
     destination: Uuid,
     workspace_id: WorkspaceId,
     obligation_id: MissionObligationId,
@@ -1079,7 +1079,7 @@ impl RawPlanHead {
 }
 
 fn load_plan_head_by_id(
-    connection: &rusqlite::Connection,
+    connection: &crate::pg_db::Connection,
     plan_id: MissionEvaluationPlanId,
 ) -> Result<Option<PlanHead>, OperationsError> {
     let raw = connection
@@ -1120,7 +1120,7 @@ struct RawPlanVersion {
 }
 
 fn load_plan_version_by_revision(
-    connection: &rusqlite::Connection,
+    connection: &crate::pg_db::Connection,
     plan_id: MissionEvaluationPlanId,
     revision: u64,
 ) -> Result<Option<MissionEvaluationPlanVersion>, OperationsError> {
@@ -1138,7 +1138,7 @@ fn load_plan_version_by_revision(
 }
 
 fn load_plan_version_by_version_id(
-    connection: &rusqlite::Connection,
+    connection: &crate::pg_db::Connection,
     version_id: MissionEvaluationPlanVersionId,
 ) -> Result<Option<MissionEvaluationPlanVersion>, OperationsError> {
     Ok(
@@ -1148,7 +1148,7 @@ fn load_plan_version_by_version_id(
 }
 
 fn load_plan_version_by_version_id_with_request(
-    connection: &rusqlite::Connection,
+    connection: &crate::pg_db::Connection,
     version_id: MissionEvaluationPlanVersionId,
 ) -> Result<Option<(MissionEvaluationPlanVersion, Uuid)>, OperationsError> {
     let raw = connection
@@ -1162,7 +1162,7 @@ fn load_plan_version_by_version_id_with_request(
         .transpose()
 }
 
-fn raw_plan_version(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawPlanVersion> {
+fn raw_plan_version(row: &crate::pg_db::Row<'_>) -> crate::pg_db::Result<RawPlanVersion> {
     Ok(RawPlanVersion {
         plan_id: row.get(0)?,
         workspace_id: row.get(1)?,
@@ -1190,7 +1190,7 @@ struct RawPlanCohortEntry {
 }
 
 fn decode_plan_version(
-    connection: &rusqlite::Connection,
+    connection: &crate::pg_db::Connection,
     raw: RawPlanVersion,
 ) -> Result<(MissionEvaluationPlanVersion, Uuid), OperationsError> {
     let plan_id = MissionEvaluationPlanId::from_uuid(decode_uuid(
@@ -1263,7 +1263,7 @@ fn decode_plan_version(
 }
 
 fn load_plan_cohort(
-    connection: &rusqlite::Connection,
+    connection: &crate::pg_db::Connection,
     plan_id: MissionEvaluationPlanId,
     workspace_id: WorkspaceId,
     mission_id: MissionId,
@@ -1357,7 +1357,7 @@ const SELECT_COHORT_OBLIGATION_WEIGHT_SQL: &str = crate::static_sql::StaticSql::
 .as_str();
 
 fn load_plan_cohort_weights(
-    connection: &rusqlite::Connection,
+    connection: &crate::pg_db::Connection,
     workspace_id: WorkspaceId,
     mission_id: MissionId,
     cohort: &[MissionEvaluationPlanObligationInput],
@@ -1416,7 +1416,7 @@ fn same_plan_command(
 }
 
 fn plan_has_started(
-    connection: &rusqlite::Connection,
+    connection: &crate::pg_db::Connection,
     plan_id: MissionEvaluationPlanId,
 ) -> Result<bool, OperationsError> {
     Ok(connection.query_row(
@@ -1505,7 +1505,7 @@ fn prepare_plan_publication(
 }
 
 pub(super) fn publish_plan(
-    connection: &mut rusqlite::Connection,
+    connection: &mut crate::pg_db::Connection,
     destination: Uuid,
     command: &MissionEvaluationPlanPublishCommand,
 ) -> Result<MissionEvaluationPlanPublishOutcome, OperationsError> {
@@ -1653,7 +1653,7 @@ fn insert_plan_cohort(
 }
 
 pub(crate) fn frozen_plan_in_transaction(
-    connection: &rusqlite::Connection,
+    connection: &crate::pg_db::Connection,
     workspace_id: WorkspaceId,
     plan_id: MissionEvaluationPlanId,
     revision: u64,
@@ -1701,7 +1701,7 @@ pub(crate) fn frozen_plan_in_transaction(
 }
 
 pub(super) fn read_plan_version(
-    connection: &rusqlite::Connection,
+    connection: &crate::pg_db::Connection,
     destination: Uuid,
     workspace_id: WorkspaceId,
     plan_id: MissionEvaluationPlanId,
@@ -1777,7 +1777,7 @@ impl RawPlanStart {
 }
 
 fn load_plan_start(
-    connection: &rusqlite::Connection,
+    connection: &crate::pg_db::Connection,
     plan_id: MissionEvaluationPlanId,
 ) -> Result<Option<MissionEvaluationPlanStartRecord>, OperationsError> {
     let raw = connection
@@ -1828,7 +1828,7 @@ fn load_plan_start(
 }
 
 pub(super) fn start_plan(
-    connection: &mut rusqlite::Connection,
+    connection: &mut crate::pg_db::Connection,
     destination: Uuid,
     command: &MissionEvaluationPlanStartCommand,
     trusted_now_ms: impl FnOnce() -> Result<i64, OperationsError>,
@@ -1965,7 +1965,7 @@ fn start_new_plan(
 }
 
 pub(super) fn read_plan_start(
-    connection: &rusqlite::Connection,
+    connection: &crate::pg_db::Connection,
     destination: Uuid,
     workspace_id: WorkspaceId,
     plan_id: MissionEvaluationPlanId,
@@ -1987,7 +1987,7 @@ pub(super) fn read_plan_start(
 }
 
 pub(super) fn read_request_record(
-    connection: &rusqlite::Connection,
+    connection: &crate::pg_db::Connection,
     destination: Uuid,
     workspace_id: WorkspaceId,
     request_id: Uuid,
@@ -2014,7 +2014,7 @@ pub(super) fn read_request_record(
 }
 
 pub(super) fn read_request_record_for_actor(
-    connection: &rusqlite::Connection,
+    connection: &crate::pg_db::Connection,
     destination: Uuid,
     workspace_id: WorkspaceId,
     request_id: Uuid,
@@ -2048,7 +2048,7 @@ pub(super) fn read_request_record_for_actor(
 }
 
 fn request_record_from_receipt(
-    connection: &rusqlite::Connection,
+    connection: &crate::pg_db::Connection,
     request_id: Uuid,
     workspace_id: WorkspaceId,
     receipt: &RequestReceipt,

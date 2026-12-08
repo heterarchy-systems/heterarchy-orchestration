@@ -1,7 +1,7 @@
 //! Exact readback for one frozen-subject leadership ballot.
 
 use forge_domain::WorkspaceId;
-use rusqlite::{OptionalExtension, params};
+use crate::pg_db::{OptionalExtension, params};
 use uuid::Uuid;
 
 use crate::{
@@ -476,7 +476,7 @@ mod tests {
         fixture
             .catalog
             .connection
-            .execute_batch("PRAGMA ignore_check_constraints=ON;")?;
+            .drop_check_constraints_for_test("ops_election_subject_ballots")?;
 
         fixture.catalog.connection.execute(
             "UPDATE ops_election_subject_ballots SET cast_by_participant_id=zeroblob(16) WHERE election_id=?1",
@@ -520,10 +520,6 @@ mod tests {
                 .leadership_ballot(workspace, election_id, participant),
             Err(OperationsError::Corrupt("leadership ballot timestamp"))
         ));
-        fixture
-            .catalog
-            .connection
-            .execute_batch("PRAGMA ignore_check_constraints=OFF;")?;
 
         let root = fixture.root.clone();
         drop(fixture);

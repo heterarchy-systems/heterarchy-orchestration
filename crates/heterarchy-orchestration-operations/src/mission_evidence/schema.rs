@@ -1,4 +1,4 @@
-use rusqlite::Connection;
+use crate::pg_db::Connection;
 
 use crate::OperationsError;
 

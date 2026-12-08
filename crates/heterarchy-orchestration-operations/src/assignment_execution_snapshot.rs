@@ -17,7 +17,7 @@ use forge_domain::{
 use heterarchy_orchestration_sessions::{
     AgentProfileId, AgentProfileRevision, CliEngine, ExecutionPreference, RolePromptDigest,
 };
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use crate::pg_db::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -25,7 +25,7 @@ use crate::sqlite_codecs::{
     decode_bool_flag, decode_non_nil_uuid, decode_non_zero_digest, decode_positive_u64,
     finalize_operation_commit, hash_str,
 };
-use crate::{OperationsCatalog, OperationsError, SwarmRunRecord};
+use crate::{DagRunRecord, OperationsCatalog, OperationsError};
 
 /// Maximum timeout duration accepted for startup, execution, or termination grace (`24h`).
 pub const MAX_EXECUTION_TIMEOUT_MS: u64 = 86_400_000;
@@ -52,8 +52,7 @@ use sql::{
     SELECT_IN_FLIGHT_LEDGERS_BY_WORKSPACE_SQL, SELECT_LATEST_SNAPSHOTS_BY_SCOPE_SQL,
     SELECT_LEDGER_BY_ATTEMPT_SQL, SELECT_LEDGER_BY_SNAPSHOT_ID_SQL, SELECT_SNAPSHOT_BY_ATTEMPT_SQL,
     SELECT_SNAPSHOT_BY_REQUEST_ID_SQL, SELECT_SNAPSHOT_BY_SNAPSHOT_ID_SQL,
-    SELECT_SNAPSHOT_IDS_BY_WORKSPACE_AND_RUN_SQL, SELECT_SNAPSHOT_IDS_BY_WORKSPACE_AND_SCOPE_SQL,
-    UPDATE_LAUNCH_LEDGER_STATE_SQL,
+    SELECT_SNAPSHOT_IDS_BY_WORKSPACE_AND_RUN_SQL, UPDATE_LAUNCH_LEDGER_STATE_SQL,
 };
 
 /// Latest committed execution snapshot reference `(snapshot_id, attempt)` for one
@@ -1302,13 +1301,13 @@ impl OperationsCatalog {
     }
 
     /// Resolve the latest committed `(snapshot_id, attempt)` per member (`assignment_id`)
-    /// for a [`SwarmRunRecord`] using its canonical execution-snapshot scope.
+    /// for a [`DagRunRecord`] using its canonical execution-snapshot scope.
     ///
     /// # Errors
     /// Returns [`OperationsError`] on invalid IDs or SQLite read / corruption failures.
-    pub fn list_latest_swarm_member_snapshots(
+    pub fn list_latest_dag_run_member_snapshots(
         &self,
-        run: &SwarmRunRecord,
+        run: &DagRunRecord,
     ) -> Result<BTreeMap<Uuid, LatestExecutionSnapshot>, OperationsError> {
         let (goal_id, dag_revision, node_id) = run.execution_snapshot_scope();
         self.list_latest_execution_snapshots_for_scope(
@@ -1319,27 +1318,20 @@ impl OperationsCatalog {
         )
     }
 
-    /// List all committed `snapshot_id`s associated with a Swarm or DAG run inside `workspace_id`.
+    /// List all committed `snapshot_id`s associated with a DAG run inside `workspace_id`.
     ///
-    /// Matches `goal_id = swarm_run_id OR node_id = swarm_run_id`, and additionally includes
-    /// snapshots bound to a hybrid `DagNodeHybrid` run's canonical scope when such a Swarm run
-    /// exists in `workspace_id`.
+    /// Matches `goal_id = dag_run_id OR node_id = dag_run_id`.
     ///
     /// # Errors
     /// Rejects nil identifiers, oversized result sets, or SQLite read / corruption failures.
     pub fn list_execution_snapshot_ids_for_run(
         &self,
         workspace_id: WorkspaceId,
-        swarm_run_id: Uuid,
+        dag_run_id: Uuid,
     ) -> Result<Vec<Uuid>, OperationsError> {
-        if workspace_id.into_uuid().is_nil() || swarm_run_id.is_nil() {
+        if workspace_id.into_uuid().is_nil() || dag_run_id.is_nil() {
             return Err(OperationsError::Bounds("purge run snapshot scope identity"));
         }
-        let hybrid_scope = match self.get_swarm_run_snapshot(workspace_id, swarm_run_id) {
-            Ok(Some(snapshot)) => Some(snapshot.run().execution_snapshot_scope()),
-            Err(crate::swarm::SwarmError::Operations(err)) => return Err(err),
-            Ok(None) | Err(_) => None,
-        };
         let tx = self.connection.unchecked_transaction()?;
         let mut resolved = BTreeSet::new();
         {
@@ -1348,7 +1340,7 @@ impl OperationsCatalog {
                 .query_map(
                     params![
                         workspace_id.into_uuid().as_bytes(),
-                        swarm_run_id.as_bytes(),
+                        dag_run_id.as_bytes(),
                         MAX_PURGE_RUN_SNAPSHOT_ROWS + 1,
                     ],
                     |row| row.get(0),
@@ -1359,30 +1351,6 @@ impl OperationsCatalog {
             }
             for bytes in rows {
                 resolved.insert(decode_non_nil_uuid(&bytes, "purge run snapshot_id")?);
-            }
-        }
-        if let Some((goal_id, dag_revision, node_id)) = hybrid_scope
-            && goal_id.into_uuid() != swarm_run_id
-            && node_id.into_uuid() != swarm_run_id
-        {
-            let mut stmt = tx.prepare(SELECT_SNAPSHOT_IDS_BY_WORKSPACE_AND_SCOPE_SQL)?;
-            let rows: Vec<Vec<u8>> = stmt
-                .query_map(
-                    params![
-                        workspace_id.into_uuid().as_bytes(),
-                        goal_id.into_uuid().as_bytes(),
-                        dag_revision.get(),
-                        node_id.into_uuid().as_bytes(),
-                        MAX_PURGE_RUN_SNAPSHOT_ROWS + 1,
-                    ],
-                    |row| row.get(0),
-                )?
-                .collect::<Result<Vec<_>, _>>()?;
-            if i64::try_from(rows.len()).is_ok_and(|len| len > MAX_PURGE_RUN_SNAPSHOT_ROWS) {
-                return Err(OperationsError::Bounds("purge hybrid scope snapshot rows"));
-            }
-            for bytes in rows {
-                resolved.insert(decode_non_nil_uuid(&bytes, "purge scope snapshot_id")?);
             }
         }
         crate::catalog::commit_read(tx, self.destination)?;
@@ -1401,16 +1369,16 @@ impl OperationsCatalog {
         &self,
         workspace_id: WorkspaceId,
         explicit_ids: &[Uuid],
-        swarm_run_id: Option<Uuid>,
+        dag_run_id: Option<Uuid>,
     ) -> Result<Vec<Uuid>, OperationsError> {
         if workspace_id.into_uuid().is_nil()
             || explicit_ids.iter().any(Uuid::is_nil)
-            || swarm_run_id.is_some_and(|id| id.is_nil())
+            || dag_run_id.is_some_and(|id| id.is_nil())
         {
             return Err(OperationsError::Bounds("purge snapshot identity"));
         }
         let mut resolved = BTreeSet::new();
-        if let Some(run_id) = swarm_run_id {
+        if let Some(run_id) = dag_run_id {
             for id in self.list_execution_snapshot_ids_for_run(workspace_id, run_id)? {
                 resolved.insert(id);
             }
@@ -2015,7 +1983,7 @@ struct RawLedgerRow {
     provider_reported_model: Option<String>,
 }
 
-fn read_raw_ledger_row(row: &Row<'_>) -> rusqlite::Result<RawLedgerRow> {
+fn read_raw_ledger_row(row: &Row<'_>) -> crate::pg_db::Result<RawLedgerRow> {
     Ok(RawLedgerRow {
         snapshot_id: row.get(0)?,
         workspace_id: row.get(1)?,
@@ -2223,7 +2191,7 @@ struct RawSnapshotRow {
     committed_at_ms: i64,
 }
 
-fn read_raw_snapshot_row(row: &Row<'_>) -> rusqlite::Result<RawSnapshotRow> {
+fn read_raw_snapshot_row(row: &Row<'_>) -> crate::pg_db::Result<RawSnapshotRow> {
     Ok(RawSnapshotRow {
         snapshot_id: row.get(0)?,
         payload_digest: row.get(1)?,

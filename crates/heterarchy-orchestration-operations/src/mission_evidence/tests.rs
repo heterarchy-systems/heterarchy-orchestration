@@ -16,7 +16,7 @@ use forge_domain::{
     EvaluationT1CoverageMember, ForgeBackendId, OrchestrationIssuerId, TimestampMillis,
     WorkspaceId,
 };
-use rusqlite::params;
+use crate::pg_db::params;
 use uuid::Uuid;
 
 use crate::{
@@ -572,7 +572,7 @@ impl Fixture {
     }
 
     fn close_catalog(&mut self) -> Result<(), Box<dyn Error>> {
-        let placeholder = rusqlite::Connection::open_in_memory()?;
+        let placeholder = crate::pg_db::Connection::open_in_memory()?;
         let connection = std::mem::replace(&mut self.catalog.connection, placeholder);
         drop(connection);
         Ok(())

@@ -1,5 +1,5 @@
 use crate::OperationsError;
-use forge_persistence::{AgentOperationsExportCursor as Cursor, AgentOperationsInboxKey};
+use forge_wire::persistence::{AgentOperationsExportCursor as Cursor, AgentOperationsInboxKey};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 #[derive(Serialize, Deserialize)]

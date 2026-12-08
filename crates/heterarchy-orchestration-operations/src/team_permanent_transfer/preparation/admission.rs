@@ -1,7 +1,7 @@
 //! Current authority and narrowly scoped admission barriers for preparation.
 
 use forge_domain::{AgentSessionId, WorkspaceId};
-use rusqlite::{Connection, Transaction, params};
+use crate::pg_db::{Connection, Transaction, params};
 use uuid::Uuid;
 
 use super::super::{

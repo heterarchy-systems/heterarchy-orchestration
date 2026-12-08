@@ -799,7 +799,7 @@ fn concurrent_preparations_for_one_transfer_commit_one_complete_barrier() -> Tes
 }
 
 fn team_member_counts(
-    connection: &rusqlite::Connection,
+    connection: &crate::pg_db::Connection,
     workspace: WorkspaceId,
     team: Uuid,
 ) -> PreparationResult<(i64, i64)> {

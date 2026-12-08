@@ -2,7 +2,7 @@ use super::*;
 use crate::LeadershipScope;
 use crate::{LeadershipConfirmIntentState, PrepareLeadershipConfirmCommand, TeamRetireCommand};
 use forge_domain::{ActivityId, AgentInstanceId, AgentSessionId, TimestampMillis, WorkspaceId};
-use rusqlite::params;
+use crate::pg_db::params;
 use std::path::PathBuf;
 use uuid::Uuid;
 
@@ -33,6 +33,7 @@ pub(crate) fn fixture(seed: u128) -> Result<Fixture, Box<dyn std::error::Error>>
     let leader_participation = Uuid::from_u128(seed + 0x230);
     let candidate_participation = Uuid::from_u128(seed + 0x231);
     let mut catalog = OperationsCatalog::open(&root.join("catalog.sqlite3"), destination)?;
+    catalog.set_agent_recall_runtime_enabled(true)?;
 
     catalog.connection.execute(
         "INSERT INTO ops_imports(migration_id,workspace_id,destination_id,source_revision,phase,next_cursor,page_count,record_count,import_digest,verified_pages,verify_digest) VALUES(?1,?2,?3,1,2,NULL,5,0,?4,5,?4)",
@@ -125,14 +126,14 @@ fn exact_statement_readback(
 }
 
 fn seed_workspace_teams(
-    connection: &rusqlite::Connection,
+    connection: &crate::pg_db::Connection,
     workspace: WorkspaceId,
     seed: u128,
     leader: Uuid,
     candidate: Uuid,
     leader_participation: Uuid,
     candidate_participation: Uuid,
-) -> rusqlite::Result<()> {
+) -> crate::pg_db::Result<()> {
     for (team_offset, team_leader, assignment_offset) in
         [(0x60, leader, 0x70), (0x61, candidate, 0x71)]
     {
@@ -317,7 +318,7 @@ fn insert_workspace_receipt(
     election_id: Option<Uuid>,
     participant: Uuid,
     recorded_at_ms: i64,
-) -> rusqlite::Result<()> {
+) -> crate::pg_db::Result<()> {
     let ordinal: i64 = fixture.catalog.connection.query_row(
         "SELECT COALESCE(MAX(receipt_ordinal),0)+1 FROM ops_leadership_receipts WHERE workspace_id=?1 AND scope_kind=0 AND activity_id=zeroblob(16) AND team_id=zeroblob(16)",
         params![fixture.workspace.into_uuid().as_bytes()],
@@ -345,7 +346,7 @@ fn insert_workspace_election_receipt(
     elected: Uuid,
     receipt_kind: &str,
     recorded_at_ms: i64,
-) -> rusqlite::Result<()> {
+) -> crate::pg_db::Result<()> {
     fixture.catalog.connection.execute(
         "INSERT INTO ops_leadership_elections(election_id,workspace_id,scope_kind,activity_id,team_id,kind,state,incumbent_participant_id,candidate_participant_id,ballot_deadline_ms,elected_participant_id,tally_yes,tally_no,tally_abstain,created_at_ms,closed_at_ms) VALUES(?1,?2,0,NULL,NULL,'RECALL','CLOSED_ELECTED',?3,?4,?5,?4,1,0,0,?6,?5)",
         params![
@@ -374,7 +375,7 @@ fn insert_profile_session_alias(
     session_id: Uuid,
     request_id: Uuid,
     mapped_at_ms: i64,
-) -> rusqlite::Result<()> {
+) -> crate::pg_db::Result<()> {
     fixture.catalog.connection.execute(
         "INSERT INTO ops_logical_members(workspace_id,participant_id,session_id,principal_kind,principal_id,display_name,declared_role,transport_kind,membership_revision,created_at_ms) VALUES(?1,?2,?3,0,NULL,'profile alias','worker',1,1,?4)",
         params![
@@ -406,7 +407,7 @@ fn insert_election_candidate_subject(
     candidate_participant_id: Uuid,
     candidate_subject_id: Uuid,
     profile_id: Uuid,
-) -> rusqlite::Result<()> {
+) -> crate::pg_db::Result<()> {
     fixture.catalog.connection.execute(
         "INSERT INTO ops_election_work_credit_snapshots(election_id,workspace_id,team_id,candidate_participant_id,subject_kind,subject_id,agent_profile_id,participation_revision,subject_revision,source_participant_count,window_ms,evaluated_at_ms,candidate_total_credits,workspace_total_credits,workspace_arithmetic_mean,mean_remainder_numerator,mean_subject_count,qualified,snapshot_digest) VALUES(?1,?2,NULL,?3,0,?4,?5,1,1,2,10000,?6,6,6,6,0,1,1,?7)",
         params![
@@ -426,7 +427,7 @@ fn insert_review_incumbent_identity_witness(
     fixture: &Fixture,
     seed: u128,
     election_id: Uuid,
-) -> rusqlite::Result<()> {
+) -> crate::pg_db::Result<()> {
     let profile = Uuid::from_u128(seed + 0x130);
     let session = Uuid::from_u128(seed + 0x20);
     let activity = Uuid::from_u128(seed + 3);
@@ -457,7 +458,7 @@ fn insert_election_incumbent_participation_source(
     election_id: Uuid,
     alias_participant_id: Uuid,
     profile_id: Uuid,
-) -> rusqlite::Result<()> {
+) -> crate::pg_db::Result<()> {
     fixture.catalog.connection.execute(
         "INSERT INTO ops_election_subject_cutovers(election_id,workspace_id,scope_kind,activity_id,team_id,source_leadership_revision,result_leadership_revision,subject_revision,source_participant_count,voter_subject_count,electorate_digest,created_at_ms) VALUES(?1,?2,0,NULL,NULL,1,2,1,2,1,?3,?4)",
         params![
@@ -1976,6 +1977,93 @@ fn preparing_team_confirmation_cancels_an_open_workspace_vote_before_remote_effe
         .ok_or("Workspace missing")?;
     assert_eq!(restored.state(), crate::LeadershipState::Active);
     assert!(restored.current_election().is_none());
+    drop(fixture.catalog);
+    std::fs::remove_dir_all(fixture.root)?;
+    Ok(())
+}
+
+#[test]
+fn recall_request_fails_closed_when_voter_runtime_gate_is_disabled_and_preserves_replay()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut fixture = fixture(0x9f00)?;
+    fixture.catalog.set_agent_recall_runtime_enabled(false)?;
+    let scope = LeadershipScope::workspace(fixture.workspace);
+    let current_rev = fixture
+        .catalog
+        .leadership_scope_view(scope, NOW)?
+        .ok_or("workspace leadership missing")?
+        .leadership_revision();
+    let command = LeadershipReviewCommand {
+        request_id: Uuid::from_u128(0x9f11),
+        scope,
+        expected_revision: current_rev,
+        actor: fixture.candidate_actor,
+        candidate_participant_id: fixture.candidate,
+        reason: "verify INV-R5 recall gate".to_owned(),
+        now_ms: NOW,
+    };
+    assert!(matches!(
+        fixture.catalog.request_leadership_review(command.clone()),
+        Err(OperationsError::Conflict(
+            "leadership recall runtime disabled"
+        ))
+    ));
+
+    fixture.catalog.set_agent_recall_runtime_enabled(true)?;
+    let created = fixture.catalog.request_leadership_review(command.clone())?;
+    assert!(!created.replay());
+
+    fixture.catalog.set_agent_recall_runtime_enabled(false)?;
+    let replayed = fixture.catalog.request_leadership_review(command)?;
+    assert!(replayed.replay());
+    assert_eq!(replayed.election_id(), created.election_id());
+
+    drop(fixture.catalog);
+    std::fs::remove_dir_all(fixture.root)?;
+    Ok(())
+}
+
+#[test]
+fn operator_failover_and_vacate_enforce_state_and_live_intent_guards()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut fixture = fixture(0x9f40)?;
+    let scope = LeadershipScope::workspace(fixture.workspace);
+    let initial = fixture
+        .catalog
+        .leadership_scope_view(scope, NOW)?
+        .ok_or("workspace leadership missing")?;
+    assert!(matches!(
+        fixture.catalog.mark_vacant(crate::MarkVacantCommand {
+            scope,
+            expected_revision: initial.leadership_revision(),
+            now_ms: NOW + 1,
+        }),
+        Err(OperationsError::Conflict("leadership not failed over"))
+    ));
+
+    let failed_over = fixture.catalog.mark_failover(crate::MarkFailoverCommand {
+        scope,
+        expected_revision: initial.leadership_revision(),
+        reason: crate::LeadershipFailoverReason::OperatorDemanded,
+        now_ms: NOW + 2,
+    })?;
+    assert_eq!(
+        failed_over.state(),
+        crate::LeadershipState::FailoverRequired
+    );
+    assert_eq!(
+        failed_over.leader_participant_id(),
+        initial.leader_participant_id()
+    );
+
+    let vacated = fixture.catalog.mark_vacant(crate::MarkVacantCommand {
+        scope,
+        expected_revision: failed_over.leadership_revision(),
+        now_ms: NOW + 3,
+    })?;
+    assert_eq!(vacated.state(), crate::LeadershipState::Vacant);
+    assert!(vacated.leader_participant_id().is_none());
+
     drop(fixture.catalog);
     std::fs::remove_dir_all(fixture.root)?;
     Ok(())

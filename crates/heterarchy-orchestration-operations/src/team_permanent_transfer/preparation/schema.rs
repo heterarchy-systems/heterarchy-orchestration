@@ -1,7 +1,7 @@
 //! Single DDL authority for immutable permanent-transfer preparation records.
 
 use crate::OperationsError;
-use rusqlite::Connection;
+use crate::pg_db::Connection;
 
 pub(crate) const MAX_PAYLOAD: usize = 262_144;
 

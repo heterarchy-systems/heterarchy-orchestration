@@ -7,7 +7,7 @@ use forge_domain::{
     ActivityId, AgentInstanceId, AgentSessionId, DagNodeId, DagRevisionNumber, GoalId,
     GoalRevision, TimestampMillis, WorkspaceId,
 };
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use crate::pg_db::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use uuid::Uuid;
 
 use crate::{
@@ -335,7 +335,7 @@ struct LegacyRetirementColumns {
 }
 
 impl LegacyRetirementColumns {
-    fn from_row(row: &rusqlite::Row<'_>, start: usize) -> rusqlite::Result<Self> {
+    fn from_row(row: &crate::pg_db::Row<'_>, start: usize) -> crate::pg_db::Result<Self> {
         Ok(Self {
             request_id: row.get(start)?,
             retired_at: row.get(start + 1)?,

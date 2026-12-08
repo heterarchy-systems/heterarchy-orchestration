@@ -10,7 +10,7 @@ mod sql;
 use std::collections::BTreeSet;
 
 use forge_domain::WorkspaceId;
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use crate::pg_db::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -840,7 +840,7 @@ fn load_registry_row(
     raw.map(decode_registry_row).transpose()
 }
 
-fn read_raw_registry_row(row: &Row<'_>) -> rusqlite::Result<RawRegistryRow> {
+fn read_raw_registry_row(row: &Row<'_>) -> crate::pg_db::Result<RawRegistryRow> {
     Ok(RawRegistryRow {
         workspace_id: row.get(0)?,
         state: row.get(1)?,

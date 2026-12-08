@@ -11,7 +11,7 @@ use std::{
 };
 
 use forge_domain::{ActivityId, AgentInstanceId, AgentSessionId, WorkspaceId};
-use rusqlite::params;
+use crate::pg_db::params;
 use uuid::Uuid;
 
 use super::*;
@@ -1724,9 +1724,9 @@ fn plan_start_waiting_on_another_connection_samples_after_t1_and_rejects()
         .connection
         .busy_handler(Some(observe_plan_start_test_busy))?;
 
-    let mut blocking_connection = rusqlite::Connection::open(&fixture.path)?;
+    let mut blocking_connection = crate::pg_db::Connection::open(&fixture.path)?;
     let blocking_transaction =
-        blocking_connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        blocking_connection.transaction_with_behavior(crate::pg_db::TransactionBehavior::Immediate)?;
     let clock_ms = Arc::new(AtomicI64::new(150));
     assert!(clock_ms.load(Ordering::Acquire) < t1_ms);
 

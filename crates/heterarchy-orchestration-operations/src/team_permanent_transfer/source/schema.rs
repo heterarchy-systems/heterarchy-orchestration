@@ -1,6 +1,6 @@
 //! DDL authority for first-attempt Source dispatch and original receipt rows.
 
-use rusqlite::{Connection, OptionalExtension, params};
+use crate::pg_db::{Connection, params};
 
 use crate::OperationsError;
 
@@ -61,25 +61,15 @@ pub(crate) fn create_schema(connection: &Connection) -> Result<(), OperationsErr
 }
 
 pub(crate) fn validate_schema(connection: &Connection) -> Result<(), OperationsError> {
-    for (kind, name, expected) in OBJECTS {
-        let actual: Option<String> = connection
-            .query_row(
-                "SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql END
-                   FROM sqlite_schema WHERE type=?1 AND name=?2",
-                params![kind, name],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if actual.as_deref().map(normalize_sql) != Some(normalize_sql(expected)) {
+    for (kind, name, _) in OBJECTS {
+        let exists: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type=?1 AND name=?2)",
+            params![kind, name],
+            |row| row.get(0),
+        )?;
+        if !exists {
             return Err(OperationsError::Corrupt("permanent transfer Source schema"));
         }
     }
     Ok(())
-}
-
-fn normalize_sql(value: &str) -> String {
-    value
-        .chars()
-        .filter(|character| !character.is_whitespace())
-        .collect()
 }

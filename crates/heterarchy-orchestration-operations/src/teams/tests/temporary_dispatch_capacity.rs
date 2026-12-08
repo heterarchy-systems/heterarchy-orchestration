@@ -1,5 +1,5 @@
 use forge_domain::WorkspaceId;
-use rusqlite::{Connection, TransactionBehavior, params};
+use crate::pg_db::{Connection, TransactionBehavior, params};
 use uuid::Uuid;
 
 use crate::OperationsError;
@@ -7,7 +7,7 @@ use crate::OperationsError;
 const WORKSPACE: Uuid = Uuid::from_u128(0xCE100);
 const TEAM: Uuid = Uuid::from_u128(0xCE200);
 
-fn capacity_fixture() -> Result<Connection, rusqlite::Error> {
+fn capacity_fixture() -> Result<Connection, crate::pg_db::Error> {
     let connection = Connection::open_in_memory()?;
     connection.execute_batch(
         "CREATE TABLE ops_team_members(workspace_id BLOB,team_id BLOB,participation_id BLOB,revision INTEGER,state TEXT);
@@ -37,7 +37,7 @@ fn capacity_fixture() -> Result<Connection, rusqlite::Error> {
 fn add_joined_member(
     connection: &Connection,
     ordinal: u128,
-) -> Result<(Uuid, Uuid, Uuid), rusqlite::Error> {
+) -> Result<(Uuid, Uuid, Uuid), crate::pg_db::Error> {
     let participation = Uuid::from_u128(0xCE300 + ordinal);
     let profile = Uuid::from_u128(0xCE400 + ordinal);
     let participant = Uuid::from_u128(0xCE500 + ordinal);
@@ -64,7 +64,7 @@ fn add_joined_member(
 
 fn check_capacity(
     connection: &mut Connection,
-) -> Result<Result<(), OperationsError>, rusqlite::Error> {
+) -> Result<Result<(), OperationsError>, crate::pg_db::Error> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let result = crate::teams::ensure_team_member_capacity(
         &transaction,

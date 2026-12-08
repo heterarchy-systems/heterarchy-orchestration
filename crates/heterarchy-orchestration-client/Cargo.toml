@@ -1,0 +1,28 @@
+[package]
+name = "heterarchy-orchestration-client"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+base64.workspace = true
+forge-domain = { path = "../../../heterarchy-forge/crates/forge-domain" }
+forge-wire = { path = "../../../heterarchy-forge/crates/forge-wire" }
+heterarchy-orchestration-auth = { path = "../heterarchy-orchestration-auth" }
+heterarchy-orchestration-backend = { path = "../heterarchy-orchestration-backend" }
+heterarchy-orchestration-operations = { path = "../heterarchy-orchestration-operations" }
+heterarchy-orchestration-runtime = { path = "../heterarchy-orchestration-runtime" }
+heterarchy-orchestration-sessions = { path = "../heterarchy-orchestration-sessions" }
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

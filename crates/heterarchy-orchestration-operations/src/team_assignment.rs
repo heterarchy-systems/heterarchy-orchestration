@@ -15,8 +15,10 @@ use forge_domain::{
     DagNodeId, DagRevisionNumber, GoalId, GoalRevision, RegisteredAgentAssignment, TimestampMillis,
     WorkspaceId,
 };
-use forge_persistence::{AgentAssignmentOfferSealAuthority, AgentAssignmentOfferSealSnapshot};
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use forge_wire::persistence::{
+    AgentAssignmentOfferSealAuthority, AgentAssignmentOfferSealSnapshot,
+};
+use crate::pg_db::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use uuid::Uuid;
 
 /// Maximum exact original serialized offer payload retained per affinity.
@@ -1552,7 +1554,7 @@ struct RawAffinityRow {
 }
 
 impl RawAffinityRow {
-    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+    fn from_row(row: &crate::pg_db::Row<'_>) -> crate::pg_db::Result<Self> {
         Ok(Self {
             identity: RawAffinityIdentity {
                 activity: row.get(0)?,
@@ -2040,7 +2042,7 @@ mod tests {
     use super::*;
     use crate::OperationalActor;
     use forge_domain::AgentAssignmentState;
-    use rusqlite::params;
+    use crate::pg_db::params;
     use std::{error::Error, fs};
 
     struct Fixture {

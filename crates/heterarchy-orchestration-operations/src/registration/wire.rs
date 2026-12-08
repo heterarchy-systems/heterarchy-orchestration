@@ -11,7 +11,7 @@ use forge_domain::{
     ActivityId, AgentDeclaredRole, AgentDisplayName, AgentInstanceId, AgentSessionId,
     AgentTransportKind, AuthenticatedPrincipal, DirectTokenId, OAuthGrantId, TimestampMillis,
 };
-use forge_persistence::AgentBindingReservationRequest;
+use forge_wire::persistence::AgentBindingReservationRequest;
 use uuid::Uuid;
 
 const MAGIC: [u8; 4] = *b"HREG";

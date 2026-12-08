@@ -1,5 +1,5 @@
 use forge_domain::{ActivityId, AgentInstanceId, AgentSessionId, TimestampMillis, WorkspaceId};
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use crate::pg_db::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use uuid::Uuid;
 
 use crate::{
@@ -641,7 +641,7 @@ pub(super) fn target_membership_authority(
 ) -> Result<TargetMembershipAuthority, OperationsError> {
     let (count, revision, participation, profile):
         (i64, i64, Option<Vec<u8>>, Option<Vec<u8>>) = transaction.query_row(
-        "SELECT COUNT(*),COALESCE(MIN(member.revision),0),MIN(member.participation_id),MIN(participation.agent_profile_id) FROM ops_team_members AS member JOIN ops_workspace_participations AS participation ON participation.workspace_id=member.workspace_id AND participation.participation_id=member.participation_id WHERE member.workspace_id=?1 AND member.team_id=?2 AND member.state='JOINED' AND (SELECT COUNT(*) FROM ops_workspace_participation_mappings AS target_mapping WHERE target_mapping.workspace_id=member.workspace_id AND target_mapping.participant_id=?3)=1 AND EXISTS(SELECT 1 FROM ops_workspace_participation_mappings AS target_mapping WHERE target_mapping.workspace_id=member.workspace_id AND target_mapping.participant_id=?3 AND target_mapping.participation_id=member.participation_id AND target_mapping.agent_profile_id=participation.agent_profile_id)",
+        "SELECT COUNT(*),COALESCE(MIN(member.revision),0),decode(MIN(encode(member.participation_id,'hex')),'hex'),decode(MIN(encode(participation.agent_profile_id,'hex')),'hex') FROM ops_team_members AS member JOIN ops_workspace_participations AS participation ON participation.workspace_id=member.workspace_id AND participation.participation_id=member.participation_id WHERE member.workspace_id=?1 AND member.team_id=?2 AND member.state='JOINED' AND (SELECT COUNT(*) FROM ops_workspace_participation_mappings AS target_mapping WHERE target_mapping.workspace_id=member.workspace_id AND target_mapping.participant_id=?3)=1 AND EXISTS(SELECT 1 FROM ops_workspace_participation_mappings AS target_mapping WHERE target_mapping.workspace_id=member.workspace_id AND target_mapping.participant_id=?3 AND target_mapping.participation_id=member.participation_id AND target_mapping.agent_profile_id=participation.agent_profile_id)",
         params![
             binding.workspace_id.into_uuid().as_bytes(),
             binding.target_home_team_id.as_bytes(),
@@ -751,7 +751,7 @@ pub(super) fn participant_identity(
 ) -> Result<(Uuid, Uuid), OperationsError> {
     let (count, participation, profile): (i64, Option<Vec<u8>>, Option<Vec<u8>>) =
         connection.query_row(
-            "SELECT COUNT(*),MIN(mapping.participation_id),MIN(mapping.agent_profile_id) FROM ops_workspace_participation_mappings AS mapping JOIN ops_workspace_participations AS participation ON participation.workspace_id=mapping.workspace_id AND participation.participation_id=mapping.participation_id AND participation.agent_profile_id=mapping.agent_profile_id WHERE mapping.workspace_id=?1 AND mapping.participant_id=?2",
+            "SELECT COUNT(*),decode(MIN(encode(mapping.participation_id,'hex')),'hex'),decode(MIN(encode(mapping.agent_profile_id,'hex')),'hex') FROM ops_workspace_participation_mappings AS mapping JOIN ops_workspace_participations AS participation ON participation.workspace_id=mapping.workspace_id AND participation.participation_id=mapping.participation_id AND participation.agent_profile_id=mapping.agent_profile_id WHERE mapping.workspace_id=?1 AND mapping.participant_id=?2",
             params![workspace_id.into_uuid().as_bytes(), participant_id.as_bytes()],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
@@ -1087,7 +1087,7 @@ fn persist_withdrawal_receipt(
 }
 
 fn commit_consent_write(
-    commit_result: Result<(), rusqlite::Error>,
+    commit_result: Result<(), crate::pg_db::Error>,
     connection: &Connection,
     receipt: TemporaryDispatchConsentReceipt,
     command: &TemporaryDispatchConsentCommand,
@@ -1113,7 +1113,7 @@ fn commit_consent_write(
 }
 
 fn commit_withdrawal_write(
-    commit_result: Result<(), rusqlite::Error>,
+    commit_result: Result<(), crate::pg_db::Error>,
     connection: &Connection,
     receipt: TemporaryDispatchConsentWithdrawalReceipt,
     command: &TemporaryDispatchConsentWithdrawalCommand,

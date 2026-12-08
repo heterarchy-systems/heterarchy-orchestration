@@ -9,7 +9,7 @@
 use super::super::TeamPermanentTransferIntentReceipt;
 use crate::{OperationsError, wire};
 use forge_domain::AgentSessionId;
-use rusqlite::{Connection, OptionalExtension, params};
+use crate::pg_db::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 

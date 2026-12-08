@@ -7,7 +7,7 @@
 #![allow(clippy::must_use_candidate)]
 
 use forge_domain::{ActivityId, AgentInstanceId, AgentSessionId, WorkspaceId};
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use crate::pg_db::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use uuid::Uuid;
 
 use crate::{
@@ -127,7 +127,7 @@ impl StatementRow {
     }
 }
 
-pub(crate) fn create_schema(connection: &rusqlite::Connection) -> Result<(), OperationsError> {
+pub(crate) fn create_schema(connection: &crate::pg_db::Connection) -> Result<(), OperationsError> {
     connection.execute_batch(REVIEWS_SQL)?;
     connection.execute_batch(STATEMENTS_SQL)?;
     Ok(())
@@ -623,16 +623,8 @@ impl OperationsCatalog {
             tx.commit()?;
             return Ok(receipt);
         }
-        // Spec 2026-09-22 #9-1: once leadership changes, re-election requests
-        // stay locked for 30 minutes - identical for Team and Orchestration
-        // scopes. Replays of an in-flight request remain exempt.
-        if let Some(last) = last_leader_change_ms(&tx, &command.scope)?
-            && command.now_ms.saturating_sub(last) < super::LEADER_CHANGE_COOLDOWN_MS
-        {
-            return Err(OperationsError::Conflict(
-                "leadership re-election cooldown active",
-            ));
-        }
+        ensure_recall_runtime_enabled(&tx)?;
+        ensure_recall_cooldown_elapsed(&tx, &command.scope, command.now_ms)?;
         let current = super::load_leadership(&tx, command.scope)?
             .ok_or(OperationsError::Conflict("leadership scope missing"))?;
         let required = match current.state {
@@ -1250,15 +1242,15 @@ fn decode_string(bytes: Vec<u8>, field: &'static str) -> Result<String, Operatio
     String::from_utf8(bytes).map_err(|_| OperationsError::Corrupt(field))
 }
 
-fn to_sql_error(error: OperationsError) -> rusqlite::Error {
-    rusqlite::Error::ToSqlConversionFailure(Box::new(error))
+fn to_sql_error(error: OperationsError) -> crate::pg_db::Error {
+    crate::pg_db::Error::ToSqlConversionFailure(Box::new(error))
 }
 
-fn decode_uuid_sql(bytes: Vec<u8>, field: &'static str) -> rusqlite::Result<Uuid> {
+fn decode_uuid_sql(bytes: Vec<u8>, field: &'static str) -> crate::pg_db::Result<Uuid> {
     decode_uuid_bytes(bytes, field).map_err(to_sql_error)
 }
 
-fn decode_string_sql(bytes: Vec<u8>, field: &'static str) -> rusqlite::Result<String> {
+fn decode_string_sql(bytes: Vec<u8>, field: &'static str) -> crate::pg_db::Result<String> {
     decode_string(bytes, field).map_err(to_sql_error)
 }
 
@@ -1340,7 +1332,7 @@ fn load_review_query(
 fn load_review(
     tx: &Transaction<'_>,
     sql: crate::static_sql::StaticSql,
-    params: impl rusqlite::Params,
+    params: impl crate::pg_db::Params,
 ) -> Result<Option<ReviewRow>, OperationsError> {
     tx.query_row(sql.as_str(), params, |row| {
         let request_id = decode_uuid_sql(row.get(0)?, "leadership review request")?;
@@ -1695,7 +1687,7 @@ fn load_statement_page(
     })
 }
 
-fn decode_statement_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StatementRow> {
+fn decode_statement_row(row: &crate::pg_db::Row<'_>) -> crate::pg_db::Result<StatementRow> {
     let workspace_id = WorkspaceId::from_uuid(decode_uuid_sql(
         row.get(3)?,
         "leadership statement Workspace",
@@ -1756,7 +1748,7 @@ fn load_voters(
     )?;
     let mut voters = if cutover {
         let mut statement = tx.prepare(
-            "SELECT substr(COALESCE(b.cast_by_participant_id,s.participant_id),1,17),subj.subject_kind,substr(subj.subject_id,1,17),substr(subj.agent_profile_id,1,17),substr(m.session_id,1,17),substr(CAST(m.display_name AS BLOB),1,129),b.choice,b.cast_at_ms FROM ops_election_voter_subjects subj LEFT JOIN (SELECT election_id,subject_kind,subject_id,MIN(participant_id) AS participant_id FROM ops_election_voter_sources GROUP BY election_id,subject_kind,subject_id) s ON s.election_id=subj.election_id AND s.subject_kind=subj.subject_kind AND s.subject_id=subj.subject_id LEFT JOIN ops_election_subject_ballots b ON b.election_id=subj.election_id AND b.subject_kind=subj.subject_kind AND b.subject_id=subj.subject_id LEFT JOIN ops_logical_members m ON m.workspace_id=(SELECT workspace_id FROM ops_leadership_elections WHERE election_id=?1) AND m.participant_id=COALESCE(b.cast_by_participant_id,s.participant_id) WHERE subj.election_id=?1 ORDER BY subj.subject_kind,subj.subject_id LIMIT ?2",
+            "SELECT substr(COALESCE(b.cast_by_participant_id,s.participant_id),1,17),subj.subject_kind,substr(subj.subject_id,1,17),substr(subj.agent_profile_id,1,17),substr(m.session_id,1,17),substr(CAST(m.display_name AS BLOB),1,129),b.choice,b.cast_at_ms FROM ops_election_voter_subjects subj LEFT JOIN (SELECT election_id,subject_kind,subject_id,decode(MIN(encode(participant_id,'hex')),'hex') AS participant_id FROM ops_election_voter_sources GROUP BY election_id,subject_kind,subject_id) s ON s.election_id=subj.election_id AND s.subject_kind=subj.subject_kind AND s.subject_id=subj.subject_id LEFT JOIN ops_election_subject_ballots b ON b.election_id=subj.election_id AND b.subject_kind=subj.subject_kind AND b.subject_id=subj.subject_id LEFT JOIN ops_logical_members m ON m.workspace_id=(SELECT workspace_id FROM ops_leadership_elections WHERE election_id=?1) AND m.participant_id=COALESCE(b.cast_by_participant_id,s.participant_id) WHERE subj.election_id=?1 ORDER BY subj.subject_kind,subj.subject_id LIMIT ?2",
         )?;
         let rows = statement.query_map(params![election_id.as_bytes(), 65_i64], |row| {
             decode_voter_row(row)
@@ -1778,7 +1770,7 @@ fn load_voters(
     Ok((voters, truncated))
 }
 
-fn decode_voter_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LeadershipVoterSnapshot> {
+fn decode_voter_row(row: &crate::pg_db::Row<'_>) -> crate::pg_db::Result<LeadershipVoterSnapshot> {
     let participant_id = decode_uuid_sql(row.get(0)?, "leadership voter participant")?;
     let subject_kind: i64 = row.get(1)?;
     let subject_id = decode_uuid_sql(row.get(2)?, "leadership voter subject")?;
@@ -2118,6 +2110,33 @@ mod driver;
 #[cfg(test)]
 pub(crate) mod tests;
 
+fn ensure_recall_runtime_enabled(tx: &Connection) -> Result<(), OperationsError> {
+    if !tx.agent_recall_runtime_enabled() {
+        return Err(OperationsError::Conflict(
+            "leadership recall runtime disabled",
+        ));
+    }
+    Ok(())
+}
+
+// Spec 2026-09-22 #9-1: once leadership changes, re-election requests stay
+// locked for 30 minutes - identical for Team and Orchestration scopes. Replays
+// of an in-flight request remain exempt.
+fn ensure_recall_cooldown_elapsed(
+    tx: &Connection,
+    scope: &LeadershipScope,
+    now_ms: i64,
+) -> Result<(), OperationsError> {
+    if let Some(last) = last_leader_change_ms(tx, scope)?
+        && now_ms.saturating_sub(last) < super::LEADER_CHANGE_COOLDOWN_MS
+    {
+        return Err(OperationsError::Conflict(
+            "leadership re-election cooldown active",
+        ));
+    }
+    Ok(())
+}
+
 /// Latest confirmed election timestamp that changed the leader for one scope.
 /// Unconfirmed ELECTED receipts, bootstrap/mark-stable confirmations and
 /// confirmed re-elections of the incumbent do not start the cooldown.
@@ -2188,6 +2207,6 @@ pub(crate) fn last_leader_change_ms(
             ],
             |row| row.get(0),
         )
-        .map_err(OperationsError::Sqlite)?;
+        .map_err(OperationsError::Database)?;
     Ok(last)
 }

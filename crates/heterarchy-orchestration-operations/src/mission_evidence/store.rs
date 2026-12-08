@@ -9,7 +9,7 @@ use forge_domain::{
     EvaluationSubmissionReceipt, EvaluationT1CoverageCut, EvaluationT1CoverageMember,
     ForgeBackendId, TimestampMillis, WorkspaceId,
 };
-use rusqlite::{
+use crate::pg_db::{
     Connection, OptionalExtension, Transaction, TransactionBehavior, params, params_from_iter,
     types::Value,
 };

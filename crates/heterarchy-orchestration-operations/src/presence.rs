@@ -10,7 +10,7 @@ use forge_domain::{
     ActivityId, AgentDisplayName, AgentInstanceId, AgentPresenceRevision, AgentSessionId,
     AuthenticatedPrincipal, TimestampMillis, WorkspaceId,
 };
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use crate::pg_db::{Connection, OptionalExtension, TransactionBehavior, params};
 use uuid::Uuid;
 
 const LOGICAL_PRESENCE_SQL: &str = "CREATE TABLE ops_logical_presence (workspace_id BLOB NOT NULL CHECK(length(workspace_id)=16), participant_id BLOB NOT NULL CHECK(length(participant_id)=16 AND participant_id != zeroblob(16)), session_id BLOB NOT NULL CHECK(length(session_id)=16 AND session_id != zeroblob(16)), last_authenticated_at_ms INTEGER NOT NULL CHECK(last_authenticated_at_ms>=0), presence_revision INTEGER NOT NULL CHECK(presence_revision>=2), PRIMARY KEY(workspace_id,participant_id), UNIQUE(workspace_id,session_id), FOREIGN KEY(workspace_id,participant_id) REFERENCES ops_logical_members(workspace_id,participant_id))";

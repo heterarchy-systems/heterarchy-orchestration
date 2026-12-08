@@ -7,7 +7,7 @@
 //! the immutable work snapshot.
 
 use forge_domain::{ActivityId, AgentInstanceId, AgentSessionId, TimestampMillis, WorkspaceId};
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use crate::pg_db::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use uuid::Uuid;
 
 use crate::{
@@ -641,7 +641,7 @@ fn resolve_target_home_team(
         let identity = rows
             .next()?
             .map(|row| {
-                Ok::<_, rusqlite::Error>((
+                Ok::<_, crate::pg_db::Error>((
                     row.get::<_, Vec<u8>>(0)?,
                     row.get::<_, Option<Vec<u8>>>(1)?,
                     row.get::<_, Option<Vec<u8>>>(2)?,
@@ -743,11 +743,11 @@ fn load_request(
 }
 
 fn decode_request_record(
-    row: &rusqlite::Row<'_>,
+    row: &crate::pg_db::Row<'_>,
     request_id: Uuid,
-) -> rusqlite::Result<TemporaryDispatchRequestRecord> {
+) -> crate::pg_db::Result<TemporaryDispatchRequestRecord> {
     let decode_error = |error| {
-        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Blob, Box::new(error))
+        crate::pg_db::Error::FromSqlConversionFailure(0, crate::pg_db::types::Type::Blob, Box::new(error))
     };
     let workspace_id = WorkspaceId::from_uuid(Uuid::from_bytes(
         wire::id(row.get(0)?).map_err(decode_error)?,

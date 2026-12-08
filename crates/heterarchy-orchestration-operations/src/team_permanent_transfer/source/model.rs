@@ -8,7 +8,7 @@ use forge_domain::{
     HomeTransferSourceSubject, HomeTransferSourceWitness, OrchestrationIssuerId, TimestampMillis,
     WorkspaceId, WorkspaceRevision,
 };
-use forge_persistence::HomeTransferSourceRecord;
+use forge_wire::persistence::HomeTransferSourceRecord;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -865,7 +865,7 @@ pub(super) fn encode_payload(value: &StoredDispatchPayload) -> Result<Vec<u8>, O
 pub(super) fn encode_source_request(
     request: &HomeTransferSourceRequest,
 ) -> Result<Vec<u8>, OperationsError> {
-    let bytes = forge_persistence::encode_home_transfer_source_request(request)
+    let bytes = forge_wire::persistence::encode_home_transfer_source_request(request)
         .map_err(|_| OperationsError::Corrupt("permanent transfer Source request encode"))?;
     if bytes.is_empty() || bytes.len() > MAX_SOURCE_REQUEST_ENVELOPE_BYTES {
         return Err(OperationsError::Bounds(
@@ -983,7 +983,7 @@ pub(super) fn record_from_storage(
         ));
     }
     let source_request =
-        forge_persistence::decode_home_transfer_source_request(&source_envelope)
+        forge_wire::persistence::decode_home_transfer_source_request(&source_envelope)
             .map_err(|_| OperationsError::Corrupt("permanent transfer Source request envelope"))?;
     let source_scope = payload.source_scope.into_scope()?;
     let grant = payload.grant.into_grant()?;

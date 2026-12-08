@@ -1,15 +1,19 @@
 //! Bounded source-to-destination import and independent persisted read-back.
+#[cfg(test)]
+use crate::EffectFactConsumerProgress;
 use crate::{
-    EffectFactConsumerProgress, ImportPhase, ImportProgress, OperationsCatalog, OperationsError,
+    ImportPhase, ImportProgress, OperationsCatalog, OperationsError,
     catalog::{commit, commit_read, load_progress, signed},
     cursor, events, members,
     wire::MemberWire,
 };
 use forge_domain::WorkspaceId;
-use forge_persistence::{
-    AgentOperationsExportPage as Page, AgentOperationsExportRecord as Record, WorkspaceStore,
+#[cfg(test)]
+use forge_persistence::WorkspaceStore;
+use forge_wire::persistence::{
+    AgentOperationsExportPage as Page, AgentOperationsExportRecord as Record,
 };
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use crate::pg_db::{Connection, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -42,6 +46,7 @@ impl OperationsCatalog {
     ///
     /// # Errors
     /// Rejects unavailable source pages, non-importing state, conflicts and storage failures.
+    #[cfg(test)]
     pub fn import_next_page(
         &mut self,
         source: &WorkspaceStore,
@@ -64,6 +69,7 @@ impl OperationsCatalog {
     /// # Errors
     /// Rejects unverified imports, missing/foreign delegation seals, identity
     /// mismatches, sequence gaps, conflicting replays and storage failures.
+    #[cfg(test)]
     pub fn reconcile_effect_facts(
         &mut self,
         source: &WorkspaceStore,
@@ -194,6 +200,7 @@ impl OperationsCatalog {
     ///
     /// # Errors
     /// Rejects source/destination differences, inconsistent checkpoints and storage failures.
+    #[cfg(test)]
     pub fn verify_next_page(
         &mut self,
         source: &WorkspaceStore,
@@ -211,7 +218,7 @@ impl OperationsCatalog {
         let saved = read_page(&self.connection, migration, p.verified_pages)?;
         let requested = cursor::decode(&saved.cursor)?;
         if p.verified_pages == 0
-            && requested != forge_persistence::AgentOperationsExportCursor::default()
+            && requested != forge_wire::persistence::AgentOperationsExportCursor::default()
         {
             return Err(OperationsError::Corrupt("first verification cursor"));
         }
@@ -273,7 +280,7 @@ impl OperationsCatalog {
         let saved = read_page(&self.connection, page.migration_id(), p.verified_pages)?;
         let requested = cursor::decode(&saved.cursor)?;
         if p.verified_pages == 0
-            && requested != forge_persistence::AgentOperationsExportCursor::default()
+            && requested != forge_wire::persistence::AgentOperationsExportCursor::default()
         {
             return Err(OperationsError::Corrupt("first verification cursor"));
         }
@@ -361,7 +368,7 @@ impl OperationsCatalog {
             let saved = read_page(&tx, migration, progress.verified_pages)?;
             let requested = cursor::decode(&saved.cursor)?;
             if progress.verified_pages == 0
-                && requested != forge_persistence::AgentOperationsExportCursor::default()
+                && requested != forge_wire::persistence::AgentOperationsExportCursor::default()
             {
                 return Err(OperationsError::Corrupt("first verification cursor"));
             }
@@ -461,7 +468,7 @@ impl OperationsCatalog {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportVerificationTarget {
     progress: ImportProgress,
-    requested_cursor: Option<forge_persistence::AgentOperationsExportCursor>,
+    requested_cursor: Option<forge_wire::persistence::AgentOperationsExportCursor>,
 }
 
 impl ImportVerificationTarget {
@@ -471,7 +478,9 @@ impl ImportVerificationTarget {
     }
 
     #[must_use]
-    pub const fn requested_cursor(&self) -> Option<forge_persistence::AgentOperationsExportCursor> {
+    pub const fn requested_cursor(
+        &self,
+    ) -> Option<forge_wire::persistence::AgentOperationsExportCursor> {
         self.requested_cursor
     }
 }
@@ -524,7 +533,7 @@ fn source_record_digest(
 }
 fn receipt(
     workspace: WorkspaceId,
-    v: &forge_persistence::AgentOperationsInboxReceipt,
+    v: &forge_wire::persistence::AgentOperationsInboxReceipt,
 ) -> events::InboxReceiptRecord {
     events::InboxReceiptRecord::new(
         v.key().recipient_agent_id(),
@@ -567,7 +576,7 @@ fn coordinator_digest(
     ))
 }
 fn put_record(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &crate::pg_db::Transaction<'_>,
     workspace: WorkspaceId,
     r: Record<'_>,
 ) -> Result<(), OperationsError> {

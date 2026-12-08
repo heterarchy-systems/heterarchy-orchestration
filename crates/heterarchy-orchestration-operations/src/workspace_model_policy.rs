@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use forge_domain::WorkspaceId;
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use crate::pg_db::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -117,12 +117,6 @@ pub(crate) fn create_schema(transaction: &Transaction<'_>) -> Result<(), Operati
     for &(_, _, sql) in schema_objects() {
         transaction.execute_batch(sql)?;
     }
-    Ok(())
-}
-
-pub(crate) fn migrate_v1_schema(transaction: &Transaction<'_>) -> Result<(), OperationsError> {
-    transaction.execute_batch(WORKSPACE_MODEL_POLICIES_SQL)?;
-    transaction.execute_batch(WORKSPACE_MODEL_POLICY_MUTATIONS_SQL)?;
     Ok(())
 }
 

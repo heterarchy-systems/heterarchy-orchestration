@@ -13,8 +13,8 @@ use forge_domain::{
     AgentBindingRejectionReason, AgentDeclaredRole, AgentDisplayName, AgentTransportKind,
     AuthenticatedPrincipal, TimestampMillis, WorkspaceId, WorkspaceRootFingerprint,
 };
-use forge_persistence::AgentBindingReservationRequest;
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use forge_wire::persistence::AgentBindingReservationRequest;
+use crate::pg_db::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 

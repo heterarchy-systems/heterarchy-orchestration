@@ -13,7 +13,7 @@ use forge_domain::{
     DagHeadRevision, DagNodeId, DagNodeRevision, DagRevisionNumber, InboxReceiptRevision,
     TimestampMillis, WorkspaceId,
 };
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
+use crate::pg_db::{Connection, OptionalExtension, Row, Transaction, params};
 use sha2::{Digest as Sha2Digest, Sha256};
 use uuid::Uuid;
 

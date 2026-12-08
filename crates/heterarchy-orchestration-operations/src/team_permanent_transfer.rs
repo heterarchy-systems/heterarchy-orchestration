@@ -32,7 +32,7 @@ pub use source::{
 mod tests;
 
 use forge_domain::{ActivityId, AgentInstanceId, AgentSessionId, TimestampMillis, WorkspaceId};
-use rusqlite::{
+use crate::pg_db::{
     Connection, OptionalExtension, Transaction, TransactionBehavior, params, types::Value,
 };
 use sha2::{Digest, Sha256};
@@ -399,7 +399,7 @@ struct ActorRaw {
     display_name: String,
 }
 
-fn read_actor_raw(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<ActorRaw> {
+fn read_actor_raw(row: &crate::pg_db::Row<'_>, offset: usize) -> crate::pg_db::Result<ActorRaw> {
     Ok(ActorRaw {
         activity_id: row.get(offset)?,
         agent_id: row.get(offset + 1)?,
@@ -1251,7 +1251,7 @@ fn participant_identity(
 ) -> Result<(WorkspaceParticipationId, Uuid), OperationsError> {
     let (count, participation, profile): (i64, Option<Vec<u8>>, Option<Vec<u8>>) = connection
         .query_row(
-            "SELECT COUNT(DISTINCT mapping.participation_id),MIN(mapping.participation_id),MIN(mapping.agent_profile_id) FROM ops_workspace_participation_mappings AS mapping JOIN ops_workspace_participations AS participation ON participation.workspace_id=mapping.workspace_id AND participation.participation_id=mapping.participation_id AND participation.agent_profile_id=mapping.agent_profile_id WHERE mapping.workspace_id=?1 AND mapping.participant_id=?2",
+            "SELECT COUNT(DISTINCT mapping.participation_id),decode(MIN(encode(mapping.participation_id,'hex')),'hex'),decode(MIN(encode(mapping.agent_profile_id,'hex')),'hex') FROM ops_workspace_participation_mappings AS mapping JOIN ops_workspace_participations AS participation ON participation.workspace_id=mapping.workspace_id AND participation.participation_id=mapping.participation_id AND participation.agent_profile_id=mapping.agent_profile_id WHERE mapping.workspace_id=?1 AND mapping.participant_id=?2",
             params![workspace_id.into_uuid().as_bytes(), participant_id.as_bytes()],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
@@ -1856,7 +1856,7 @@ fn load_intent_in_workspace(
     raw.map(|raw| raw.into_receipt(transfer_id)).transpose()
 }
 
-fn decode_intent_raw(row: &rusqlite::Row<'_>) -> rusqlite::Result<IntentRaw> {
+fn decode_intent_raw(row: &crate::pg_db::Row<'_>) -> crate::pg_db::Result<IntentRaw> {
     Ok(IntentRaw {
         workspace_id: row.get(0)?,
         source_team_id: row.get(1)?,

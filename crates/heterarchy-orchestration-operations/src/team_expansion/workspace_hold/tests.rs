@@ -9,7 +9,7 @@ use std::{
 
 use forge_domain::WorkspaceId;
 use heterarchy_orchestration_sessions::AgentProfileId;
-use rusqlite::{Connection, TransactionBehavior, params};
+use crate::pg_db::{Connection, TransactionBehavior, params};
 use uuid::Uuid;
 
 use super::{

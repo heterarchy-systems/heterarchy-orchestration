@@ -18,7 +18,7 @@ use forge_domain::{
     ActivityId, AgentAssignmentId, AgentInstanceId, AgentSessionId, ChangeSetId, DagNodeId, DiffId,
     ExecutionId, GoalId, WorkCreditBudget, WorkspaceId,
 };
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use crate::pg_db::{Connection, OptionalExtension, Transaction, params};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -382,14 +382,14 @@ pub(crate) struct ReviewAwardObservation {
 pub(crate) fn award_for_review(
     transaction: &Transaction<'_>,
     observation: ReviewAwardObservation,
-    outcome: forge_persistence::AssignmentReviewedOutcome,
+    outcome: forge_wire::persistence::AssignmentReviewedOutcome,
 ) -> Result<(), OperationsError> {
     if observation.target_agent_id == observation.reviewer_agent_id {
         return Ok(());
     }
     let eligible_budget = match outcome {
-        forge_persistence::AssignmentReviewedOutcome::Accepted => observation.budget,
-        forge_persistence::AssignmentReviewedOutcome::Rejected => None,
+        forge_wire::persistence::AssignmentReviewedOutcome::Accepted => observation.budget,
+        forge_wire::persistence::AssignmentReviewedOutcome::Rejected => None,
     };
     let Some(budget) = eligible_budget else {
         return Ok(());
@@ -937,7 +937,7 @@ macro_rules! work_credit_score_groups_sql {
 
 const WORK_CREDIT_GROUPED_ROWS_SQL: &str = crate::static_sql::StaticSql::dml(concat!(
     work_credit_score_groups_sql!(),
-    " ORDER BY pid IS NULL ASC, pid ASC"
+    " ORDER BY pid ASC NULLS LAST"
 ))
 .as_str();
 
@@ -1357,7 +1357,7 @@ macro_rules! fulfillment_attribution_sql {
            SELECT assignment_id,
                   COUNT(DISTINCT participant_id) AS participant_count,
                   COUNT(DISTINCT session_id) AS session_count,
-                  MIN(participant_id) AS participant_id
+                  decode(MIN(encode(participant_id,'hex')),'hex') AS participant_id
            FROM matched_witnesses
            GROUP BY assignment_id
          ),
@@ -1395,7 +1395,7 @@ macro_rules! fulfillment_attribution_sql {
              ON ledger.workspace_id=review.workspace_id
             AND ledger.assignment_id=review.assignment_id
            WHERE stats.participant_count=1
-           GROUP BY review.assignment_id,stats.participant_id,ledger.assignment_id
+           GROUP BY review.assignment_id,stats.participant_id,ledger.assignment_id,ledger.award_source_sequence
          ),
          participant_rows AS (
            SELECT participant_id,
@@ -2415,7 +2415,7 @@ mod tests {
         )?;
         catalog
             .connection
-            .pragma_update(None, "ignore_check_constraints", true)?;
+            .drop_check_constraints_for_test("ops_assignment_submit_projection")?;
 
         catalog.connection.execute(
             "DELETE FROM ops_assignment_submit_projection WHERE migration_id=?1",
@@ -3029,7 +3029,7 @@ mod tests {
     fn work_credit_ledger_count(
         connection: &Connection,
         workspace: WorkspaceId,
-    ) -> Result<i64, rusqlite::Error> {
+    ) -> Result<i64, crate::pg_db::Error> {
         connection.query_row(
             "SELECT COUNT(*) FROM ops_work_credit_entries WHERE workspace_id=?1",
             params![workspace.into_uuid().as_bytes()],

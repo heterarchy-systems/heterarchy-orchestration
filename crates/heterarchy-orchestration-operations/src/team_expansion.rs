@@ -13,7 +13,7 @@ pub(crate) mod tests;
 pub(crate) mod workspace_hold;
 
 use forge_domain::{ActivityId, AgentInstanceId, AgentSessionId, TimestampMillis, WorkspaceId};
-use rusqlite::{
+use crate::pg_db::{
     Connection, OptionalExtension, Transaction, TransactionBehavior, params, types::Value,
 };
 use sha2::{Digest as _, Sha256};
@@ -1325,17 +1325,6 @@ pub(crate) const fn schema_objects() -> &'static [(&'static str, &'static str, &
     schema::schema_objects()
 }
 
-/// Migrate the Operations Team capacity hard cap while preserving capacity
-/// history and its dependent expansion requests.
-///
-/// # Errors
-/// Returns a catalog error when the legacy capacity table cannot be rebuilt.
-pub(crate) fn migrate_v2_team_capacity_hard_cap(
-    transaction: &Transaction<'_>,
-) -> Result<(), OperationsError> {
-    schema::migrate_v2_team_capacity_hard_cap(transaction)
-}
-
 pub(crate) fn create_schema(transaction: &Transaction<'_>) -> Result<(), OperationsError> {
     schema::create_schema(transaction)
 }
@@ -1796,7 +1785,7 @@ fn record_slot_assignment(
 }
 
 fn finish_slot_assignment_commit(
-    commit_result: rusqlite::Result<()>,
+    commit_result: crate::pg_db::Result<()>,
     connection: &Connection,
     command: &TeamExpansionSlotAssignmentCommand,
     actor: &TeamExpansionActor,
@@ -2126,7 +2115,7 @@ struct SlotAssignmentRaw {
     recorded_at_ms: i64,
 }
 
-fn decode_slot_assignment_raw(row: &rusqlite::Row<'_>) -> rusqlite::Result<SlotAssignmentRaw> {
+fn decode_slot_assignment_raw(row: &crate::pg_db::Row<'_>) -> crate::pg_db::Result<SlotAssignmentRaw> {
     Ok(SlotAssignmentRaw {
         request_id: row.get(0)?,
         decision_id: row.get(1)?,
@@ -2354,8 +2343,8 @@ struct TeamExpansionActorRaw {
 }
 
 fn decode_team_expansion_request_raw(
-    row: &rusqlite::Row<'_>,
-) -> rusqlite::Result<TeamExpansionRequestRaw> {
+    row: &crate::pg_db::Row<'_>,
+) -> crate::pg_db::Result<TeamExpansionRequestRaw> {
     Ok(TeamExpansionRequestRaw {
         request_id: row.get(0)?,
         workspace_id: row.get(1)?,
@@ -3298,7 +3287,7 @@ struct CapacityRaw {
     actor_display_name: String,
 }
 
-fn decode_capacity_raw(row: &rusqlite::Row<'_>) -> rusqlite::Result<CapacityRaw> {
+fn decode_capacity_raw(row: &crate::pg_db::Row<'_>) -> crate::pg_db::Result<CapacityRaw> {
     Ok(CapacityRaw {
         revision: row.get(0)?,
         max_members: row.get(1)?,
@@ -3324,7 +3313,7 @@ struct CapacityReceiptRaw {
     operation: String,
 }
 
-fn decode_capacity_receipt_raw(row: &rusqlite::Row<'_>) -> rusqlite::Result<CapacityReceiptRaw> {
+fn decode_capacity_receipt_raw(row: &crate::pg_db::Row<'_>) -> crate::pg_db::Result<CapacityReceiptRaw> {
     Ok(CapacityReceiptRaw {
         request_id: row.get(0)?,
         team_id: row.get(1)?,

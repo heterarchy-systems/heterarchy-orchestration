@@ -2,7 +2,7 @@
 //! decentralized `Team Leader` vs exclusive `Workspace Orchestrator` authority checks.
 
 use forge_domain::{ActivityId, AgentInstanceId, AgentSessionId, GoalId, WorkspaceId};
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use crate::pg_db::{Connection, OptionalExtension, Transaction, params};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -818,7 +818,7 @@ mod tests {
         AgentAssignmentId, DagNodeId, DagRevisionNumber, GoalRevision, TimestampMillis,
         WorkCreditBudget,
     };
-    use forge_persistence::AssignmentReviewedOutcome;
+    use forge_wire::persistence::AssignmentReviewedOutcome;
 
     use super::*;
     use crate::{AssignmentReviewedFact, EffectFactInput};
@@ -1016,7 +1016,7 @@ mod tests {
         name: &str,
         agent: AgentInstanceId,
         session: AgentSessionId,
-    ) -> Result<(), rusqlite::Error> {
+    ) -> Result<(), crate::pg_db::Error> {
         fx.catalog.connection.execute(
             "INSERT INTO ops_logical_members(workspace_id,participant_id,session_id,principal_kind,principal_id,display_name,declared_role,transport_kind,membership_revision,created_at_ms) VALUES(?1,?2,?3,0,NULL,?4,'leader',1,1,1)",
             params![

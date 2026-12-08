@@ -1,5 +1,5 @@
 use forge_domain::{ActivityId, AgentInstanceId, AgentSessionId, WorkspaceId};
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use crate::pg_db::{OptionalExtension, Transaction, TransactionBehavior, params};
 use uuid::Uuid;
 
 use crate::{
@@ -14,7 +14,7 @@ use super::{
 use crate::mission_evaluation::{MissionActorSnapshot, frozen_plan_in_transaction};
 
 pub(super) fn defer(
-    connection: &mut rusqlite::Connection,
+    connection: &mut crate::pg_db::Connection,
     destination: Uuid,
     command: &MissionT2DeferCommand,
     trusted_now_ms: impl FnOnce() -> Result<i64, OperationsError>,
@@ -239,7 +239,7 @@ fn commit_checkpoint(
 }
 
 pub(super) fn read_one(
-    connection: &rusqlite::Connection,
+    connection: &crate::pg_db::Connection,
     destination: Uuid,
     workspace_id: WorkspaceId,
     plan_id: MissionEvaluationPlanId,
@@ -265,7 +265,7 @@ pub(super) fn read_one(
 }
 
 pub(super) fn read_for_request(
-    connection: &rusqlite::Connection,
+    connection: &crate::pg_db::Connection,
     destination: Uuid,
     workspace_id: WorkspaceId,
     request_id: Uuid,
@@ -295,7 +295,7 @@ pub(super) fn read_for_request(
 }
 
 pub(super) fn read_latest(
-    connection: &rusqlite::Connection,
+    connection: &crate::pg_db::Connection,
     destination: Uuid,
     workspace_id: WorkspaceId,
     plan_id: MissionEvaluationPlanId,

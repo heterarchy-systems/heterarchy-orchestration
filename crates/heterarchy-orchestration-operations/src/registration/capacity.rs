@@ -1,8 +1,8 @@
 use forge_domain::WorkspaceId;
 use heterarchy_orchestration_sessions::AgentProfileId;
-use rusqlite::Transaction;
+use crate::pg_db::Transaction;
 #[cfg(test)]
-use rusqlite::{Connection, params};
+use crate::pg_db::{Connection, params};
 use uuid::Uuid;
 
 use crate::OperationsError;

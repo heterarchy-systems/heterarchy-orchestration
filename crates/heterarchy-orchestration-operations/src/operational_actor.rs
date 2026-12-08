@@ -6,7 +6,7 @@
 
 use forge_domain::{ActivityId, AgentInstanceId, AgentSessionId, AgentTransportKind, WorkspaceId};
 use heterarchy_orchestration_sessions::AgentProfileId;
-use rusqlite::{Connection, OptionalExtension, params};
+use crate::pg_db::{Connection, OptionalExtension, params};
 use uuid::Uuid;
 
 use crate::{

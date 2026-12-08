@@ -4,7 +4,7 @@
 //! Activity/Agent/Session binding before assigning roles.
 
 use forge_domain::{ActivityId, AgentInstanceId, AgentSessionId, WorkspaceId};
-use rusqlite::params;
+use crate::pg_db::params;
 use uuid::Uuid;
 
 use crate::{OperationsCatalog, OperationsError, WorkspaceParticipationId, wire};
@@ -101,7 +101,7 @@ impl OperationsCatalog {
              JOIN ops_logical_members l ON l.workspace_id=m.workspace_id AND l.participant_id=m.participant_id
              JOIN ops_current_effect_bindings b ON b.workspace_id=l.workspace_id AND b.participant_id=l.participant_id AND b.session_id=l.session_id
              WHERE m.workspace_id=?1 AND (?2 IS NULL OR l.participant_id>?2)
-               AND b.activity_id=(SELECT MIN(b2.activity_id) FROM ops_current_effect_bindings b2 WHERE b2.workspace_id=l.workspace_id AND b2.participant_id=l.participant_id AND b2.session_id=l.session_id)
+               AND b.activity_id=(SELECT decode(MIN(encode(b2.activity_id,'hex')),'hex') FROM ops_current_effect_bindings b2 WHERE b2.workspace_id=l.workspace_id AND b2.participant_id=l.participant_id AND b2.session_id=l.session_id)
              ORDER BY l.participant_id LIMIT ?3",
         )?;
         let rows = statement

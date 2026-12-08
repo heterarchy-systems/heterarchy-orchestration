@@ -1,4 +1,4 @@
-use rusqlite::Transaction;
+use crate::pg_db::Transaction;
 
 use crate::OperationsError;
 
@@ -149,27 +149,16 @@ pub(super) fn create_schema(transaction: &Transaction<'_>) -> Result<(), Operati
 /// # Errors
 /// Returns a catalog error if legacy rows cannot be copied or the replacement
 /// schema cannot be created.
+#[cfg(test)]
 pub(super) fn migrate_v2_team_capacity_hard_cap(
     transaction: &Transaction<'_>,
 ) -> Result<(), OperationsError> {
-    transaction.pragma_update(None, "defer_foreign_keys", true)?;
-    transaction.execute_batch(
-        "CREATE TEMP TABLE ops_team_capacity_events_v2_backup AS \
-         SELECT * FROM ops_team_capacity_events; \
-         DROP TABLE ops_team_capacity_events;",
-    )?;
-    for statement in [
-        CAPACITY_EVENTS,
-        CAPACITY_EVENTS_INDEX,
-        CAPACITY_NO_UPDATE,
-        CAPACITY_NO_DELETE,
-    ] {
-        transaction.execute_batch(statement)?;
-    }
-    transaction.execute_batch(
-        "INSERT INTO ops_team_capacity_events \
-         SELECT * FROM ops_team_capacity_events_v2_backup; \
-         DROP TABLE ops_team_capacity_events_v2_backup;",
+    transaction.execute_batch_raw(
+        "ALTER TABLE ops_team_capacity_events \
+             DROP CONSTRAINT IF EXISTS ops_team_capacity_events_max_members_check; \
+         ALTER TABLE ops_team_capacity_events \
+             ADD CONSTRAINT ops_team_capacity_events_max_members_check \
+             CHECK (max_members BETWEEN 0 AND 12);",
     )?;
     Ok(())
 }
@@ -177,7 +166,7 @@ pub(super) fn migrate_v2_team_capacity_hard_cap(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rusqlite::Connection;
+    use crate::pg_db::Connection;
     use std::error::Error;
 
     #[test]

@@ -1,7 +1,7 @@
 //! Canonical revision authority for durable approval requests.
 
 use forge_domain::ApprovalRequestId;
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use crate::pg_db::{Connection, OptionalExtension, Transaction, params};
 
 use crate::OperationsError;
 
@@ -65,7 +65,7 @@ pub(crate) fn increment(
 
 #[cfg(test)]
 mod tests {
-    use rusqlite::Connection;
+    use crate::pg_db::Connection;
     use uuid::Uuid;
 
     use super::*;
@@ -82,7 +82,7 @@ mod tests {
             "INSERT INTO ops_approval_requests(request_id) VALUES(?1)",
             params![request_id.into_uuid().as_bytes()],
         )?;
-        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let tx = connection.transaction_with_behavior(crate::pg_db::TransactionBehavior::Immediate)?;
         insert_baseline(&tx, request_id)?;
         assert_eq!(increment(&tx, request_id)?, 2);
         tx.commit()?;
@@ -90,7 +90,7 @@ mod tests {
             "UPDATE ops_approval_request_versions SET revision=?1 WHERE request_id=?2",
             params![i64::MAX, request_id.into_uuid().as_bytes()],
         )?;
-        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let tx = connection.transaction_with_behavior(crate::pg_db::TransactionBehavior::Immediate)?;
         assert!(matches!(
             increment(&tx, request_id),
             Err(OperationsError::Bounds("approval request revision"))

@@ -28,7 +28,7 @@ use forge_domain::{
     ExecutionAdmissionRequest, ExecutionPermissions, ForgeBackendId, OrchestrationIssuerId,
     TimestampMillis, WorkspaceId,
 };
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use crate::pg_db::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::str::FromStr;
@@ -372,7 +372,7 @@ struct RawRequest {
 }
 
 impl RawRequest {
-    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+    fn from_row(row: &crate::pg_db::Row<'_>) -> crate::pg_db::Result<Self> {
         Ok(Self {
             request_id: row.get(0)?,
             workspace: row.get(1)?,
@@ -3016,15 +3016,11 @@ mod tests {
         fixture
             .catalog
             .connection
-            .pragma_update(None, "ignore_check_constraints", true)?;
+            .drop_check_constraints_for_test("ops_approval_request_versions")?;
         fixture.catalog.connection.execute(
             "UPDATE ops_approval_request_versions SET revision=0 WHERE request_id=?1",
             params![request.into_uuid().as_bytes()],
         )?;
-        fixture
-            .catalog
-            .connection
-            .pragma_update(None, "ignore_check_constraints", false)?;
         assert!(matches!(
             fixture.catalog.approval_requests(query()),
             Err(OperationsError::Corrupt("approval request revision"))

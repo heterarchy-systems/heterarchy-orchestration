@@ -11,7 +11,7 @@ use crate::{
     wire,
 };
 use forge_domain::{ActivityId, WorkspaceId};
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use crate::pg_db::{Connection, OptionalExtension, Transaction, params};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use uuid::Uuid;
@@ -382,7 +382,7 @@ fn ready_team_voter_candidates(
              WHERE current_binding.workspace_id=lm.workspace_id
                AND current_binding.participant_id=lm.participant_id
                AND current_binding.session_id=lm.session_id)
-         ORDER BY m.participant_id LIMIT ?3")?;
+         ORDER BY substr(m.participant_id,1,17) LIMIT ?3")?;
     let rows = statement
         .query_map(
             params![
@@ -472,7 +472,7 @@ const SELECT_READY_WORKSPACE_TEAM_LEADERS_SQL: &str = crate::static_sql::StaticS
          AND (",
     crate::teams::formed_team_admission_predicate!(),
     ")
-         ORDER BY t.team_id LIMIT ?2"
+         ORDER BY substr(t.team_id,1,17) LIMIT ?2"
 ))
 .as_str();
 
@@ -1026,11 +1026,11 @@ fn ready_participant_sources(
         .map_err(|_| OperationsError::Bounds("leadership electorate"))?;
     let (sql, activity) = match activity_id {
         Some(activity) => (
-            "SELECT DISTINCT substr(b.participant_id,1,17),m.membership_revision FROM ops_current_effect_bindings b JOIN ops_logical_members m ON m.workspace_id=b.workspace_id AND m.participant_id=b.participant_id AND m.session_id=b.session_id WHERE b.workspace_id=?1 AND b.activity_id=?2 ORDER BY b.participant_id LIMIT ?3",
+            "SELECT DISTINCT substr(b.participant_id,1,17),m.membership_revision FROM ops_current_effect_bindings b JOIN ops_logical_members m ON m.workspace_id=b.workspace_id AND m.participant_id=b.participant_id AND m.session_id=b.session_id WHERE b.workspace_id=?1 AND b.activity_id=?2 ORDER BY substr(b.participant_id,1,17) LIMIT ?3",
             Some(activity),
         ),
         None => (
-            "SELECT DISTINCT substr(b.participant_id,1,17),m.membership_revision FROM ops_current_effect_bindings b JOIN ops_logical_members m ON m.workspace_id=b.workspace_id AND m.participant_id=b.participant_id AND m.session_id=b.session_id WHERE b.workspace_id=?1 ORDER BY b.participant_id LIMIT ?2",
+            "SELECT DISTINCT substr(b.participant_id,1,17),m.membership_revision FROM ops_current_effect_bindings b JOIN ops_logical_members m ON m.workspace_id=b.workspace_id AND m.participant_id=b.participant_id AND m.session_id=b.session_id WHERE b.workspace_id=?1 ORDER BY substr(b.participant_id,1,17) LIMIT ?2",
             None,
         ),
     };
@@ -1093,7 +1093,7 @@ fn ready_team_participant_sources(
              WHERE current_binding.workspace_id=lm.workspace_id
                AND current_binding.participant_id=lm.participant_id
                AND current_binding.session_id=lm.session_id)
-         ORDER BY m.participant_id LIMIT ?3",
+         ORDER BY substr(m.participant_id,1,17) LIMIT ?3",
     )?;
     let rows = statement
         .query_map(
@@ -1326,7 +1326,7 @@ fn load_cutover(
 mod tests {
     use super::*;
     use forge_domain::{AgentInstanceId, AgentSessionId};
-    use rusqlite::params;
+    use crate::pg_db::params;
     use std::{error::Error, fs};
 
     struct SubjectFixture {

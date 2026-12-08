@@ -28,7 +28,7 @@ fn insert_intent(
     decision_id: Uuid,
     ordinal: u8,
     recorded_at_ms: i64,
-) -> rusqlite::Result<()> {
+) -> crate::pg_db::Result<()> {
     let workspace_id = Uuid::from_u128(0xF001);
     connection.execute(
         "INSERT INTO ops_team_permanent_transfer_intents(

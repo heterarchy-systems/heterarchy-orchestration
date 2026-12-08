@@ -1,6 +1,6 @@
 //! Versioned Workspace capacity hold objects added alongside Team approval.
 
-use rusqlite::Transaction;
+use crate::pg_db::Transaction;
 
 use crate::OperationsError;
 

@@ -14,8 +14,8 @@ use forge_domain::{
     ActivityId, AgentDeclaredRole, AgentDisplayName, AgentInstanceId, AgentSessionId,
     AgentTransportKind, AuthenticatedPrincipal, TimestampMillis, WorkspaceId,
 };
-use forge_persistence::AgentBindingReservationRequest;
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use forge_wire::persistence::AgentBindingReservationRequest;
+use crate::pg_db::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -489,7 +489,7 @@ fn visible_logical_members_at(
         return Ok(Vec::new());
     }
     let mut statement = connection.prepare(
-            "SELECT DISTINCT substr(m.workspace_id,1,17),substr(m.participant_id,1,17),substr(b.session_id,1,17),substr(m.session_id,1,17),m.principal_kind,substr(m.principal_id,1,17),substr(CAST(m.display_name AS BLOB),1,129),substr(CAST(m.declared_role AS BLOB),1,129),m.transport_kind,m.membership_revision FROM ops_current_effect_bindings b JOIN ops_logical_members m ON m.workspace_id=b.workspace_id AND m.participant_id=b.participant_id WHERE b.workspace_id=?1 ORDER BY m.participant_id, (b.session_id != m.session_id) DESC LIMIT ?2",
+            "SELECT DISTINCT substr(m.workspace_id,1,17),substr(m.participant_id,1,17),substr(b.session_id,1,17),substr(m.session_id,1,17),m.principal_kind,substr(m.principal_id,1,17),substr(CAST(m.display_name AS BLOB),1,129),substr(CAST(m.declared_role AS BLOB),1,129),m.transport_kind,m.membership_revision,(b.session_id != m.session_id) FROM ops_current_effect_bindings b JOIN ops_logical_members m ON m.workspace_id=b.workspace_id AND m.participant_id=b.participant_id WHERE b.workspace_id=?1 ORDER BY substr(m.participant_id,1,17), (b.session_id != m.session_id) DESC LIMIT ?2",
         )?;
     let mut rows = statement.query(params![workspace_id.into_uuid().as_bytes(), limit])?;
     let mut visible = Vec::new();

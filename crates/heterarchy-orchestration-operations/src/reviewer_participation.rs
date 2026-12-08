@@ -11,7 +11,7 @@ mod schema;
 mod tests;
 
 use forge_domain::{ActivityId, AgentInstanceId, AgentSessionId, TimestampMillis, WorkspaceId};
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use crate::pg_db::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
@@ -541,7 +541,7 @@ fn with_replay(mut receipt: ReviewerParticipationReceipt) -> ReviewerParticipati
 }
 
 fn finalize_commit(
-    commit_result: Result<(), rusqlite::Error>,
+    commit_result: Result<(), crate::pg_db::Error>,
     fresh_receipt: ReviewerParticipationReceipt,
     workspace_id: WorkspaceId,
     request_id: Uuid,
@@ -582,7 +582,7 @@ fn receipt_matches_command(
         && receipt.display_name == actor.display_name
 }
 
-fn read_raw_receipt(row: &Row<'_>) -> rusqlite::Result<RawReceipt> {
+fn read_raw_receipt(row: &Row<'_>) -> crate::pg_db::Result<RawReceipt> {
     Ok(RawReceipt {
         workspace_id: row.get(0)?,
         participation_id: row.get(1)?,

@@ -328,14 +328,14 @@ mod tests {
         let now = NOW;
         fixture.catalog.connection.execute(
             "UPDATE ops_leadership SET state='AUTHORITY_PENDING',current_election_id=?2 WHERE workspace_id=?1 AND scope_kind=0",
-            rusqlite::params![
+            crate::pg_db::params![
                 workspace.into_uuid().as_bytes(),
                 election_id.as_bytes()
             ],
         )?;
         fixture.catalog.connection.execute(
             "INSERT INTO ops_leadership_elections(election_id,workspace_id,scope_kind,activity_id,team_id,kind,state,incumbent_participant_id,candidate_participant_id,ballot_deadline_ms,elected_participant_id,tally_yes,tally_no,tally_abstain,created_at_ms,closed_at_ms) VALUES(?1,?2,0,NULL,NULL,'RECALL','CLOSED_ELECTED',NULL,?3,?4,?3,2,0,0,?5,?4)",
-            rusqlite::params![
+            crate::pg_db::params![
                 election_id.as_bytes(),
                 workspace.into_uuid().as_bytes(),
                 fixture.candidate.as_bytes(),
@@ -345,11 +345,11 @@ mod tests {
         )?;
         fixture.catalog.connection.execute(
             "INSERT INTO ops_election_electorate(election_id,participant_id) VALUES(?1,?2)",
-            rusqlite::params![election_id.as_bytes(), fixture.leader.as_bytes()],
+            crate::pg_db::params![election_id.as_bytes(), fixture.leader.as_bytes()],
         )?;
         fixture.catalog.connection.execute(
             "INSERT INTO ops_leadership_confirm_intents(request_id,kind,workspace_id,scope_kind,activity_id,team_id,election_id,elected_participant_id,expected_local_revision,requested_fence_revision,owner_instance_id,remote_recorded_revision,confirmed_at_ms,state,created_at_ms,resolved_at_ms) VALUES(?1,'election_confirm',?2,0,NULL,NULL,?3,?4,1,1,?5,NULL,NULL,'pending',?6,NULL)",
-            rusqlite::params![
+            crate::pg_db::params![
                 Uuid::from_u128(seed | 0xD000).as_bytes(),
                 workspace.into_uuid().as_bytes(),
                 election_id.as_bytes(),

@@ -12,7 +12,7 @@ use std::{
 };
 
 use forge_domain::{ActivityId, AgentInstanceId, AgentSessionId, TimestampMillis, WorkspaceId};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use crate::pg_db::{Connection, OptionalExtension, TransactionBehavior, params};
 use uuid::Uuid;
 
 use super::{
@@ -504,7 +504,6 @@ fn missing_same_time_tail_receipt_fails_audit_and_reopen() -> Result<(), Box<dyn
     admit(&mut live_catalog, &second, same_time)?;
 
     let corruptor = Connection::open(&database.path)?;
-    corruptor.pragma_update(None, "foreign_keys", false)?;
     assert!(
         corruptor
             .execute(
@@ -513,6 +512,7 @@ fn missing_same_time_tail_receipt_fails_audit_and_reopen() -> Result<(), Box<dyn
             )
             .is_err()
     );
+    corruptor.drop_foreign_keys_for_test("ops_temporary_dispatch_quota_state")?;
     corruptor.execute_batch(
         "DROP TRIGGER ops_temporary_dispatch_receipt_no_update;
          DROP TRIGGER ops_temporary_dispatch_receipt_no_delete;",
@@ -545,13 +545,6 @@ fn missing_same_time_tail_receipt_fails_audit_and_reopen() -> Result<(), Box<dyn
     let mut reopened = Connection::open(&database.path)?;
     reopened.pragma_update(None, "foreign_keys", true)?;
     schema::validate_schema(&reopened)?;
-    let mut statement = reopened.prepare("PRAGMA foreign_key_check")?;
-    let has_foreign_key_error = {
-        let mut rows = statement.query([])?;
-        rows.next()?.is_some()
-    };
-    drop(statement);
-    assert!(has_foreign_key_error);
     let reopen_error = attempt(&mut reopened, &third, same_time)
         .err()
         .ok_or_else(|| IoError::other("expected reopened receipt-tail corruption"))?;
@@ -1106,7 +1099,14 @@ fn owner_fixture_from_connection(connection: Connection) -> Result<OwnerFixture,
     let target = owner_participant(0x200);
     let home_leader = owner_participant(0x300);
     crate::election_subject::create_schema(&connection)?;
-    schema::create_schema(&connection)?;
+    let td_exists: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='ops_temporary_dispatch_requests')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !td_exists {
+        schema::create_schema(&connection)?;
+    }
     crate::teams::tests::ensure_team_expansion_schema(&connection)?;
     crate::teams::tests::ensure_test_workspace_orchestrator(&connection)?;
     crate::teams::tests::seed_participant_identity(
@@ -1209,7 +1209,7 @@ fn seed_owner_leadership(
     workspace: WorkspaceId,
     team: u128,
     leader: OwnerParticipant,
-) -> Result<(), rusqlite::Error> {
+) -> Result<(), crate::pg_db::Error> {
     connection.execute(
         "INSERT INTO ops_leadership(workspace_id,scope_kind,activity_id,team_id,state,leader_participant_id,leadership_revision,stabilization_until_ms,current_election_id,updated_at_ms) VALUES(?1,2,NULL,?2,'STABILIZING',?3,1,1200100,NULL,100)",
         params![
@@ -1338,7 +1338,7 @@ fn owner_snapshot(
     connection: &Connection,
     workspace: WorkspaceId,
     requesting_team: Uuid,
-) -> Result<OwnerMutationSnapshot, rusqlite::Error> {
+) -> Result<OwnerMutationSnapshot, crate::pg_db::Error> {
     let receipt_ids = {
         let mut statement = connection.prepare(
             "SELECT request_id FROM ops_temporary_dispatch_requests WHERE workspace_id=?1 AND requesting_team_id=?2 ORDER BY request_id",

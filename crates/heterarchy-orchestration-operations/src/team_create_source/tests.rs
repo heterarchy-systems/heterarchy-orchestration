@@ -1,7 +1,7 @@
 use std::error::Error;
 
 use forge_domain::{ActivityId, AgentInstanceId, AgentSessionId, TimestampMillis, WorkspaceId};
-use rusqlite::params;
+use crate::pg_db::params;
 use uuid::Uuid;
 
 use super::{TeamCreateSourceStatus, validate};
@@ -238,7 +238,7 @@ fn missing_receipt_rolls_back_the_entire_new_team_create() -> TestResult {
 }
 
 fn seed_extra_member(
-    connection: &rusqlite::Connection,
+    connection: &crate::pg_db::Connection,
     profile_id: Uuid,
     participation_id: Uuid,
 ) -> TestResult {
@@ -265,7 +265,7 @@ fn seed_extra_member(
 
 #[allow(clippy::too_many_arguments)]
 fn insert_roster_member(
-    connection: &rusqlite::Connection,
+    connection: &crate::pg_db::Connection,
     ordinal: i64,
     participation_id: Uuid,
     participant_id: Uuid,
@@ -273,7 +273,7 @@ fn insert_roster_member(
     activity_id: Uuid,
     agent_id: Uuid,
     session_id: Uuid,
-) -> Result<usize, rusqlite::Error> {
+) -> Result<usize, crate::pg_db::Error> {
     connection.execute(
         "INSERT INTO ops_team_create_roster(request_id,ordinal,workspace_id,team_id,
             participation_id,activity_id,agent_id,session_id,participant_id,profile_id,
@@ -295,9 +295,9 @@ fn insert_roster_member(
 }
 
 fn insert_member_event(
-    connection: &rusqlite::Connection,
+    connection: &crate::pg_db::Connection,
     participation_id: Uuid,
-) -> Result<usize, rusqlite::Error> {
+) -> Result<usize, crate::pg_db::Error> {
     connection.execute(
         "INSERT INTO ops_team_member_events(request_id,workspace_id,team_id,participation_id,
             state,membership_revision,actor_key,actor_display_name,actor_participation_id,

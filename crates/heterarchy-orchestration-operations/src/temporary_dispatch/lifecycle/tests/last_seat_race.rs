@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-use rusqlite::params;
+use crate::pg_db::params;
 
 use super::*;
 use crate::TeamJoinCommand;
@@ -230,7 +230,7 @@ fn prepare_last_seat_setup(path: &PathBuf) -> Result<LastSeatSetup, Box<dyn Erro
     })
 }
 
-fn remove_unused_default_team_test_identities(connection: &rusqlite::Connection) -> TestResult {
+fn remove_unused_default_team_test_identities(connection: &crate::pg_db::Connection) -> TestResult {
     let profiles = [id(0x3000), id(0x3100), id(0x3200)];
     for profile in profiles {
         let participant_bytes: Vec<u8> = connection.query_row(

@@ -1,5 +1,5 @@
 use super::*;
-use rusqlite::{OptionalExtension, params};
+use crate::pg_db::{OptionalExtension, params};
 use std::io::Error as IoError;
 use std::path::PathBuf;
 use std::sync::{Arc, Barrier};
@@ -73,7 +73,7 @@ struct MutationCounts {
     create_roster: i64,
 }
 
-fn mutation_counts(connection: &Connection) -> Result<MutationCounts, rusqlite::Error> {
+fn mutation_counts(connection: &Connection) -> Result<MutationCounts, crate::pg_db::Error> {
     connection.query_row(
         "SELECT (SELECT COUNT(*) FROM ops_teams),\
                 (SELECT COUNT(*) FROM ops_team_members),\
@@ -179,7 +179,7 @@ fn membership_state(
     connection: &Connection,
     team_id: Uuid,
     actor: AgentIdentity,
-) -> Result<Option<String>, rusqlite::Error> {
+) -> Result<Option<String>, crate::pg_db::Error> {
     connection
         .query_row(
             "SELECT state FROM ops_team_members WHERE workspace_id=?1 AND team_id=?2 AND participation_id=?3",
@@ -196,7 +196,7 @@ fn membership_state(
 fn joined_membership_count(
     connection: &Connection,
     actor: AgentIdentity,
-) -> Result<i64, rusqlite::Error> {
+) -> Result<i64, crate::pg_db::Error> {
     connection.query_row(
         "SELECT COUNT(*) FROM ops_team_members WHERE workspace_id=?1 AND participation_id=?2 AND state='JOINED'",
         params![

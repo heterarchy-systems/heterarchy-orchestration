@@ -14,7 +14,7 @@ use forge_domain::{
     AgentAssignmentId, AuthenticatedPrincipal, DagNodeId, DagRevisionNumber, GoalId, WorkspaceId,
 };
 use heterarchy_orchestration_sessions::AgentProfileId;
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use crate::pg_db::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -1111,7 +1111,7 @@ struct RawAssignmentRow {
     verdict_recorded_at_ms: Option<i64>,
 }
 
-fn read_raw_assignment_row(row: &Row<'_>) -> rusqlite::Result<RawAssignmentRow> {
+fn read_raw_assignment_row(row: &Row<'_>) -> crate::pg_db::Result<RawAssignmentRow> {
     Ok(RawAssignmentRow {
         assignment_record_id: row.get(0)?,
         payload_digest: row.get(1)?,

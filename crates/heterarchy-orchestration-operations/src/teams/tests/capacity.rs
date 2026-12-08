@@ -1,6 +1,6 @@
 use super::*;
 use crate::OperationsCatalog;
-use rusqlite::params;
+use crate::pg_db::params;
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Barrier};
 use std::time::Duration;
@@ -237,7 +237,7 @@ fn joined_count(members: &TeamReadSet<TeamMemberRecord>) -> usize {
         .count()
 }
 
-fn count_workspace_teams(connection: &Connection) -> Result<i64, rusqlite::Error> {
+fn count_workspace_teams(connection: &Connection) -> Result<i64, crate::pg_db::Error> {
     connection.query_row(
         "SELECT COUNT(*) FROM ops_teams WHERE workspace_id=?1",
         params![workspace(WORKSPACE).into_uuid().as_bytes()],
@@ -245,7 +245,7 @@ fn count_workspace_teams(connection: &Connection) -> Result<i64, rusqlite::Error
     )
 }
 
-fn count_workspace_participations(connection: &Connection) -> Result<i64, rusqlite::Error> {
+fn count_workspace_participations(connection: &Connection) -> Result<i64, crate::pg_db::Error> {
     connection.query_row(
         "SELECT COUNT(*) FROM ops_workspace_participations WHERE workspace_id=?1",
         params![workspace(WORKSPACE).into_uuid().as_bytes()],
@@ -253,7 +253,7 @@ fn count_workspace_participations(connection: &Connection) -> Result<i64, rusqli
     )
 }
 
-fn count_workspace_team_requests(connection: &Connection) -> Result<i64, rusqlite::Error> {
+fn count_workspace_team_requests(connection: &Connection) -> Result<i64, crate::pg_db::Error> {
     connection.query_row(
         "SELECT COUNT(*) FROM ops_team_requests WHERE workspace_id=?1",
         params![workspace(WORKSPACE).into_uuid().as_bytes()],
@@ -261,7 +261,7 @@ fn count_workspace_team_requests(connection: &Connection) -> Result<i64, rusqlit
     )
 }
 
-fn count_team_members(connection: &Connection, team_id: Uuid) -> Result<i64, rusqlite::Error> {
+fn count_team_members(connection: &Connection, team_id: Uuid) -> Result<i64, crate::pg_db::Error> {
     connection.query_row(
         "SELECT COUNT(*) FROM ops_team_members WHERE workspace_id=?1 AND team_id=?2",
         params![
@@ -272,7 +272,7 @@ fn count_team_members(connection: &Connection, team_id: Uuid) -> Result<i64, rus
     )
 }
 
-fn count_team_member_events(connection: &Connection) -> Result<i64, rusqlite::Error> {
+fn count_team_member_events(connection: &Connection) -> Result<i64, crate::pg_db::Error> {
     connection.query_row(
         "SELECT COUNT(*) FROM ops_team_member_events WHERE workspace_id=?1",
         params![workspace(WORKSPACE).into_uuid().as_bytes()],

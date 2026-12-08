@@ -214,7 +214,7 @@ fn finish_decision_commit(
     decision_source: DecisionSource<'_>,
     actor: &TeamExpansionActor,
     fresh: TeamExpansionDecisionReceipt,
-    commit_result: Result<(), rusqlite::Error>,
+    commit_result: Result<(), crate::pg_db::Error>,
 ) -> Result<TeamExpansionDecisionReceipt, OperationsError> {
     match commit_result {
         Ok(()) => Ok(fresh),
@@ -1152,7 +1152,7 @@ struct ActorRaw {
     display_name: String,
 }
 
-fn decode_decision_raw(row: &rusqlite::Row<'_>) -> rusqlite::Result<DecisionRaw> {
+fn decode_decision_raw(row: &crate::pg_db::Row<'_>) -> crate::pg_db::Result<DecisionRaw> {
     let anchor_at_ms = row.get::<_, Option<i64>>(17)?;
     Ok(DecisionRaw {
         decision_id: row.get(0)?,

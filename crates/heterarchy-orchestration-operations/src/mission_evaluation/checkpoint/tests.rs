@@ -10,7 +10,7 @@ use crate::{
     MissionEvaluationPlanVersionId,
 };
 use forge_domain::{ActivityId, AgentInstanceId, AgentSessionId, WorkspaceId};
-use rusqlite::params;
+use crate::pg_db::params;
 use uuid::Uuid;
 
 use super::*;

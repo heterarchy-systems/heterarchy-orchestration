@@ -7,7 +7,7 @@
 use std::collections::BTreeSet;
 
 use forge_domain::{TimestampMillis, WorkspaceId};
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use crate::pg_db::{Connection, OptionalExtension, Transaction, params};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -94,19 +94,6 @@ pub(crate) fn create_schema(connection: &Connection) -> Result<(), OperationsErr
     for (_, _, sql) in SCHEMA_OBJECTS {
         connection.execute_batch(sql)?;
     }
-    Ok(())
-}
-
-pub(crate) fn migrate_v5_drop_legacy_source_triggers(
-    tx: &Transaction<'_>,
-) -> Result<(), OperationsError> {
-    tx.execute_batch(
-        "DROP TRIGGER IF EXISTS ops_team_create_roster_insert_closed;
-         DROP TRIGGER IF EXISTS ops_team_member_events_insert_closed;
-         DROP TABLE IF EXISTS ops_team_create_source_legacy;",
-    )?;
-    tx.execute_batch(ROSTER_INSERT_CLOSED)?;
-    tx.execute_batch(EVENTS_INSERT_CLOSED)?;
     Ok(())
 }
 
@@ -547,7 +534,7 @@ struct SourceMember {
 }
 
 impl SourceMember {
-    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+    fn from_row(row: &crate::pg_db::Row<'_>) -> crate::pg_db::Result<Self> {
         Ok(Self {
             ordinal: row.get(0)?,
             participation_id: row.get(1)?,

@@ -28,7 +28,7 @@ mod schema;
 
 use crate::{OperationsCatalog, OperationsError};
 use forge_domain::{AgentSessionId, AuthenticatedPrincipal, DirectTokenId, WorkspaceId};
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use crate::pg_db::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
@@ -1262,7 +1262,7 @@ struct RawRuleGeneration {
     created_at_ms: i64,
 }
 
-fn read_raw_rule_generation(row: &Row<'_>) -> rusqlite::Result<RawRuleGeneration> {
+fn read_raw_rule_generation(row: &Row<'_>) -> crate::pg_db::Result<RawRuleGeneration> {
     Ok(RawRuleGeneration {
         workspace_id: row.get(0)?,
         rule_id: row.get(1)?,

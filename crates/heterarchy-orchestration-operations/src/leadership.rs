@@ -86,7 +86,7 @@ use crate::{
     work_credit, work_credit_subject,
 };
 use forge_domain::{ActivityId, AgentAssignmentId, AgentInstanceId, WorkspaceId};
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use crate::pg_db::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -330,12 +330,12 @@ impl ElectionState {
 
 /// Bounded failover reasons. The reason is validated at the boundary; the
 /// bounded receipt vocabulary records the transition itself.
-#[cfg(test)]
 #[must_use]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LeadershipFailoverReason {
+pub enum LeadershipFailoverReason {
     LeaderUnresponsive,
     IncumbentDeparted,
+    OperatorDemanded,
 }
 
 /// Explicit deferred bootstrap of one scope from one already-durable,
@@ -698,10 +698,9 @@ struct ResignLeadershipCommand {
 }
 
 /// Demand failover for one stabilizing or active scope.
-#[cfg(test)]
 #[must_use]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct MarkFailoverCommand {
+pub struct MarkFailoverCommand {
     pub scope: LeadershipScope,
     pub expected_revision: i64,
     pub reason: LeadershipFailoverReason,
@@ -719,10 +718,9 @@ pub struct MarkUnresponsiveFailoverCommand {
 }
 
 /// Mark one failed-over scope vacant when no successor exists.
-#[cfg(test)]
 #[must_use]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct MarkVacantCommand {
+pub struct MarkVacantCommand {
     pub scope: LeadershipScope,
     pub expected_revision: i64,
     pub now_ms: i64,
@@ -2047,20 +2045,71 @@ impl OperationsCatalog {
         })
     }
 
+    /// List bounded leadership scopes eligible for deterministic server-owned
+    /// `advance_leadership` progression.
+    ///
+    /// # Errors
+    /// Rejects corrupt stored scope identities and database read failures.
+    pub fn list_advancable_leadership_scopes(
+        &self,
+        limit: u32,
+    ) -> Result<Vec<LeadershipScope>, OperationsError> {
+        let bounded = i64::from(limit.clamp(1, 256));
+        let mut stmt = self.connection.prepare(
+            "SELECT substr(workspace_id,1,17),scope_kind,substr(activity_id,1,17),substr(team_id,1,17)
+             FROM ops_leadership
+             WHERE state IN('BOOTSTRAPPING','STABILIZING','ACTIVE','ELECTING','AUTHORITY_PENDING')
+             ORDER BY updated_at_ms ASC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![bounded], |row| {
+            Ok((
+                row.get::<_, Vec<u8>>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, Option<Vec<u8>>>(2)?,
+                row.get::<_, Option<Vec<u8>>>(3)?,
+            ))
+        })?;
+        let mut scopes = Vec::new();
+        for item in rows {
+            let (ws_raw, scope_kind, activity_raw, team_raw) = item?;
+            let workspace = WorkspaceId::from_uuid(Uuid::from_bytes(wire::id(ws_raw)?));
+            let activity = activity_raw
+                .map(|raw| Ok::<_, OperationsError>(Uuid::from_bytes(wire::id(raw)?)))
+                .transpose()?;
+            let team = team_raw
+                .map(|raw| Ok::<_, OperationsError>(Uuid::from_bytes(wire::id(raw)?)))
+                .transpose()?;
+            let scope = match (scope_kind, activity, team) {
+                (0, None, None) => LeadershipScope::workspace(workspace),
+                (1, Some(act), None) => {
+                    LeadershipScope::activity(workspace, ActivityId::from_uuid(act))
+                }
+                (2, None, Some(team_id)) => LeadershipScope::team(workspace, team_id),
+                _ => return Err(OperationsError::Corrupt("leadership scope row")),
+            };
+            scopes.push(scope);
+        }
+        Ok(scopes)
+    }
+
     /// Demand failover for one stabilizing, active, or handoff-coordinating
     /// scope. This bypasses the stabilization lock (and the handoff
     /// coordination gate); no arbitrary winner is produced and the incumbent
-    /// stays recorded for reference.
+    /// stays recorded for reference (`INV-OP1`, `INV-OP2`).
     ///
     /// # Errors
-    /// Rejects unknown scopes, non-failable states, stale revisions, and
-    /// uncertain commits.
-    #[cfg(test)]
-    fn mark_failover(
+    /// Rejects unknown scopes, live confirmation intents, non-failable states,
+    /// stale revisions, and uncertain commits.
+    pub fn mark_failover(
         &mut self,
         command: MarkFailoverCommand,
     ) -> Result<LeadershipMutationReceipt, OperationsError> {
+        let _ = command.reason;
         self.leadership_transaction(move |tx| {
+            if scope_has_live_confirm_intent(tx, command.scope)? {
+                return Err(OperationsError::Conflict("leadership confirmation pending"));
+            }
             let row = load_leadership(tx, command.scope)?
                 .ok_or(OperationsError::Conflict("leadership scope missing"))?;
             require_revision(&row, command.expected_revision)?;
@@ -2109,17 +2158,19 @@ impl OperationsCatalog {
         })
     }
 
-    /// Mark one failed-over scope vacant when no successor exists.
+    /// Mark one failed-over scope vacant when no successor exists (`INV-OP1`, `INV-OP2`).
     ///
     /// # Errors
-    /// Rejects unknown scopes, non-failed-over states, stale revisions, and
-    /// uncertain commits.
-    #[cfg(test)]
-    fn mark_vacant(
+    /// Rejects unknown scopes, live confirmation intents, non-failed-over states,
+    /// stale revisions, and uncertain commits.
+    pub fn mark_vacant(
         &mut self,
         command: MarkVacantCommand,
     ) -> Result<LeadershipMutationReceipt, OperationsError> {
         self.leadership_transaction(move |tx| {
+            if scope_has_live_confirm_intent(tx, command.scope)? {
+                return Err(OperationsError::Conflict("leadership confirmation pending"));
+            }
             let row = load_leadership(tx, command.scope)?
                 .ok_or(OperationsError::Conflict("leadership scope missing"))?;
             require_revision(&row, command.expected_revision)?;

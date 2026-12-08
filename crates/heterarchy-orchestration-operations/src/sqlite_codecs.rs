@@ -156,7 +156,7 @@ pub(crate) fn hash_optional_uuid(hasher: &mut Sha256, value: Option<Uuid>) {
 
 /// Finalize a SQLite `commit()` with durable readback recovery on unknown commit outcomes.
 pub(crate) fn finalize_operation_commit<T>(
-    commit_result: Result<(), rusqlite::Error>,
+    commit_result: Result<(), crate::pg_db::Error>,
     fresh: T,
     workspace_id: WorkspaceId,
     request_id: Uuid,

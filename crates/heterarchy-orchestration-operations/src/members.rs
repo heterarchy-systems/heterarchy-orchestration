@@ -4,7 +4,7 @@ use crate::{
     wire::{FocusWire, MemberWire, id},
 };
 use forge_domain::{AgentInstanceId, RegisteredAgentInstance, WorkspaceId};
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use crate::pg_db::{Connection, OptionalExtension, Transaction, params};
 
 const SCOPES: &str = "CREATE TABLE ops_scopes (workspace_id BLOB NOT NULL CHECK(length(workspace_id)=16), activity_id BLOB NOT NULL CHECK(length(activity_id)=16), PRIMARY KEY(workspace_id,activity_id))";
 const MEMBERS: &str = "CREATE TABLE ops_members (workspace_id BLOB NOT NULL CHECK(length(workspace_id)=16), agent_id BLOB NOT NULL CHECK(length(agent_id)=16), activity_id BLOB NOT NULL CHECK(length(activity_id)=16), session_id BLOB CHECK(session_id IS NULL OR length(session_id)=16), display_name TEXT NOT NULL CHECK(length(CAST(display_name AS BLOB)) BETWEEN 1 AND 128), declared_role TEXT NOT NULL CHECK(length(CAST(declared_role AS BLOB)) BETWEEN 1 AND 128), transport_kind INTEGER NOT NULL CHECK(transport_kind IN(0,1,2,3)), principal_kind INTEGER NOT NULL CHECK(principal_kind IN(0,1,2)), principal_id BLOB CHECK(principal_id IS NULL OR length(principal_id)=16), attachment_state INTEGER NOT NULL CHECK(attachment_state IN(0,1)), binding_revision INTEGER NOT NULL CHECK(binding_revision>=1), created_at_ms INTEGER NOT NULL CHECK(created_at_ms>=0), updated_at_ms INTEGER NOT NULL CHECK(updated_at_ms>=created_at_ms), PRIMARY KEY(workspace_id,agent_id), UNIQUE(workspace_id,agent_id,activity_id), FOREIGN KEY(workspace_id,activity_id) REFERENCES ops_scopes(workspace_id,activity_id), CHECK((principal_kind=0 AND principal_id IS NULL) OR (principal_kind IN(1,2) AND principal_id IS NOT NULL)))";

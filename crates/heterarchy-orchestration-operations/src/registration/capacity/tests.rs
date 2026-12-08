@@ -8,9 +8,9 @@ use forge_domain::{
     ActivityId, AgentDeclaredRole, AgentDisplayName, AgentInstanceId, AgentSessionId,
     AgentTransportKind, AuthenticatedPrincipal, TimestampMillis, WorkspaceId,
 };
-use forge_persistence::AgentBindingReservationRequest;
+use forge_wire::persistence::AgentBindingReservationRequest;
 use heterarchy_orchestration_sessions::AgentProfileId;
-use rusqlite::{Connection, TransactionBehavior, params};
+use crate::pg_db::{Connection, TransactionBehavior, params};
 use std::error::Error;
 use std::path::PathBuf;
 use std::sync::{Arc, Barrier};
@@ -157,7 +157,7 @@ fn count_workspace_rows(
     connection: &Connection,
     table: &str,
     workspace: WorkspaceId,
-) -> Result<i64, rusqlite::Error> {
+) -> Result<i64, crate::pg_db::Error> {
     let query = format!("SELECT COUNT(*) FROM {table} WHERE workspace_id=?1");
     connection.query_row(&query, params![workspace.into_uuid().as_bytes()], |row| {
         row.get(0)
@@ -170,7 +170,7 @@ fn insert_legacy_logical_member(
     participant_id: Uuid,
     session_id: Uuid,
     display_name: &str,
-) -> Result<(), rusqlite::Error> {
+) -> Result<(), crate::pg_db::Error> {
     connection.execute(
         "INSERT INTO ops_logical_members(workspace_id,participant_id,session_id,principal_kind,principal_id,display_name,declared_role,transport_kind,membership_revision,created_at_ms) VALUES(?1,?2,?3,0,NULL,?4,'worker',1,1,10)",
         params![
@@ -188,7 +188,7 @@ fn insert_profile_anchor(
     workspace: WorkspaceId,
     profile_id: Uuid,
     participation_id: Uuid,
-) -> Result<(), rusqlite::Error> {
+) -> Result<(), crate::pg_db::Error> {
     connection.execute(
         "INSERT INTO ops_workspace_participations(workspace_id,agent_profile_id,participation_id,created_at_ms,revision) VALUES(?1,?2,?3,10,1)",
         params![
@@ -208,7 +208,7 @@ fn insert_profile_session_mapping(
     participant_id: Uuid,
     session_id: Uuid,
     seed: u128,
-) -> Result<(), rusqlite::Error> {
+) -> Result<(), crate::pg_db::Error> {
     connection.execute(
         "INSERT INTO ops_workspace_participation_mappings(request_id,workspace_id,participation_id,agent_profile_id,profile_revision,profile_mapping_request_id,session_id,session_revision,participant_id,participant_membership_revision,mapped_at_ms) VALUES(?1,?2,?3,?4,1,?5,?6,1,?7,1,20)",
         params![

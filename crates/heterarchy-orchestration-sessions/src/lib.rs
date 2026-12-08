@@ -6,16 +6,13 @@
 //! identity metadata separately from Workspace membership and Forge effect
 //! authority.
 
-use forge_control::{
-    AgentSessionAuthority, AgentSessionAuthorityFailure, AgentSessionResolveRequest, ControlError,
-    ForgeControl,
-};
 use forge_domain::{
     AgentSessionId, AgentSessionOpenOutcome, AgentSessionRevision, AuthenticatedPrincipal,
     OpenAgentSession, RegisteredAgentSession, TimestampMillis,
 };
-use forge_persistence::GlobalRegistry;
-use forge_workspace::LocationService;
+use forge_wire::control::{
+    AgentSessionAuthority, AgentSessionAuthorityFailure, AgentSessionResolveRequest, ControlError,
+};
 use std::sync::Mutex;
 
 mod catalog;
@@ -125,20 +122,6 @@ impl AgentSessionAuthority for SessionCatalogAuthority {
     }
 }
 
-/// Native host composition with an already owned Location service and PostgreSQL session catalog.
-///
-/// # Errors
-/// Returns session catalog initialization errors when the PostgreSQL URL or schema is invalid.
-pub fn control_with_location_service(
-    locations: LocationService<GlobalRegistry>,
-    database_url: &str,
-) -> Result<ForgeControl, AgentSessionCatalogError> {
-    Ok(ForgeControl::with_session_authority(
-        locations,
-        Box::new(SessionCatalogAuthority::new(database_url)?),
-    ))
-}
-
 // The native authority boundary carries only stable redacted session failures.
 // Detailed PostgreSQL errors remain available from the owned catalog API.
 fn map_catalog_error(error: &AgentSessionCatalogError) -> ControlError {
@@ -157,8 +140,8 @@ fn map_catalog_error(error: &AgentSessionCatalogError) -> ControlError {
 mod tests {
     use super::*;
     use crate::test_postgres::TestPostgresSchema;
-    use forge_control::{ControlErrorCode, ForgeControlWorker};
-    use forge_domain::{AgentSessionOpenRequestId, AgentSessionState};
+    use forge_domain::{AgentSessionOpenRequestId, AgentSessionState, DirectTokenId};
+    use forge_wire::control::ControlErrorCode;
     use uuid::Uuid;
 
     #[test]
@@ -172,45 +155,59 @@ mod tests {
     }
 
     #[test]
-    fn owned_close_fences_an_existing_forge_worker_and_replay_stays_closed()
+    fn owned_close_fences_authority_resolve_and_replay_stays_closed()
     -> Result<(), Box<dyn std::error::Error>> {
         let schema = TestPostgresSchema::create()?;
-        let root =
-            std::env::temp_dir().join(format!("orchestration-session-binding-{}", Uuid::now_v7()));
-        std::fs::create_dir(&root)?;
-        let registry = GlobalRegistry::open(root.join("registry.sqlite3"))?;
         let authority = SessionCatalogAuthority::new(schema.database_url())?;
-        let control =
-            control_with_location_service(LocationService::new(registry), schema.database_url())?;
-        let (client, mut worker) = ForgeControlWorker::start(control)?;
         let principal = AuthenticatedPrincipal::TrustedStdio;
+        let foreign_principal =
+            AuthenticatedPrincipal::DirectToken(DirectTokenId::from_uuid(Uuid::now_v7()));
         let nonce = AgentSessionOpenRequestId::from_uuid(Uuid::now_v7());
-        let first = client.agent_session_open(OpenAgentSession::new(
+        let first = authority.open(&OpenAgentSession::new(
             AgentSessionId::from_uuid(Uuid::now_v7()),
             nonce,
             principal,
             TimestampMillis::new(10)?,
         ))?;
         let id = first.session().id();
-        let resolved = client.agent_session_resolve(AgentSessionResolveRequest {
+        let resolved = authority.resolve(AgentSessionResolveRequest {
             session_id: id,
             principal,
         })?;
-        assert_eq!(resolved, *first.session());
+        assert_eq!(resolved.as_ref(), Some(first.session()));
+        assert_eq!(
+            authority.resolve(AgentSessionResolveRequest {
+                session_id: id,
+                principal: foreign_principal,
+            })?,
+            None
+        );
         let closed = authority.close(
             id,
             principal,
             first.session().revision(),
             TimestampMillis::new(11)?,
         )?;
-        assert!(matches!(
-            client.agent_session_resolve(AgentSessionResolveRequest {
+        assert_eq!(closed.state(), AgentSessionState::Closed);
+        assert_eq!(
+            authority.resolve(AgentSessionResolveRequest {
                 session_id: id,
-                principal
-            }),
-            Err(error) if error.code() == ControlErrorCode::AgentSessionClosed
+                principal,
+            })?,
+            Some(closed.clone())
+        );
+        // Stale revision close fails closed with Conflict.
+        let stale_close = authority.close(
+            id,
+            principal,
+            first.session().revision(),
+            TimestampMillis::new(12)?,
+        );
+        assert!(matches!(
+            stale_close,
+            Err(error) if error.code() == ControlErrorCode::AgentSessionConflict
         ));
-        let replay = client.agent_session_open(OpenAgentSession::new(
+        let replay = authority.open(&OpenAgentSession::new(
             AgentSessionId::from_uuid(Uuid::now_v7()),
             nonce,
             principal,
@@ -218,10 +215,6 @@ mod tests {
         ))?;
         assert!(!replay.created());
         assert_eq!(replay.session(), &closed);
-        assert_eq!(closed.state(), AgentSessionState::Closed);
-        drop(client);
-        worker.shutdown()?;
-        std::fs::remove_dir_all(root)?;
         Ok(())
     }
 }

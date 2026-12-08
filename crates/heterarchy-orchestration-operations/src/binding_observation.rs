@@ -10,7 +10,7 @@ use forge_domain::{
     AgentDisplayName, AgentInstanceId, AgentSessionId, AgentTransportKind, AuthenticatedPrincipal,
     TimestampMillis, WorkspaceId, WorkspaceRootFingerprint,
 };
-use forge_persistence::{
+use forge_wire::persistence::{
     AgentBindingActivation, AgentBindingReservation, AgentBindingReservationRequest,
 };
 use sha2::{Digest, Sha256};

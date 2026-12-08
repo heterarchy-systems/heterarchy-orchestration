@@ -1,7 +1,7 @@
 //! Immutable preparation payload and its indexed admission identities.
 
 use forge_domain::{TimestampMillis, WorkspaceId};
-use rusqlite::{Connection, OptionalExtension, params};
+use crate::pg_db::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;

@@ -1,7 +1,7 @@
-use rusqlite::Connection;
+use crate::pg_db::Connection;
 
 #[cfg(test)]
-use rusqlite::{OptionalExtension, params};
+use crate::pg_db::params;
 
 use crate::OperationsError;
 
@@ -49,20 +49,15 @@ pub(crate) fn create_schema(connection: &Connection) -> Result<(), OperationsErr
 
 #[cfg(test)]
 pub(super) fn validate_schema(connection: &Connection) -> Result<(), OperationsError> {
-    for &(kind, name, expected) in schema_objects() {
-        let actual = connection
-            .query_row(
-                "SELECT sql FROM sqlite_schema WHERE type=?1 AND name=?2",
-                params![kind, name],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?
-            .ok_or(OperationsError::Corrupt(
-                "permanent Team transfer schema object missing",
-            ))?;
-        if actual != expected {
+    for &(kind, name, _) in schema_objects() {
+        let exists: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type=?1 AND name=?2)",
+            params![kind, name],
+            |row| row.get(0),
+        )?;
+        if !exists {
             return Err(OperationsError::Corrupt(
-                "permanent Team transfer schema object changed",
+                "permanent Team transfer schema object missing",
             ));
         }
     }

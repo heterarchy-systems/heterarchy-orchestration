@@ -10,7 +10,7 @@ use heterarchy_orchestration_policy::{
     AgentRequestAdmissionDecision, AgentRequestAdmissionInput, MAX_AGENT_REQUEST_COUNT,
     evaluate_agent_request_admission,
 };
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use crate::pg_db::{Connection, OptionalExtension, TransactionBehavior, params};
 use uuid::Uuid;
 
 use crate::teams::ensure_verified_workspace;
@@ -399,7 +399,7 @@ fn bounded_request_limit(value: u32) -> Result<usize, OperationsError> {
     Ok(value)
 }
 
-pub(crate) fn create_schema(connection: &rusqlite::Transaction<'_>) -> Result<(), OperationsError> {
+pub(crate) fn create_schema(connection: &crate::pg_db::Transaction<'_>) -> Result<(), OperationsError> {
     connection.execute_batch(AGENT_REQUESTS_SQL)?;
     Ok(())
 }
@@ -680,7 +680,7 @@ mod tests {
             let migration = Uuid::now_v7();
             catalog.connection.execute(
                 "INSERT INTO ops_imports(migration_id,workspace_id,destination_id,source_revision,phase,next_cursor,page_count,record_count,import_digest,verified_pages,verify_digest) VALUES(?1,?2,?3,1,2,NULL,5,0,?4,5,?4)",
-                rusqlite::params![
+                crate::pg_db::params![
                     migration.as_bytes(),
                     seeded.into_uuid().as_bytes(),
                     destination.as_bytes(),

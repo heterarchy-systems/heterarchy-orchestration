@@ -9,10 +9,10 @@ use forge_domain::{
     ForgeBackendId, HomeTransferSourceAction, HomeTransferSourceGrant, OrchestrationIssuerId,
     TimestampMillis,
 };
-use forge_persistence::{
+use forge_wire::persistence::{
     HomeTransferSourceRecord, HomeTransferSourceRecordParts, HomeTransferSourceState,
 };
-use rusqlite::Connection;
+use crate::pg_db::Connection;
 use sha2::{Digest, Sha256};
 use std::{
     error::Error,
@@ -175,7 +175,7 @@ fn ensure_schema_object(
 ) -> SourceDispatchResult {
     let exists: bool = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type=?1 AND name=?2)",
-        rusqlite::params![kind, name],
+        crate::pg_db::params![kind, name],
         |row| row.get(0),
     )?;
     if !exists {
@@ -323,7 +323,7 @@ fn default_dispatch_command(
 fn count_dispatches(connection: &Connection, preparation_id: Uuid) -> SourceDispatchResult<i64> {
     Ok(connection.query_row(
         "SELECT count(*) FROM ops_team_permanent_transfer_source_dispatches WHERE workspace_id=?1 AND preparation_id=?2",
-        rusqlite::params![WORKSPACE.into_uuid().as_bytes(), preparation_id.as_bytes()],
+        crate::pg_db::params![WORKSPACE.into_uuid().as_bytes(), preparation_id.as_bytes()],
         |row| row.get(0),
     )?)
 }
@@ -334,7 +334,7 @@ fn count_source_receipts(
 ) -> SourceDispatchResult<i64> {
     Ok(connection.query_row(
         "SELECT count(*) FROM ops_team_permanent_transfer_source_receipts WHERE workspace_id=?1 AND preparation_id=?2",
-        rusqlite::params![WORKSPACE.into_uuid().as_bytes(), preparation_id.as_bytes()],
+        crate::pg_db::params![WORKSPACE.into_uuid().as_bytes(), preparation_id.as_bytes()],
         |row| row.get(0),
     )?)
 }
@@ -345,7 +345,7 @@ fn preparation_payload(
 ) -> SourceDispatchResult<Vec<u8>> {
     Ok(connection.query_row(
         "SELECT payload FROM ops_team_permanent_transfer_preparations WHERE workspace_id=?1 AND preparation_id=?2",
-        rusqlite::params![WORKSPACE.into_uuid().as_bytes(), preparation_id.as_bytes()],
+        crate::pg_db::params![WORKSPACE.into_uuid().as_bytes(), preparation_id.as_bytes()],
         |row| row.get(0),
     )?)
 }
@@ -730,7 +730,7 @@ fn replace_workspace_orchestrator_for_source_dispatch(
     )?;
     let current_workspace_revision: i64 = fixture.transfer.catalog.connection.query_row(
         "SELECT leadership_revision FROM ops_leadership WHERE workspace_id=?1 AND scope_kind=0 AND activity_id IS NULL AND team_id IS NULL",
-        rusqlite::params![WORKSPACE.into_uuid().as_bytes()],
+        crate::pg_db::params![WORKSPACE.into_uuid().as_bytes()],
         |row| row.get(0),
     )?;
     assert_ne!(

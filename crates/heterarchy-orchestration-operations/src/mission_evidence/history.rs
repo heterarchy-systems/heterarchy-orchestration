@@ -2,7 +2,7 @@ use forge_domain::{
     ActivityId, EvaluationDigest, EvaluationManifestMember, EvaluationOriginalBindingStatus,
     EvaluationSourceIdentity,
 };
-use rusqlite::{Connection, params};
+use crate::pg_db::{Connection, params};
 
 use crate::{OperationsError, WorkspaceParticipationId};
 

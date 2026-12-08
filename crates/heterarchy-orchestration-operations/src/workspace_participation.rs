@@ -9,7 +9,7 @@ use forge_domain::{AgentSessionId, TimestampMillis, WorkspaceId};
 use heterarchy_orchestration_sessions::{
     AgentProfileId, AgentProfileLogicalSessionLink, AgentProfileRevision,
 };
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use crate::pg_db::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use uuid::Uuid;
 
 use crate::{LogicalSessionIdentityProjection, OperationsCatalog, OperationsError, wire};
@@ -677,15 +677,15 @@ fn load_mapping(
 }
 
 fn decode_mapping_row(
-    row: &rusqlite::Row<'_>,
-) -> Result<WorkspaceParticipationSessionMapping, rusqlite::Error> {
+    row: &crate::pg_db::Row<'_>,
+) -> Result<WorkspaceParticipationSessionMapping, crate::pg_db::Error> {
     decode_mapping_row_inner(row).map_err(|error| {
-        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Blob, Box::new(error))
+        crate::pg_db::Error::FromSqlConversionFailure(0, crate::pg_db::types::Type::Blob, Box::new(error))
     })
 }
 
 fn decode_mapping_row_inner(
-    row: &rusqlite::Row<'_>,
+    row: &crate::pg_db::Row<'_>,
 ) -> Result<WorkspaceParticipationSessionMapping, OperationsError> {
     let request_id = Uuid::from_bytes(wire::id(row.get(0)?)?);
     let participation_id =
@@ -1063,7 +1063,7 @@ mod tests {
     use forge_domain::{
         ActivityId, AgentDeclaredRole, AgentDisplayName, AgentInstanceId, AgentTransportKind,
     };
-    use forge_persistence::AgentBindingReservationRequest;
+    use forge_wire::persistence::AgentBindingReservationRequest;
 
     fn seed_profile_scope_verified_import(
         fixture: &Fixture,
