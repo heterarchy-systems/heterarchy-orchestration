@@ -55,6 +55,7 @@ pub use node_team::{
     RetireLegacyNodeTeamBindingCommand, SetNodeTeamBindingCommand,
 };
 mod operational_messages;
+pub mod organization;
 pub mod pg_db;
 mod presence;
 mod registration;

@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::str::FromStr;
 
 use heterarchy_contracts::StaffingPolicyKind;
+use heterarchy_orchestration_operations::organization::DagRunTeamRef;
 use heterarchy_orchestration_operations::{
     DagRunAcceptanceCriterionState, DagRunClaimedTurnBatch, DagRunCommitOid,
     DagRunConvergenceGateOutcome, DagRunEventRecord, DagRunEventsPage, DagRunMemberIdentity,
@@ -154,12 +155,23 @@ pub struct DagRunWire {
     pub excluded_models: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub team_id: Option<Uuid>,
+    /// Present exactly when the bound Team belongs to a native Organization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organization_id: Option<Uuid>,
 }
 
 impl DagRunWire {
+    /// Project the run's Team binding: legacy Workspace Teams carry only
+    /// `teamId`; native Organization Teams also carry `organizationId`.
     #[must_use]
-    pub const fn with_team_id(mut self, team_id: Option<Uuid>) -> Self {
-        self.team_id = team_id;
+    pub const fn with_team(mut self, team: Option<DagRunTeamRef>) -> Self {
+        if let Some(team) = team {
+            self.team_id = Some(team.team_id);
+            self.organization_id = team.organization_id;
+        } else {
+            self.team_id = None;
+            self.organization_id = None;
+        }
         self
     }
 }
@@ -192,6 +204,7 @@ impl From<&DagRunRecord> for DagRunWire {
             replayed: run.replayed(),
             excluded_models: run.excluded_models().iter().cloned().collect(),
             team_id: None,
+            organization_id: None,
         }
     }
 }

@@ -263,7 +263,7 @@ async fn get_query(
     }))
 }
 
-fn resolve_member_profile_names(
+pub(crate) fn resolve_member_profile_names(
     runtime: &OrchestrationRuntime,
     members: &[TeamMemberRecord],
 ) -> Result<HashMap<Uuid, String>, RuntimeError> {
@@ -280,7 +280,7 @@ fn resolve_member_profile_names(
     Ok(names)
 }
 
-fn team_wire(team: &TeamRecord) -> TeamWire {
+pub(crate) fn team_wire(team: &TeamRecord) -> TeamWire {
     TeamWire {
         team_id: team.team_id(),
         workspace_id: team.workspace_id().into_uuid(),
@@ -312,7 +312,10 @@ fn creator_wire(creator: &TeamCreator) -> TeamCreatorWire {
     }
 }
 
-fn team_member_wire(member: &TeamMemberRecord, display_name: Option<&str>) -> TeamMemberWire {
+pub(crate) fn team_member_wire(
+    member: &TeamMemberRecord,
+    display_name: Option<&str>,
+) -> TeamMemberWire {
     TeamMemberWire {
         workspace_id: member.workspace_id().into_uuid(),
         team_id: member.team_id(),

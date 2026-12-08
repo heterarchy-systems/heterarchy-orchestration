@@ -65,17 +65,17 @@ pub enum TeamDagRunStaffingSnapshot {
     Ready(Box<TeamDagRunStaffingContext>),
 }
 
-struct HydratedStaffingProfile {
+pub(crate) struct HydratedStaffingProfile {
     display_name: String,
     execution_preference: Option<ExecutionPreference>,
     preferred_model: Option<String>,
 }
 
-struct RawTeamStaffingCandidate {
-    participation_id: Option<Uuid>,
-    participant_id: Uuid,
-    profile_id: Option<AgentProfileId>,
-    team_role: Option<String>,
+pub(crate) struct RawTeamStaffingCandidate {
+    pub(crate) participation_id: Option<Uuid>,
+    pub(crate) participant_id: Uuid,
+    pub(crate) profile_id: Option<AgentProfileId>,
+    pub(crate) team_role: Option<String>,
 }
 
 fn split_dag_run_result<T>(
@@ -809,7 +809,7 @@ impl OrchestrationRuntime {
         )))
     }
 
-    fn load_staffing_profiles(
+    pub(crate) fn load_staffing_profiles(
         &self,
         profile_ids: &BTreeSet<AgentProfileId>,
     ) -> Result<BTreeMap<AgentProfileId, HydratedStaffingProfile>, RuntimeError> {
@@ -930,7 +930,7 @@ fn collect_raw_team_staffing(
     )
 }
 
-fn hydrate_staffing_candidate(
+pub(crate) fn hydrate_staffing_candidate(
     raw: RawTeamStaffingCandidate,
     profiles: &BTreeMap<AgentProfileId, HydratedStaffingProfile>,
 ) -> TeamDagRunMemberCandidate {

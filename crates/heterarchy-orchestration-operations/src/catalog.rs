@@ -377,6 +377,11 @@ impl OperationsCatalog {
         if occupied {
             return Err(OperationsError::Conflict("workspace import owner"));
         }
+        if crate::organization::is_registered_organization(&tx, source.workspace_id())? {
+            return Err(OperationsError::Conflict(
+                "workspace identity is a native organization",
+            ));
+        }
         tx.execute(
             INSERT_IMPORT_SQL,
             params![
@@ -668,6 +673,7 @@ fn initialize_catalog_once(
         Some(version) if version == VERSION => {
             tx.execute_batch_raw(LEGACY_SQLITE_IMPORTS_TABLE_SQL)?;
             crate::dag_run::schema::ensure_pg_sidecar_tables(&tx)?;
+            crate::organization::schema::ensure_pg_sidecar_tables(&tx)?;
             validate_schema(&tx)?;
             let stored: Vec<u8> =
                 tx.query_row(SELECT_CATALOG_DESTINATION_SQL, [], |row| row.get(0))?;
@@ -746,6 +752,7 @@ fn create_autonomy_schema(tx: &Transaction<'_>) -> Result<(), OperationsError> {
     effect_fact::create_dag_settlement_schema(tx)?;
     crate::dag_run::schema::create_schema(tx)?;
     crate::workspace_model_policy::create_schema(tx)?;
+    crate::organization::schema::create_schema(tx)?;
     Ok(())
 }
 
@@ -756,6 +763,7 @@ fn autonomy_schema_objects() -> Vec<(&'static str, &'static str, &'static str)> 
     objects.extend_from_slice(effect_fact::dag_settlement_schema_objects());
     objects.extend_from_slice(crate::dag_run::schema::schema_objects());
     objects.extend_from_slice(crate::workspace_model_policy::schema_objects());
+    objects.extend_from_slice(crate::organization::schema::schema_objects());
     objects
 }
 
@@ -1103,7 +1111,7 @@ mod tests {
             [],
             |row| row.get(0),
         )?;
-        assert_eq!(table_count, 138);
+        assert_eq!(table_count, 144);
         drop(catalog);
 
         let reopened = OperationsCatalog::open_postgres(pg_schema.database_url(), destination)?;
@@ -1144,7 +1152,7 @@ mod tests {
             destination,
         )?;
         let report = report.ok_or("expected legacy SQLite import report")?;
-        assert_eq!(report.table_count, 138);
+        assert_eq!(report.table_count, 144);
         assert_eq!(report.total_rows, 1);
         validate_schema(&migrated.connection)?;
         drop(migrated);

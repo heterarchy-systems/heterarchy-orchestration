@@ -1,10 +1,15 @@
 //! Organization Team -> `DagRun` Coordinator / Worker / Independent Verifier staffing.
+//!
+//! Two Team kinds staff a run: a legacy Workspace Team (session-bound
+//! leadership) and a native Organization Team (profile-first, chosen by the
+//! Organization registry and never falling back to legacy leadership).
 
 use std::collections::BTreeSet;
 
 use axum::http::StatusCode;
 use forge_domain::WorkspaceId;
 use heterarchy_contracts::StaffingPolicyKind;
+use heterarchy_orchestration_operations::organization::{DagRunTeamRef, OrganizationId};
 use heterarchy_orchestration_operations::{DagRunRoleKind, MAX_DAG_RUN_ROSTER_NAME_BYTES};
 use heterarchy_orchestration_runtime::dag_run_autonomous::{
     BenchmarkModelSpec, ModelAffinityRole, ModelCatalog, clamp_utf8_text, find_benchmark_model_in,
@@ -12,6 +17,9 @@ use heterarchy_orchestration_runtime::dag_run_autonomous::{
     select_diverse_role_specialist,
 };
 use heterarchy_orchestration_runtime::execution_supervisor::CliExecutableResolver;
+use heterarchy_orchestration_runtime::organization::{
+    OrganizationTeamDagRunStaffing, OrganizationTeamDagRunStaffingSnapshot,
+};
 use heterarchy_orchestration_runtime::{
     TeamDagRunMemberCandidate, TeamDagRunStaffingContext, TeamDagRunStaffingSnapshot,
 };
@@ -22,13 +30,55 @@ use super::error_mapping::DagRunReply;
 use crate::wire::dag_run::DagRunErrorResponse;
 use crate::{ApiError, BackendState};
 
-/// Durable Organization binding metadata persisted once the `DagRun` is created.
+/// Durable legacy Workspace Team binding persisted once the `DagRun` is created.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct TeamBindingInput {
+pub(super) struct LegacyTeamBinding {
     pub(super) team_id: Uuid,
     pub(super) leader_participant_id: Uuid,
     pub(super) leadership_revision: i64,
     pub(super) leader_profile_id: Option<AgentProfileId>,
+}
+
+/// The one Team binding a launched `DagRun` records: legacy or Organization.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum TeamBindingInput {
+    Legacy(LegacyTeamBinding),
+    Organization {
+        staffing: Box<OrganizationTeamDagRunStaffing>,
+        coordinator_profile_id: Option<AgentProfileId>,
+    },
+}
+
+impl TeamBindingInput {
+    pub(super) fn team_ref(&self) -> DagRunTeamRef {
+        match self {
+            Self::Legacy(binding) => DagRunTeamRef {
+                team_id: binding.team_id,
+                organization_id: None,
+            },
+            Self::Organization { staffing, .. } => DagRunTeamRef {
+                team_id: staffing.context.team_id,
+                organization_id: Some(staffing.organization_id.into_uuid()),
+            },
+        }
+    }
+
+    pub(super) fn coordinator_participant_id(&self) -> Uuid {
+        match self {
+            Self::Legacy(binding) => binding.leader_participant_id,
+            Self::Organization { staffing, .. } => staffing.context.leader.participant_id,
+        }
+    }
+
+    pub(super) const fn coordinator_profile_id(&self) -> Option<AgentProfileId> {
+        match self {
+            Self::Legacy(binding) => binding.leader_profile_id,
+            Self::Organization {
+                coordinator_profile_id,
+                ..
+            } => *coordinator_profile_id,
+        }
+    }
 }
 
 /// One Team-staffed non-Coordinator slot ready for `DagRun` bootstrap.
@@ -104,12 +154,80 @@ pub(super) async fn resolve_team_staffing<T>(
         TeamDagRunStaffingSnapshot::Ready(ctx) => *ctx,
     };
 
-    Ok(build_staffing_from_context(&context, inputs))
+    Ok(build_staffing_from_context(
+        &context,
+        inputs,
+        |leader_profile_id| {
+            TeamBindingInput::Legacy(LegacyTeamBinding {
+                team_id: context.team_id,
+                leader_participant_id: context.leader.participant_id,
+                leadership_revision: context.leadership_revision,
+                leader_profile_id,
+            })
+        },
+    ))
+}
+
+/// Staff a launch from a native Organization Team. Every joined member is a
+/// staffing candidate; the coordinator is the ACTIVE Team Leader, otherwise
+/// the Orchestrator.
+pub(super) async fn resolve_organization_team_staffing<T>(
+    state: &BackendState,
+    inputs: &TeamStaffingInputs<'_>,
+    organization_id: OrganizationId,
+    request_id: Uuid,
+) -> TeamStaffingResult<T> {
+    let team_id = inputs.team_id;
+    let snapshot = state
+        .run_catalog(move |runtime| {
+            runtime.resolve_organization_team_dag_run_staffing(organization_id, team_id, request_id)
+        })
+        .await?;
+    let staffing = match snapshot {
+        OrganizationTeamDagRunStaffingSnapshot::OrganizationNotFound => {
+            return Ok(Err(DagRunReply::DomainRejected(
+                StatusCode::NOT_FOUND,
+                DagRunErrorResponse::permanent(
+                    "ORGANIZATION_NOT_FOUND",
+                    "native Organization does not exist or is not active",
+                ),
+            )));
+        }
+        OrganizationTeamDagRunStaffingSnapshot::TeamNotFound => return Err(ApiError::NotFound),
+        OrganizationTeamDagRunStaffingSnapshot::TeamNotActive => {
+            return Ok(Err(DagRunReply::DomainRejected(
+                StatusCode::CONFLICT,
+                DagRunErrorResponse::permanent(
+                    "TEAM_NOT_ACTIVE",
+                    "Organization Team is retired and cannot staff new DAG runs",
+                ),
+            )));
+        }
+        OrganizationTeamDagRunStaffingSnapshot::CoordinatorRequired => {
+            return Ok(Err(DagRunReply::DomainRejected(
+                StatusCode::CONFLICT,
+                DagRunErrorResponse::permanent(
+                    "ORGANIZATION_COORDINATOR_REQUIRED",
+                    "Organization Team has neither an active Team Leader nor a resolvable Orchestrator",
+                ),
+            )));
+        }
+        OrganizationTeamDagRunStaffingSnapshot::Ready(staffing) => staffing,
+    };
+    Ok(build_staffing_from_context(
+        &staffing.context,
+        inputs,
+        |coordinator_profile_id| TeamBindingInput::Organization {
+            staffing: staffing.clone(),
+            coordinator_profile_id,
+        },
+    ))
 }
 
 fn build_staffing_from_context<T>(
     context: &TeamDagRunStaffingContext,
     inputs: &TeamStaffingInputs<'_>,
+    binding_for: impl FnOnce(Option<AgentProfileId>) -> TeamBindingInput,
 ) -> Result<ResolvedTeamStaffing, DagRunReply<T>> {
     let mut used_models = BTreeSet::new();
     let mut used_providers = BTreeSet::new();
@@ -124,12 +242,7 @@ fn build_staffing_from_context<T>(
     used_models.insert(leader_resolved.model_id.clone());
     used_providers.insert(leader_resolved.provider);
 
-    let binding = TeamBindingInput {
-        team_id: context.team_id,
-        leader_participant_id: context.leader.participant_id,
-        leadership_revision: context.leadership_revision,
-        leader_profile_id: leader_resolved.reusable_profile_id,
-    };
+    let binding = binding_for(leader_resolved.reusable_profile_id);
 
     let should_seed_team_roster = !inputs.has_manual_agent_slots
         && inputs.explicit_staffing != Some(StaffingPolicyKind::Auto)

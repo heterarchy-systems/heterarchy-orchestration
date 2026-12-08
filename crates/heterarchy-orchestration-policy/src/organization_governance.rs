@@ -15,6 +15,9 @@ pub const MAX_WORKSPACE_TEAMS: usize = 4;
 pub const MAX_WORKSPACE_LOGICAL_AGENTS: usize = 12;
 /// Hard cap on explicit per-Team logical Agent member capacity.
 pub const MAX_TEAM_LOGICAL_AGENTS: usize = 12;
+/// Hard cap on members of one profile-first native Organization Team. Legacy
+/// Workspace-scoped Teams keep [`MAX_TEAM_LOGICAL_AGENTS`].
+pub const MAX_PROFILE_TEAM_MEMBERS: usize = 8;
 /// Hard cap on logical Agent members in a single workspace DAG run configuration.
 pub const MAX_DAG_RUN_MEMBERS: usize = 12;
 /// Maximum configured model exclusions per Workspace or DAG run.

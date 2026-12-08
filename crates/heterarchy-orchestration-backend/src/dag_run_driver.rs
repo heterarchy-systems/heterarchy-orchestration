@@ -215,9 +215,9 @@ impl DagRunAutonomousDriverRegistry {
     pub(crate) fn project_run_wire_with_team(
         &self,
         run: &DagRunRecord,
-        team_id: Option<Uuid>,
+        team: Option<heterarchy_orchestration_operations::organization::DagRunTeamRef>,
     ) -> DagRunWire {
-        let mut wire = DagRunWire::from(run).with_team_id(team_id);
+        let mut wire = DagRunWire::from(run).with_team(team);
         if run.state() == DagRunState::Active
             && let Ok(guard) = self.state.lock()
             && let Some(entry) = guard.runs.get(&run.dag_run_id())

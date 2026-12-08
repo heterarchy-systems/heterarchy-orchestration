@@ -482,7 +482,7 @@ async fn list_dag_runs(
                 Err(err) => return Ok(Err(err)),
             };
             let run_ids: Vec<Uuid> = runs.iter().map(DagRunRecord::dag_run_id).collect();
-            let team_bindings = runtime.list_dag_run_team_bindings(workspace_id, &run_ids)?;
+            let team_bindings = runtime.list_dag_run_team_refs(workspace_id, &run_ids)?;
             Ok(Ok((runs, team_bindings)))
         })
         .await?;

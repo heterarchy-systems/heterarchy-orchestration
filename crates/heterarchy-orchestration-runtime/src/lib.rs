@@ -49,6 +49,7 @@ pub mod mission_evidence;
 pub mod mission_t2_checkpoint;
 pub mod node_assignment_admission;
 pub mod node_team;
+pub mod organization;
 pub mod participation;
 pub mod profiles;
 pub mod provisioning;

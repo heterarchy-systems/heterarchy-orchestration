@@ -20,6 +20,7 @@ use heterarchy_contracts::{ExecutionPlanKind, RuntimePolicy, StaffingPolicyKind}
 use heterarchy_execution_substrate::{
     ExecutionSubstrateMode, SubstrateResumeRoute, classify_resume_route,
 };
+use heterarchy_orchestration_operations::organization::OrganizationId;
 use heterarchy_orchestration_operations::{
     AddDagRunMemberCommand, BindDagRunOrganizationCommand, CreateDagRunCommand,
     DagRunAcceptanceCriterion, DagRunAcceptanceCriterionSource, DagRunCommitOid, DagRunError,
@@ -49,7 +50,9 @@ use uuid::Uuid;
 use super::error_mapping::{DagRunReply, map_dag_run_error};
 use super::forge_bridge::map_coordinator_bridge_error;
 use super::projections::{project_member_wires, resolve_dag_run_driver_projection};
-use super::team_staffing::{TeamBindingInput, TeamStaffingInputs, resolve_team_staffing};
+use super::team_staffing::{
+    TeamBindingInput, TeamStaffingInputs, resolve_organization_team_staffing, resolve_team_staffing,
+};
 use super::{
     DAG_RUN_ABORT_TERMINATION_WAIT, authorize_run_scope, authorize_workspace_scope,
     preflight_forge_dag_run_create, require_forge_dag_run_create_access,
@@ -118,6 +121,9 @@ struct ValidatedLaunchInput {
     forge_session_id: Option<Uuid>,
     base_participant_id: Uuid,
     team_binding: Option<TeamBindingInput>,
+    /// Native Organization staffing this launch: named by the request, or
+    /// the run Workspace itself when it is a registered Organization.
+    organization_id: Option<OrganizationId>,
     start_from_wave_index: usize,
     prior_wave_context: Option<String>,
     reused_roster_names: Vec<String>,
@@ -133,13 +139,23 @@ pub(super) async fn launch_autonomous_dag_run(
 ) -> Result<DagRunReply<LaunchAutonomousDagRunResponse>, ApiError> {
     let workspace_id = authorize_workspace_scope(&state, principal, &workspace_path)?;
     let request_id = canonical_uuid(&request.request_id)?;
+    let requested_organization = request
+        .organization_id
+        .as_deref()
+        .map(canonical_uuid)
+        .transpose()?;
 
     if let Some(replayed_run_id) = state
         .dag_run_drivers
         .lookup_launch_replay(workspace_id.into_uuid(), request_id)
-        && let Some(replayed_reply) =
-            try_build_launch_replay_response(&state, principal, workspace_id, replayed_run_id)
-                .await?
+        && let Some(replayed_reply) = try_build_launch_replay_response(
+            &state,
+            principal,
+            workspace_id,
+            replayed_run_id,
+            requested_organization,
+        )
+        .await?
     {
         return Ok(replayed_reply);
     }
@@ -164,28 +180,21 @@ pub(super) async fn launch_autonomous_dag_run(
             request_id,
             run.dag_run_id(),
         );
-        if let Some(replayed_reply) =
-            try_build_launch_replay_response(&state, principal, workspace_id, run.dag_run_id())
-                .await?
+        if let Some(replayed_reply) = try_build_launch_replay_response(
+            &state,
+            principal,
+            workspace_id,
+            run.dag_run_id(),
+            validated.organization_id.map(OrganizationId::into_uuid),
+        )
+        .await?
         {
             return Ok(replayed_reply);
         }
     }
 
-    if let Some(binding) = validated.team_binding {
-        let bind_cmd = BindDagRunOrganizationCommand {
-            dag_run_id: run.dag_run_id(),
-            workspace_id,
-            team_id: binding.team_id,
-            leader_participant_id: binding.leader_participant_id,
-            leadership_revision: binding.leadership_revision,
-            bound_at_ms: current_timestamp_millis()?,
-        };
-        let _ = state
-            .run_operator_mutation(principal, move |runtime| {
-                runtime.bind_dag_run_organization(&bind_cmd)
-            })
-            .await?;
+    if let Err(rejected) = bind_launch_team(&state, principal, &validated, &run).await? {
+        return Ok(rejected);
     }
 
     if let Err(err) =
@@ -217,13 +226,16 @@ pub(super) async fn launch_autonomous_dag_run(
     let (driver_status, _) = state
         .dag_run_drivers
         .status_and_disposition(run.dag_run_id(), run.state());
-    let bound_team_id = validated.team_binding.map(|binding| binding.team_id);
+    let bound_team = validated
+        .team_binding
+        .as_ref()
+        .map(TeamBindingInput::team_ref);
     Ok(DagRunReply::Success(
         StatusCode::CREATED,
         LaunchAutonomousDagRunResponse {
             run: state
                 .dag_run_drivers
-                .project_run_wire_with_team(&run, bound_team_id),
+                .project_run_wire_with_team(&run, bound_team),
             members: member_wires,
             driver_status: driver_status.as_str().to_owned(),
             replayed: false,
@@ -436,9 +448,7 @@ async fn load_driver_control_response(
                 Err(err) => return Ok(Err(err)),
             };
             let members = project_member_wires(runtime, snapshot.members())?;
-            let team_id = runtime
-                .get_dag_run_organization_binding(workspace_id, dag_run_id)?
-                .map(heterarchy_orchestration_operations::DagRunOrganizationBindingRecord::team_id);
+            let team_id = runtime.get_dag_run_team_ref(workspace_id, dag_run_id)?;
             let run_wire = drivers.project_run_wire_with_team(snapshot.run(), team_id);
             Ok(Ok(Some(DagRunDriverControlResponse {
                 run: run_wire,
@@ -458,11 +468,15 @@ async fn load_driver_control_response(
     }
 }
 
+/// A replay that names an Organization must find the run's Organization
+/// staffing binding; otherwise the earlier launch did not finish binding and
+/// the replay fails closed instead of reporting success.
 async fn try_build_launch_replay_response(
     state: &BackendState,
     principal: AuthenticatedPrincipal,
     workspace_id: WorkspaceId,
     dag_run_id: Uuid,
+    expected_organization: Option<Uuid>,
 ) -> Result<Option<DagRunReply<LaunchAutonomousDagRunResponse>>, ApiError> {
     let drivers = state.dag_run_drivers.clone();
     let loaded = state
@@ -476,23 +490,141 @@ async fn try_build_launch_replay_response(
             let members = project_member_wires(runtime, snapshot.members())?;
             let (driver_status, _) =
                 drivers.status_and_disposition(dag_run_id, snapshot.run().state());
-            let team_id = runtime
-                .get_dag_run_organization_binding(workspace_id, dag_run_id)?
-                .map(heterarchy_orchestration_operations::DagRunOrganizationBindingRecord::team_id);
+            let team_id = runtime.get_dag_run_team_ref(workspace_id, dag_run_id)?;
+            if let Some(expected) = expected_organization
+                && team_id.and_then(|team| team.organization_id) != Some(expected)
+            {
+                return Ok(Ok(Some(Err(()))));
+            }
             let mut run_wire = drivers.project_run_wire_with_team(snapshot.run(), team_id);
             run_wire.replayed = true;
-            Ok(Ok(Some(LaunchAutonomousDagRunResponse {
+            Ok(Ok(Some(Ok(LaunchAutonomousDagRunResponse {
                 run: run_wire,
                 members,
                 driver_status: driver_status.as_str().to_owned(),
                 replayed: true,
-            })))
+            }))))
         })
         .await?;
     match loaded {
-        Ok(Some(resp)) => Ok(Some(DagRunReply::Success(StatusCode::OK, resp))),
+        Ok(Some(Ok(resp))) => Ok(Some(DagRunReply::Success(StatusCode::OK, resp))),
+        Ok(Some(Err(()))) => Ok(Some(DagRunReply::DomainRejected(
+            StatusCode::CONFLICT,
+            DagRunErrorResponse::permanent(
+                "ORG_STAFFING_BIND_INCOMPLETE",
+                "the launch named an Organization but the run has no Organization staffing binding",
+            ),
+        ))),
         Ok(None) => Ok(None),
         Err(err) => map_dag_run_error(err).map(Some),
+    }
+}
+
+fn launch_rejection<T>(
+    status: StatusCode,
+    code: &'static str,
+    message: &'static str,
+) -> DagRunReply<T> {
+    DagRunReply::DomainRejected(status, DagRunErrorResponse::permanent(code, message))
+}
+
+/// Select the native Organization staffing a launch. `organizationId`
+/// requires `teamId`; a run Workspace that is itself a registered
+/// Organization staffs from its own Teams and may not name another one.
+async fn resolve_launch_organization(
+    state: &BackendState,
+    workspace_id: WorkspaceId,
+    team_id: Option<Uuid>,
+    raw_organization: Option<&str>,
+    forge_session_id: Option<Uuid>,
+) -> Result<Result<Option<OrganizationId>, DagRunReply<LaunchAutonomousDagRunResponse>>, ApiError> {
+    let requested = raw_organization.map(canonical_uuid).transpose()?;
+    if requested.is_some() && team_id.is_none() {
+        return Err(ApiError::Runtime(RuntimeError::InvalidInput));
+    }
+    let workspace_is_organization = state
+        .run_catalog(move |runtime| runtime.is_native_organization(workspace_id))
+        .await?;
+    if workspace_is_organization
+        && requested.is_some_and(|organization| organization != workspace_id.into_uuid())
+    {
+        return Ok(Err(launch_rejection(
+            StatusCode::CONFLICT,
+            "ORGANIZATION_SCOPE_CONFLICT",
+            "the run Workspace is a different native Organization",
+        )));
+    }
+    let effective = requested.or_else(|| {
+        (workspace_is_organization && team_id.is_some()).then(|| workspace_id.into_uuid())
+    });
+    let Some(organization) = effective else {
+        return Ok(Ok(None));
+    };
+    if forge_session_id.is_some() {
+        return Ok(Err(launch_rejection(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "ORG_STAFFED_FORGE_SESSION_UNSUPPORTED",
+            "Organization-staffed DAG runs do not support forgeSessionId",
+        )));
+    }
+    let organization =
+        OrganizationId::from_uuid(organization).map_err(|_| ApiError::InvalidIdentity)?;
+    Ok(Ok(Some(organization)))
+}
+
+/// Durably record the launch's Team binding on the created run. A failed
+/// Organization bind aborts the fresh run before the error is returned.
+async fn bind_launch_team(
+    state: &BackendState,
+    principal: AuthenticatedPrincipal,
+    validated: &ValidatedLaunchInput,
+    run: &DagRunRecord,
+) -> Result<Result<(), DagRunReply<LaunchAutonomousDagRunResponse>>, ApiError> {
+    let workspace_id = validated.workspace_id;
+    let dag_run_id = run.dag_run_id();
+    let bound_at_ms = current_timestamp_millis()?;
+    match validated.team_binding.as_ref() {
+        None => Ok(Ok(())),
+        Some(TeamBindingInput::Legacy(binding)) => {
+            let bind_cmd = BindDagRunOrganizationCommand {
+                dag_run_id,
+                workspace_id,
+                team_id: binding.team_id,
+                leader_participant_id: binding.leader_participant_id,
+                leadership_revision: binding.leadership_revision,
+                bound_at_ms,
+            };
+            let _ = state
+                .run_operator_mutation(principal, move |runtime| {
+                    runtime.bind_dag_run_organization(&bind_cmd)
+                })
+                .await?;
+            Ok(Ok(()))
+        }
+        Some(TeamBindingInput::Organization { staffing, .. }) => {
+            let bind_cmd = staffing.bind_command(dag_run_id, workspace_id, bound_at_ms);
+            let bound = state
+                .run_operator_mutation(principal, move |runtime| {
+                    runtime.bind_dag_run_organization_staffing(&bind_cmd)
+                })
+                .await;
+            let rejection = match bound {
+                Ok(Ok(_)) => return Ok(Ok(())),
+                Ok(Err(domain)) => {
+                    let (status, code, message) = crate::organization::error_parts(&domain);
+                    Ok(Err(launch_rejection(status, code, message)))
+                }
+                Err(error) => Err(error),
+            };
+            if !run.replayed() {
+                let _ = state
+                    .run_operator_mutation(principal, move |runtime| {
+                        runtime.abort_dag_run(workspace_id, dag_run_id, bound_at_ms)
+                    })
+                    .await;
+            }
+            rejection
+        }
     }
 }
 
@@ -605,6 +737,18 @@ async fn validate_launch_request(
         None => Uuid::now_v7(),
     };
     let requested_team_id = request.team_id.as_deref().map(canonical_uuid).transpose()?;
+    let organization_id = match resolve_launch_organization(
+        state,
+        workspace_id,
+        requested_team_id,
+        request.organization_id.as_deref(),
+        forge_session_id,
+    )
+    .await?
+    {
+        Ok(organization) => organization,
+        Err(rejected) => return Ok(Err(rejected)),
+    };
 
     let resolver = state.process_runner.current_resolver().unwrap_or_default();
     let catalog = load_effective_model_catalog(state).await;
@@ -614,13 +758,27 @@ async fn validate_launch_request(
         .run_catalog(move |runtime| runtime.get_workspace_excluded_models(workspace_id))
         .await
         .unwrap_or_default();
+    // The staffing Organization's policy binds wherever its Team runs; it is
+    // read fail-closed and persisted on the run.
+    let org_excluded = match organization_id {
+        Some(organization) => {
+            state
+                .run_catalog(move |runtime| {
+                    runtime.get_workspace_excluded_models(organization.scope())
+                })
+                .await?
+        }
+        None => BTreeSet::new(),
+    };
     let mut combined_excluded_set: BTreeSet<String> =
         request.excluded_models.iter().cloned().collect();
     combined_excluded_set.extend(ws_excluded);
+    combined_excluded_set.extend(org_excluded.iter().cloned());
     combined_excluded_set.extend(disabled_models.iter().cloned());
     let combined_excluded: Vec<String> = combined_excluded_set.into_iter().collect();
 
     let mut run_excluded_set: BTreeSet<String> = request.excluded_models.iter().cloned().collect();
+    run_excluded_set.extend(org_excluded);
     run_excluded_set.extend(disabled_models);
     let effective_request_excluded: Vec<String> = run_excluded_set
         .into_iter()
@@ -682,12 +840,18 @@ async fn validate_launch_request(
             combined_excluded: &combined_excluded,
             available_providers: &available_providers,
         };
-        let staffing = match resolve_team_staffing(state, &inputs).await? {
+        let staffing_outcome = match organization_id {
+            Some(organization) => {
+                resolve_organization_team_staffing(state, &inputs, organization, request_id).await?
+            }
+            None => resolve_team_staffing(state, &inputs).await?,
+        };
+        let staffing = match staffing_outcome {
             Ok(staffing_plan) => staffing_plan,
             Err(rejected) => return Ok(Err(rejected)),
         };
+        base_participant_id = staffing.binding.coordinator_participant_id();
         team_binding = Some(staffing.binding);
-        base_participant_id = staffing.binding.leader_participant_id;
         sole_leader_team_note = staffing.sole_leader_team_note;
         if !has_coord_override {
             coordinator_provider = staffing.coordinator_provider;
@@ -853,6 +1017,7 @@ async fn validate_launch_request(
         forge_session_id,
         base_participant_id,
         team_binding,
+        organization_id,
         start_from_wave_index,
         prior_wave_context,
         reused_roster_names: request.reused_roster_names,
@@ -1176,6 +1341,7 @@ async fn create_forge_backed_launch_run(
                 principal,
                 validated.workspace_id,
                 replay_resp.run.dag_run_id,
+                None,
             )
             .await?
             {
@@ -1294,7 +1460,11 @@ async fn bootstrap_launch_roster_and_events(
     let mut prebound_profiles: BTreeMap<Uuid, AgentProfileId> = BTreeMap::new();
     let mut prebound_used_ids: BTreeSet<AgentProfileId> = BTreeSet::new();
     let mut slot_specs = Vec::with_capacity(validated.manual_slots.len() + 1);
-    if let Some(leader_profile_id) = validated.team_binding.and_then(|b| b.leader_profile_id) {
+    if let Some(leader_profile_id) = validated
+        .team_binding
+        .as_ref()
+        .and_then(TeamBindingInput::coordinator_profile_id)
+    {
         prebound_profiles.insert(coordinator_member_id, leader_profile_id);
         prebound_used_ids.insert(leader_profile_id);
     } else {
@@ -1377,7 +1547,10 @@ async fn bootstrap_launch_roster_and_events(
         DagRunRoleKind::Coordinator,
         coord_profile_id,
         0,
-        validated.team_binding.map(|b| b.leader_participant_id),
+        validated
+            .team_binding
+            .as_ref()
+            .map(TeamBindingInput::coordinator_participant_id),
         validated.base_participant_id,
         principal,
     )?;

@@ -80,6 +80,9 @@ pub struct LaunchAutonomousDagRunRequest {
     pub participant_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub team_id: Option<String>,
+    /// Native Organization of `teamId`; requires `teamId`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organization_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_from_wave_index: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

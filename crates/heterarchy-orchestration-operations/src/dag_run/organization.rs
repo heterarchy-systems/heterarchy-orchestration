@@ -148,6 +148,16 @@ impl OperationsCatalog {
                 "dag_run organization binding mismatch",
             ));
         }
+        let organization_staffed: bool = tx.query_row(
+            crate::organization::EXISTS_ORGANIZATION_STAFFING_SQL,
+            params![command.dag_run_id.as_bytes()],
+            |row| row.get(0),
+        )?;
+        if organization_staffed {
+            return Err(OperationsError::Conflict(
+                "dag_run already has an organization staffing binding",
+            ));
+        }
 
         tx.execute(
             INSERT_DAG_RUN_ORGANIZATION_BINDING_SQL,

@@ -485,7 +485,7 @@ pub(crate) fn load_workspace_participations_in_tx(
     })
 }
 
-fn resolve_or_create_participation(
+pub(crate) fn resolve_or_create_participation(
     tx: &Transaction<'_>,
     workspace_id: WorkspaceId,
     profile_id: AgentProfileId,

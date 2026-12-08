@@ -294,10 +294,8 @@ pub(super) fn load_full_inspection(
         projection.terminal_summary,
     )
     .with_acceptance_criteria(&acceptance_ledger);
-    let team_id = runtime
-        .get_dag_run_organization_binding(workspace_id, dag_run_id)?
-        .map(heterarchy_orchestration_operations::DagRunOrganizationBindingRecord::team_id);
-    response.run = drivers.project_run_wire_with_team(snapshot.run(), team_id);
+    let team = runtime.get_dag_run_team_ref(workspace_id, dag_run_id)?;
+    response.run = drivers.project_run_wire_with_team(snapshot.run(), team);
     Ok(Ok(Some(response)))
 }
 

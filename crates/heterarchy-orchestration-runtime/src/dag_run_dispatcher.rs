@@ -49,6 +49,9 @@ pub use quota_and_recovery::{
     DagRunBootRecoveryReport, DagRunModelSwitchOutcome, DagRunModelSwitchTarget,
     SwitchDagRunMemberModelCommand,
 };
+pub(crate) use runtime_facade::{
+    HydratedStaffingProfile, RawTeamStaffingCandidate, hydrate_staffing_candidate,
+};
 pub use runtime_facade::{
     TeamDagRunMemberCandidate, TeamDagRunStaffingContext, TeamDagRunStaffingSnapshot,
 };

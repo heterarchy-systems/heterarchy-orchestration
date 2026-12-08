@@ -36,6 +36,7 @@ mod node_assignment_admission;
 pub mod node_chat;
 pub mod node_team;
 mod operations_import;
+mod organization;
 mod reviewer_participation;
 mod reviewer_qualification_rule;
 use app_support::runtime_error_response;
@@ -1653,6 +1654,7 @@ fn router(state: BackendState, authorizer: auth::BearerAuthorizer) -> Router {
         .merge(leadership::routes())
         .merge(provisioning::routes())
         .merge(teams::routes())
+        .merge(organization::routes())
         .merge(mission_evaluation::routes())
         .merge(mission_t2_checkpoint::routes())
         .merge(mission_evidence::routes())

@@ -19,6 +19,7 @@ pub mod node_assignment_admission;
 pub mod node_chat;
 pub mod node_team;
 pub mod operations_import;
+pub mod organization;
 pub mod participation;
 pub mod reviewer_participation;
 pub mod reviewer_qualification_rule;

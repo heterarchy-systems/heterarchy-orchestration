@@ -24,8 +24,8 @@ pub use candidates::{TeamFormationCandidate, TeamFormationCandidatePage};
 
 pub const MAX_TEAMS_PER_READ: usize = 256;
 pub const MAX_TEAM_MEMBERS_PER_READ: usize = 256;
-const MAX_TEAM_NAME_BYTES: usize = 128;
-const MAX_TEAM_PURPOSE_BYTES: usize = 2_048;
+pub(crate) const MAX_TEAM_NAME_BYTES: usize = 128;
+pub(crate) const MAX_TEAM_PURPOSE_BYTES: usize = 2_048;
 const MAX_TEAM_ROLE_BYTES: usize = 256;
 const MAX_TEAM_PROFILES_PER_WORKSPACE: usize = 4;
 pub const MIN_FORMING_TEAM_MEMBERS: usize = 2;
@@ -572,7 +572,7 @@ pub(crate) fn ensure_team_member_capacity(
     }
 }
 
-fn ensure_single_home_team_membership(
+pub(crate) fn ensure_single_home_team_membership(
     transaction: &Transaction<'_>,
     workspace_id: WorkspaceId,
     target_team_id: Uuid,
@@ -1083,13 +1083,13 @@ pub(crate) fn read_team(
 ) -> Result<Option<TeamRecord>, OperationsError> {
     validate_team_id(team_id)?;
     let transaction = connection.unchecked_transaction()?;
-    ensure_verified_workspace(&transaction, workspace_id)?;
+    crate::organization::ensure_team_read_scope(&transaction, workspace_id)?;
     let result = read_team_in_transaction(&transaction, workspace_id, team_id)?;
     commit_team_read(transaction)?;
     Ok(result)
 }
 
-fn read_team_in_transaction(
+pub(crate) fn read_team_in_transaction(
     connection: &Connection,
     workspace_id: WorkspaceId,
     team_id: Uuid,
@@ -1111,7 +1111,7 @@ pub(crate) fn list_teams(
 ) -> Result<TeamReadSet<TeamRecord>, OperationsError> {
     let limit = bounded_limit(limit, MAX_TEAMS_PER_READ, "team list")?;
     let transaction = connection.unchecked_transaction()?;
-    ensure_verified_workspace(&transaction, workspace_id)?;
+    crate::organization::ensure_team_read_scope(&transaction, workspace_id)?;
     let mut statement = transaction.prepare("SELECT team_id,workspace_id,name,purpose,state,revision,created_by_key,created_by_display_name,created_by_participation_id,created_by_profile_id,created_by_participant_id,created_by_session_id,created_at_ms,updated_at_ms,formed_at_ms FROM ops_teams WHERE workspace_id=?1 ORDER BY team_id LIMIT ?2")?;
     let rows = statement
         .query_map(
@@ -1141,7 +1141,7 @@ pub(crate) fn team_member_counts(
     workspace_id: WorkspaceId,
 ) -> Result<HashMap<Uuid, u64>, OperationsError> {
     let transaction = connection.unchecked_transaction()?;
-    ensure_verified_workspace(&transaction, workspace_id)?;
+    crate::organization::ensure_team_read_scope(&transaction, workspace_id)?;
     let mut statement = transaction.prepare(
         "SELECT team_id,COUNT(*) FROM ops_team_members WHERE workspace_id=?1 AND state='JOINED' GROUP BY team_id",
     )?;
@@ -1218,13 +1218,13 @@ pub(crate) fn list_team_members(
     validate_team_id(team_id)?;
     bounded_limit(limit, MAX_TEAM_MEMBERS_PER_READ, "team member list")?;
     let transaction = connection.unchecked_transaction()?;
-    ensure_verified_workspace(&transaction, workspace_id)?;
+    crate::organization::ensure_team_read_scope(&transaction, workspace_id)?;
     let page = list_team_members_in_transaction(&transaction, workspace_id, team_id, limit)?;
     commit_team_read(transaction)?;
     Ok(page)
 }
 
-fn list_team_members_in_transaction(
+pub(crate) fn list_team_members_in_transaction(
     connection: &Connection,
     workspace_id: WorkspaceId,
     team_id: Uuid,
@@ -2004,7 +2004,7 @@ fn bounded_limit(value: u32, max: usize, label: &'static str) -> Result<usize, O
     Ok(value)
 }
 
-fn validate_text(
+pub(crate) fn validate_text(
     value: &str,
     max: usize,
     label: &'static str,
@@ -2021,16 +2021,23 @@ pub(crate) fn validate_team_role(role: &str) -> Result<(), OperationsError> {
     validate_text(role, MAX_TEAM_ROLE_BYTES, "team role", true)
 }
 
+/// Whether `workspace_id` has a verified import into this catalog identity.
+pub(crate) fn workspace_import_verified(
+    connection: &Connection,
+    workspace_id: WorkspaceId,
+) -> Result<bool, OperationsError> {
+    Ok(connection.query_row(
+		"SELECT EXISTS(SELECT 1 FROM ops_imports AS i JOIN ops_catalog_identity AS c ON c.singleton=1 AND c.destination_id=i.destination_id WHERE i.workspace_id=?1 AND i.phase=2)",
+		params![workspace_id.into_uuid().as_bytes()],
+		|row| row.get(0),
+	)?)
+}
+
 pub(crate) fn ensure_verified_workspace(
     connection: &Connection,
     workspace_id: WorkspaceId,
 ) -> Result<(), OperationsError> {
-    let verified: bool = connection.query_row(
-		"SELECT EXISTS(SELECT 1 FROM ops_imports AS i JOIN ops_catalog_identity AS c ON c.singleton=1 AND c.destination_id=i.destination_id WHERE i.workspace_id=?1 AND i.phase=2)",
-		params![workspace_id.into_uuid().as_bytes()],
-		|row| row.get(0),
-	)?;
-    if verified {
+    if workspace_import_verified(connection, workspace_id)? {
         Ok(())
     } else {
         Err(OperationsError::Conflict(
@@ -2535,7 +2542,7 @@ pub(crate) fn read_team_mutation(
     validate_team_id(team_id)?;
     validate_request_id(request_id)?;
     let tx = connection.unchecked_transaction()?;
-    ensure_verified_workspace(&tx, workspace_id)?;
+    crate::organization::ensure_team_read_scope(&tx, workspace_id)?;
     let result = read_team_mutation_in_transaction(&tx, workspace_id, team_id, request_id)?;
     commit_team_read(tx)?;
     Ok(result)
