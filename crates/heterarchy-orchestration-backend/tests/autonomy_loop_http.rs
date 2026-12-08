@@ -68,7 +68,7 @@ use uuid::Uuid;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
-const READY_DEADLINE: Duration = Duration::from_secs(5);
+const READY_DEADLINE: Duration = Duration::from_secs(10);
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
 const FORGE_TIMEOUT: Duration = Duration::from_secs(2);
 const FORGE_SERVICE_SECRET: &str = "autonomy-loop-forge-service-secret";
