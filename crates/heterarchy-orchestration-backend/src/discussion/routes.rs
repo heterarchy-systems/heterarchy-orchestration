@@ -31,8 +31,8 @@ use super::wire::{
     DiscussionSessionResponse, DiscussionStatus, DiscussionStreamDoneWire, DiscussionStreamSignal,
     ForkDiscussionRequest, ListDiscussionCompletionHistoryQuery, ListDiscussionsQuery,
     ModeratorSystemPromptListResponse, PlanDiscussionHandoffRequest, ResumeDiscussionRequest,
-    UpdateDiscussionRequest, UpsertDiscussionPersonaRequest, UpsertModeratorSystemPromptRequest,
-    decode_discussion_completion_cursor,
+    ScheduleDiscussionHandoffRequest, UpdateDiscussionRequest, UpsertDiscussionPersonaRequest,
+    UpsertModeratorSystemPromptRequest, decode_discussion_completion_cursor,
 };
 
 const MAX_DISCUSSION_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -93,6 +93,10 @@ pub(crate) fn routes(state: BackendState) -> Router<BackendState> {
             post(plan_handoff_stream),
         )
         .route("/v1/discussions/{session_id}/adr-draft", post(adr_draft))
+        .route(
+            "/v1/discussions/{session_id}/schedule-handoff",
+            post(schedule_handoff),
+        )
         .route(
             "/v1/discussions/{session_id}/compactions",
             post(create_compaction),
@@ -475,6 +479,30 @@ async fn adr_draft(
     match state
         .discussion_manager
         .adr_draft(
+            &session_id,
+            payload,
+            state.discussion_harness_path.clone(),
+            &state.process_runner,
+        )
+        .await
+    {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(error) => discussion_error_response(&error),
+    }
+}
+
+async fn schedule_handoff(
+    State(state): State<BackendState>,
+    Path(session_id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let payload: ScheduleDiscussionHandoffRequest = match parse_optional_json(&body) {
+        Ok(parsed) => parsed,
+        Err(error) => return discussion_error_response(&error),
+    };
+    match state
+        .discussion_manager
+        .schedule_handoff(
             &session_id,
             payload,
             state.discussion_harness_path.clone(),

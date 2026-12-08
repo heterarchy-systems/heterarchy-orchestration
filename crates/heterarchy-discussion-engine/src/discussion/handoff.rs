@@ -13,12 +13,13 @@ use crate::discussion_harness::DiscussionTurnTimeouts;
 use super::engine::{DiscussionError, ensure_provider_enabled};
 use super::prompt::{
     build_adr_draft_prompt, build_compaction_prompt, build_plan_handoff_prompt,
-    extract_cited_paths, extract_key_headline,
+    build_schedule_handoff_prompt, extract_cited_paths, extract_key_headline,
     inspect_prompt_compaction_metrics_with_compactions_for_preset, truncate_chars,
 };
 use super::wire::{
     DiscussionAdrDraftResponse, DiscussionCompactionItemWire, DiscussionCompactionSource,
     DiscussionLiveEventWire, DiscussionPlanHandoffResponse, DiscussionRole,
+    DiscussionScheduleActionKind, DiscussionScheduleHandoffResponse, DiscussionScheduleTriggerKind,
     DiscussionSessionResponse, DiscussionStatus,
 };
 
@@ -120,6 +121,36 @@ pub(super) async fn run_moderator_adr_draft(
         tags,
         markdown_body,
         approval_token: format!("adr-tok-{}", Uuid::now_v7()),
+        generated_at_ms: current_millis(),
+    })
+}
+
+pub(super) async fn run_moderator_schedule_handoff(
+    session: &DiscussionSessionResponse,
+    additional_instructions: Option<&str>,
+    timeouts: DiscussionTurnTimeouts,
+    process_runner: &LocalProcessRunner,
+) -> Result<DiscussionScheduleHandoffResponse, DiscussionError> {
+    ensure_synthesis_ready(session)?;
+    let cited_paths = extract_cited_paths(&session.turns, "");
+    let prompt = build_schedule_handoff_prompt(session, additional_instructions, &cited_paths);
+    let reply = execute_moderator_readonly(session, prompt, timeouts, process_runner).await?;
+    let parsed = parse_schedule_handoff_reply(&reply, session);
+
+    Ok(DiscussionScheduleHandoffResponse {
+        session_id: session.session_id.clone(),
+        moderator_model: session.models.moderator.model_id.clone(),
+        schedule_title: parsed.schedule_title,
+        recommended_action_kind: parsed.recommended_action_kind,
+        trigger_kind: parsed.trigger_kind,
+        cron_expression: parsed.cron_expression,
+        offset_minutes: parsed.offset_minutes,
+        agenda_prompt: parsed.agenda_prompt,
+        discussion_max_rounds: parsed.discussion_max_rounds,
+        dag_write_access: parsed.dag_write_access,
+        inject_prior_summary: parsed.inject_prior_summary,
+        requires_ceo_approval: parsed.requires_ceo_approval,
+        escalation_reason: parsed.escalation_reason,
         generated_at_ms: current_millis(),
     })
 }
@@ -526,6 +557,356 @@ fn parse_adr_draft_reply(
         )
     };
     (title, default_path, default_tags, markdown_body)
+}
+
+const DEFAULT_SCHEDULE_CRON: &str = "0 9 * * 1";
+const MIN_SCHEDULE_OFFSET_MINUTES: u32 = 5;
+const MAX_SCHEDULE_OFFSET_MINUTES: u32 = 43_200;
+const DEFAULT_SCHEDULE_OFFSET_MINUTES: u32 = 1_440;
+const MIN_SCHEDULE_DISCUSSION_ROUNDS: u32 = 2;
+const MAX_SCHEDULE_DISCUSSION_ROUNDS: u32 = 6;
+const DEFAULT_SCHEDULE_DISCUSSION_ROUNDS: u32 = 3;
+const MAX_SCHEDULE_TITLE_CHARS: usize = 160;
+const MAX_SCHEDULE_AGENDA_CHARS: usize = 4_000;
+const MAX_SCHEDULE_ESCALATION_CHARS: usize = 500;
+const DEFAULT_CEO_ESCALATION_REASON: &str = "중재자가 전략·리스크·권한 변경 등 중요 의사결정 사안으로 판단하여 CEO 사전 결재를 요청했습니다.";
+const CRON_FIELD_BOUNDS: [(u8, u8); 5] = [(0, 59), (0, 23), (1, 31), (1, 12), (0, 7)];
+const SCHEDULE_HANDOFF_PREFERRED_KEYS: &[&str] = &[
+    "agendaPrompt",
+    "scheduleTitle",
+    "recommendedActionKind",
+    "triggerKind",
+    "cronExpression",
+    "offsetMinutes",
+    "requiresCeoApproval",
+    "agenda_prompt",
+    "schedule_title",
+    "recommended_action_kind",
+    "trigger_kind",
+    "cron_expression",
+    "offset_minutes",
+    "requires_ceo_approval",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ParsedScheduleHandoff {
+    pub(super) schedule_title: String,
+    pub(super) recommended_action_kind: DiscussionScheduleActionKind,
+    pub(super) trigger_kind: DiscussionScheduleTriggerKind,
+    pub(super) cron_expression: Option<String>,
+    pub(super) offset_minutes: Option<u32>,
+    pub(super) agenda_prompt: String,
+    pub(super) discussion_max_rounds: u32,
+    pub(super) dag_write_access: bool,
+    pub(super) inject_prior_summary: bool,
+    pub(super) requires_ceo_approval: bool,
+    pub(super) escalation_reason: Option<String>,
+}
+
+pub(super) fn parse_schedule_handoff_reply(
+    reply: &str,
+    session: &DiscussionSessionResponse,
+) -> ParsedScheduleHandoff {
+    if let Some(obj) = extract_json_object_with_keys(reply, SCHEDULE_HANDOFF_PREFERRED_KEYS) {
+        let schedule_title =
+            json_first_non_empty_str(&obj, &["scheduleTitle", "schedule_title", "title"])
+                .map(|raw| strip_cli_directives(&raw))
+                .map(|cleaned| clamp_trimmed_chars(&cleaned, MAX_SCHEDULE_TITLE_CHARS))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| default_schedule_title(session));
+
+        let recommended_action_kind = parse_schedule_action_kind(&obj);
+        let (trigger_kind, cron_expression, offset_minutes) =
+            parse_schedule_trigger_and_timing(&obj);
+
+        let agenda_prompt =
+            json_first_non_empty_str(&obj, &["agendaPrompt", "agenda_prompt", "prompt"])
+                .map(|raw| sanitize_markdown_text(&raw))
+                .map(|cleaned| clamp_trimmed_chars(&cleaned, MAX_SCHEDULE_AGENDA_CHARS))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| default_schedule_agenda(session, ""));
+
+        let discussion_max_rounds = json_clamped_u32(
+            &obj,
+            &["discussionMaxRounds", "discussion_max_rounds"],
+            MIN_SCHEDULE_DISCUSSION_ROUNDS,
+            MAX_SCHEDULE_DISCUSSION_ROUNDS,
+            DEFAULT_SCHEDULE_DISCUSSION_ROUNDS,
+        );
+        let dag_write_access = json_bool_or(&obj, &["dagWriteAccess", "dag_write_access"], false);
+        let inject_prior_summary =
+            json_bool_or(&obj, &["injectPriorSummary", "inject_prior_summary"], true);
+        let (requires_ceo_approval, escalation_reason) = parse_schedule_escalation(&obj);
+
+        return ParsedScheduleHandoff {
+            schedule_title,
+            recommended_action_kind,
+            trigger_kind,
+            cron_expression,
+            offset_minutes,
+            agenda_prompt,
+            discussion_max_rounds,
+            dag_write_access,
+            inject_prior_summary,
+            requires_ceo_approval,
+            escalation_reason,
+        };
+    }
+
+    let cleaned = sanitize_markdown_text(reply);
+    let schedule_title = extract_first_heading(&cleaned)
+        .map(|heading| clamp_trimmed_chars(&heading, MAX_SCHEDULE_TITLE_CHARS))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| default_schedule_title(session));
+    let agenda_prompt = default_schedule_agenda(session, &cleaned);
+
+    ParsedScheduleHandoff {
+        schedule_title,
+        recommended_action_kind: DiscussionScheduleActionKind::Discussion,
+        trigger_kind: DiscussionScheduleTriggerKind::Cron,
+        cron_expression: Some(DEFAULT_SCHEDULE_CRON.to_owned()),
+        offset_minutes: None,
+        agenda_prompt,
+        discussion_max_rounds: DEFAULT_SCHEDULE_DISCUSSION_ROUNDS,
+        dag_write_access: false,
+        inject_prior_summary: true,
+        requires_ceo_approval: false,
+        escalation_reason: None,
+    }
+}
+
+fn parse_schedule_action_kind(obj: &Value) -> DiscussionScheduleActionKind {
+    let Some(raw) = json_first_non_empty_str(
+        obj,
+        &[
+            "recommendedActionKind",
+            "recommended_action_kind",
+            "actionKind",
+            "action_kind",
+        ],
+    ) else {
+        return DiscussionScheduleActionKind::Discussion;
+    };
+    if raw.eq_ignore_ascii_case("chat") {
+        DiscussionScheduleActionKind::Chat
+    } else if raw.eq_ignore_ascii_case("dag") {
+        DiscussionScheduleActionKind::Dag
+    } else {
+        DiscussionScheduleActionKind::Discussion
+    }
+}
+
+fn parse_schedule_trigger_and_timing(
+    obj: &Value,
+) -> (DiscussionScheduleTriggerKind, Option<String>, Option<u32>) {
+    let raw_trigger = json_first_non_empty_str(obj, &["triggerKind", "trigger_kind"]);
+    let raw_cron = json_first_non_empty_str(obj, &["cronExpression", "cron_expression"]);
+    let has_offset = ["offsetMinutes", "offset_minutes"]
+        .iter()
+        .any(|key| obj.get(*key).is_some_and(|v| !v.is_null()));
+
+    let trigger_kind = match raw_trigger.as_deref() {
+        Some(t) if t.eq_ignore_ascii_case("once") => DiscussionScheduleTriggerKind::Once,
+        Some(t) if t.eq_ignore_ascii_case("cron") => DiscussionScheduleTriggerKind::Cron,
+        _ if raw_cron.is_some() => DiscussionScheduleTriggerKind::Cron,
+        _ if has_offset => DiscussionScheduleTriggerKind::Once,
+        _ => DiscussionScheduleTriggerKind::Cron,
+    };
+
+    match trigger_kind {
+        DiscussionScheduleTriggerKind::Cron => {
+            let cron = raw_cron
+                .as_deref()
+                .and_then(validate_and_normalize_five_field_cron)
+                .unwrap_or_else(|| {
+                    if let Some(invalid) = raw_cron.as_deref() {
+                        warn!(
+                            raw_cron = invalid,
+                            fallback = DEFAULT_SCHEDULE_CRON,
+                            "moderator emitted invalid 5-field cron; falling back deterministically"
+                        );
+                    }
+                    DEFAULT_SCHEDULE_CRON.to_owned()
+                });
+            (DiscussionScheduleTriggerKind::Cron, Some(cron), None)
+        }
+        DiscussionScheduleTriggerKind::Once => {
+            let offset = json_clamped_u32(
+                obj,
+                &["offsetMinutes", "offset_minutes"],
+                MIN_SCHEDULE_OFFSET_MINUTES,
+                MAX_SCHEDULE_OFFSET_MINUTES,
+                DEFAULT_SCHEDULE_OFFSET_MINUTES,
+            );
+            (DiscussionScheduleTriggerKind::Once, None, Some(offset))
+        }
+    }
+}
+
+fn parse_schedule_escalation(obj: &Value) -> (bool, Option<String>) {
+    let requires_ceo_approval = json_bool_or(
+        obj,
+        &["requiresCeoApproval", "requires_ceo_approval"],
+        false,
+    );
+    if !requires_ceo_approval {
+        return (false, None);
+    }
+    let reason = json_first_non_empty_str(obj, &["escalationReason", "escalation_reason"])
+        .map(|raw| strip_cli_directives(&raw))
+        .map(|cleaned| clamp_trimmed_chars(&cleaned, MAX_SCHEDULE_ESCALATION_CHARS))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_CEO_ESCALATION_REASON.to_owned());
+    (true, Some(reason))
+}
+
+fn default_schedule_title(session: &DiscussionSessionResponse) -> String {
+    let base = session.title.trim();
+    let candidate = if base.is_empty() {
+        "토론 후속 정기 점검".to_owned()
+    } else {
+        format!("{base} 후속 정기 점검")
+    };
+    clamp_trimmed_chars(&candidate, MAX_SCHEDULE_TITLE_CHARS)
+}
+
+fn default_schedule_agenda(session: &DiscussionSessionResponse, cleaned_reply: &str) -> String {
+    let from_reply = clamp_trimmed_chars(cleaned_reply, MAX_SCHEDULE_AGENDA_CHARS);
+    if !from_reply.is_empty() {
+        return from_reply;
+    }
+    let fallback = format!(
+        "직전 토론({}) 합의 사항의 이행 여부를 점검하고 후속 우선순위를 결정한다.\n목표: {}",
+        session.title.trim(),
+        session.goal.trim()
+    );
+    let clamped = clamp_trimmed_chars(&fallback, MAX_SCHEDULE_AGENDA_CHARS);
+    if clamped.is_empty() {
+        "직전 토론 합의 사항 이행 여부를 점검하고 후속 우선순위를 결정한다.".to_owned()
+    } else {
+        clamped
+    }
+}
+
+pub(super) fn validate_and_normalize_five_field_cron(raw: &str) -> Option<String> {
+    let fields: Vec<&str> = raw.split_ascii_whitespace().collect();
+    if fields.len() != 5 {
+        return None;
+    }
+    for (field, (min, max)) in fields.iter().copied().zip(CRON_FIELD_BOUNDS) {
+        if !is_valid_cron_field(field, min, max) {
+            return None;
+        }
+    }
+    Some(fields.join(" "))
+}
+
+fn is_valid_cron_field(field: &str, min: u8, max: u8) -> bool {
+    if field.is_empty()
+        || !field
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'*' | b'/' | b',' | b'-'))
+    {
+        return false;
+    }
+    field
+        .split(',')
+        .all(|segment| is_valid_cron_segment(segment, min, max))
+}
+
+fn is_valid_cron_segment(segment: &str, min: u8, max: u8) -> bool {
+    if segment.is_empty() {
+        return false;
+    }
+    let base = if let Some((lhs, rhs)) = segment.split_once('/') {
+        if parse_cron_uint(rhs, 1, max).is_none() {
+            return false;
+        }
+        lhs
+    } else {
+        segment
+    };
+    if base == "*" {
+        return true;
+    }
+    if let Some((start_str, end_str)) = base.split_once('-') {
+        let Some(start) = parse_cron_uint(start_str, min, max) else {
+            return false;
+        };
+        let Some(end) = parse_cron_uint(end_str, min, max) else {
+            return false;
+        };
+        return start <= end;
+    }
+    parse_cron_uint(base, min, max).is_some()
+}
+
+fn parse_cron_uint(raw: &str, min: u8, max: u8) -> Option<u8> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let val = raw.parse::<u8>().ok()?;
+    (val >= min && val <= max).then_some(val)
+}
+
+fn clamp_trimmed_chars(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if max_chars == 0 || trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_owned();
+    }
+    if max_chars > 3 {
+        let prefix: String = trimmed.chars().take(max_chars - 3).collect();
+        format!("{}...", prefix.trim_end())
+    } else {
+        trimmed.chars().take(max_chars).collect()
+    }
+}
+
+fn json_first_non_empty_str(obj: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| json_non_empty_str(obj, key))
+}
+
+fn json_clamped_u32(obj: &Value, keys: &[&str], min: u32, max: u32, default: u32) -> u32 {
+    for key in keys {
+        let Some(val) = obj.get(*key) else {
+            continue;
+        };
+        if val.is_null() {
+            continue;
+        }
+        let parsed_i64 = val
+            .as_i64()
+            .or_else(|| val.as_u64().map(|u| i64::try_from(u).unwrap_or(i64::MAX)))
+            .or_else(|| val.as_str().and_then(|s| s.trim().parse::<i64>().ok()));
+        if let Some(num) = parsed_i64 {
+            let clamped = num.clamp(i64::from(min), i64::from(max));
+            return u32::try_from(clamped).unwrap_or(default);
+        }
+    }
+    default
+}
+
+fn json_bool_or(obj: &Value, keys: &[&str], default: bool) -> bool {
+    for key in keys {
+        let Some(val) = obj.get(*key) else {
+            continue;
+        };
+        if let Some(flag) = val.as_bool() {
+            return flag;
+        }
+        if let Some(raw) = val.as_str() {
+            if raw.trim().eq_ignore_ascii_case("true") {
+                return true;
+            }
+            if raw.trim().eq_ignore_ascii_case("false") {
+                return false;
+            }
+        }
+    }
+    default
 }
 
 pub(super) fn parse_compaction_reply(reply: &str, round_index: u32) -> (String, String) {
@@ -1249,5 +1630,269 @@ mod tests {
             .as_deref(),
             Some("{\"planTitle\":\"초안\"}")
         );
+    }
+
+    fn stub_schedule_session() -> Result<DiscussionSessionResponse, serde_json::Error> {
+        let slot = |id: &str, model_id: &str| {
+            serde_json::json!({
+                "id": id,
+                "provider": "codex",
+                "modelId": model_id,
+                "effect": "high"
+            })
+        };
+        serde_json::from_value(serde_json::json!({
+            "sessionId": "disc-01900000-0000-7000-8000-000000000777",
+            "requestId": "req-sched-test",
+            "title": "주간 리서치 전략 토론",
+            "goal": "백테스트 검증 주기와 리스크 한도 점검 체계를 확정한다.",
+            "presetId": "default",
+            "harnessVersion": "v2",
+            "status": "completed",
+            "models": {
+                "a": slot("a", "gpt-6.2-sol"),
+                "moderator": slot("moderator", "gpt-6.2-astra"),
+                "b": slot("b", "gpt-6.2-sol")
+            },
+            "enableWebSearch": false,
+            "roundCounter": 2,
+            "maxRounds": 3,
+            "steps": [],
+            "turns": [],
+            "stoppedByUser": false,
+            "pendingInterventionsCount": 0,
+            "favorite": false,
+            "revision": 4,
+            "startedAtMs": 1_796_710_000_000_i64,
+            "createdAtMs": 1_796_710_000_000_i64,
+            "updatedAtMs": 1_796_714_000_000_i64
+        }))
+    }
+
+    fn assert_schedule_cron_parsing_and_fallback(
+        session: &DiscussionSessionResponse,
+    ) -> ParsedScheduleHandoff {
+        let fenced_valid_cron = r#"중재자 종합 결과입니다.
+::browser-complete{title="스케줄 합성"}
+```heterarchy-discussion-json
+{
+  "scheduleTitle": "주간 리서치 전략 정기 토론",
+  "recommendedActionKind": "discussion",
+  "triggerKind": "cron",
+  "cronExpression": "*/15  9-18  *  *  1-5",
+  "offsetMinutes": 60,
+  "agendaPrompt": "직전 회차 합의 사항 이행 여부를 점검하고 다음 주 실험 우선순위를 결정한다.",
+  "discussionMaxRounds": 99,
+  "dagWriteAccess": false,
+  "injectPriorSummary": true,
+  "requiresCeoApproval": false,
+  "escalationReason": "일상 점검 메모"
+}
+```"#;
+        let parsed_cron = parse_schedule_handoff_reply(fenced_valid_cron, session);
+        assert_eq!(parsed_cron.schedule_title, "주간 리서치 전략 정기 토론");
+        assert_eq!(
+            parsed_cron.recommended_action_kind,
+            DiscussionScheduleActionKind::Discussion
+        );
+        assert_eq!(
+            parsed_cron.trigger_kind,
+            DiscussionScheduleTriggerKind::Cron
+        );
+        assert_eq!(
+            parsed_cron.cron_expression.as_deref(),
+            Some("*/15 9-18 * * 1-5")
+        );
+        assert_eq!(parsed_cron.offset_minutes, None);
+        assert_eq!(parsed_cron.discussion_max_rounds, 6);
+        assert!(!parsed_cron.dag_write_access);
+        assert!(parsed_cron.inject_prior_summary);
+        assert!(!parsed_cron.requires_ceo_approval);
+        assert_eq!(parsed_cron.escalation_reason, None);
+
+        for bad_cron in [
+            "0 0 9 * * 1",
+            "60 9 * * 1",
+            "0 24 * * 1",
+            "0 9 0 * 1",
+            "0 9 32 * 1",
+            "0 9 * 0 1",
+            "0 9 * 13 1",
+            "0 9 * * 8",
+            "0 9 * * MON",
+            "*/0 9 * * 1",
+            "0 18-9 * * 1",
+            "0, 9 * * 1",
+            "@weekly",
+        ] {
+            assert_eq!(
+                validate_and_normalize_five_field_cron(bad_cron),
+                None,
+                "expected invalid cron to be rejected: {bad_cron}"
+            );
+        }
+        let invalid_cron_reply = serde_json::json!({
+            "scheduleTitle": "잘못된 크론 복구 점검",
+            "recommendedActionKind": "chat",
+            "triggerKind": "cron",
+            "cronExpression": "0 0 9 * * MON",
+            "agendaPrompt": "리더 일일 브리핑"
+        })
+        .to_string();
+        let fallback_cron = parse_schedule_handoff_reply(&invalid_cron_reply, session);
+        assert_eq!(
+            fallback_cron.recommended_action_kind,
+            DiscussionScheduleActionKind::Chat
+        );
+        assert_eq!(
+            fallback_cron.trigger_kind,
+            DiscussionScheduleTriggerKind::Cron
+        );
+        assert_eq!(fallback_cron.cron_expression.as_deref(), Some("0 9 * * 1"));
+        assert_eq!(fallback_cron.offset_minutes, None);
+        parsed_cron
+    }
+
+    fn assert_schedule_once_clamping_and_escalation(
+        session: &DiscussionSessionResponse,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let low_once_reply = serde_json::json!({
+            "scheduleTitle": "가".repeat(210),
+            "recommendedActionKind": "dag",
+            "triggerKind": "once",
+            "cronExpression": "0 9 * * 1",
+            "offsetMinutes": -10,
+            "agendaPrompt": "나".repeat(4_300),
+            "discussionMaxRounds": 1,
+            "dagWriteAccess": true,
+            "injectPriorSummary": false
+        })
+        .to_string();
+        let low_once = parse_schedule_handoff_reply(&low_once_reply, session);
+        assert_eq!(
+            low_once.recommended_action_kind,
+            DiscussionScheduleActionKind::Dag
+        );
+        assert_eq!(low_once.trigger_kind, DiscussionScheduleTriggerKind::Once);
+        assert_eq!(low_once.cron_expression, None);
+        assert_eq!(low_once.offset_minutes, Some(5));
+        assert_eq!(low_once.discussion_max_rounds, 2);
+        assert!(low_once.dag_write_access);
+        assert!(!low_once.inject_prior_summary);
+        assert!(low_once.schedule_title.chars().count() <= 160);
+        assert!(low_once.agenda_prompt.chars().count() <= 4_000);
+
+        let high_once_reply = serde_json::json!({
+            "scheduleTitle": "월간 백테스트 재검증",
+            "recommendedActionKind": "discussion",
+            "triggerKind": "once",
+            "offsetMinutes": 999_999,
+            "agendaPrompt": "한 달 뒤 재점검"
+        })
+        .to_string();
+        assert_eq!(
+            parse_schedule_handoff_reply(&high_once_reply, session).offset_minutes,
+            Some(43_200)
+        );
+
+        let default_once_reply = serde_json::json!({
+            "scheduleTitle": "익일 후속 점검",
+            "recommendedActionKind": "discussion",
+            "triggerKind": "once",
+            "offsetMinutes": null,
+            "agendaPrompt": "24시간 뒤 재점검"
+        })
+        .to_string();
+        assert_eq!(
+            parse_schedule_handoff_reply(&default_once_reply, session).offset_minutes,
+            Some(1_440)
+        );
+
+        let escalated_with_reason = serde_json::json!({
+            "scheduleTitle": "자본 배분 한도 변경 실행",
+            "recommendedActionKind": "dag",
+            "triggerKind": "once",
+            "offsetMinutes": 60,
+            "agendaPrompt": "리스크 한도 파라미터 상향 적용",
+            "dagWriteAccess": true,
+            "requiresCeoApproval": true,
+            "escalationReason": "결".repeat(560)
+        })
+        .to_string();
+        let parsed_escalated = parse_schedule_handoff_reply(&escalated_with_reason, session);
+        assert!(parsed_escalated.requires_ceo_approval);
+        let reason_len = parsed_escalated
+            .escalation_reason
+            .as_deref()
+            .ok_or("missing escalation_reason")?
+            .chars()
+            .count();
+        assert!((1..=500).contains(&reason_len));
+
+        let escalated_blank_reason = serde_json::json!({
+            "scheduleTitle": "전략 피벗 실행",
+            "recommendedActionKind": "discussion",
+            "triggerKind": "cron",
+            "cronExpression": "0 9 * * 1",
+            "agendaPrompt": "전면 전략 전환 결정",
+            "requiresCeoApproval": true,
+            "escalationReason": "   "
+        })
+        .to_string();
+        let parsed_blank_reason = parse_schedule_handoff_reply(&escalated_blank_reason, session);
+        assert!(parsed_blank_reason.requires_ceo_approval);
+        assert!(
+            parsed_blank_reason
+                .escalation_reason
+                .as_deref()
+                .is_some_and(|r| !r.trim().is_empty() && r.chars().count() <= 500)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn schedule_handoff_parser_validates_cron_clamps_once_offsets_and_enforces_ceo_escalation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let session = stub_schedule_session()?;
+        let parsed_cron = assert_schedule_cron_parsing_and_fallback(&session);
+        assert_schedule_once_clamping_and_escalation(&session)?;
+
+        let wire_resp = DiscussionScheduleHandoffResponse {
+            session_id: session.session_id,
+            moderator_model: session.models.moderator.model_id,
+            schedule_title: parsed_cron.schedule_title,
+            recommended_action_kind: parsed_cron.recommended_action_kind,
+            trigger_kind: DiscussionScheduleTriggerKind::Cron,
+            cron_expression: Some("0 9 * * 1".to_owned()),
+            offset_minutes: None,
+            agenda_prompt: parsed_cron.agenda_prompt,
+            discussion_max_rounds: 3,
+            dag_write_access: false,
+            inject_prior_summary: true,
+            requires_ceo_approval: false,
+            escalation_reason: None,
+            generated_at_ms: 1_796_714_000_000,
+        };
+        let serialized = serde_json::to_value(&wire_resp)?;
+        assert_eq!(
+            serialized,
+            serde_json::json!({
+                "sessionId": "disc-01900000-0000-7000-8000-000000000777",
+                "moderatorModel": "gpt-6.2-astra",
+                "scheduleTitle": "주간 리서치 전략 정기 토론",
+                "recommendedActionKind": "discussion",
+                "triggerKind": "cron",
+                "cronExpression": "0 9 * * 1",
+                "offsetMinutes": null,
+                "agendaPrompt": "직전 회차 합의 사항 이행 여부를 점검하고 다음 주 실험 우선순위를 결정한다.",
+                "discussionMaxRounds": 3,
+                "dagWriteAccess": false,
+                "injectPriorSummary": true,
+                "requiresCeoApproval": false,
+                "escalationReason": null,
+                "generatedAtMs": 1_796_714_000_000_i64
+            })
+        );
+        Ok(())
     }
 }

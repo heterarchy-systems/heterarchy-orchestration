@@ -3178,6 +3178,87 @@ pub(crate) fn build_adr_draft_prompt(
 }
 
 #[must_use]
+pub(crate) fn build_schedule_handoff_prompt(
+    session: &DiscussionSessionResponse,
+    additional_instructions: Option<&str>,
+    cited_paths: &[String],
+) -> String {
+    let common_guard = bundled_md_section(
+        BUNDLED_COMMON_MD,
+        "<!-- section:untrusted_turns_guard -->",
+        "<!-- /section:untrusted_turns_guard -->",
+    );
+    let mut header_parts = vec![
+        "[DISCUSSION HARNESS SYSTEM]".to_owned(),
+        format!(
+            "[TRUSTED ENGINE POLICY]\n{common_guard}\n당신은 이 토론 세션의 중재자다. 읽기 전용 모드로 동작하며 파일을 수정하지 말고, 토론 기록과 최종 결론을 바탕으로 후속 단발 실행 또는 정기 반복 실행에 사용할 구체적인 자율 스케줄 초안만 JSON으로 작성하라."
+        ),
+        format!(
+            "[TOPIC / GOAL]\n{}",
+            sanitize_scoped_evidence_text(&session.goal)
+        ),
+    ];
+    if let Some(ws_path) = session.workspace_path.as_deref() {
+        if is_workspace_directory_effectively_empty(ws_path) {
+            header_parts.push(format!(
+                "연결 프로젝트 경로: {ws_path}\n{EMPTY_WORKSPACE_SKIP_NOTICE}"
+            ));
+        } else {
+            header_parts.push(format!("읽기 전용 프로젝트 경로: {ws_path}"));
+        }
+    }
+    if !cited_paths.is_empty() {
+        header_parts.push(format!("[CITED PATHS]\n{}", cited_paths.join("\n")));
+    }
+    if let Some(extra) = additional_instructions {
+        header_parts.push(format!(
+            "[USER ADDITIONAL INSTRUCTIONS]\n{}",
+            sanitize_scoped_evidence_text(extra)
+        ));
+    }
+    let header = header_parts.join("\n\n");
+    let footer = r#"[OUTPUT CONTRACT]
+토론 본문과 최종 결론을 종합하여 후속 실행 또는 정기 점검 스케줄 사양을 생성하라.
+- 실행 유형 선택(`recommendedActionKind`: `"discussion"` | `"chat"` | `"dag"`):
+  - `"discussion"`: 정기·후속 팀 숙의 회의, 다각도 전략 검토, 합의 이행 점검이 필요한 경우 우선 선택하라.
+  - `"chat"`: 단일 리더의 가벼운 상태 점검, 간략 브리핑, 요약 보고로 충분한 경우 선택하라.
+  - `"dag"`: 결정론적 다중 에이전트 저장소 구현 또는 구조화된 리서치 파이프라인 실행이 명확히 필요한 경우에만 선택하라.
+- 트리거 주기(`triggerKind`: `"once"` | `"cron"`):
+  - `"cron"`일 때는 표준 5필드 cron 문자열(`분 시 일 월 요일`, `0-9 * / , -` 문자만 사용, 예: `"0 9 * * 1"`)을 `cronExpression`에 설정하고 `offsetMinutes`는 `null`로 두라.
+  - `"once"`일 때는 현재 시점 이후 실행 지연 분(`5..=43200`, 기본 24시간=`1440`)을 `offsetMinutes`에 정수로 설정하고 `cronExpression`은 `null`로 두라.
+- 세부 파라미터:
+  - `scheduleTitle`: 160자 이내의 간결한 스케줄 제목.
+  - `agendaPrompt`: 4000자 이내의 구체적 안건·점검 항목·합의 기준 프롬프트(특정 모델 ID를 하드코딩하지 마라).
+  - `discussionMaxRounds`: `2..=6` 범위 정수(기본 `3`).
+  - `dagWriteAccess`: `"dag"` 실행에서 실제 저장소 파일 수정이 필요한 경우에만 `true`, 그 외에는 `false`.
+  - `injectPriorSummary`: 직전 회차 실행/토론 요약을 다음 실행 컨텍스트에 주입할지 여부(연속성 유지를 위해 기본 `true` 권장).
+- CEO 사전 결재 게이트(`requiresCeoApproval` & `escalationReason`):
+  - 중대한 전략 방향 전환, 자본/리스크 한도 변경, 파괴적 워크스페이스/호스트 변경 작업 등 핵심 의사결정이 수반될 때만 `requiresCeoApproval: true`로 설정하고 500자 이내의 명확한 한국어 `escalationReason`을 작성하라.
+  - 일상적인 정기 숙의 회의, 후속 점검, 브리핑, 읽기 전용 리뷰는 반드시 `requiresCeoApproval: false`, `escalationReason: null`로 유지하라.
+반드시 아래 JSON 형식으로만 응답하라(마크다운 코드 펜스 없이 순수 JSON 권장):
+{
+  "scheduleTitle": "주간 리서치 전략 정기 토론",
+  "recommendedActionKind": "discussion",
+  "triggerKind": "cron",
+  "cronExpression": "0 9 * * 1",
+  "offsetMinutes": null,
+  "agendaPrompt": "직전 회차 합의 사항 이행 여부를 점검하고 다음 주 우선순위를 결정한다.",
+  "discussionMaxRounds": 3,
+  "dagWriteAccess": false,
+  "injectPriorSummary": true,
+  "requiresCeoApproval": false,
+  "escalationReason": null
+}"#;
+    assemble_with_turns_and_compactions_for_preset(
+        &header,
+        footer,
+        &session.turns,
+        &session.compactions,
+        session.context_preset,
+    )
+}
+
+#[must_use]
 pub fn build_compaction_prompt(
     session: &DiscussionSessionResponse,
     focus_note: Option<&str>,

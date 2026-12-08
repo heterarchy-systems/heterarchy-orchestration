@@ -26,7 +26,7 @@ use super::handoff::{
     PreparedModeratorPlanHandoff, build_plan_handoff_response, ensure_synthesis_ready,
     non_empty_trimmed, parse_compaction_reply, prepare_moderator_plan_handoff,
     run_moderator_adr_draft, run_moderator_compaction, run_moderator_plan_handoff,
-    sanitize_live_event_preview,
+    run_moderator_schedule_handoff, sanitize_live_event_preview,
 };
 use super::personas::{self, PersonaRegistryError};
 use super::prompt::{
@@ -73,22 +73,24 @@ use super::wire::{
     DiscussionPlanHandoffErrorWire, DiscussionPlanHandoffLiveEventWire,
     DiscussionPlanHandoffResponse, DiscussionPlanHandoffStartedWire,
     DiscussionPlanHandoffStreamSignal, DiscussionResolutionDraftWire, DiscussionRole,
-    DiscussionSeatAssistantSpecWire, DiscussionSeatRole, DiscussionSeatSpecWire,
-    DiscussionSessionResponse, DiscussionSessionSummaryWire, DiscussionSkillInstructionWire,
-    DiscussionSpecWire, DiscussionStatus, DiscussionStepAttributionWire, DiscussionStepStatus,
-    DiscussionStepWire, DiscussionStreamDoneWire, DiscussionStreamLiveEventWire,
-    DiscussionStreamSignal, DiscussionTurnAttributionWire, DiscussionTurnWire,
-    DiscussionValidationError, ForkDiscussionRequest, MAX_ACTIVE_DISCUSSION_ISSUES,
-    MAX_DISCUSSION_ASSISTANTS_PER_SEAT, MAX_LIVE_EVENTS_PER_STEP, ModeratorResolutionDraftEnvelope,
+    DiscussionScheduleHandoffResponse, DiscussionSeatAssistantSpecWire, DiscussionSeatRole,
+    DiscussionSeatSpecWire, DiscussionSessionResponse, DiscussionSessionSummaryWire,
+    DiscussionSkillInstructionWire, DiscussionSpecWire, DiscussionStatus,
+    DiscussionStepAttributionWire, DiscussionStepStatus, DiscussionStepWire,
+    DiscussionStreamDoneWire, DiscussionStreamLiveEventWire, DiscussionStreamSignal,
+    DiscussionTurnAttributionWire, DiscussionTurnWire, DiscussionValidationError,
+    ForkDiscussionRequest, MAX_ACTIVE_DISCUSSION_ISSUES, MAX_DISCUSSION_ASSISTANTS_PER_SEAT,
+    MAX_LIVE_EVENTS_PER_STEP, ModeratorResolutionDraftEnvelope,
     ModeratorSystemPromptDeleteResponse, ModeratorSystemPromptItemWire, ParticipantTurnEnvelope,
-    PlanDiscussionHandoffRequest, ResumeDiscussionRequest, StoredPromptBundleState,
-    UpdateDiscussionRequest, UpsertDiscussionPersonaRequest, UpsertModeratorSystemPromptRequest,
-    canonicalize_models_skill_participants, compute_spec_sha256, legacy_models_from_participants,
-    models_contain_retired, normalize_create_request, participants_contain_retired,
-    phase_plan_budget_shortfall, sha256_hex, validate_adr_draft_request,
-    validate_create_compaction_request, validate_fork_request_with_preset,
-    validate_intervention_request, validate_moderator_prompt_upsert,
-    validate_phase_plan_before_dispatch, validate_plan_handoff_request, validate_resume_request,
+    PlanDiscussionHandoffRequest, ResumeDiscussionRequest, ScheduleDiscussionHandoffRequest,
+    StoredPromptBundleState, UpdateDiscussionRequest, UpsertDiscussionPersonaRequest,
+    UpsertModeratorSystemPromptRequest, canonicalize_models_skill_participants,
+    compute_spec_sha256, legacy_models_from_participants, models_contain_retired,
+    normalize_create_request, participants_contain_retired, phase_plan_budget_shortfall,
+    sha256_hex, validate_adr_draft_request, validate_create_compaction_request,
+    validate_fork_request_with_preset, validate_intervention_request,
+    validate_moderator_prompt_upsert, validate_phase_plan_before_dispatch,
+    validate_plan_handoff_request, validate_resume_request, validate_schedule_handoff_request,
     validate_session_id, validate_skill_instructions, validate_update_request,
 };
 
@@ -1822,6 +1824,27 @@ impl DiscussionManager {
             .await?
             .timeouts;
         run_moderator_adr_draft(&session, project_slug.as_deref(), timeouts, process_runner).await
+    }
+
+    /// Generate a follow-up or recurring schedule draft from a completed discussion.
+    ///
+    /// # Errors
+    /// Returns [`DiscussionError`] when the session is not ready, runner fails, or validation fails.
+    pub async fn schedule_handoff(
+        &self,
+        session_id: &str,
+        request: ScheduleDiscussionHandoffRequest,
+        harness_path: Option<PathBuf>,
+        process_runner: &LocalProcessRunner,
+    ) -> Result<DiscussionScheduleHandoffResponse, DiscussionError> {
+        validate_session_id(session_id)?;
+        let extra = validate_schedule_handoff_request(request)?;
+        let session = self.get_session(session_id).await?;
+        ensure_synthesis_ready(&session)?;
+        let timeouts = load_harness_blocking(harness_path, Some(session.preset_id.clone()))
+            .await?
+            .timeouts;
+        run_moderator_schedule_handoff(&session, extra.as_deref(), timeouts, process_runner).await
     }
 
     #[allow(clippy::too_many_lines)]

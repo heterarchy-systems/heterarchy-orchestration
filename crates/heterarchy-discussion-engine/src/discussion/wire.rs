@@ -2129,6 +2129,54 @@ pub struct DiscussionAdrDraftResponse {
     pub generated_at_ms: i64,
 }
 
+/// Request body for `POST /v1/discussions/{session_id}/schedule-handoff`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleDiscussionHandoffRequest {
+    #[serde(default)]
+    pub additional_instructions: Option<String>,
+}
+
+/// Recommended target execution kind for `POST /v1/discussions/{session_id}/schedule-handoff`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DiscussionScheduleActionKind {
+    Discussion,
+    Chat,
+    Dag,
+}
+
+/// Trigger cadence kind for `POST /v1/discussions/{session_id}/schedule-handoff`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DiscussionScheduleTriggerKind {
+    Once,
+    Cron,
+}
+
+/// Response returned by `POST /v1/discussions/{session_id}/schedule-handoff`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscussionScheduleHandoffResponse {
+    pub session_id: String,
+    pub moderator_model: String,
+    pub schedule_title: String,
+    pub recommended_action_kind: DiscussionScheduleActionKind,
+    pub trigger_kind: DiscussionScheduleTriggerKind,
+    #[serde(default)]
+    pub cron_expression: Option<String>,
+    #[serde(default)]
+    pub offset_minutes: Option<u32>,
+    pub agenda_prompt: String,
+    pub discussion_max_rounds: u32,
+    pub dag_write_access: bool,
+    pub inject_prior_summary: bool,
+    pub requires_ceo_approval: bool,
+    #[serde(default)]
+    pub escalation_reason: Option<String>,
+    pub generated_at_ms: i64,
+}
+
 /// Query filter for `GET /v1/discussions`.
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -3897,6 +3945,12 @@ pub(crate) fn validate_fork_request_with_preset(
 
 pub(crate) fn validate_plan_handoff_request(
     request: PlanDiscussionHandoffRequest,
+) -> Result<Option<String>, DiscussionValidationError> {
+    normalize_optional_text(request.additional_instructions, MAX_INTERVENTION_CHARS)
+}
+
+pub(crate) fn validate_schedule_handoff_request(
+    request: ScheduleDiscussionHandoffRequest,
 ) -> Result<Option<String>, DiscussionValidationError> {
     normalize_optional_text(request.additional_instructions, MAX_INTERVENTION_CHARS)
 }

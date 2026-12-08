@@ -4499,3 +4499,259 @@ async fn multiparty_resume_mid_continuation_epoch_does_not_rearchive() -> TestRe
     state.drain().await;
     Ok(())
 }
+
+async fn start_schedule_handoff_mock_runner(
+    hold_ref: Arc<std::sync::atomic::AtomicBool>,
+    started_ref: Arc<Notify>,
+    escalate_ref: Arc<std::sync::atomic::AtomicBool>,
+) -> TestResult<MockRunnerServer> {
+    use std::sync::atomic::Ordering;
+
+    MockRunnerServer::start(move |call_idx, call| {
+        if call.prompt.contains("[OUTPUT CONTRACT]") && call.prompt.contains("scheduleTitle") {
+            let reply = if escalate_ref.load(Ordering::SeqCst) {
+                json!({
+                    "scheduleTitle": "리스크 한도 재조정 긴급 배치",
+                    "recommendedActionKind": "dag",
+                    "triggerKind": "cron",
+                    "cronExpression": "99 25 * * MON",
+                    "offsetMinutes": 45,
+                    "agendaPrompt": "전략 자본 한도 변경 파이프라인 실행",
+                    "discussionMaxRounds": 4,
+                    "dagWriteAccess": true,
+                    "injectPriorSummary": true,
+                    "requiresCeoApproval": true,
+                    "escalationReason": null
+                })
+                .to_string()
+            } else {
+                format!(
+                    "```heterarchy-discussion-json\n{}\n```",
+                    json!({
+                        "scheduleTitle": "주간 리서치 전략 정기 토론",
+                        "recommendedActionKind": "discussion",
+                        "triggerKind": "cron",
+                        "cronExpression": "0 9 * * 1",
+                        "offsetMinutes": null,
+                        "agendaPrompt": "직전 회차 합의 사항 이행 여부를 점검하고 다음 주 실험 우선순위를 결정한다.",
+                        "discussionMaxRounds": 3,
+                        "dagWriteAccess": false,
+                        "injectPriorSummary": true,
+                        "requiresCeoApproval": false,
+                        "escalationReason": null
+                    })
+                )
+            };
+            return MockRunnerReply::Immediate {
+                reply,
+                emit_live_thinking: false,
+            };
+        }
+        if hold_ref.load(Ordering::SeqCst) {
+            return MockRunnerReply::HoldUntilCancelled {
+                notify_started: Arc::clone(&started_ref),
+            };
+        }
+        MockRunnerReply::Immediate {
+            reply: if call_idx >= 5 {
+                "[DEBATE_STATUS: CONCLUDED]\n최종 결론 [engine.rs](src/discussion/engine.rs#L1-L20)"
+                    .to_owned()
+            } else {
+                format!("턴 {call_idx} [engine.rs](src/discussion/engine.rs#L1-L20)")
+            },
+            emit_live_thinking: false,
+        }
+    })
+    .await
+}
+
+async fn assert_schedule_handoff_rejects_running_and_empty(
+    addr: SocketAddr,
+    token: &str,
+    opening_started: &Notify,
+) -> TestResult {
+    let (_, running_created) = http_json(
+        addr,
+        "POST",
+        "/v1/discussions",
+        Some(token),
+        Some(&sample_create_payload("실행 중 스케줄 핸드오프 거부 검증")),
+    )
+    .await?;
+    let running_sid = running_created["sessionId"]
+        .as_str()
+        .ok_or("missing running sessionId")?;
+    tokio::time::timeout(Duration::from_secs(5), opening_started.notified()).await?;
+
+    let (running_handoff_status, running_handoff_err) = http_json(
+        addr,
+        "POST",
+        &format!("/v1/discussions/{running_sid}/schedule-handoff"),
+        Some(token),
+        Some(&json!({})),
+    )
+    .await?;
+    assert_eq!(running_handoff_status, StatusCode::CONFLICT);
+    assert_eq!(running_handoff_err["code"], "INVALID_DISCUSSION_STATE");
+
+    let (stop_status, _) = http_json(
+        addr,
+        "POST",
+        &format!("/v1/discussions/{running_sid}/stop"),
+        Some(token),
+        None,
+    )
+    .await?;
+    assert_eq!(stop_status, StatusCode::OK);
+    let _ = collect_sse_until_done(
+        addr,
+        &format!("/v1/discussions/{running_sid}/stream"),
+        token,
+    )
+    .await?;
+
+    let (empty_handoff_status, empty_handoff_err) = http_json(
+        addr,
+        "POST",
+        &format!("/v1/discussions/{running_sid}/schedule-handoff"),
+        Some(token),
+        None,
+    )
+    .await?;
+    assert_eq!(empty_handoff_status, StatusCode::CONFLICT);
+    assert_eq!(empty_handoff_err["code"], "INVALID_DISCUSSION_STATE");
+    Ok(())
+}
+
+async fn assert_schedule_handoff_completed_and_sanitized(
+    addr: SocketAddr,
+    token: &str,
+    sid: &str,
+    runner: &MockRunnerServer,
+    escalate_mode: &std::sync::atomic::AtomicBool,
+) -> TestResult {
+    use std::sync::atomic::Ordering;
+
+    let (bad_req_status, _) = http_json(
+        addr,
+        "POST",
+        &format!("/v1/discussions/{sid}/schedule-handoff"),
+        Some(token),
+        Some(&json!({ "additionalInstructions": "x".repeat(32_001) })),
+    )
+    .await?;
+    assert_eq!(bad_req_status, StatusCode::BAD_REQUEST);
+
+    let (ok_status, resp) = http_json(
+        addr,
+        "POST",
+        &format!("/v1/discussions/{sid}/schedule-handoff"),
+        Some(token),
+        Some(
+            &json!({ "additionalInstructions": "매주 월요일 오전 9시 정기 점검으로 구성하세요." }),
+        ),
+    )
+    .await?;
+    assert_eq!(ok_status, StatusCode::OK);
+    assert_eq!(resp["sessionId"], sid);
+    assert_eq!(resp["moderatorModel"], "gpt-6.2-astra");
+    assert_eq!(resp["scheduleTitle"], "주간 리서치 전략 정기 토론");
+    assert_eq!(resp["recommendedActionKind"], "discussion");
+    assert_eq!(resp["triggerKind"], "cron");
+    assert_eq!(resp["cronExpression"], "0 9 * * 1");
+    assert!(resp["offsetMinutes"].is_null());
+    assert_eq!(
+        resp["agendaPrompt"],
+        "직전 회차 합의 사항 이행 여부를 점검하고 다음 주 실험 우선순위를 결정한다."
+    );
+    assert_eq!(resp["discussionMaxRounds"], 3);
+    assert_eq!(resp["dagWriteAccess"], false);
+    assert_eq!(resp["injectPriorSummary"], true);
+    assert_eq!(resp["requiresCeoApproval"], false);
+    assert!(resp["escalationReason"].is_null());
+    assert!(resp["generatedAtMs"].as_i64().is_some_and(|ts| ts > 0));
+
+    {
+        let calls = runner.calls.lock().map_err(|_| "lock poisoned")?;
+        let sched_call = calls
+            .iter()
+            .rfind(|c| c.prompt.contains("scheduleTitle"))
+            .ok_or("missing moderator schedule_handoff call")?;
+        assert_eq!(sched_call.approval_mode, "read-only");
+        assert!(!sched_call.has_privileged_env);
+        assert!(
+            sched_call
+                .prompt
+                .contains("매주 월요일 오전 9시 정기 점검으로 구성하세요.")
+        );
+    }
+
+    escalate_mode.store(true, Ordering::SeqCst);
+    let (esc_status, esc_resp) = http_json(
+        addr,
+        "POST",
+        &format!("/v1/discussions/{sid}/schedule-handoff"),
+        Some(token),
+        None,
+    )
+    .await?;
+    assert_eq!(esc_status, StatusCode::OK);
+    assert_eq!(esc_resp["recommendedActionKind"], "dag");
+    assert_eq!(esc_resp["triggerKind"], "cron");
+    assert_eq!(esc_resp["cronExpression"], "0 9 * * 1");
+    assert!(esc_resp["offsetMinutes"].is_null());
+    assert_eq!(esc_resp["dagWriteAccess"], true);
+    assert_eq!(esc_resp["requiresCeoApproval"], true);
+    assert!(
+        esc_resp["escalationReason"]
+            .as_str()
+            .is_some_and(|r| !r.trim().is_empty())
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn schedule_handoff_rejects_running_and_empty_sessions_and_synthesizes_completed_schedule()
+-> TestResult {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = TempDir::create("discussion-schedule-handoff")?;
+    let hold_opening = Arc::new(AtomicBool::new(true));
+    let opening_started = Arc::new(Notify::new());
+    let escalate_mode = Arc::new(AtomicBool::new(false));
+
+    let runner = start_schedule_handoff_mock_runner(
+        Arc::clone(&hold_opening),
+        Arc::clone(&opening_started),
+        Arc::clone(&escalate_mode),
+    )
+    .await?;
+
+    let (addr, token, state, _worker, shutdown, server) =
+        start_backend(dir.path(), Some(runner.addr)).await?;
+
+    assert_schedule_handoff_rejects_running_and_empty(addr, &token, &opening_started).await?;
+
+    hold_opening.store(false, Ordering::SeqCst);
+    let (_, completed_created) = http_json(
+        addr,
+        "POST",
+        "/v1/discussions",
+        Some(&token),
+        Some(&sample_create_payload("완료 세션 스케줄 핸드오프 검증")),
+    )
+    .await?;
+    let sid = completed_created["sessionId"]
+        .as_str()
+        .ok_or("missing completed sessionId")?;
+    let _ = collect_sse_until_done(addr, &format!("/v1/discussions/{sid}/stream"), &token).await?;
+
+    assert_schedule_handoff_completed_and_sanitized(addr, &token, sid, &runner, &escalate_mode)
+        .await?;
+
+    shutdown.cancel();
+    server.await??;
+    state.stop_admission();
+    state.drain().await;
+    Ok(())
+}
