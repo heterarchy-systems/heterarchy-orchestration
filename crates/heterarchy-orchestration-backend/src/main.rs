@@ -8,7 +8,7 @@ use forge_domain::{AuthenticatedPrincipal, DirectTokenId, ForgeBackendId, Orches
 use heterarchy_orchestration_auth::{McpTokenBootstrapMode, PostgresDatabaseUrl};
 use heterarchy_orchestration_backend::{
     AdmissionIssuerBootstrap, BackendConfig, BackendError, TokenAuthorityBootstrap, autonomy_cli,
-    profile_cli, serve, session_process, swarm_cli, token_cli,
+    profile_cli, serve, session_process, token_cli,
 };
 use heterarchy_orchestration_operations::BrokerClusterConfig;
 use heterarchy_orchestration_runtime::access::OperatorPolicy;
@@ -46,8 +46,6 @@ enum TopLevelCommand {
     TokenIssue(token_cli::TokenIssueOptions),
     ProfileHelp,
     Profile(Box<profile_cli::ProfileCliOptions>),
-    SwarmHelp,
-    Swarm(Box<swarm_cli::SwarmCliOptions>),
     AutonomyHelp,
     Autonomy(Box<autonomy_cli::AutonomyCliOptions>),
 }
@@ -80,11 +78,6 @@ fn classify_cli_command(raw_arguments: &[OsString]) -> Result<TopLevelCommand, M
             profile_cli::ProfileCliCommand::NotProfileCommand => {
                 Err(MainError::UnexpectedArguments)
             }
-        },
-        Some("swarm") => match swarm_cli::parse(raw_arguments)? {
-            swarm_cli::SwarmCliCommand::Help => Ok(TopLevelCommand::SwarmHelp),
-            swarm_cli::SwarmCliCommand::Run(options) => Ok(TopLevelCommand::Swarm(options)),
-            swarm_cli::SwarmCliCommand::NotSwarmCommand => Err(MainError::UnexpectedArguments),
         },
         Some("autonomy") => match autonomy_cli::parse(raw_arguments)? {
             autonomy_cli::AutonomyCliCommand::Help => Ok(TopLevelCommand::AutonomyHelp),
@@ -139,15 +132,6 @@ async fn main() -> Result<(), MainError> {
         }
         TopLevelCommand::Profile(options) => {
             let json = profile_cli::execute(&options).await?;
-            println!("{json}");
-            Ok(())
-        }
-        TopLevelCommand::SwarmHelp => {
-            println!("{}", swarm_cli::SWARM_CLI_USAGE);
-            Ok(())
-        }
-        TopLevelCommand::Swarm(options) => {
-            let json = swarm_cli::execute(&options).await?;
             println!("{json}");
             Ok(())
         }
@@ -256,7 +240,6 @@ fn usage_text() -> String {
     let _ = writeln!(out, "{}", token_cli::TOKEN_ISSUE_USAGE);
     let _ = writeln!(out, "{}", session_process::SESSION_AUTHORITY_USAGE);
     let _ = writeln!(out, "{}", profile_cli::PROFILE_CLI_USAGE);
-    let _ = writeln!(out, "{}", swarm_cli::SWARM_CLI_USAGE);
     let _ = writeln!(out, "{}", autonomy_cli::AUTONOMY_CLI_USAGE);
     let _ = writeln!(out);
     let _ = writeln!(
@@ -278,11 +261,11 @@ fn usage_text() -> String {
     );
     let _ = writeln!(
         out,
-        "  HETERARCHY_ORCHESTRATION_BEARER_FILE: private bearer token file path for profile/swarm/autonomy CLI"
+        "  HETERARCHY_ORCHESTRATION_BEARER_FILE: private bearer token file path for profile/autonomy CLI"
     );
     let _ = writeln!(
         out,
-        "  HETERARCHY_ORCHESTRATION_WORKER_BEARER_FILE: optional private bearer token file forwarded to dispatched Swarm workers"
+        "  HETERARCHY_ORCHESTRATION_WORKER_BEARER_FILE: optional private bearer token file forwarded to dispatched DAG-run workers"
     );
     let _ = writeln!(
         out,
@@ -504,8 +487,6 @@ enum MainError {
     Token(#[from] token_cli::TokenCliError),
     #[error("profile command failed: {0}")]
     Profile(#[from] profile_cli::ProfileCliError),
-    #[error("swarm command failed: {0}")]
-    Swarm(#[from] swarm_cli::SwarmCliError),
     #[error("autonomy command failed: {0}")]
     Autonomy(#[from] autonomy_cli::AutonomyCliError),
     #[error(
@@ -648,10 +629,6 @@ mod tests {
             Ok(TopLevelCommand::Profile(_))
         ));
         assert!(matches!(
-            classify_cli_command(&os_args(&["swarm", "--help"])),
-            Ok(TopLevelCommand::SwarmHelp)
-        ));
-        assert!(matches!(
             classify_cli_command(&os_args(&["autonomy", "--help"])),
             Ok(TopLevelCommand::AutonomyHelp)
         ));
@@ -663,17 +640,6 @@ mod tests {
                 "/tmp/tok"
             ])),
             Ok(TopLevelCommand::Autonomy(_))
-        ));
-        assert!(matches!(
-            classify_cli_command(&os_args(&[
-                "swarm",
-                "list",
-                "--workspace-id",
-                "0196ed00-0000-7000-8000-000000000001",
-                "--bearer-file",
-                "/tmp/tok"
-            ])),
-            Ok(TopLevelCommand::Swarm(_))
         ));
 
         // Trailing or unknown arguments fail closed without echoing raw argv text.
@@ -691,12 +657,11 @@ mod tests {
     }
 
     #[test]
-    fn usage_text_documents_profile_swarm_and_autonomy_subcommands() {
+    fn usage_text_documents_profile_and_autonomy_subcommands() {
         let rendered = usage_text();
         assert!(rendered.contains(token_cli::TOKEN_ISSUE_USAGE));
         assert!(rendered.contains(session_process::SESSION_AUTHORITY_USAGE));
         assert!(rendered.contains(profile_cli::PROFILE_CLI_USAGE));
-        assert!(rendered.contains(swarm_cli::SWARM_CLI_USAGE));
         assert!(rendered.contains(autonomy_cli::AUTONOMY_CLI_USAGE));
         assert!(rendered.contains("HETERARCHY_ORCHESTRATION_DATABASE_URL"));
         assert!(rendered.contains("HETERARCHY_ORCHESTRATION_BEARER_FILE"));

@@ -15,7 +15,7 @@ permissions:
   contents: read
 
 env:
-  FORGE_SOURCE_REF: fc2514dfe8d98aa3523a031d6a7c939c745ff3fd
+  FORGE_SOURCE_REF: b25533c634644eedbe46a483f28c9179616de865
   BROKER_SOURCE_REF: c61c9bf185399777f3791a9f6a9aaaf4a7ecb313
 
 concurrency:

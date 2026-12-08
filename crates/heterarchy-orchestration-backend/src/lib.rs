@@ -21,6 +21,7 @@ mod departure;
 pub mod discussion;
 pub mod discussion_harness;
 pub mod effect_fact_http;
+pub(crate) mod execution_substrate;
 pub mod forge_commands;
 pub mod forge_membership;
 pub mod forge_read_api;
@@ -53,9 +54,8 @@ pub mod provisioning;
 pub mod realtime;
 pub mod session_process;
 mod sessions;
-pub mod swarm_cli;
-mod swarm_driver;
-pub mod swarm_http;
+mod dag_run_driver;
+pub mod dag_run_http;
 pub mod teams;
 pub mod token_cli;
 pub mod wire;
@@ -88,7 +88,7 @@ use heterarchy_orchestration_runtime::execution_supervisor::{
 };
 use heterarchy_orchestration_runtime::{
     AgentProfileCreateCommand, AgentProfileCreateSummary, AgentRequestSummary,
-    ApprovalPolicySummary, OrchestrationRuntime, RuntimeError, SwarmRuntimeDispatcher, TeamPage,
+    ApprovalPolicySummary, DagRunRuntimeDispatcher, OrchestrationRuntime, RuntimeError, TeamPage,
     TeamSummary,
 };
 use serde::{Deserialize, Serialize};
@@ -129,17 +129,17 @@ impl ScopedMutationAuthority {
     }
 }
 
-/// Shared Swarm dispatcher host options (`worker_bearer_file` + `LocalProcessRunnerConfig`).
+/// Shared DAG-run dispatcher host options (`worker_bearer_file` + `LocalProcessRunnerConfig`).
 #[derive(Clone, Default)]
-pub struct SwarmHostOptions {
+pub struct DagRunHostOptions {
     worker_bearer_file: Option<std::path::PathBuf>,
     process_runner_config: LocalProcessRunnerConfig,
 }
 
-impl std::fmt::Debug for SwarmHostOptions {
+impl std::fmt::Debug for DagRunHostOptions {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
-            .debug_struct("SwarmHostOptions")
+            .debug_struct("DagRunHostOptions")
             .field(
                 "worker_bearer_file",
                 &self.worker_bearer_file.as_ref().map(|_| "[REDACTED_PATH]"),
@@ -149,7 +149,7 @@ impl std::fmt::Debug for SwarmHostOptions {
     }
 }
 
-impl SwarmHostOptions {
+impl DagRunHostOptions {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -191,7 +191,7 @@ pub struct BackendConfig {
     admission_issuer: Option<AdmissionIssuerBootstrap>,
     broker_cluster: Option<BrokerClusterConfig>,
     embedded_session_authority: Option<session_process::EmbeddedSessionAuthorityConfig>,
-    swarm_options: SwarmHostOptions,
+    dag_run_options: DagRunHostOptions,
 }
 
 /// Explicit host identity used to initialize the Forge admission issuer.
@@ -301,7 +301,7 @@ impl BackendConfig {
             admission_issuer: None,
             broker_cluster: None,
             embedded_session_authority: None,
-            swarm_options: SwarmHostOptions::default(),
+            dag_run_options: DagRunHostOptions::default(),
         })
     }
 
@@ -311,29 +311,29 @@ impl BackendConfig {
     }
 
     /// Configure a bearer-token file path injected as `HETERARCHY_ORCHESTRATION_BEARER_FILE`
-    /// into Swarm worker processes supervised by the shared [`SwarmRuntimeDispatcher`].
+    /// into DAG-run worker processes supervised by the shared [`DagRunRuntimeDispatcher`].
     #[must_use]
     pub fn with_worker_bearer_file(mut self, path: std::path::PathBuf) -> Self {
-        self.swarm_options = self.swarm_options.with_worker_bearer_file(path);
+        self.dag_run_options = self.dag_run_options.with_worker_bearer_file(path);
         self
     }
 
-    /// Optionally configure the Swarm worker bearer-token file path.
+    /// Optionally configure the DAG-run worker bearer-token file path.
     #[must_use]
     pub fn with_optional_worker_bearer_file(mut self, path: Option<std::path::PathBuf>) -> Self {
-        self.swarm_options = self.swarm_options.with_optional_worker_bearer_file(path);
+        self.dag_run_options = self.dag_run_options.with_optional_worker_bearer_file(path);
         self
     }
 
     #[must_use]
     pub fn worker_bearer_file(&self) -> Option<&Path> {
-        self.swarm_options.worker_bearer_file()
+        self.dag_run_options.worker_bearer_file()
     }
 
-    /// Override the [`LocalProcessRunnerConfig`] used by the shared [`SwarmRuntimeDispatcher`].
+    /// Override the [`LocalProcessRunnerConfig`] used by the shared [`DagRunRuntimeDispatcher`].
     #[must_use]
     pub fn with_process_runner_config(mut self, config: LocalProcessRunnerConfig) -> Self {
-        self.swarm_options = self.swarm_options.with_process_runner_config(config);
+        self.dag_run_options = self.dag_run_options.with_process_runner_config(config);
         self
     }
 
@@ -465,10 +465,10 @@ fn pepper_candidate_exists(path: &Path) -> Result<bool, BackendError> {
     }
 }
 
-fn attach_swarm_snapshot_committed_hook(
-    dispatcher: SwarmRuntimeDispatcher<LocalProcessRunner>,
+fn attach_dag_run_snapshot_committed_hook(
+    dispatcher: DagRunRuntimeDispatcher<LocalProcessRunner>,
     realtime: Arc<RealtimeHub>,
-) -> SwarmRuntimeDispatcher<LocalProcessRunner> {
+) -> DagRunRuntimeDispatcher<LocalProcessRunner> {
     dispatcher.with_snapshot_committed_hook(move |wakeup_batch, committed_snapshot| {
         let occurred_at_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -491,7 +491,7 @@ fn attach_swarm_snapshot_committed_hook(
             );
         }
         if let Err(error) = realtime.publish(RealtimeEvent {
-            kind: RealtimeEventKind::SwarmMemberStateChanged,
+            kind: RealtimeEventKind::DagRunMemberStateChanged,
             resource_id: member.member_id(),
             resource_revision: revision,
             workspace_id,
@@ -500,7 +500,7 @@ fn attach_swarm_snapshot_committed_hook(
             warn!(
                 ?error,
                 member_id = %member.member_id(),
-                "realtime SwarmMemberStateChanged publish rejected after snapshot commit"
+                "realtime DagRunMemberStateChanged publish rejected after snapshot commit"
             );
         }
     })
@@ -516,12 +516,13 @@ struct BackendState {
     discussion_harness_slots: Arc<Semaphore>,
     discussion_harness_path: Option<std::path::PathBuf>,
     model_catalog_store: Option<
-        Arc<heterarchy_orchestration_runtime::swarm_autonomous::model_catalog::ModelCatalogStore>,
+        Arc<heterarchy_orchestration_runtime::dag_run_autonomous::model_catalog::ModelCatalogStore>,
     >,
     discussion_manager: discussion::DiscussionManager,
     process_runner: LocalProcessRunner,
-    swarm_dispatcher: Arc<SwarmRuntimeDispatcher<LocalProcessRunner>>,
-    swarm_drivers: swarm_driver::SwarmAutonomousDriverRegistry,
+    dag_run_dispatcher: Arc<DagRunRuntimeDispatcher<LocalProcessRunner>>,
+    dag_run_drivers: dag_run_driver::DagRunAutonomousDriverRegistry,
+    verification_queue: execution_substrate::VerificationQueue,
     autonomy_outbox: heterarchy_orchestration_runtime::AutonomyOutboxBridge,
 }
 
@@ -536,12 +537,14 @@ impl BackendState {
             LocalProcessRunnerConfig::new()
                 .with_snapshot_output_dir(Some(runtime.data_root().join("snapshot-outputs"))),
         );
-        let swarm_dispatcher = Arc::new(attach_swarm_snapshot_committed_hook(
-            SwarmRuntimeDispatcher::from_runtime(runtime.as_ref(), process_runner.clone()),
+        let dag_run_dispatcher = Arc::new(attach_dag_run_snapshot_committed_hook(
+            DagRunRuntimeDispatcher::from_runtime(runtime.as_ref(), process_runner.clone()),
             Arc::clone(&realtime),
         ));
-        let discussion_manager =
-            discussion::DiscussionManager::new(runtime.data_root().to_path_buf());
+        let discussion_manager = discussion::DiscussionManager::new_with_database_url(
+            runtime.data_root().to_path_buf(),
+            runtime.database_url().to_owned(),
+        );
         let autonomy_outbox = runtime.autonomy_outbox_bridge();
         Self {
             runtime,
@@ -554,8 +557,9 @@ impl BackendState {
             model_catalog_store: None,
             discussion_manager,
             process_runner,
-            swarm_dispatcher,
-            swarm_drivers: swarm_driver::SwarmAutonomousDriverRegistry::new(),
+            dag_run_dispatcher,
+            dag_run_drivers: dag_run_driver::DagRunAutonomousDriverRegistry::new(),
+            verification_queue: execution_substrate::VerificationQueue::new(),
             autonomy_outbox,
         }
     }
@@ -570,7 +574,7 @@ impl BackendState {
     pub(crate) fn with_model_catalog_store(
         mut self,
         store: Arc<
-            heterarchy_orchestration_runtime::swarm_autonomous::model_catalog::ModelCatalogStore,
+            heterarchy_orchestration_runtime::dag_run_autonomous::model_catalog::ModelCatalogStore,
         >,
     ) -> Self {
         self.model_catalog_store = Some(store);
@@ -579,12 +583,12 @@ impl BackendState {
 
     #[cfg(test)]
     pub(crate) fn with_process_runner(mut self, process_runner: LocalProcessRunner) -> Self {
-        let swarm_dispatcher = Arc::new(attach_swarm_snapshot_committed_hook(
-            SwarmRuntimeDispatcher::from_runtime(self.runtime.as_ref(), process_runner.clone()),
+        let dag_run_dispatcher = Arc::new(attach_dag_run_snapshot_committed_hook(
+            DagRunRuntimeDispatcher::from_runtime(self.runtime.as_ref(), process_runner.clone()),
             Arc::clone(&self.realtime),
         ));
         self.process_runner = process_runner;
-        self.swarm_dispatcher = swarm_dispatcher;
+        self.dag_run_dispatcher = dag_run_dispatcher;
         self
     }
 
@@ -927,50 +931,50 @@ impl BackendState {
         self.run_mutation(operation).await
     }
 
-    /// Authorize an operator + Broker owner and supervise a `SwarmRuntimeDispatcher`
+    /// Authorize an operator + Broker owner and supervise a `DagRunRuntimeDispatcher`
     /// turn inside `catalog_execution.tasks` (for drain safety) while releasing
     /// `admitted_slots` before child spawn so re-entrant worker CLI calls never starve.
-    pub(crate) async fn run_swarm_dispatch(
+    pub(crate) async fn run_dag_run_dispatch(
         &self,
         principal: forge_domain::AuthenticatedPrincipal,
-        request: heterarchy_orchestration_runtime::SwarmDispatchTurnRequest,
+        request: heterarchy_orchestration_runtime::DagRunDispatchTurnRequest,
     ) -> Result<
         Result<
-            heterarchy_orchestration_runtime::SwarmDispatchedTurnOutcome,
-            heterarchy_orchestration_runtime::SwarmDispatchError,
+            heterarchy_orchestration_runtime::DagRunDispatchedTurnOutcome,
+            heterarchy_orchestration_runtime::DagRunDispatchError,
         >,
         ApiError,
     > {
-        self.run_swarm_dispatch_with_clean_exit_hook(principal, request, |_, _| async { Ok(None) })
+        self.run_dag_run_dispatch_with_clean_exit_hook(principal, request, |_, _| async { Ok(None) })
             .await
     }
 
-    /// Authorize an operator + Broker owner and supervise a `SwarmRuntimeDispatcher`
+    /// Authorize an operator + Broker owner and supervise a `DagRunRuntimeDispatcher`
     /// turn with a clean-exit capture hook inside `catalog_execution.tasks`, publishing
-    /// [`RealtimeEventKind::SwarmMemberStateChanged`] once the turn outcome is durable.
-    pub(crate) async fn run_swarm_dispatch_with_clean_exit_hook<F, Fut>(
+    /// [`RealtimeEventKind::DagRunMemberStateChanged`] once the turn outcome is durable.
+    pub(crate) async fn run_dag_run_dispatch_with_clean_exit_hook<F, Fut>(
         &self,
         principal: forge_domain::AuthenticatedPrincipal,
-        request: heterarchy_orchestration_runtime::SwarmDispatchTurnRequest,
+        request: heterarchy_orchestration_runtime::DagRunDispatchTurnRequest,
         on_clean_exit: F,
     ) -> Result<
         Result<
-            heterarchy_orchestration_runtime::SwarmDispatchedTurnOutcome,
-            heterarchy_orchestration_runtime::SwarmDispatchError,
+            heterarchy_orchestration_runtime::DagRunDispatchedTurnOutcome,
+            heterarchy_orchestration_runtime::DagRunDispatchError,
         >,
         ApiError,
     >
     where
         F: FnOnce(
-                &heterarchy_orchestration_runtime::SwarmDispatchTurnRequest,
+                &heterarchy_orchestration_runtime::DagRunDispatchTurnRequest,
                 &heterarchy_orchestration_operations::AssignmentExecutionSnapshot,
             ) -> Fut
             + Send
             + 'static,
         Fut: Future<
                 Output = Result<
-                    Option<heterarchy_orchestration_operations::SwarmTurnOutput>,
-                    heterarchy_orchestration_runtime::SwarmDispatchError,
+                    Option<heterarchy_orchestration_operations::DagRunTurnOutput>,
+                    heterarchy_orchestration_runtime::DagRunDispatchError,
                 >,
             > + Send
             + 'static,
@@ -978,11 +982,11 @@ impl BackendState {
         let pre_member = self
             .run_operator_mutation(principal, {
                 let ws = request.workspace_id;
-                let run_id = request.swarm_run_id;
+                let run_id = request.dag_run_id;
                 let member_id = request.member_id;
                 move |runtime| {
                     runtime.require_operator(principal)?;
-                    let snap = runtime.get_swarm_run_snapshot(ws, run_id)?.ok().flatten();
+                    let snap = runtime.get_dag_run_snapshot(ws, run_id)?.ok().flatten();
                     Ok(snap.and_then(|s| {
                         s.members()
                             .iter()
@@ -992,13 +996,13 @@ impl BackendState {
                 }
             })
             .await?;
-        let dispatcher = Arc::clone(&self.swarm_dispatcher);
+        let dispatcher = Arc::clone(&self.dag_run_dispatcher);
         let publisher = self.clone();
         let ws_domain = request.workspace_id;
-        let run_id = request.swarm_run_id;
+        let run_id = request.dag_run_id;
         let member_id = request.member_id;
         let workspace_id = ws_domain.into_uuid();
-        let receiver = self.catalog_execution.spawn_swarm_dispatch(async move {
+        let receiver = self.catalog_execution.spawn_dag_run_dispatch(async move {
             let outcome = dispatcher
                 .dispatch_member_turn_with_clean_exit_hook(request, on_clean_exit)
                 .await;
@@ -1006,7 +1010,7 @@ impl BackendState {
                 Ok(ref turn_outcome) => {
                     let member = turn_outcome.disposition.member();
                     publisher.publish_state_changed(
-                        RealtimeEventKind::SwarmMemberStateChanged,
+                        RealtimeEventKind::DagRunMemberStateChanged,
                         member.member_id(),
                         member.attempt_epoch().max(1),
                         Some(workspace_id),
@@ -1015,12 +1019,12 @@ impl BackendState {
                 Err(_) => {
                     if let Some(pre) = pre_member
                         && let Ok(Ok(Some(snap))) =
-                            publisher.runtime.get_swarm_run_snapshot(ws_domain, run_id)
+                            publisher.runtime.get_dag_run_snapshot(ws_domain, run_id)
                         && let Some(m) = snap.members().iter().find(|m| m.member_id() == member_id)
                         && (m.member_state(), m.attempt_epoch()) != pre
                     {
                         publisher.publish_state_changed(
-                            RealtimeEventKind::SwarmMemberStateChanged,
+                            RealtimeEventKind::DagRunMemberStateChanged,
                             m.member_id(),
                             m.attempt_epoch().max(1),
                             Some(workspace_id),
@@ -1263,14 +1267,14 @@ impl BackendState {
     }
 
     fn stop_admission(&self) {
-        self.swarm_drivers.stop_admission(&self.swarm_dispatcher);
+        self.dag_run_drivers.stop_admission(&self.dag_run_dispatcher);
         self.catalog_execution.stop_admission();
         self.discussion_manager.stop_admission();
         self.realtime.shutdown();
     }
 
     async fn drain(&self) {
-        self.swarm_drivers.drain().await;
+        self.dag_run_drivers.drain().await;
         self.discussion_manager.drain().await;
         self.catalog_execution.drain().await;
     }
@@ -1278,7 +1282,7 @@ impl BackendState {
 
 async fn bootstrap_process_model_catalog() -> Result<(), BackendError> {
     tokio::task::spawn_blocking(
-        heterarchy_orchestration_runtime::swarm_autonomous::model_catalog::init_process_model_catalog,
+        heterarchy_orchestration_runtime::dag_run_autonomous::model_catalog::init_process_model_catalog,
     )
     .await
     .map_err(|_| BackendError::ModelCatalogJobFailed)??;
@@ -1331,7 +1335,7 @@ pub async fn serve(
         listen,
         token_runtime.client(),
         config.coordinator_authority,
-        config.swarm_options,
+        config.dag_run_options,
         cancellation,
         embedded_session,
     )
@@ -1364,28 +1368,28 @@ async fn supervise_http_and_session_authority(
     listen: SocketAddr,
     token_client: McpTokenClient,
     coordinator_authority: Option<coordinator_authority::CoordinatorAuthority>,
-    swarm_options: SwarmHostOptions,
+    dag_run_options: DagRunHostOptions,
     cancellation: CancellationToken,
     embedded_session: Option<session_process::EmbeddedSessionAuthorityHandle>,
 ) -> Result<(), BackendError> {
     let Some(mut session_handle) = embedded_session else {
-        return serve_with_runtime_and_swarm_options(
+        return serve_with_runtime_and_dag_run_options(
             runtime,
             listen,
             token_client,
             coordinator_authority,
-            swarm_options,
+            dag_run_options,
             cancellation,
         )
         .await;
     };
     let http_cancellation = cancellation.child_token();
-    let http_future = serve_with_runtime_and_swarm_options(
+    let http_future = serve_with_runtime_and_dag_run_options(
         runtime,
         listen,
         token_client,
         coordinator_authority,
-        swarm_options,
+        dag_run_options,
         http_cancellation.clone(),
     );
     tokio::pin!(http_future);
@@ -1420,28 +1424,28 @@ pub async fn serve_with_runtime(
     coordinator_authority: Option<coordinator_authority::CoordinatorAuthority>,
     cancellation: CancellationToken,
 ) -> Result<(), BackendError> {
-    serve_with_runtime_and_swarm_options(
+    serve_with_runtime_and_dag_run_options(
         runtime,
         listen,
         token_client,
         coordinator_authority,
-        SwarmHostOptions::default(),
+        DagRunHostOptions::default(),
         cancellation,
     )
     .await
 }
 
 /// Serve one host's existing [`OrchestrationRuntime`] with explicit shared
-/// [`SwarmRuntimeDispatcher`] host options.
+/// [`DagRunRuntimeDispatcher`] host options.
 ///
 /// # Errors
 /// Rejects non-loopback listeners, invalid worker bearer-file paths, or server failures.
-pub async fn serve_with_runtime_and_swarm_options(
+pub async fn serve_with_runtime_and_dag_run_options(
     runtime: Arc<OrchestrationRuntime>,
     listen: SocketAddr,
     token_client: McpTokenClient,
     coordinator_authority: Option<coordinator_authority::CoordinatorAuthority>,
-    swarm_options: SwarmHostOptions,
+    dag_run_options: DagRunHostOptions,
     cancellation: CancellationToken,
 ) -> Result<(), BackendError> {
     if !listen.ip().is_loopback() {
@@ -1463,58 +1467,43 @@ pub async fn serve_with_runtime_and_swarm_options(
     };
     let listener = TcpListener::bind(listen).await?;
     let address = listener.local_addr()?;
-    let mut process_runner_config = swarm_options.process_runner_config;
+    let mut process_runner_config = dag_run_options.process_runner_config;
     if process_runner_config.snapshot_output_dir().is_none() {
         process_runner_config = process_runner_config
             .with_snapshot_output_dir(Some(runtime.data_root().join("snapshot-outputs")));
     }
     let process_runner = LocalProcessRunner::new(process_runner_config);
     let realtime = Arc::new(RealtimeHub::new());
-    let swarm_dispatcher = attach_swarm_snapshot_committed_hook(
-        SwarmRuntimeDispatcher::from_runtime(runtime.as_ref(), process_runner.clone())
+    let dag_run_dispatcher = attach_dag_run_snapshot_committed_hook(
+        DagRunRuntimeDispatcher::from_runtime(runtime.as_ref(), process_runner.clone())
             .with_orchestration_backend_addr(address)
-            .map_err(|_| BackendError::SwarmDispatcherBootstrap)?
-            .with_optional_worker_bearer_file(swarm_options.worker_bearer_file)
-            .map_err(|_| BackendError::SwarmDispatcherBootstrap)?,
+            .map_err(|_| BackendError::DagRunDispatcherBootstrap)?
+            .with_optional_worker_bearer_file(dag_run_options.worker_bearer_file)
+            .map_err(|_| BackendError::DagRunDispatcherBootstrap)?,
         Arc::clone(&realtime),
     );
     let destination_id = runtime.destination_id();
     let mut state = BackendState::new_shared(runtime, realtime);
     state.coordinator_authority = coordinator_authority;
     state.process_runner = process_runner;
-    state.swarm_dispatcher = Arc::new(swarm_dispatcher);
+    state.dag_run_dispatcher = Arc::new(dag_run_dispatcher);
     state.discussion_manager.warm_up().await;
+    let runner_addr = state.process_runner.runner_addr();
     let authorizer = auth::BearerAuthorizer::new(token_client);
     let router = router(state.clone(), authorizer.clone());
     info!(
         %address,
         %destination_id,
+        ?runner_addr,
         "heterarchy orchestration backend ready"
     );
 
     let catalog_poller_cancel = cancellation.child_token();
-    let catalog_poller =
-        heterarchy_orchestration_runtime::swarm_autonomous::model_catalog::process_model_catalog_is_file_backed()
-            .then(|| {
-                let stop = catalog_poller_cancel.clone();
-                tokio::spawn(async move {
-                    let mut ticker = tokio::time::interval(std::time::Duration::from_secs(2));
-                    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                    ticker.tick().await;
-                    loop {
-                        tokio::select! {
-                            biased;
-                            () = stop.cancelled() => break,
-                            _ = ticker.tick() => {
-                                let _ = tokio::task::spawn_blocking(
-                                    heterarchy_orchestration_runtime::swarm_autonomous::model_catalog::refresh_model_catalog_blocking,
-                                )
-                                .await;
-                            }
-                        }
-                    }
-                })
-            });
+    let catalog_poller = spawn_catalog_poller(catalog_poller_cancel.clone());
+
+    let leadership_ticker_cancel = cancellation.child_token();
+    let leadership_ticker =
+        spawn_leadership_ticker(state.clone(), leadership_ticker_cancel.clone());
 
     let shutdown_state = state.clone();
     let shutdown_auth = authorizer.clone();
@@ -1526,6 +1515,8 @@ pub async fn serve_with_runtime_and_swarm_options(
     let serve_result = axum::serve(connections::BoundedListener::new(listener), router)
         .with_graceful_shutdown(shutdown)
         .await;
+    leadership_ticker_cancel.cancel();
+    let _ = leadership_ticker.await;
     catalog_poller_cancel.cancel();
     if let Some(poller) = catalog_poller {
         let _ = poller.await;
@@ -1538,6 +1529,86 @@ pub async fn serve_with_runtime_and_swarm_options(
         .await
         .map_err(|_| BackendError::AuthJobFailed)?;
     serve_result.map_err(BackendError::Serve)
+}
+
+fn spawn_catalog_poller(stop: CancellationToken) -> Option<tokio::task::JoinHandle<()>> {
+    heterarchy_orchestration_runtime::dag_run_autonomous::model_catalog::process_model_catalog_is_file_backed()
+        .then(|| {
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(std::time::Duration::from_secs(2));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                ticker.tick().await;
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = stop.cancelled() => break,
+                        _ = ticker.tick() => {
+                            let _ = tokio::task::spawn_blocking(
+                                heterarchy_orchestration_runtime::dag_run_autonomous::model_catalog::refresh_model_catalog_blocking,
+                            )
+                            .await;
+                        }
+                    }
+                }
+            })
+        })
+}
+
+fn spawn_leadership_ticker(
+    ticker_state: BackendState,
+    stop: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(5));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker.tick().await;
+        let mut last_notified_revision: std::collections::BTreeMap<(Uuid, Uuid), u64> =
+            std::collections::BTreeMap::new();
+        loop {
+            tokio::select! {
+                biased;
+                () = stop.cancelled() => break,
+                _ = ticker.tick() => {
+                    if ticker_state.runtime.ensure_broker_owner().await.is_err() {
+                        continue;
+                    }
+                    let Ok(now_ms) = current_timestamp_millis() else {
+                        continue;
+                    };
+                    let Ok(changed) = ticker_state
+                        .run_catalog(move |runtime| runtime.advance_due_leadership_scopes(now_ms, 64))
+                        .await
+                    else {
+                        continue;
+                    };
+                    for (scope, view) in changed {
+                        let ws_uuid = scope.workspace_id().into_uuid();
+                        let resource_id = scope
+                            .team_id()
+                            .or_else(|| scope.activity_id().map(forge_domain::ActivityId::into_uuid))
+                            .unwrap_or(ws_uuid);
+                        let Ok(revision) = u64::try_from(view.leadership_revision()) else {
+                            continue;
+                        };
+                        let key = (ws_uuid, resource_id);
+                        if last_notified_revision.get(&key).copied() == Some(revision) {
+                            continue;
+                        }
+                        if last_notified_revision.len() >= 512 {
+                            last_notified_revision.clear();
+                        }
+                        last_notified_revision.insert(key, revision);
+                        ticker_state.publish_state_changed(
+                            RealtimeEventKind::LeadershipChanged,
+                            resource_id,
+                            revision,
+                            Some(ws_uuid),
+                        );
+                    }
+                }
+            }
+        }
+    })
 }
 
 fn router(state: BackendState, authorizer: auth::BearerAuthorizer) -> Router {
@@ -1598,7 +1669,7 @@ fn router(state: BackendState, authorizer: auth::BearerAuthorizer) -> Router {
         .merge(workspace_chat::routes())
         .merge(forge_read_api::routes())
         .merge(autonomy_loop::routes())
-        .merge(swarm_http::routes())
+        .merge(dag_run_http::routes())
         .route_layer(axum::middleware::from_fn_with_state(
             ingress_limits::RequestAdmission::new(),
             ingress_limits::middleware,
@@ -2030,8 +2101,8 @@ pub enum BackendError {
     InvalidAdmissionIssuer,
     #[error("Workspace scope bootstrap configuration is invalid")]
     InvalidWorkspaceScopeBootstrap,
-    #[error("Swarm runtime dispatcher bootstrap configuration is invalid")]
-    SwarmDispatcherBootstrap,
+    #[error("DAG-run runtime dispatcher bootstrap configuration is invalid")]
+    DagRunDispatcherBootstrap,
     #[error("embedded Session Authority supervision failed: {0}")]
     SessionAuthority(#[from] session_process::SessionAuthorityProcessError),
     #[error("Orchestration startup clock is unavailable")]
@@ -2039,7 +2110,7 @@ pub enum BackendError {
     #[error("model catalog bootstrap failed: {0}")]
     ModelCatalog(
         #[from]
-        heterarchy_orchestration_runtime::swarm_autonomous::model_catalog::ModelCatalogError,
+        heterarchy_orchestration_runtime::dag_run_autonomous::model_catalog::ModelCatalogError,
     ),
     #[error("model catalog bootstrap task failed to join")]
     ModelCatalogJobFailed,

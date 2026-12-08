@@ -1,0 +1,1706 @@
+//! Native autonomous and manual 3-Wave Graph DAG-run HTTP launch, pause, and resume handlers.
+//!
+//! Bootstraps a durable [`DagRunRecord`] (`ExecutionPlanKind::Graph`), resolves or auto-creates
+//! non-colliding `AgentProfile`s, seeds structured `(dag_run_id, seq)` initial events, and
+//! spawns the tracked background [`DagRunAutonomousDriverRegistry`] loop.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::str::FromStr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, AtomicU64};
+
+use axum::{
+    Extension, Json,
+    extract::{Path, State},
+    http::StatusCode,
+};
+use forge_domain::{ActivityId, AuthenticatedPrincipal, WorkspaceId};
+use heterarchy_contracts::{ExecutionPlanKind, RuntimePolicy, StaffingPolicyKind};
+use heterarchy_execution_substrate::{
+    ExecutionSubstrateMode, SubstrateResumeRoute, classify_resume_route,
+};
+use heterarchy_orchestration_operations::{
+    AddDagRunMemberCommand, CreateDagRunCommand, DagRunCommitOid, DagRunError, DagRunEventAuthor,
+    DagRunEventAuthorKind, DagRunEventRecord, DagRunMemberRecord, DagRunMemberState, DagRunRecord,
+    DagRunRoleKind, DagRunWorkspaceMode, ExecutionPermissions, ForgeDagRunCreateSpec,
+    ForgeWorktreeRef, MAX_DAG_RUN_EVENTS_PAGE_SIZE, MAX_DAG_RUN_ROSTER_NAME_BYTES,
+    MAX_DAG_RUN_TITLE_BYTES, MAX_DAG_RUN_VERIFIER_QUORUM, MAX_EXCLUDED_MODEL_ID_BYTES,
+    MAX_EXCLUDED_MODELS, PostDagRunEventCommand, ReadDagRunEventsQuery,
+};
+use heterarchy_orchestration_runtime::RuntimeError;
+use heterarchy_orchestration_runtime::dag_run_autonomous::{
+    DagRunProfileSlotSpec, MAX_EVENT_CHUNK_BYTES, MAX_EVENT_CHUNKS, MAX_EVENT_TOTAL_BYTES,
+    ResolveModelPolicyLabelsParams, active_model_catalog, append_autonomous_dag_coordinator_brief,
+    clamp_utf8_text, detect_available_cli_providers, has_dag_harness_marker,
+    is_excluded_benchmark_model_id_in, migrate_retired_benchmark_model_id_in,
+    required_verifier_quorum_for_authors, resolve_active_model_policy_labels_in,
+    resolve_or_create_dag_run_profiles, sanitize_excluded_model_prescriptions_in,
+    split_event_body_into_chunks, unwrap_and_sanitize_dag_run_prompt_in,
+};
+use heterarchy_orchestration_sessions::{AgentProfileId, CliEngine};
+use uuid::Uuid;
+
+use super::error_mapping::{DagRunReply, map_dag_run_error};
+use super::forge_bridge::map_coordinator_bridge_error;
+use super::projections::{
+    project_member_wires, resolve_dag_run_driver_projection,
+};
+use super::{
+    DAG_RUN_ABORT_TERMINATION_WAIT, authorize_run_scope, authorize_workspace_scope,
+    preflight_forge_dag_run_create, require_forge_dag_run_create_access,
+};
+use crate::coordinator_authority::ForgeDagRunProvisionInput;
+use crate::dag_run_driver::anchor::{capture_worktree_anchor_async, derive_readonly_path_anchor};
+use crate::dag_run_driver::context::{
+    DagRunDriverContext, DriverMemberSlot, build_member_identity, extract_owned_files_from_brief,
+};
+use crate::dag_run_driver::dag_graph::{
+    run_autonomous_graph_lifecycle, run_manual_graph_lifecycle,
+};
+use crate::dag_run_driver::{DagRunDriverStatus, DagRunExecutionStyle};
+use crate::realtime::RealtimeEventKind;
+use crate::wire::WorkspaceQueryScope;
+use crate::wire::dag_run::{
+    DagRunDriverControlResponse, DagRunErrorResponse, LaunchAutonomousDagRunRequest,
+    LaunchAutonomousDagRunResponse, LaunchDagRunAgentSlotWire, PauseAutonomousDagRunRequest,
+    ResumeAutonomousDagRunRequest, parse_dag_run_role_kind, parse_optional_staffing_policy,
+    resolve_launch_permissions,
+};
+use crate::{ApiError, BackendState, canonical_uuid, current_timestamp_millis};
+
+const DEFAULT_DAG_RUN_TITLE: &str = "Heterarchy DAG Run";
+
+const AUTONOMOUS_COORDINATOR_OBJECTIVE: &str = "\
+You are `@coordinator`, the Stage 1 Graph Coordinator of this Heterarchy DAG run.\n\
+- Inspect the user prompt and repository context (read-only) without mutating files yourself.\n\
+- If the request is purely read-only or requires zero worker file edits, answer directly and include `NO_RECRUITMENT_NEEDED` on its own line.\n\
+- If an essential product or architecture ambiguity blocks safe execution, request user input using one ```dag-user-decision JSON block and stop.\n\
+- Otherwise decompose the work into disjoint `worker` slices (each starting its `brief` with `OWNED_FILES:` and `OUT_OF_SCOPE:`) plus at least one independent `verifier`, ending your turn with a single ```dag-recruit JSON block.";
+
+struct ParsedManualSlot {
+    roster_name: String,
+    role_kind: DagRunRoleKind,
+    provider: CliEngine,
+    model_id: String,
+    effect: String,
+    objective: String,
+    allow_subagents: bool,
+    write_files: Vec<String>,
+}
+
+struct ValidatedLaunchInput {
+    workspace_id: WorkspaceId,
+    request_id: Uuid,
+    title: String,
+    prompt: String,
+    substrate_mode: ExecutionSubstrateMode,
+    max_members: u32,
+    max_spawn_depth: u8,
+    max_total_turns: u64,
+    required_verifier_quorum: u32,
+    coordinator_provider: CliEngine,
+    coordinator_model_id: String,
+    coordinator_effect: String,
+    coordinator_objective_override: Option<String>,
+    manual_slots: Vec<ParsedManualSlot>,
+    excluded_models: Vec<String>,
+    permissions: ExecutionPermissions,
+    default_worktree: ForgeWorktreeRef,
+    scope: Option<WorkspaceQueryScope>,
+    forge_session_id: Option<Uuid>,
+    base_participant_id: Uuid,
+    start_from_wave_index: usize,
+    prior_wave_context: Option<String>,
+    reused_roster_names: Vec<String>,
+}
+
+pub(super) async fn launch_autonomous_dag_run(
+    State(state): State<BackendState>,
+    Path(workspace_path): Path<String>,
+    Extension(principal): Extension<AuthenticatedPrincipal>,
+    Json(request): Json<LaunchAutonomousDagRunRequest>,
+) -> Result<DagRunReply<LaunchAutonomousDagRunResponse>, ApiError> {
+    let workspace_id = authorize_workspace_scope(&state, principal, &workspace_path)?;
+    let request_id = canonical_uuid(&request.request_id)?;
+
+    if let Some(replayed_run_id) = state
+        .dag_run_drivers
+        .lookup_launch_replay(workspace_id.into_uuid(), request_id)
+        && let Some(replayed_reply) =
+            try_build_launch_replay_response(&state, principal, workspace_id, replayed_run_id)
+                .await?
+    {
+        return Ok(replayed_reply);
+    }
+
+    let validated = match validate_launch_request(&state, workspace_id, request_id, request).await?
+    {
+        Ok(valid) => valid,
+        Err(rejected) => return Ok(rejected),
+    };
+
+    let baseline_member_id = Uuid::now_v7();
+    let run = match create_or_replay_launch_run(
+        &state,
+        principal,
+        &validated,
+        baseline_member_id,
+    )
+    .await?
+    {
+        Ok(run) => run,
+        Err(rejected) => return Ok(rejected),
+    };
+
+    if run.replayed() {
+        state.dag_run_drivers.record_launch_replay(
+            workspace_id.into_uuid(),
+            request_id,
+            run.dag_run_id(),
+        );
+        if let Some(replayed_reply) =
+            try_build_launch_replay_response(&state, principal, workspace_id, run.dag_run_id())
+                .await?
+        {
+            return Ok(replayed_reply);
+        }
+    }
+
+    let (driver_members, member_wires) = match bootstrap_launch_roster_and_events(
+        &state,
+        principal,
+        &validated,
+        &run,
+        baseline_member_id,
+    )
+    .await?
+    {
+        Ok(bootstrapped) => bootstrapped,
+        Err(rejected) => return Ok(rejected),
+    };
+
+    spawn_launched_graph_driver(&state, principal, &validated, &run, driver_members)?;
+    state.dag_run_drivers.record_launch_replay(
+        workspace_id.into_uuid(),
+        request_id,
+        run.dag_run_id(),
+    );
+
+    let (driver_status, _) = state
+        .dag_run_drivers
+        .status_and_disposition(run.dag_run_id(), run.state());
+    Ok(DagRunReply::Success(
+        StatusCode::CREATED,
+        LaunchAutonomousDagRunResponse {
+            run: state.dag_run_drivers.project_run_wire(&run),
+            members: member_wires,
+            driver_status: driver_status.as_str().to_owned(),
+            replayed: false,
+        },
+    ))
+}
+
+pub(super) async fn pause_autonomous_dag_run(
+    State(state): State<BackendState>,
+    Path((workspace_path, run_path)): Path<(String, String)>,
+    Extension(principal): Extension<AuthenticatedPrincipal>,
+    Json(request): Json<PauseAutonomousDagRunRequest>,
+) -> Result<DagRunReply<DagRunDriverControlResponse>, ApiError> {
+    let (workspace_id, dag_run_id) =
+        authorize_run_scope(&state, principal, &workspace_path, &run_path)?;
+    if let Some(raw_req_id) = request.request_id.as_deref() {
+        let _ = canonical_uuid(raw_req_id)?;
+    }
+
+    let existing = state
+        .run_catalog(move |runtime| {
+            runtime.require_operator(principal)?;
+            runtime.get_dag_run(workspace_id, dag_run_id)
+        })
+        .await?;
+    let run = match existing {
+        Ok(Some(run)) => run,
+        Ok(None) => return Err(ApiError::NotFound),
+        Err(err) => return map_dag_run_error(err),
+    };
+    if run.state().is_terminal() {
+        return Ok(DagRunReply::DomainRejected(
+            StatusCode::CONFLICT,
+            DagRunErrorResponse::permanent(
+                "INVALID_STATE_TRANSITION",
+                format!("cannot pause terminal DAG run in state {}", run.state().as_str()),
+            ),
+        ));
+    }
+
+    state
+        .dag_run_drivers
+        .pause_driver(
+            dag_run_id,
+            &state.dag_run_dispatcher,
+            DAG_RUN_ABORT_TERMINATION_WAIT,
+        )
+        .await;
+
+    load_driver_control_response(&state, principal, workspace_id, dag_run_id).await
+}
+
+#[allow(clippy::too_many_lines)]
+pub(super) async fn resume_autonomous_dag_run(
+    State(state): State<BackendState>,
+    Path((workspace_path, run_path)): Path<(String, String)>,
+    Extension(principal): Extension<AuthenticatedPrincipal>,
+    Json(request): Json<ResumeAutonomousDagRunRequest>,
+) -> Result<DagRunReply<DagRunDriverControlResponse>, ApiError> {
+    let (workspace_id, dag_run_id) =
+        authorize_run_scope(&state, principal, &workspace_path, &run_path)?;
+    let _request_id = canonical_uuid(&request.request_id)?;
+    if request.excluded_models.len() > MAX_EXCLUDED_MODELS
+        || request
+            .excluded_models
+            .iter()
+            .any(|model| model.trim().is_empty() || model.len() > MAX_EXCLUDED_MODEL_ID_BYTES)
+    {
+        return Err(ApiError::Runtime(RuntimeError::InvalidInput));
+    }
+    let permissions =
+        resolve_launch_permissions(request.approval_mode.as_deref(), request.permissions.as_ref())?;
+    let default_worktree = match parse_launch_worktree(&request.default_worktree_path)? {
+        Ok(valid) => valid,
+        Err(rejected) => return Ok(DagRunReply::DomainRejected(StatusCode::CONFLICT, rejected)),
+    };
+    if permissions.allow_workspace_write() && !default_worktree.as_path().is_dir() {
+        return Ok(DagRunReply::DomainRejected(
+            StatusCode::CONFLICT,
+            DagRunErrorResponse::permanent(
+                "INVALID_WORKTREE_PATH",
+                "DAG-run worktree directory does not exist on disk",
+            ),
+        ));
+    }
+    let forge_session_id = request
+        .forge_session_id
+        .as_deref()
+        .map(canonical_uuid)
+        .transpose()?;
+
+    let hydrated = state
+        .run_catalog(move |runtime| {
+            runtime.require_operator(principal)?;
+            let snapshot = match runtime.get_dag_run_snapshot(workspace_id, dag_run_id)? {
+                Ok(Some(snap)) => snap,
+                Ok(None) => return Ok(Ok(None)),
+                Err(err) => return Ok(Err(err)),
+            };
+            let events = match runtime.read_dag_run_events_since(ReadDagRunEventsQuery {
+                workspace_id,
+                dag_run_id,
+                after_seq: None,
+                limit: MAX_DAG_RUN_EVENTS_PAGE_SIZE,
+            })? {
+                Ok(page) => page,
+                Err(err) => return Ok(Err(err)),
+            };
+            let preferences = runtime.resolve_execution_preferences(
+                snapshot.members().iter().map(|m| m.identity().profile_id()),
+            )?;
+            Ok(Ok(Some((snapshot, events.events().to_vec(), preferences))))
+        })
+        .await?;
+
+    let (snapshot, events, preferences) = match hydrated {
+        Ok(Some(bundle)) => bundle,
+        Ok(None) => return Err(ApiError::NotFound),
+        Err(err) => return map_dag_run_error(err),
+    };
+    let run = snapshot.run();
+    if run.state().is_terminal() {
+        return Ok(DagRunReply::DomainRejected(
+            StatusCode::CONFLICT,
+            DagRunErrorResponse::permanent(
+                "INVALID_STATE_TRANSITION",
+                format!("cannot resume terminal DAG run in state {}", run.state().as_str()),
+            ),
+        ));
+    }
+    if snapshot
+        .members()
+        .iter()
+        .filter(|m| m.member_state() != DagRunMemberState::Killed)
+        .any(|m| !preferences.contains_key(&m.identity().profile_id()))
+    {
+        return Ok(DagRunReply::DomainRejected(
+            StatusCode::CONFLICT,
+            DagRunErrorResponse::permanent(
+                "MISSING_EXECUTION_PREFERENCE",
+                "active DAG-run member profile is missing a bound ExecutionPreference",
+            ),
+        ));
+    }
+
+    let (current_status, _) = state
+        .dag_run_drivers
+        .status_and_disposition(dag_run_id, run.state());
+    if current_status != DagRunDriverStatus::Running {
+        spawn_resumed_graph_driver(
+            &state,
+            principal,
+            &snapshot,
+            &events,
+            &preferences,
+            permissions,
+            default_worktree,
+            request.excluded_models,
+            forge_session_id,
+        )
+        .await?;
+    }
+
+    load_driver_control_response(&state, principal, workspace_id, dag_run_id).await
+}
+
+async fn load_driver_control_response(
+    state: &BackendState,
+    principal: AuthenticatedPrincipal,
+    workspace_id: WorkspaceId,
+    dag_run_id: Uuid,
+) -> Result<DagRunReply<DagRunDriverControlResponse>, ApiError> {
+    let drivers = state.dag_run_drivers.clone();
+    let loaded = state
+        .run_catalog(move |runtime| {
+            runtime.require_operator(principal)?;
+            let snapshot = match runtime.get_dag_run_snapshot(workspace_id, dag_run_id)? {
+                Ok(Some(snap)) => snap,
+                Ok(None) => return Ok(Ok(None)),
+                Err(err) => return Ok(Err(err)),
+            };
+            let projection = match resolve_dag_run_driver_projection(runtime, &drivers, &snapshot)?
+            {
+                Ok(proj) => proj,
+                Err(err) => return Ok(Err(err)),
+            };
+            let members = project_member_wires(runtime, snapshot.members())?;
+            let run_wire = drivers.project_run_wire(snapshot.run());
+            Ok(Ok(Some(DagRunDriverControlResponse {
+                run: run_wire,
+                members,
+                driver_status: projection.driver_status.as_str().to_owned(),
+                terminal_disposition: projection
+                    .terminal_disposition
+                    .map(|disp| disp.as_str().to_owned()),
+                terminal_summary: projection.terminal_summary,
+            })))
+        })
+        .await?;
+    match loaded {
+        Ok(Some(response)) => Ok(DagRunReply::Success(StatusCode::OK, response)),
+        Ok(None) => Err(ApiError::NotFound),
+        Err(err) => map_dag_run_error(err),
+    }
+}
+
+async fn try_build_launch_replay_response(
+    state: &BackendState,
+    principal: AuthenticatedPrincipal,
+    workspace_id: WorkspaceId,
+    dag_run_id: Uuid,
+) -> Result<Option<DagRunReply<LaunchAutonomousDagRunResponse>>, ApiError> {
+    let drivers = state.dag_run_drivers.clone();
+    let loaded = state
+        .run_catalog(move |runtime| {
+            runtime.require_operator(principal)?;
+            let snapshot = match runtime.get_dag_run_snapshot(workspace_id, dag_run_id)? {
+                Ok(Some(snap)) => snap,
+                Ok(None) => return Ok(Ok(None)),
+                Err(err) => return Ok(Err(err)),
+            };
+            let members = project_member_wires(runtime, snapshot.members())?;
+            let (driver_status, _) =
+                drivers.status_and_disposition(dag_run_id, snapshot.run().state());
+            let mut run_wire = drivers.project_run_wire(snapshot.run());
+            run_wire.replayed = true;
+            Ok(Ok(Some(LaunchAutonomousDagRunResponse {
+                run: run_wire,
+                members,
+                driver_status: driver_status.as_str().to_owned(),
+                replayed: true,
+            })))
+        })
+        .await?;
+    match loaded {
+        Ok(Some(resp)) => Ok(Some(DagRunReply::Success(StatusCode::OK, resp))),
+        Ok(None) => Ok(None),
+        Err(err) => map_dag_run_error(err).map(Some),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+async fn validate_launch_request(
+    state: &BackendState,
+    workspace_id: WorkspaceId,
+    request_id: Uuid,
+    request: LaunchAutonomousDagRunRequest,
+) -> Result<Result<ValidatedLaunchInput, DagRunReply<LaunchAutonomousDagRunResponse>>, ApiError> {
+    if request.prompt.trim().is_empty() || request.prompt.len() > MAX_EVENT_TOTAL_BYTES {
+        return Err(ApiError::Runtime(RuntimeError::InvalidInput));
+    }
+    if request.excluded_models.len() > MAX_EXCLUDED_MODELS
+        || request
+            .excluded_models
+            .iter()
+            .any(|model| model.trim().is_empty() || model.len() > MAX_EXCLUDED_MODEL_ID_BYTES)
+    {
+        return Err(ApiError::Runtime(RuntimeError::InvalidInput));
+    }
+    if let Some(raw_plan) = request.execution_plan.as_deref()
+        && ExecutionPlanKind::from_str(raw_plan).is_err()
+    {
+        return Ok(Err(DagRunReply::DomainRejected(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            DagRunErrorResponse::permanent(
+                "INVALID_EXECUTION_PLAN",
+                format!("unsupported executionPlan '{raw_plan}' (only GRAPH is supported)"),
+            ),
+        )));
+    }
+    let style = DagRunExecutionStyle::parse_optional(request.execution_style.as_deref())?;
+    let explicit_staffing = match request.staffing_policy.as_deref() {
+        None => None,
+        Some(raw) => match parse_optional_staffing_policy(Some(raw)) {
+            Ok(policy) => Some(policy),
+            Err(_) => {
+                return Ok(Err(DagRunReply::DomainRejected(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    DagRunErrorResponse::permanent(
+                        "INVALID_STAFFING_POLICY",
+                        format!("unsupported staffingPolicy '{raw}' (expected AUTO or MANUAL)"),
+                    ),
+                )));
+            }
+        },
+    };
+    if style == DagRunExecutionStyle::ManualRoster && request.agent_slots.is_empty() {
+        return Err(ApiError::Runtime(RuntimeError::InvalidInput));
+    }
+    if explicit_staffing == Some(StaffingPolicyKind::Auto) && !request.agent_slots.is_empty() {
+        return Err(ApiError::Runtime(RuntimeError::InvalidInput));
+    }
+    if explicit_staffing == Some(StaffingPolicyKind::Manual) && request.agent_slots.is_empty() {
+        return Err(ApiError::Runtime(RuntimeError::InvalidInput));
+    }
+
+    let permissions =
+        resolve_launch_permissions(request.approval_mode.as_deref(), request.permissions.as_ref())?;
+    let default_worktree = match parse_launch_worktree(&request.default_worktree_path)? {
+        Ok(valid) => valid,
+        Err(rejected) => return Ok(Err(DagRunReply::DomainRejected(StatusCode::CONFLICT, rejected))),
+    };
+    if permissions.allow_workspace_write() && !default_worktree.as_path().is_dir() {
+        return Ok(Err(DagRunReply::DomainRejected(
+            StatusCode::CONFLICT,
+            DagRunErrorResponse::permanent(
+                "INVALID_WORKTREE_PATH",
+                "DAG-run worktree directory does not exist on disk",
+            ),
+        )));
+    }
+
+    let forge_session_id = request
+        .forge_session_id
+        .as_deref()
+        .map(canonical_uuid)
+        .transpose()?;
+    if let Some(scope) = &request.scope {
+        crate::app_support::validate_workspace_reference(scope, forge_session_id)?;
+        if scope.workspace_id != workspace_id.into_uuid() {
+            return Err(ApiError::InvalidIdentity);
+        }
+        if forge_session_id.is_none() {
+            state.workspace_scope_proof(scope.clone()).await?;
+        }
+    } else if forge_session_id.is_some() {
+        return Err(ApiError::Runtime(RuntimeError::InvalidInput));
+    }
+
+    let base_participant_id = match request.participant_id.as_deref() {
+        Some(raw) => canonical_uuid(raw)?,
+        None => Uuid::now_v7(),
+    };
+
+    let ws_excluded = state
+        .run_catalog(move |runtime| runtime.get_workspace_excluded_models(workspace_id))
+        .await
+        .unwrap_or_default();
+    let mut combined_excluded_set: BTreeSet<String> =
+        request.excluded_models.iter().cloned().collect();
+    combined_excluded_set.extend(ws_excluded);
+    let combined_excluded: Vec<String> = combined_excluded_set.into_iter().collect();
+
+    let catalog = match state.model_catalog_store.clone() {
+        Some(store) => tokio::task::spawn_blocking(move || store.refresh_blocking())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_else(active_model_catalog),
+        None => active_model_catalog(),
+    };
+    let mut coordinator_provider = parse_cli_engine(&request.coordinator_provider)?;
+    let mut coordinator_model_id = migrate_retired_benchmark_model_id_in(
+        &catalog,
+        request.coordinator_model_id.trim(),
+        Some(coordinator_provider),
+    );
+    if coordinator_model_id.is_empty() {
+        return Err(ApiError::Runtime(RuntimeError::InvalidInput));
+    }
+    if is_excluded_benchmark_model_id_in(&catalog, &coordinator_model_id, &combined_excluded) {
+        return Ok(Err(DagRunReply::DomainRejected(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            DagRunErrorResponse::permanent(
+                "EXCLUDED_MODEL_FORBIDDEN",
+                format!("coordinator model '{coordinator_model_id}' is excluded by policy"),
+            ),
+        )));
+    }
+    let mut coordinator_effect = normalize_effect(&request.coordinator_effect)?;
+
+    let (coord_override, manual_slots) = match parse_manual_agent_slots(
+        &catalog,
+        &request.agent_slots,
+        &combined_excluded,
+    )? {
+        Ok(parsed) => parsed,
+        Err(rejected) => return Ok(Err(rejected)),
+    };
+    let mut coordinator_objective_override = None;
+    if let Some(coord_slot) = coord_override {
+        coordinator_provider = coord_slot.provider;
+        coordinator_model_id = coord_slot.model_id;
+        coordinator_effect = coord_slot.effect;
+        coordinator_objective_override = Some(coord_slot.objective);
+    }
+
+    let available_providers = state
+        .process_runner
+        .current_resolver()
+        .map(|resolver| detect_available_cli_providers(&resolver))
+        .unwrap_or_default();
+    let explicit_worker_model = manual_slots
+        .iter()
+        .find(|s| matches!(s.role_kind, DagRunRoleKind::Worker | DagRunRoleKind::Helper))
+        .map(|s| s.model_id.as_str());
+    let explicit_verifier_model = manual_slots
+        .iter()
+        .find(|s| s.role_kind == DagRunRoleKind::Verifier)
+        .map(|s| s.model_id.as_str());
+    let policy_labels = resolve_active_model_policy_labels_in(
+        &catalog,
+        &ResolveModelPolicyLabelsParams {
+            coordinator_provider,
+            coordinator_model_id: &coordinator_model_id,
+            coordinator_effect: &coordinator_effect,
+            explicit_worker_model_id: explicit_worker_model,
+            explicit_verifier_model_id: explicit_verifier_model,
+            excluded_models: &combined_excluded,
+            available_providers: &available_providers,
+        },
+    );
+    let sanitized = unwrap_and_sanitize_dag_run_prompt_in(
+        &catalog,
+        &request.prompt,
+        &combined_excluded,
+        &policy_labels,
+    );
+    if sanitized.prompt.trim().is_empty() {
+        return Err(ApiError::Runtime(RuntimeError::InvalidInput));
+    }
+
+    let is_autonomous_dag = manual_slots.is_empty()
+        && explicit_staffing != Some(StaffingPolicyKind::Manual)
+        && (matches!(
+            style,
+            DagRunExecutionStyle::Autonomous | DagRunExecutionStyle::StagedDagWaves
+        ) || has_dag_harness_marker(&sanitized.prompt));
+    let substrate_mode = match explicit_staffing {
+        Some(staffing) => ExecutionSubstrateMode::new(ExecutionPlanKind::Graph, staffing),
+        None => ExecutionSubstrateMode::classify_launch(style, is_autonomous_dag),
+    };
+    let roster_budget = match substrate_mode.validate_roster_budget(request.count) {
+        Ok(budget) => budget,
+        Err(err) => {
+            return Ok(Err(DagRunReply::DomainRejected(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                DagRunErrorResponse::permanent("ROSTER_COUNT_OUT_OF_BOUNDS", err.to_string()),
+            )));
+        }
+    };
+    let total_manual_roster = u32::try_from(manual_slots.len().saturating_add(1))
+        .map_err(|_| ApiError::Runtime(RuntimeError::InvalidInput))?;
+    let max_members = if manual_slots.is_empty() {
+        roster_budget.max_members()
+    } else {
+        roster_budget.max_members().max(total_manual_roster)
+    };
+    if max_members > RuntimePolicy::default().max_launch_agents {
+        return Err(ApiError::Runtime(RuntimeError::InvalidInput));
+    }
+
+    let policy = RuntimePolicy::default();
+    let max_spawn_depth = substrate_mode.autonomous_max_spawn_depth(&policy);
+    let max_total_turns = u64::from(max_members).saturating_mul(16).max(32);
+
+    let required_verifier_quorum = if manual_slots.is_empty() {
+        1
+    } else {
+        let author_count = manual_slots
+            .iter()
+            .filter(|s| matches!(s.role_kind, DagRunRoleKind::Worker | DagRunRoleKind::Helper))
+            .count();
+        let verifier_count = manual_slots
+            .iter()
+            .filter(|s| s.role_kind == DagRunRoleKind::Verifier)
+            .count();
+        if author_count == 0 || verifier_count == 0 {
+            1
+        } else {
+            let required_for_authors =
+                u32::try_from(required_verifier_quorum_for_authors(author_count)).unwrap_or(1);
+            let verifier_cap = u32::try_from(verifier_count).unwrap_or(1);
+            required_for_authors
+                .min(verifier_cap)
+                .clamp(1, MAX_DAG_RUN_VERIFIER_QUORUM)
+        }
+    };
+
+    let title = derive_dag_run_title(
+        request.title.as_deref(),
+        sanitized.plan_title.as_deref(),
+        &sanitized.prompt,
+    );
+    let start_from_wave_index =
+        usize::try_from(request.start_from_wave_index.unwrap_or(0)).unwrap_or(0);
+    let prior_wave_context = request
+        .prior_wave_context
+        .map(|ctx| {
+            let (rewritten, _) = sanitize_excluded_model_prescriptions_in(
+                &catalog,
+                ctx.trim(),
+                &combined_excluded,
+                &policy_labels,
+            );
+            clamp_utf8_text(rewritten.trim(), MAX_EVENT_CHUNK_BYTES)
+        })
+        .filter(|ctx| !ctx.is_empty());
+
+    Ok(Ok(ValidatedLaunchInput {
+        workspace_id,
+        request_id,
+        title,
+        prompt: sanitized.prompt,
+        substrate_mode,
+        max_members,
+        max_spawn_depth,
+        max_total_turns,
+        required_verifier_quorum,
+        coordinator_provider,
+        coordinator_model_id,
+        coordinator_effect,
+        coordinator_objective_override,
+        manual_slots,
+        excluded_models: request.excluded_models,
+        permissions,
+        default_worktree,
+        scope: request.scope,
+        forge_session_id,
+        base_participant_id,
+        start_from_wave_index,
+        prior_wave_context,
+        reused_roster_names: request.reused_roster_names,
+    }))
+}
+
+type ParsedManualSlotsOutcome = Result<
+    (Option<ParsedManualSlot>, Vec<ParsedManualSlot>),
+    DagRunReply<LaunchAutonomousDagRunResponse>,
+>;
+
+#[allow(clippy::too_many_lines)]
+fn parse_manual_agent_slots(
+    catalog: &heterarchy_orchestration_runtime::dag_run_autonomous::ModelCatalog,
+    raw_slots: &[LaunchDagRunAgentSlotWire],
+    combined_excluded: &[String],
+) -> Result<ParsedManualSlotsOutcome, ApiError> {
+    const MAX_SLOT_WRITE_FILES: usize = 64;
+    const MAX_WRITE_FILE_PATH_BYTES: usize = 512;
+
+    let mut coord_override: Option<ParsedManualSlot> = None;
+    let mut parsed = Vec::with_capacity(raw_slots.len());
+    let mut role_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
+    for slot in raw_slots {
+        let role_kind = parse_dag_run_role_kind(slot.role.trim())?;
+        let provider = parse_cli_engine(&slot.provider)?;
+        let model_id =
+            migrate_retired_benchmark_model_id_in(catalog, slot.model_id.trim(), Some(provider));
+        if model_id.is_empty() {
+            return Err(ApiError::Runtime(RuntimeError::InvalidInput));
+        }
+        if is_excluded_benchmark_model_id_in(catalog, &model_id, combined_excluded) {
+            return Ok(Err(DagRunReply::DomainRejected(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                DagRunErrorResponse::permanent(
+                    "EXCLUDED_MODEL_FORBIDDEN",
+                    format!("agent slot model '{model_id}' is excluded by policy"),
+                ),
+            )));
+        }
+        let effect = normalize_effect(&slot.effect)?;
+        if slot.write_files.len() > MAX_SLOT_WRITE_FILES {
+            return Ok(Err(DagRunReply::DomainRejected(
+                StatusCode::CONFLICT,
+                DagRunErrorResponse::permanent(
+                    "UNSAFE_WRITE_FILE_PATH",
+                    format!("writeFiles exceeds maximum of {MAX_SLOT_WRITE_FILES} paths"),
+                ),
+            )));
+        }
+        let mut write_files = Vec::new();
+        for raw_path in &slot.write_files {
+            let trimmed = raw_path.trim();
+            if trimmed.is_empty() || trimmed.len() > MAX_WRITE_FILE_PATH_BYTES {
+                return Ok(Err(DagRunReply::DomainRejected(
+                    StatusCode::CONFLICT,
+                    DagRunErrorResponse::permanent(
+                        "UNSAFE_WRITE_FILE_PATH",
+                        "writeFiles path is empty or exceeds 512 bytes",
+                    ),
+                )));
+            }
+            let Ok(normalized) = heterarchy_dag_engine::NormalizedRelativePath::try_new(trimmed)
+            else {
+                return Ok(Err(DagRunReply::DomainRejected(
+                    StatusCode::CONFLICT,
+                    DagRunErrorResponse::permanent(
+                        "UNSAFE_WRITE_FILE_PATH",
+                        format!("unsafe relative writeFiles path '{trimmed}'"),
+                    ),
+                )));
+            };
+            let path_str = normalized.as_str().to_owned();
+            if !write_files.contains(&path_str) {
+                write_files.push(path_str);
+            }
+        }
+
+        if role_kind == DagRunRoleKind::Coordinator {
+            if coord_override.is_some() {
+                return Err(ApiError::Runtime(RuntimeError::InvalidInput));
+            }
+            let objective = slot
+                .objective
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Coordinate manual 3-Wave Graph execution and verify stage alignment.")
+                .to_owned();
+            coord_override = Some(ParsedManualSlot {
+                roster_name: "coordinator".to_owned(),
+                role_kind,
+                provider,
+                model_id,
+                effect,
+                objective,
+                allow_subagents: slot.allow_subagents,
+                write_files: Vec::new(),
+            });
+            continue;
+        }
+
+        let role_prefix = match role_kind {
+            DagRunRoleKind::Worker => "worker",
+            DagRunRoleKind::Helper => "helper",
+            DagRunRoleKind::Verifier => "verifier",
+            DagRunRoleKind::Monitor => "monitor",
+            DagRunRoleKind::Coordinator => "coordinator",
+        };
+        let next_idx = role_counts
+            .entry(role_prefix)
+            .and_modify(|c| *c = c.saturating_add(1))
+            .or_insert(1);
+        let roster_name = clamp_utf8_text(
+            &format!("{role_prefix}-{next_idx}"),
+            MAX_DAG_RUN_ROSTER_NAME_BYTES,
+        );
+        let objective = slot
+            .objective
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_else(
+                || format!("Execute assigned {role_prefix} stage for @{roster_name}."),
+                str::to_owned,
+            );
+        if write_files.is_empty() {
+            write_files = extract_owned_files_from_brief(&objective);
+        }
+        parsed.push(ParsedManualSlot {
+            roster_name,
+            role_kind,
+            provider,
+            model_id,
+            effect,
+            objective,
+            allow_subagents: slot.allow_subagents,
+            write_files,
+        });
+    }
+    Ok(Ok((coord_override, parsed)))
+}
+
+async fn create_or_replay_launch_run(
+    state: &BackendState,
+    principal: AuthenticatedPrincipal,
+    validated: &ValidatedLaunchInput,
+    baseline_member_id: Uuid,
+) -> Result<Result<DagRunRecord, DagRunReply<LaunchAutonomousDagRunResponse>>, ApiError> {
+    if let (Some(session_id), Some(scope)) = (validated.forge_session_id, validated.scope.clone()) {
+        create_forge_backed_launch_run(
+            state,
+            principal,
+            validated,
+            session_id,
+            scope,
+            baseline_member_id,
+        )
+        .await
+    } else {
+        create_standalone_launch_run(state, principal, validated).await
+    }
+}
+
+async fn create_standalone_launch_run(
+    state: &BackendState,
+    principal: AuthenticatedPrincipal,
+    validated: &ValidatedLaunchInput,
+) -> Result<Result<DagRunRecord, DagRunReply<LaunchAutonomousDagRunResponse>>, ApiError> {
+    let (baseline_commit_oid, baseline_tree_blake3) =
+        resolve_launch_worktree_anchor(&validated.default_worktree, validated.permissions).await?;
+    let created_at_ms = current_timestamp_millis()?;
+    let ws_uuid = validated.workspace_id.into_uuid();
+    let command = CreateDagRunCommand {
+        request_id: validated.request_id,
+        workspace_id: validated.workspace_id,
+        title: validated.title.clone(),
+        execution_plan: ExecutionPlanKind::Graph,
+        staffing_policy: validated.substrate_mode.staffing_policy,
+        max_members: validated.max_members,
+        max_spawn_depth: validated.max_spawn_depth,
+        max_total_turns: validated.max_total_turns,
+        required_verifier_quorum: validated.required_verifier_quorum,
+        excluded_models: validated.excluded_models.iter().cloned().collect(),
+        baseline_commit_oid,
+        baseline_tree_blake3,
+        created_at_ms,
+    };
+    let publisher = state.clone();
+    let outcome = state
+        .run_operator_mutation(principal, move |runtime| {
+            let run = match runtime.create_dag_run(&command)? {
+                Ok(run) => run,
+                Err(err) => return Ok(Err(err)),
+            };
+            if !run.replayed() {
+                publisher.publish_state_changed(
+                    RealtimeEventKind::DagRunChanged,
+                    run.dag_run_id(),
+                    run.revision(),
+                    Some(ws_uuid),
+                );
+            }
+            Ok(Ok(run))
+        })
+        .await?;
+    match outcome {
+        Ok(run) => Ok(Ok(run)),
+        Err(err) => map_dag_run_error(err).map(Err),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+async fn create_forge_backed_launch_run(
+    state: &BackendState,
+    principal: AuthenticatedPrincipal,
+    validated: &ValidatedLaunchInput,
+    session_id: Uuid,
+    scope: WorkspaceQueryScope,
+    baseline_member_id: Uuid,
+) -> Result<Result<DagRunRecord, DagRunReply<LaunchAutonomousDagRunResponse>>, ApiError> {
+    require_forge_dag_run_create_access(state, principal, session_id, scope).await?;
+    let spec = ForgeDagRunCreateSpec {
+        request_id: validated.request_id,
+        workspace_id: validated.workspace_id,
+        session_id,
+        baseline_member_id,
+        title: validated.title.clone(),
+        execution_plan: ExecutionPlanKind::Graph,
+        staffing_policy: validated.substrate_mode.staffing_policy,
+        max_members: validated.max_members,
+        max_spawn_depth: validated.max_spawn_depth,
+        max_total_turns: validated.max_total_turns,
+        required_verifier_quorum: validated.required_verifier_quorum,
+        excluded_models: validated.excluded_models.iter().cloned().collect(),
+    };
+    let preflight = match preflight_forge_dag_run_create(state, principal, &spec).await? {
+        Ok(preflight) => preflight,
+        Err(DagRunReply::DomainRejected(status, err)) => {
+            return Ok(Err(DagRunReply::DomainRejected(status, err)));
+        }
+        Err(DagRunReply::Success(_, replay_resp)) => {
+            if let Some(replayed) = try_build_launch_replay_response(
+                state,
+                principal,
+                validated.workspace_id,
+                replay_resp.run.dag_run_id,
+            )
+            .await?
+            {
+                return Ok(Err(replayed));
+            }
+            return Err(ApiError::NotFound);
+        }
+    };
+
+    let observed_at_ms = current_timestamp_millis()?;
+    let authority = state
+        .coordinator_authority
+        .clone()
+        .ok_or(ApiError::Unavailable)?;
+    let permit = Arc::clone(&state.forge_query_slots)
+        .acquire_owned()
+        .await
+        .map_err(|_| ApiError::Unavailable)?;
+    let ws_uuid = validated.workspace_id.into_uuid();
+    let provisioned = match authority
+        .dag_run_workspace_provision(
+            ForgeDagRunProvisionInput {
+                workspace_id: ws_uuid,
+                session_id,
+                principal,
+                dag_run_id: preflight.dag_run_id(),
+                member_id: baseline_member_id,
+                mode: DagRunWorkspaceMode::Inherit,
+                candidate_commit_oid: None,
+                observed_at_ms,
+            },
+            permit,
+        )
+        .await
+    {
+        Ok(prov) => prov,
+        Err(err) => return map_coordinator_bridge_error(err).map(Err),
+    };
+
+    state
+        .runtime
+        .require_operator(principal)
+        .map_err(ApiError::Runtime)?;
+    let publisher = state.clone();
+    let expected_run_id = preflight.dag_run_id();
+    let baseline_commit_oid = provisioned.baseline_commit_oid;
+    let baseline_tree_blake3 = provisioned.baseline_tree_blake3;
+    let outcome = state
+        .run_operator_mutation(principal, move |runtime| {
+            let run = match runtime.create_forge_dag_run(
+                &spec,
+                baseline_commit_oid,
+                baseline_tree_blake3,
+                observed_at_ms,
+            )? {
+                Ok(run) => run,
+                Err(err) => return Ok(Err(err)),
+            };
+            if run.dag_run_id() != expected_run_id {
+                return Ok(Err(DagRunError::InvalidStateTransition(
+                    "Operations run identity did not match Forge provision identity",
+                )));
+            }
+            if !run.replayed() {
+                publisher.publish_state_changed(
+                    RealtimeEventKind::DagRunChanged,
+                    run.dag_run_id(),
+                    run.revision(),
+                    Some(ws_uuid),
+                );
+            }
+            Ok(Ok(run))
+        })
+        .await?;
+    match outcome {
+        Ok(run) => Ok(Ok(run)),
+        Err(err) => map_dag_run_error(err).map(Err),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+async fn bootstrap_launch_roster_and_events(
+    state: &BackendState,
+    principal: AuthenticatedPrincipal,
+    validated: &ValidatedLaunchInput,
+    run: &DagRunRecord,
+    coordinator_member_id: Uuid,
+) -> Result<
+    Result<
+        (Vec<DriverMemberSlot>, Vec<crate::wire::dag_run::DagRunMemberWire>),
+        DagRunReply<LaunchAutonomousDagRunResponse>,
+    >,
+    ApiError,
+> {
+    let dag_run_id = run.dag_run_id();
+    let workspace_id = validated.workspace_id;
+    let ws_uuid = workspace_id.into_uuid();
+
+    let coordinator_objective = if validated.substrate_mode.is_auto_staffed() {
+        append_autonomous_dag_coordinator_brief(
+            AUTONOMOUS_COORDINATOR_OBJECTIVE,
+            usize::try_from(validated.max_members).unwrap_or(12),
+        )
+    } else {
+        validated
+            .coordinator_objective_override
+            .clone()
+            .unwrap_or_else(|| {
+                "Coordinate manual 3-Wave Graph execution and verify stage alignment.".to_owned()
+            })
+    };
+
+    let mut slot_specs = Vec::with_capacity(validated.manual_slots.len() + 1);
+    slot_specs.push(DagRunProfileSlotSpec {
+        member_id: coordinator_member_id,
+        role_kind: DagRunRoleKind::Coordinator,
+        provider: validated.coordinator_provider,
+        model_id: validated.coordinator_model_id.clone(),
+        effect: validated.coordinator_effect.clone(),
+    });
+
+    let mut manual_with_ids = Vec::with_capacity(validated.manual_slots.len());
+    for slot in &validated.manual_slots {
+        let member_id = Uuid::now_v7();
+        slot_specs.push(DagRunProfileSlotSpec {
+            member_id,
+            role_kind: slot.role_kind,
+            provider: slot.provider,
+            model_id: slot.model_id.clone(),
+            effect: slot.effect.clone(),
+        });
+        manual_with_ids.push((member_id, slot));
+    }
+
+    let now_ms = current_timestamp_millis()?;
+    let publisher = state.clone();
+    let specs_for_resolve = slot_specs.clone();
+    let resolved_profiles = state
+        .run_operator_mutation(principal, move |runtime| {
+            let resolved = resolve_or_create_dag_run_profiles(
+                runtime,
+                &specs_for_resolve,
+                &BTreeSet::new(),
+                now_ms,
+            )?;
+            for entry in resolved.values() {
+                if entry.created {
+                    publisher.publish_state_changed(
+                        RealtimeEventKind::AgentProfileStateChanged,
+                        entry.profile_id.into_uuid(),
+                        u64::try_from(entry.revision).unwrap_or_default(),
+                        None,
+                    );
+                }
+            }
+            Ok(resolved)
+        })
+        .await?;
+
+    let mut add_commands = Vec::with_capacity(slot_specs.len());
+    let mut driver_members = Vec::with_capacity(slot_specs.len());
+
+    let coord_resolved = resolved_profiles
+        .get(&coordinator_member_id)
+        .ok_or(ApiError::Unavailable)?;
+    let coord_identity = build_member_identity(
+        dag_run_id,
+        DagRunRoleKind::Coordinator,
+        coord_resolved.profile_id,
+        0,
+        validated.base_participant_id,
+        principal,
+    )?;
+    add_commands.push(AddDagRunMemberCommand {
+        member_id: coordinator_member_id,
+        workspace_id,
+        dag_run_id,
+        roster_name: "coordinator".to_owned(),
+        role_kind: DagRunRoleKind::Coordinator,
+        parent_member_id: None,
+        workspace_mode: DagRunWorkspaceMode::Inherit,
+        worktree_path: None,
+        identity: coord_identity,
+        added_at_ms: now_ms,
+    });
+    driver_members.push(DriverMemberSlot {
+        member_id: coordinator_member_id,
+        roster_name: "coordinator".to_owned(),
+        role: DagRunRoleKind::Coordinator,
+        profile_id: coord_resolved.profile_id,
+        provider: coord_resolved.provider,
+        model_id: coord_resolved.model_id.clone(),
+        effect: coord_resolved.effect.clone(),
+        objective: coordinator_objective,
+        allow_subagents: false,
+        write_files: Vec::new(),
+    });
+
+    for (idx, (member_id, slot)) in manual_with_ids.iter().enumerate() {
+        let resolved = resolved_profiles
+            .get(member_id)
+            .ok_or(ApiError::Unavailable)?;
+        let seat_ordinal = u32::try_from(idx.saturating_add(1)).unwrap_or(1);
+        let identity = build_member_identity(
+            dag_run_id,
+            slot.role_kind,
+            resolved.profile_id,
+            seat_ordinal,
+            validated.base_participant_id,
+            principal,
+        )?;
+        let workspace_mode = match slot.role_kind {
+            DagRunRoleKind::Worker | DagRunRoleKind::Helper => DagRunWorkspaceMode::Share,
+            DagRunRoleKind::Coordinator | DagRunRoleKind::Verifier | DagRunRoleKind::Monitor => {
+                DagRunWorkspaceMode::Inherit
+            }
+        };
+        add_commands.push(AddDagRunMemberCommand {
+            member_id: *member_id,
+            workspace_id,
+            dag_run_id,
+            roster_name: slot.roster_name.clone(),
+            role_kind: slot.role_kind,
+            parent_member_id: Some(coordinator_member_id),
+            workspace_mode,
+            worktree_path: None,
+            identity,
+            added_at_ms: now_ms,
+        });
+        driver_members.push(DriverMemberSlot {
+            member_id: *member_id,
+            roster_name: slot.roster_name.clone(),
+            role: slot.role_kind,
+            profile_id: resolved.profile_id,
+            provider: resolved.provider,
+            model_id: resolved.model_id.clone(),
+            effect: resolved.effect.clone(),
+            objective: slot.objective.clone(),
+            allow_subagents: slot.allow_subagents,
+            write_files: slot.write_files.clone(),
+        });
+    }
+
+    let initial_events = build_initial_event_bodies(validated, &driver_members)?;
+    let publisher = state.clone();
+    let bootstrap_outcome = state
+        .run_operator_mutation(principal, move |runtime| {
+            let mut added_records = Vec::with_capacity(add_commands.len());
+            for cmd in &add_commands {
+                match runtime.add_dag_run_member(cmd)? {
+                    Ok(member) => {
+                        publisher.publish_state_changed(
+                            RealtimeEventKind::DagRunMemberStateChanged,
+                            member.member_id(),
+                            member.attempt_epoch().max(1),
+                            Some(ws_uuid),
+                        );
+                        added_records.push(member);
+                    }
+                    Err(err) => return Ok(Err(err)),
+                }
+            }
+            for (idx, body) in initial_events.into_iter().enumerate() {
+                let offset = i64::try_from(idx).unwrap_or(0);
+                let event_cmd = PostDagRunEventCommand {
+                    event_id: Uuid::now_v7(),
+                    workspace_id,
+                    dag_run_id,
+                    author: DagRunEventAuthor::System,
+                    body,
+                    created_at_ms: now_ms.saturating_add(offset),
+                };
+                match runtime.post_dag_run_event(&event_cmd)? {
+                    Ok(posted) => {
+                        if !posted.replayed() {
+                            publisher.publish_state_changed(
+                                RealtimeEventKind::DagRunEventPosted,
+                                posted.event().event_id(),
+                                posted.event().seq().max(1),
+                                Some(ws_uuid),
+                            );
+                        }
+                    }
+                    Err(err) => return Ok(Err(err)),
+                }
+            }
+            let refreshed = match runtime.get_dag_run_snapshot(workspace_id, dag_run_id)? {
+                Ok(Some(snap)) => snap.members().to_vec(),
+                _ => added_records,
+            };
+            let wires = project_member_wires(runtime, &refreshed)?;
+            Ok(Ok(wires))
+        })
+        .await?;
+
+    match bootstrap_outcome {
+        Ok(wires) => Ok(Ok((driver_members, wires))),
+        Err(err) => map_dag_run_error(err).map(Err),
+    }
+}
+
+fn build_initial_event_bodies(
+    validated: &ValidatedLaunchInput,
+    driver_members: &[DriverMemberSlot],
+) -> Result<Vec<String>, ApiError> {
+    let mut events = Vec::new();
+    let prompt_with_prior = match validated.prior_wave_context.as_deref() {
+        Some(prior_ctx) => format!("[Prior Wave Context]\n{prior_ctx}\n\n{}", validated.prompt),
+        None => validated.prompt.clone(),
+    };
+
+    let prompt_body = if validated.substrate_mode.is_auto_staffed() {
+        append_autonomous_dag_coordinator_brief(
+            &prompt_with_prior,
+            usize::try_from(validated.max_members).unwrap_or(12),
+        )
+    } else {
+        prompt_with_prior
+    };
+
+    let coordinator_chunks = split_event_body_into_chunks(
+        "@coordinator",
+        &prompt_body,
+        "\n\n",
+        MAX_EVENT_CHUNK_BYTES,
+        MAX_EVENT_CHUNKS,
+    )
+    .map_err(|_| ApiError::Runtime(RuntimeError::InvalidInput))?;
+    events.extend(coordinator_chunks);
+
+    if !validated.substrate_mode.is_auto_staffed() {
+        let reused_keys: BTreeSet<String> = validated
+            .reused_roster_names
+            .iter()
+            .map(|s| s.trim().trim_start_matches('@').to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        for slot in driver_members
+            .iter()
+            .filter(|m| matches!(m.role, DagRunRoleKind::Worker | DagRunRoleKind::Helper))
+        {
+            if reused_keys.contains(&slot.roster_name.to_ascii_lowercase()) {
+                continue;
+            }
+            let header = format!("@{}", slot.roster_name);
+            let brief = format!(
+                "{}\n\n[User Request Context]\n{}",
+                slot.objective,
+                clamp_utf8_text(&validated.prompt, MAX_EVENT_CHUNK_BYTES / 2)
+            );
+            let chunks = split_event_body_into_chunks(
+                &header,
+                &brief,
+                "\n",
+                MAX_EVENT_CHUNK_BYTES,
+                MAX_EVENT_CHUNKS,
+            )
+            .map_err(|_| ApiError::Runtime(RuntimeError::InvalidInput))?;
+            events.extend(chunks);
+        }
+    }
+
+    Ok(events)
+}
+
+fn spawn_launched_graph_driver(
+    state: &BackendState,
+    principal: AuthenticatedPrincipal,
+    validated: &ValidatedLaunchInput,
+    run: &DagRunRecord,
+    driver_members: Vec<DriverMemberSlot>,
+) -> Result<(), ApiError> {
+    let dag_run_id = run.dag_run_id();
+    let lease_policy = RuntimePolicy::default().lease;
+    let base_ctx = build_driver_context_template(
+        state,
+        principal,
+        run,
+        validated.prompt.clone(),
+        validated.excluded_models.clone(),
+        validated.default_worktree.clone(),
+        validated.permissions,
+        validated.forge_session_id,
+        validated.base_participant_id,
+        lease_policy,
+    );
+    let is_auto = validated.substrate_mode.is_auto_staffed();
+    let start_from_wave_index = validated.start_from_wave_index;
+    let reused_roster_names = validated.reused_roster_names.clone();
+
+    let _ = state
+        .dag_run_drivers
+        .spawn_driver(dag_run_id, move |token| async move {
+            let mut ctx = base_ctx;
+            ctx.cancellation = token;
+            if is_auto {
+                let coordinator = driver_members.into_iter().next()?;
+                Box::pin(run_autonomous_graph_lifecycle(ctx, coordinator)).await
+            } else {
+                Box::pin(run_manual_graph_lifecycle(
+                    ctx,
+                    driver_members,
+                    start_from_wave_index,
+                    &reused_roster_names,
+                ))
+                .await
+            }
+        })?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+async fn spawn_resumed_graph_driver(
+    state: &BackendState,
+    principal: AuthenticatedPrincipal,
+    snapshot: &heterarchy_orchestration_operations::DagRunSnapshot,
+    events: &[DagRunEventRecord],
+    preferences: &BTreeMap<
+        AgentProfileId,
+        heterarchy_orchestration_sessions::ExecutionPreference,
+    >,
+    permissions: ExecutionPermissions,
+    default_worktree: ForgeWorktreeRef,
+    extra_excluded_models: Vec<String>,
+    forge_session_id: Option<Uuid>,
+) -> Result<(), ApiError> {
+    let run = snapshot.run();
+    let dag_run_id = run.dag_run_id();
+    let workspace_id = run.workspace_id();
+    let ws_uuid = workspace_id.into_uuid();
+
+    let mut excluded_set: BTreeSet<String> = run.excluded_models().iter().cloned().collect();
+    excluded_set.extend(extra_excluded_models);
+    let excluded_models: Vec<String> = excluded_set.into_iter().collect();
+
+    let base_participant_id = snapshot
+        .members()
+        .iter()
+        .find(|m| m.role_kind() == DagRunRoleKind::Coordinator)
+        .or_else(|| snapshot.members().first())
+        .map_or_else(Uuid::now_v7, |m| m.identity().participant_id());
+
+    let mut slots = Vec::new();
+    let mut completed_roster_names = Vec::new();
+    for member in snapshot
+        .members()
+        .iter()
+        .filter(|m| m.member_state() != DagRunMemberState::Killed)
+    {
+        let Some(slot) = hydrate_driver_slot(member, preferences, events) else {
+            continue;
+        };
+        if member.turns_used() > 0 && member.member_state() == DagRunMemberState::Waiting {
+            completed_roster_names.push(slot.roster_name.clone());
+        }
+        slots.push(slot);
+    }
+    if slots.is_empty() {
+        return Ok(());
+    }
+
+    let coordinator_record = snapshot
+        .members()
+        .iter()
+        .find(|m| m.role_kind() == DagRunRoleKind::Coordinator);
+    let non_coordinator_count = snapshot
+        .members()
+        .iter()
+        .filter(|m| {
+            m.role_kind() != DagRunRoleKind::Coordinator
+                && m.member_state() != DagRunMemberState::Killed
+        })
+        .count();
+    let is_fresh_coordinator_turn = non_coordinator_count == 0
+        && coordinator_record.is_some_and(|c| c.turns_used() == 0);
+
+    let persisted_mode =
+        ExecutionSubstrateMode::new(run.execution_plan(), run.staffing_policy());
+    let route = classify_resume_route(persisted_mode, is_fresh_coordinator_turn);
+
+    // Ensure pending members that must run on resume are WakeQueued before spawning the driver.
+    let wake_mentions: Vec<String> = match route {
+        SubstrateResumeRoute::AutonomousDagFresh => coordinator_record
+            .filter(|c| c.member_state() != DagRunMemberState::WakeQueued)
+            .map(|c| format!("@{}", c.roster_name()))
+            .into_iter()
+            .collect(),
+        SubstrateResumeRoute::StagedDagWavesRemaining => snapshot
+            .members()
+            .iter()
+            .filter(|m| {
+                m.member_state() == DagRunMemberState::Waiting
+                    && m.turns_used() == 0
+                    && matches!(
+                        m.role_kind(),
+                        DagRunRoleKind::Coordinator
+                            | DagRunRoleKind::Worker
+                            | DagRunRoleKind::Helper
+                    )
+            })
+            .map(|m| format!("@{}", m.roster_name()))
+            .collect(),
+    };
+    if !wake_mentions.is_empty() {
+        let now_ms = current_timestamp_millis()?;
+        let body = format!(
+            "{}\nResume DAG-run execution from durable checkpoint.",
+            wake_mentions.join(" ")
+        );
+        let publisher = state.clone();
+        state
+            .run_operator_mutation(principal, move |runtime| {
+                let cmd = PostDagRunEventCommand {
+                    event_id: Uuid::now_v7(),
+                    workspace_id,
+                    dag_run_id,
+                    author: DagRunEventAuthor::System,
+                    body,
+                    created_at_ms: now_ms,
+                };
+                if let Ok(posted) = runtime.post_dag_run_event(&cmd)?
+                    && !posted.replayed()
+                {
+                    publisher.publish_state_changed(
+                        RealtimeEventKind::DagRunEventPosted,
+                        posted.event().event_id(),
+                        posted.event().seq().max(1),
+                        Some(ws_uuid),
+                    );
+                }
+                Ok(())
+            })
+            .await?;
+    }
+
+    let original_prompt = recover_original_prompt(events, run.title());
+    let lease_policy = RuntimePolicy::default().lease;
+    let base_ctx = build_driver_context_template(
+        state,
+        principal,
+        run,
+        original_prompt,
+        excluded_models,
+        default_worktree,
+        permissions,
+        forge_session_id,
+        base_participant_id,
+        lease_policy,
+    );
+
+    let _ = state
+        .dag_run_drivers
+        .spawn_driver(dag_run_id, move |token| async move {
+            let mut ctx = base_ctx;
+            ctx.cancellation = token;
+            match route {
+                SubstrateResumeRoute::AutonomousDagFresh => {
+                    let coordinator = slots
+                        .into_iter()
+                        .find(|s| s.role == DagRunRoleKind::Coordinator)?;
+                    Box::pin(run_autonomous_graph_lifecycle(ctx, coordinator)).await
+                }
+                SubstrateResumeRoute::StagedDagWavesRemaining => {
+                    Box::pin(run_manual_graph_lifecycle(
+                        ctx,
+                        slots,
+                        0,
+                        &completed_roster_names,
+                    ))
+                    .await
+                }
+            }
+        })?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_driver_context_template(
+    state: &BackendState,
+    principal: AuthenticatedPrincipal,
+    run: &DagRunRecord,
+    original_prompt: String,
+    excluded_models: Vec<String>,
+    default_worktree: ForgeWorktreeRef,
+    permissions: ExecutionPermissions,
+    forge_session_id: Option<Uuid>,
+    base_participant_id: Uuid,
+    lease_policy: heterarchy_contracts::LeasePolicy,
+) -> DagRunDriverContext {
+    DagRunDriverContext {
+        state: state.clone(),
+        principal,
+        workspace_id: run.workspace_id(),
+        dag_run_id: run.dag_run_id(),
+        staffing_policy: run.staffing_policy(),
+        baseline_commit_oid: run.baseline_commit_oid().clone(),
+        baseline_tree_blake3: run.baseline_tree_blake3(),
+        required_verifier_quorum: run.required_verifier_quorum(),
+        max_members: usize::try_from(run.max_members()).unwrap_or(12),
+        max_total_turns: usize::try_from(run.max_total_turns()).unwrap_or(64),
+        original_prompt,
+        excluded_models,
+        default_worktree,
+        permissions,
+        forge_session_id,
+        activity_id: ActivityId::from_uuid(Uuid::now_v7()),
+        lease_id: Uuid::now_v7(),
+        lease_policy,
+        lease_revision: Arc::new(AtomicU64::new(0)),
+        lease_expires_at_ms: Arc::new(AtomicI64::new(0)),
+        base_participant_id,
+        base_principal: principal,
+        cancellation: tokio_util::sync::CancellationToken::new(),
+    }
+}
+
+fn hydrate_driver_slot(
+    member: &DagRunMemberRecord,
+    preferences: &BTreeMap<
+        AgentProfileId,
+        heterarchy_orchestration_sessions::ExecutionPreference,
+    >,
+    events: &[DagRunEventRecord],
+) -> Option<DriverMemberSlot> {
+    let profile_id = member.identity().profile_id();
+    let pref = preferences.get(&profile_id)?;
+    let mention_prefix = format!("@{}", member.roster_name());
+    let objective = events
+        .iter()
+        .find(|ev| {
+            ev.body()
+                .lines()
+                .next()
+                .is_some_and(|first| first.trim().eq_ignore_ascii_case(&mention_prefix))
+        })
+        .map_or_else(
+            || format!("Execute assigned role for @{}.", member.roster_name()),
+            |ev| ev.body().to_owned(),
+        );
+    let write_files = extract_owned_files_from_brief(&objective);
+    Some(DriverMemberSlot {
+        member_id: member.member_id(),
+        roster_name: member.roster_name().to_owned(),
+        role: member.role_kind(),
+        profile_id,
+        provider: pref.cli_engine(),
+        model_id: pref.preferred_model().to_owned(),
+        effect: pref
+            .preferred_reasoning()
+            .unwrap_or("high")
+            .to_owned(),
+        objective,
+        allow_subagents: false,
+        write_files,
+    })
+}
+
+fn recover_original_prompt(events: &[DagRunEventRecord], fallback_title: &str) -> String {
+    events
+        .iter()
+        .find(|ev| {
+            ev.author_kind() == DagRunEventAuthorKind::System
+                && ev.body().starts_with("@coordinator")
+        })
+        .map_or_else(
+            || fallback_title.to_owned(),
+            |ev| {
+                ev.body()
+                    .strip_prefix("@coordinator")
+                    .map_or_else(|| ev.body().to_owned(), |rest| rest.trim().to_owned())
+            },
+        )
+}
+
+async fn resolve_launch_worktree_anchor(
+    worktree: &ForgeWorktreeRef,
+    permissions: ExecutionPermissions,
+) -> Result<(DagRunCommitOid, [u8; 32]), ApiError> {
+    if worktree.as_path().is_dir() {
+        return capture_worktree_anchor_async(worktree.as_path().to_path_buf()).await;
+    }
+    if !permissions.allow_workspace_write() {
+        return derive_readonly_path_anchor(worktree.as_path());
+    }
+    Err(ApiError::Runtime(RuntimeError::InvalidInput))
+}
+
+fn parse_launch_worktree(
+    raw: &str,
+) -> Result<Result<ForgeWorktreeRef, DagRunErrorResponse>, ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::Runtime(RuntimeError::InvalidInput));
+    }
+    match ForgeWorktreeRef::new(PathBuf::from(trimmed)) {
+        Ok(valid) => Ok(Ok(valid)),
+        Err(
+            heterarchy_orchestration_operations::SnapshotValidationError::ForbiddenSsdBuildWorktree,
+        ) => Ok(Err(DagRunErrorResponse::permanent(
+            "FORBIDDEN_SSD_BUILD_WORKTREE",
+            "DAG-run worktrees under /Volumes/256.SSD/RustBuild are strictly forbidden",
+        ))),
+        Err(_) => Err(ApiError::Runtime(RuntimeError::InvalidInput)),
+    }
+}
+
+fn parse_cli_engine(raw: &str) -> Result<CliEngine, ApiError> {
+    CliEngine::parse(raw.trim()).map_err(|_| ApiError::Runtime(RuntimeError::InvalidInput))
+}
+
+fn normalize_effect(raw: &str) -> Result<String, ApiError> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "" => Ok("high".to_owned()),
+        "low" | "medium" | "high" | "xhigh" | "extra" | "max" => Ok(normalized),
+        _ => Err(ApiError::Runtime(RuntimeError::InvalidInput)),
+    }
+}
+
+fn derive_dag_run_title(
+    explicit_title: Option<&str>,
+    plan_title: Option<&str>,
+    prompt: &str,
+) -> String {
+    if let Some(title) = explicit_title.map(str::trim).filter(|s| !s.is_empty()) {
+        return clamp_utf8_text(title, MAX_DAG_RUN_TITLE_BYTES);
+    }
+    if let Some(title) = plan_title.map(str::trim).filter(|s| !s.is_empty()) {
+        return clamp_utf8_text(title, MAX_DAG_RUN_TITLE_BYTES);
+    }
+    let first_line = prompt
+        .lines()
+        .map(|line| line.trim().trim_start_matches('#').trim())
+        .find(|line| !line.is_empty() && !line.starts_with('['))
+        .unwrap_or(DEFAULT_DAG_RUN_TITLE);
+    let compact = first_line.split_whitespace().collect::<Vec<_>>().join(" ");
+    let candidate = if compact.is_empty() {
+        DEFAULT_DAG_RUN_TITLE
+    } else {
+        compact.as_str()
+    };
+    clamp_utf8_text(candidate, MAX_DAG_RUN_TITLE_BYTES.min(96))
+}

@@ -465,6 +465,7 @@ dependencies = [
  "forge-domain",
  "forge-execution",
  "forge-persistence",
+ "forge-wire",
  "forge-workspace",
  "futures-core",
  "http-body-util",
@@ -489,6 +490,7 @@ dependencies = [
  "forge-domain",
  "forge-execution",
  "forge-persistence",
+ "forge-wire",
  "forge-workspace",
  "getrandom 0.4.3",
  "heterarchy-orchestration-policy",
@@ -526,11 +528,29 @@ name = "forge-persistence"
 version = "0.1.0"
 dependencies = [
  "forge-domain",
+ "forge-wire",
  "forge-workspace",
  "heterarchy-orchestration-policy",
  "rusqlite",
  "sha2 0.10.9",
  "thiserror",
+ "uuid",
+]
+
+[[package]]
+name = "forge-wire"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "forge-domain",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror",
+ "tokio",
  "uuid",
 ]
 
@@ -541,6 +561,7 @@ dependencies = [
  "base64 0.22.1",
  "blake3",
  "forge-domain",
+ "forge-wire",
  "rustix",
  "similar",
  "thiserror",
@@ -661,6 +682,60 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
 
 [[package]]
+name = "heterarchy-contracts"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "heterarchy-dag-engine"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "heterarchy-contracts",
+ "heterarchy-execution-substrate",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "heterarchy-discussion-engine"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "heterarchy-orchestration-runtime",
+ "heterarchy-orchestration-sessions",
+ "postgres",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "toml",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "heterarchy-execution-substrate"
+version = "0.1.0"
+dependencies = [
+ "heterarchy-contracts",
+ "serde",
+ "thiserror",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "heterarchy-orchestration-auth"
 version = "0.1.0"
 dependencies = [
@@ -683,14 +758,21 @@ dependencies = [
  "agent-broker-client",
  "axum",
  "base64 0.22.1",
+ "blake3",
  "forge-backend",
  "forge-control",
  "forge-domain",
  "forge-execution",
  "forge-persistence",
+ "forge-wire",
  "forge-workspace",
  "futures-core",
+ "heterarchy-contracts",
+ "heterarchy-dag-engine",
+ "heterarchy-discussion-engine",
+ "heterarchy-execution-substrate",
  "heterarchy-orchestration-auth",
+ "heterarchy-orchestration-client",
  "heterarchy-orchestration-operations",
  "heterarchy-orchestration-runtime",
  "heterarchy-orchestration-sessions",
@@ -713,6 +795,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "heterarchy-orchestration-client"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "forge-domain",
+ "forge-wire",
+ "heterarchy-orchestration-auth",
+ "heterarchy-orchestration-backend",
+ "heterarchy-orchestration-operations",
+ "heterarchy-orchestration-runtime",
+ "heterarchy-orchestration-sessions",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "heterarchy-orchestration-operations"
 version = "0.1.0"
 dependencies = [
@@ -723,9 +828,12 @@ dependencies = [
  "blake3",
  "forge-domain",
  "forge-persistence",
+ "forge-wire",
  "forge-workspace",
+ "heterarchy-contracts",
  "heterarchy-orchestration-policy",
  "heterarchy-orchestration-sessions",
+ "postgres",
  "rusqlite",
  "serde",
  "serde_json",
@@ -769,7 +877,6 @@ dependencies = [
  "hyper",
  "hyper-util",
  "rcgen",
- "rusqlite",
  "serde",
  "serde_json",
  "thiserror",
@@ -783,10 +890,8 @@ dependencies = [
 name = "heterarchy-orchestration-sessions"
 version = "0.1.0"
 dependencies = [
- "forge-control",
  "forge-domain",
- "forge-persistence",
- "forge-workspace",
+ "forge-wire",
  "postgres",
  "thiserror",
  "uuid",
@@ -1535,6 +1640,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "sha1_smol"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bbfa15b3dddfee50a0fff136974b3e1bde555604ba463834a7eb7deb6417705d"
+
+[[package]]
 name = "sha2"
 version = "0.10.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2008,6 +2119,7 @@ dependencies = [
  "getrandom 0.4.3",
  "js-sys",
  "serde_core",
+ "sha1_smol",
  "wasm-bindgen",
 ]
 

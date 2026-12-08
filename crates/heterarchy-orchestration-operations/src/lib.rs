@@ -35,7 +35,7 @@ mod operational_actor;
 pub mod reviewer_assignment;
 pub mod reviewer_participation;
 pub mod reviewer_qualification_rule;
-pub mod swarm;
+pub mod dag_run;
 pub mod team_expansion;
 pub use team_expansion::{
     TeamCapacityReceipt, TeamCapacitySetCommand, TeamCapacitySnapshot,
@@ -55,12 +55,14 @@ pub use node_team::{
     RetireLegacyNodeTeamBindingCommand, SetNodeTeamBindingCommand,
 };
 mod operational_messages;
+pub mod pg_db;
 mod presence;
 mod registration;
 mod registration_profile;
 mod replacement_registration;
 mod session_replacement;
 mod sqlite_codecs;
+mod sqlite_import;
 pub(crate) mod static_sql;
 mod team_assignment;
 mod team_create_source;
@@ -163,6 +165,7 @@ pub use broker_owner::{
     BrokerOwnerRecoveryApproval, BrokerOwnerRecoveryError,
 };
 pub use catalog::{ImportPhase, ImportProgress, OPERATIONS_SCHEMA_VERSION, OperationsCatalog};
+pub use sqlite_import::LegacySqliteImportReport;
 pub use coordination::{
     LogicalActivityJoinedEvent, LogicalActivityParticipant, LogicalActivitySnapshot,
 };
@@ -194,12 +197,13 @@ pub use effect_fact::{
 pub use election_subject::ElectionSubjectCutoverReceipt;
 pub use events::{InboxReceiptRecord, PresenceRecord};
 pub use forge_domain::AgentBindingRejectionReason;
-pub use forge_persistence::{
+pub use forge_wire::persistence::{
     AgentDepartureCommand, AgentDepartureKind, AgentDepartureReconciliationRequest,
     AgentOperationsExportCursor, AgentOperationsExportPage, AgentOperationsFreeze,
     AssignmentReviewedOutcome, AssignmentSubmittedSourceRef, DagNodeAssignmentSnapshot,
     DagNodeEvidenceScope,
 };
+pub use heterarchy_contracts::{ExecutionPlanKind, StaffingPolicyKind};
 pub use heterarchy_orchestration_policy::organization_governance::{
     MAX_EXCLUDED_MODEL_ID_BYTES, MAX_EXCLUDED_MODELS, MAX_TEAM_LOGICAL_AGENTS,
     MAX_WORKSPACE_LOGICAL_AGENTS,
@@ -217,10 +221,11 @@ pub use leadership::{
     ConfirmBootstrapEvidenceCommand, ConfirmPendingBootstrapCommand, CurrentLeadershipAuthority,
     ElectionState, ElectionTally, LEADER_UNRESPONSIVE_AFTER_MS, LeadershipConfirmIntent,
     LeadershipConfirmIntentState, LeadershipConfirmReadback, LeadershipElectionSummary,
-    LeadershipFenceExclusionProof, LeadershipFenceOutcome, LeadershipFenceRequest,
-    LeadershipMutationReceipt, LeadershipRecoveryReason, LeadershipRecoveryResolution,
-    LeadershipScope, LeadershipState, LeadershipView, MarkRecoveryRequiredCommand,
-    MarkStableCommand, MarkUnresponsiveFailoverCommand, PrepareLeadershipConfirmCommand,
+    LeadershipFailoverReason, LeadershipFenceExclusionProof, LeadershipFenceOutcome,
+    LeadershipFenceRequest, LeadershipMutationReceipt, LeadershipRecoveryReason,
+    LeadershipRecoveryResolution, LeadershipScope, LeadershipState, LeadershipView,
+    MarkFailoverCommand, MarkRecoveryRequiredCommand, MarkStableCommand,
+    MarkUnresponsiveFailoverCommand, MarkVacantCommand, PrepareLeadershipConfirmCommand,
     PrepareLeadershipConfirmOutcome, PreparedLeadershipConfirm, RecallElectionCommand,
     RecallElectionReceipt, ReconcileRecoveryCommand, STABILIZATION_WINDOW_MS,
 };
@@ -242,26 +247,23 @@ pub use reviewer_assignment::{
     ReviewerAssignmentError, ReviewerAssignmentRecord, ReviewerCandidateIdentity,
     WorkCorrelationKey,
 };
-pub use swarm::{
-    AddSwarmMemberCommand, BreakSwarmLivelockCommand, BreakSwarmLivelockOutcome,
-    ClaimSwarmWakeupCommand, CompleteSwarmTurnCommand, CreateSwarmChannelCommand,
-    CreateSwarmRunCommand, CreateSwarmVerificationPanelCommand, DEFAULT_SWARM_RUN_MAX_MEMBERS,
-    FailOrSuspendSwarmTurnCommand, ForgeSwarmRunCreatePreflight, ForgeSwarmRunCreateSpec,
-    KillSwarmMemberCommand, MAX_SNAPSHOT_COALESCED_BYTES, MAX_SNAPSHOT_COALESCED_MESSAGES,
-    MAX_SWARM_BOARD_PAGE_SIZE, MAX_SWARM_CHANNEL_NAME_BYTES, MAX_SWARM_CHANNEL_PURPOSE_BYTES,
-    MAX_SWARM_CHANNELS_PER_RUN, MAX_SWARM_MEMBERS_PER_RUN, MAX_SWARM_ROSTER_NAME_BYTES,
-    MAX_SWARM_RUN_MEMBERS, MAX_SWARM_SPAWN_DEPTH, MAX_SWARM_TITLE_BYTES, MAX_SWARM_TOTAL_TURNS,
-    MAX_SWARM_VERDICT_RATIONALE_BYTES, MAX_SWARM_VERIFIER_QUORUM, PostSwarmMessageCommand,
-    ReadSwarmBoardQuery, RecordSwarmConvergenceCommand, RecordSwarmStallNudgeCommand,
-    RecordSwarmVerdictCommand, SWARM_MAIN_CHANNEL_NAME, SettleStandaloneSwarmCommand,
-    SubscribeSwarmChannelCommand, SwarmBoardMessage, SwarmBoardPage, SwarmChannelRecord,
-    SwarmCommitOid, SwarmConvergenceGateOutcome, SwarmDoorbellReason, SwarmDoorbellRecord,
-    SwarmError, SwarmMemberIdentity, SwarmMemberRecord, SwarmMemberState, SwarmMessageAuthor,
-    SwarmPanelSeatKind, SwarmPanelSeatRecord, SwarmPostMessageOutcome, SwarmRoleKind, SwarmRunMode,
-    SwarmRunRecord, SwarmRunSnapshot, SwarmRunState, SwarmStallNudgeOutcome,
-    SwarmTurnFailureDisposition, SwarmTurnOutput, SwarmVerdictRecord, SwarmVerificationPanelRecord,
-    SwarmWakeupBatch, SwarmWorkspaceMode, SwitchSwarmMemberProfileCommand,
-    required_verifier_quorum_for_authors,
+pub use dag_run::{
+    AddDagRunMemberCommand, ClaimDagRunTurnCommand, CompleteDagRunTurnCommand,
+    CreateDagRunCommand, CreateDagRunVerificationPanelCommand, DEFAULT_DAG_RUN_MAX_MEMBERS,
+    DagRunClaimedTurnBatch, DagRunCommitOid, DagRunConvergenceGateOutcome, DagRunError,
+    DagRunEventAuthor, DagRunEventAuthorKind, DagRunEventRecord, DagRunEventsPage,
+    DagRunMemberIdentity, DagRunMemberRecord, DagRunMemberState, DagRunPanelSeatKind,
+    DagRunPanelSeatRecord, DagRunRecord, DagRunRoleKind, DagRunSnapshot, DagRunState,
+    DagRunTurnFailureDisposition, DagRunTurnOutput, DagRunVerdictRecord,
+    DagRunVerificationPanelRecord, DagRunWorkspaceMode, FailOrSuspendDagRunTurnCommand,
+    ForgeDagRunCreatePreflight, ForgeDagRunCreateSpec, KillDagRunMemberCommand,
+    MAX_DAG_RUN_EVENTS_PAGE_SIZE, MAX_DAG_RUN_MEMBERS, MAX_DAG_RUN_MEMBERS_PER_RUN,
+    MAX_DAG_RUN_ROSTER_NAME_BYTES, MAX_DAG_RUN_SPAWN_DEPTH, MAX_DAG_RUN_TITLE_BYTES,
+    MAX_DAG_RUN_TOTAL_TURNS, MAX_DAG_RUN_VERDICT_RATIONALE_BYTES, MAX_DAG_RUN_VERIFIER_QUORUM,
+    MAX_SNAPSHOT_COALESCED_BYTES, MAX_SNAPSHOT_COALESCED_EVENTS, PostDagRunEventCommand,
+    PostDagRunEventOutcome, ReadDagRunEventsQuery, RecordDagRunConvergenceCommand,
+    RecordDagRunVerdictCommand, SettleDagRunCommand, SwitchDagRunMemberProfileCommand,
+    execution_snapshot_scope_for_dag_run, required_verifier_quorum_for_authors,
 };
 pub use workspace_scope_registry::{
     RegisteredWorkspaceScopeRecord, ScopeRegistrationCommand, ScopeResolutionError,
@@ -270,7 +272,7 @@ pub use workspace_scope_registry::{
 // Existing typed source witnesses used by public registration contracts.
 // Composition passes the original Forge receipt; no parallel witness type is
 // introduced and Runtime gains no Forge persistence/effect dependency.
-pub use forge_persistence::{
+pub use forge_wire::persistence::{
     AgentBindingActivation, AgentBindingActivationRequest, AgentBindingRejectionOperation,
     AgentBindingRejectionReceipt, AgentBindingReservation, AgentBindingReservationRequest,
     AgentOperationsDelegation,
@@ -315,31 +317,31 @@ pub enum OperationsError {
     CatalogCommitUnconfirmed {
         destination_id: uuid::Uuid,
         #[source]
-        source: rusqlite::Error,
+        source: crate::pg_db::Error,
     },
     #[error("operations import {migration_id} commit is unconfirmed; read the same identity")]
     CommitUnconfirmed {
         migration_id: uuid::Uuid,
         #[source]
-        source: rusqlite::Error,
+        source: crate::pg_db::Error,
     },
     #[error("operations registration {request_id} commit is unconfirmed; read the same identity")]
     RegistrationCommitUnconfirmed {
         request_id: uuid::Uuid,
         #[source]
-        source: rusqlite::Error,
+        source: crate::pg_db::Error,
     },
     #[error("operations membership commit {request_id} is unconfirmed; read the same identity")]
     MembershipCommitUnconfirmed {
         request_id: uuid::Uuid,
         #[source]
-        source: rusqlite::Error,
+        source: crate::pg_db::Error,
     },
     #[error("operations activation {request_id} commit is unconfirmed; read the same identity")]
     ActivationCommitUnconfirmed {
         request_id: uuid::Uuid,
         #[source]
-        source: rusqlite::Error,
+        source: crate::pg_db::Error,
     },
     #[error(
         "operations binding rejection {request_id} commit is unconfirmed; read the same identity"
@@ -347,7 +349,7 @@ pub enum OperationsError {
     BindingRejectionCommitUnconfirmed {
         request_id: uuid::Uuid,
         #[source]
-        source: rusqlite::Error,
+        source: crate::pg_db::Error,
     },
     #[error(
         "presence commit outcome is unknown for workspace {workspace_id} participant {participant_id}: {source}"
@@ -356,7 +358,7 @@ pub enum OperationsError {
         workspace_id: uuid::Uuid,
         participant_id: uuid::Uuid,
         #[source]
-        source: rusqlite::Error,
+        source: crate::pg_db::Error,
     },
     #[error(
         "departure commit outcome is unknown for workspace {workspace_id} participant {participant_id}: {source}"
@@ -365,7 +367,7 @@ pub enum OperationsError {
         workspace_id: uuid::Uuid,
         participant_id: uuid::Uuid,
         #[source]
-        source: rusqlite::Error,
+        source: crate::pg_db::Error,
     },
     #[error(
         "inbox acknowledgement commit outcome is unknown for workspace {workspace_id} participant {participant_id} event {event_id}: {source}"
@@ -375,19 +377,19 @@ pub enum OperationsError {
         participant_id: uuid::Uuid,
         event_id: uuid::Uuid,
         #[source]
-        source: rusqlite::Error,
+        source: crate::pg_db::Error,
     },
     #[error("leadership commit outcome is unknown for workspace {workspace_id}: {source}")]
     LeadershipCommitUnconfirmed {
         workspace_id: uuid::Uuid,
         #[source]
-        source: rusqlite::Error,
+        source: crate::pg_db::Error,
     },
     #[error("approval commit outcome is unknown for workspace {workspace_id}: {source}")]
     ApprovalCommitUnconfirmed {
         workspace_id: uuid::Uuid,
         #[source]
-        source: rusqlite::Error,
+        source: crate::pg_db::Error,
     },
     #[error(
         "leadership confirm fence outcome is unknown for workspace {workspace_id} election {election_id} request {request_id}: the Broker authority record is unresolved and the intent stays resumable"
@@ -404,7 +406,7 @@ pub enum OperationsError {
         destination_id: uuid::Uuid,
         request_id: uuid::Uuid,
         #[source]
-        source: rusqlite::Error,
+        source: crate::pg_db::Error,
     },
     #[error(
         "Workspace participation replacement registration {request_id} commit is unconfirmed for catalog {destination_id}; read back the same request identity"
@@ -413,23 +415,23 @@ pub enum OperationsError {
         destination_id: uuid::Uuid,
         request_id: uuid::Uuid,
         #[source]
-        source: rusqlite::Error,
+        source: crate::pg_db::Error,
     },
     #[error("AgentRequest {request_id} commit is unconfirmed; read back the same request identity")]
     AgentRequestCommitUnconfirmed {
         request_id: uuid::Uuid,
         #[source]
-        source: rusqlite::Error,
+        source: crate::pg_db::Error,
     },
     #[error("operations commit is unconfirmed for Workspace {workspace_id}, request {request_id}")]
     OperationCommitUnconfirmed {
         workspace_id: forge_domain::WorkspaceId,
         request_id: uuid::Uuid,
         #[source]
-        source: rusqlite::Error,
+        source: crate::pg_db::Error,
     },
     #[error(transparent)]
-    Sqlite(#[from] rusqlite::Error),
+    Database(#[from] crate::pg_db::Error),
     #[error(transparent)]
     Json(#[from] serde_json::Error),
     #[error(transparent)]
@@ -438,7 +440,7 @@ pub enum OperationsError {
     NodeTeamBindingCommitUnconfirmed {
         scope: Box<node_team::NodeTeamBindingScope>,
         #[source]
-        source: rusqlite::Error,
+        source: crate::pg_db::Error,
     },
     #[error("operations state is corrupt: {0}")]
     Corrupt(&'static str),
@@ -448,6 +450,7 @@ pub enum OperationsError {
     ResyncRequired(&'static str),
     #[error("operations bound exceeded: {0}")]
     Bounds(&'static str),
+    #[cfg(test)]
     #[error("operations source failed: {0}")]
     Source(#[from] forge_persistence::WorkspaceStoreError),
 }

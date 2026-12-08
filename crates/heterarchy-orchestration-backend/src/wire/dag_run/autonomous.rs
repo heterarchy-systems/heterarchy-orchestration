@@ -1,0 +1,172 @@
+//! Wire DTOs for native autonomous DAG-run launch, pause, and resume endpoints.
+
+use heterarchy_orchestration_operations::ExecutionPermissions;
+use serde::{Deserialize, Deserializer, Serialize};
+
+use crate::wire::WorkspaceQueryScope;
+use crate::wire::autonomy_loop::ExecutionPermissionsWire;
+use crate::{ApiError, RuntimeError};
+
+use super::{DagRunMemberWire, DagRunWire};
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// Optional explicit agent slot specification supplied on `POST .../dag-runs/launch`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LaunchDagRunAgentSlotWire {
+    pub role: String,
+    pub provider: String,
+    pub model_id: String,
+    pub effect: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub objective: Option<String>,
+    #[serde(default)]
+    pub allow_subagents: bool,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub write_files: Vec<String>,
+}
+
+/// Request payload for `POST /v1/workspaces/{workspace_id}/dag-runs/launch`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LaunchAutonomousDagRunRequest {
+    pub request_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_style: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_plan: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staffing_policy: Option<String>,
+    pub count: u32,
+    pub coordinator_provider: String,
+    pub coordinator_model_id: String,
+    pub coordinator_effect: String,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub agent_slots: Vec<LaunchDagRunAgentSlotWire>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub excluded_models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permissions: Option<ExecutionPermissionsWire>,
+    pub default_worktree_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<WorkspaceQueryScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forge_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub participant_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_from_wave_index: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_wave_context: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub reused_roster_names: Vec<String>,
+}
+
+/// Immediate response returned by `POST /v1/workspaces/{workspace_id}/dag-runs/launch`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LaunchAutonomousDagRunResponse {
+    pub run: DagRunWire,
+    pub members: Vec<DagRunMemberWire>,
+    pub driver_status: String,
+    pub replayed: bool,
+}
+
+/// Request payload for `POST /v1/workspaces/{workspace_id}/dag-runs/{dag_run_id}/pause`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PauseAutonomousDagRunRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+}
+
+/// Request payload for `POST /v1/workspaces/{workspace_id}/dag-runs/{dag_run_id}/resume`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ResumeAutonomousDagRunRequest {
+    pub request_id: String,
+    pub default_worktree_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permissions: Option<ExecutionPermissionsWire>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub excluded_models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forge_session_id: Option<String>,
+}
+
+/// Response returned by `POST .../pause` and `POST .../resume`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DagRunDriverControlResponse {
+    pub run: DagRunWire,
+    pub members: Vec<DagRunMemberWire>,
+    pub driver_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_disposition: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_summary: Option<String>,
+}
+
+/// Resolve effective [`ExecutionPermissions`] from optional explicit `permissions` and/or
+/// `approval_mode` (accepting both wire kebab-case and composer snake-case modes).
+///
+/// # Errors
+/// Rejects unrecognized `approval_mode` tokens.
+pub(crate) fn resolve_launch_permissions(
+    approval_mode: Option<&str>,
+    explicit_permissions: Option<&ExecutionPermissionsWire>,
+) -> Result<ExecutionPermissions, ApiError> {
+    let from_mode = match approval_mode.map(str::trim) {
+        None => None,
+        Some("read-only" | "ask_for_approval") => {
+            Some(ExecutionPermissions::new(false, false, false))
+        }
+        Some("workspace-write" | "approve_for_me") => {
+            Some(ExecutionPermissions::new(true, true, false))
+        }
+        Some("full-access" | "full_access") => Some(ExecutionPermissions::new(true, true, true)),
+        Some(_) => return Err(ApiError::Runtime(RuntimeError::InvalidInput)),
+    };
+    if let Some(explicit) = explicit_permissions {
+        return Ok(ExecutionPermissions::new(
+            explicit.allow_workspace_write,
+            explicit.allow_local_shell,
+            explicit.allow_network,
+        ));
+    }
+    Ok(from_mode.unwrap_or_else(|| ExecutionPermissions::new(true, true, false)))
+}

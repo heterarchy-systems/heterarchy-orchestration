@@ -5,12 +5,13 @@
 //! mutable catalog or rebuilding Orchestration domain decisions in transport
 //! code.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use forge_domain::{TimestampMillis, WorkspaceId};
 use heterarchy_orchestration_operations::{
@@ -34,6 +35,8 @@ pub mod approval;
 pub mod autonomy_loop;
 pub mod chat;
 pub mod coordination;
+pub mod dag_run_autonomous;
+pub mod dag_run_dispatcher;
 pub mod departure;
 pub mod execution_supervisor;
 pub mod imports;
@@ -52,8 +55,6 @@ pub mod provisioning;
 pub mod reviewer_participation;
 pub mod reviewer_qualification_rule;
 pub mod sessions;
-pub mod swarm_autonomous;
-pub mod swarm_dispatcher;
 pub mod team_expansion;
 pub mod team_permanent_transfer;
 pub mod teams;
@@ -62,20 +63,17 @@ pub mod temporary_dispatch_lifecycle;
 pub mod work_credit;
 
 pub use autonomy_loop::ExecutionPreferenceSummary;
-pub use heterarchy_orchestration_operations::ProviderModelReceipt;
-pub use swarm_dispatcher::{
+pub use dag_run_dispatcher::{
     AutonomyOutboxApplyReport, AutonomyOutboxBridge, AutonomyOutboxFactKind,
-    AutonomySettlementOutboxFact, DAG_SETTLED_KIND, DEFAULT_MAX_MEMBER_TURNS,
-    DEFAULT_MAX_PING_PONG_STREAK, DEFAULT_MAX_STALL_NUDGES, DEFAULT_QUOTA_EXIT_CODE,
-    DEFAULT_STALL_GRACE_MS, DEFAULT_SWARM_SUPERVISION_SLOTS, MAX_SPAWNING_PARENT_SLOTS,
-    MIN_LEAF_HEADROOM_SLOTS, SWARM_SETTLED_KIND, SnapshotCommittedHook, SwarmBootRecoveryReport,
-    SwarmBottleneckReason, SwarmDispatchError, SwarmDispatchTurnRequest,
-    SwarmDispatchedTurnOutcome, SwarmExitClassification, SwarmExitPolicy, SwarmLivelockReason,
-    SwarmModelSwitchOutcome, SwarmModelSwitchTarget, SwarmMonitorActionReport,
-    SwarmMonitorDiagnosis, SwarmRuntimeDispatcher, SwarmSettledFact, SwarmSettledProjectionReceipt,
-    SwarmStallMonitor, SwarmStallMonitorPolicy, SwarmTurnDisposition,
-    SwitchSwarmMemberModelCommand, member_requires_parent_spawner_slot,
+    AutonomySettlementOutboxFact, DAG_RUN_SETTLED_KIND, DAG_SETTLED_KIND,
+    DEFAULT_DAG_RUN_SUPERVISION_SLOTS, DEFAULT_QUOTA_EXIT_CODE, DagRunBootRecoveryReport,
+    DagRunDispatchError, DagRunDispatchTurnRequest, DagRunDispatchedTurnOutcome,
+    DagRunExitClassification, DagRunExitPolicy, DagRunModelSwitchOutcome, DagRunModelSwitchTarget,
+    DagRunRuntimeDispatcher, DagRunSettledFact, DagRunSettledProjectionReceipt,
+    DagRunTurnDisposition, MAX_SPAWNING_PARENT_SLOTS, MIN_LEAF_HEADROOM_SLOTS,
+    SnapshotCommittedHook, SwitchDagRunMemberModelCommand, member_requires_parent_spawner_slot,
 };
+pub use heterarchy_orchestration_operations::ProviderModelReceipt;
 
 const OPERATIONS_CATALOG_FILE_NAME: &str = "agent-operations.sqlite3";
 const DESTINATION_FILE_NAME: &str = "agent-operations-destination";
@@ -113,11 +111,13 @@ impl<T> CatalogHandle<T> {
 
 /// Process-local owner of the durable Orchestration operations catalog.
 ///
-/// The SQLite connection is intentionally singular. Callers may share the
-/// runtime across transport handlers, while this type serializes access to the
-/// single synchronous catalog without holding a lock across an async await.
+/// The PostgreSQL-backed catalog handle is intentionally singular. Callers may
+/// share the runtime across transport handlers, while this type serializes
+/// access to the single synchronous catalog without holding a lock across an
+/// async await.
 pub struct OrchestrationRuntime {
     data_root: PathBuf,
+    database_url: String,
     destination_id: Uuid,
     process_instance_id: Uuid,
     operations: Arc<Mutex<OperationsCatalog>>,
@@ -251,10 +251,12 @@ impl OrchestrationRuntime {
         let owner_lock = acquire_owner_lock(data_root)?;
         let destination_id = read_or_create_destination(&data_root.join(DESTINATION_FILE_NAME))?;
         let process_instance_id = Uuid::now_v7();
-        let operations = OperationsCatalog::open(
-            &data_root.join(OPERATIONS_CATALOG_FILE_NAME),
+        let operations = OperationsCatalog::open_postgres_with_legacy_sqlite(
+            database_url,
+            Some(&data_root.join(OPERATIONS_CATALOG_FILE_NAME)),
             destination_id,
         )?;
+        register_runtime_database_url(data_root, database_url);
         let profiles =
             AgentProfileCatalog::open(database_url).map_err(RuntimeError::ProfileCatalog)?;
         let sessions =
@@ -268,6 +270,7 @@ impl OrchestrationRuntime {
         .map_err(RuntimeError::BrokerOwner)?;
         Ok(Self {
             data_root: data_root.to_path_buf(),
+            database_url: database_url.to_owned(),
             destination_id,
             process_instance_id,
             operations: Arc::new(Mutex::new(operations)),
@@ -285,6 +288,11 @@ impl OrchestrationRuntime {
     #[must_use]
     pub fn data_root(&self) -> &Path {
         &self.data_root
+    }
+
+    #[must_use]
+    pub fn database_url(&self) -> &str {
+        &self.database_url
     }
 
     /// Select immutable grants while the trusted host owns startup composition.
@@ -459,11 +467,32 @@ impl OrchestrationRuntime {
         validate_data_root(data_root)?;
         let mut identity = open_existing_destination(&data_root.join(DESTINATION_FILE_NAME))?;
         let destination = read_destination(&mut identity)?;
+        if let Some(database_url) = resolve_runtime_database_url(data_root) {
+            return OperationsCatalog::open_existing_postgres_read_only(&database_url, destination)
+                .map_err(Into::into);
+        }
         OperationsCatalog::open_existing_read_only(
             &data_root.join(OPERATIONS_CATALOG_FILE_NAME),
             destination,
         )
         .map_err(Into::into)
+    }
+
+    /// Open the existing PostgreSQL operations catalog without creating or
+    /// migrating it.
+    ///
+    /// # Errors
+    /// Rejects invalid roots, missing/corrupt destination identity, and catalog
+    /// schema/open failures.
+    pub fn open_existing_operations_read_only_postgres(
+        data_root: &Path,
+        database_url: &str,
+    ) -> Result<OperationsCatalog, RuntimeError> {
+        validate_data_root(data_root)?;
+        let mut identity = open_existing_destination(&data_root.join(DESTINATION_FILE_NAME))?;
+        let destination = read_destination(&mut identity)?;
+        OperationsCatalog::open_existing_postgres_read_only(database_url, destination)
+            .map_err(Into::into)
     }
 
     /// Prove that the runtime can still enter its catalog owner.
@@ -836,6 +865,32 @@ impl From<AgentProfileError> for RuntimeError {
     fn from(error: AgentProfileError) -> Self {
         profile_error_to_runtime(error)
     }
+}
+
+fn runtime_database_urls() -> &'static Mutex<HashMap<PathBuf, String>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<PathBuf, String>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn register_runtime_database_url(data_root: &Path, database_url: &str) {
+    let mut map = runtime_database_urls()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    map.insert(data_root.to_path_buf(), database_url.to_owned());
+}
+
+fn resolve_runtime_database_url(data_root: &Path) -> Option<String> {
+    let registered = {
+        let map = runtime_database_urls()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.get(data_root).cloned()
+    };
+    registered.or_else(|| {
+        std::env::var("HETERARCHY_ORCHESTRATION_DATABASE_URL")
+            .ok()
+            .filter(|url| !url.trim().is_empty())
+    })
 }
 
 fn validate_data_root(path: &Path) -> Result<(), RuntimeError> {

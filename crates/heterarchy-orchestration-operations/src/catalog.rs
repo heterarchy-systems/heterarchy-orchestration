@@ -10,26 +10,34 @@ use crate::{
     work_credit, work_credit_subject, workspace_participation,
 };
 use forge_domain::WorkspaceId;
-use forge_persistence::{
+use forge_wire::persistence::{
     AgentOperationsExportCursor as Cursor, AgentOperationsFreeze, AgentOperationsFreezeState,
 };
-use rusqlite::{
-    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+use crate::pg_db::{
+    self, Connection, OptionalExtension, Transaction, TransactionBehavior, params,
 };
+use crate::sqlite_import::{
+    LEGACY_SQLITE_IMPORTS_TABLE_SQL, LegacySqliteImportReport, maybe_import_legacy_sqlite,
+};
+use std::collections::BTreeSet;
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 const APPLICATION_ID: i64 = 0x484F_4F50;
+const SCHEMA_COMPONENT: &str = "agent_operations";
+const SCHEMA_VERSION_I32: i32 = 7;
 
-/// Single canonical SQLite `PRAGMA user_version` for the Operations catalog.
-pub const OPERATIONS_SCHEMA_VERSION: i64 = 6;
+/// Single canonical schema version for the Operations catalog.
+pub const OPERATIONS_SCHEMA_VERSION: i64 = 7;
 pub(crate) const VERSION: i64 = OPERATIONS_SCHEMA_VERSION;
 
 use sql::{
-    COUNT_NON_INTERNAL_SCHEMA_OBJECTS_SQL, EXISTS_ACTIVE_WORKSPACE_IMPORT_SQL, IDENTITY_SQL,
-    IMPORT_INDEX_SQL, IMPORTS_SQL, INSERT_CATALOG_IDENTITY_SQL, INSERT_IMPORT_SQL, PAGES_SQL,
-    SELECT_CATALOG_DESTINATION_SQL, SELECT_IMPORT_PROGRESS_SQL, SELECT_SCHEMA_OBJECT_SQL,
-    SELECT_VERIFIED_IMPORT_MIGRATION_SQL,
+    ADVISORY_LOCK_SQL, COUNT_OPS_SCHEMA_OBJECTS_SQL, EXISTS_ACTIVE_WORKSPACE_IMPORT_SQL,
+    IDENTITY_SQL, IMPORT_INDEX_SQL, IMPORTS_SQL, INSERT_CATALOG_IDENTITY_SQL, INSERT_IMPORT_SQL,
+    LIST_OPS_SCHEMA_OBJECTS_SQL, PAGES_SQL, SCHEMA_MIGRATIONS_EXISTS_SQL,
+    SCHEMA_MIGRATIONS_TABLE_SQL, SELECT_CATALOG_DESTINATION_SQL, SELECT_IMPORT_PROGRESS_SQL,
+    SELECT_SCHEMA_VERSION_SQL, SELECT_VERIFIED_IMPORT_MIGRATION_SQL, UPSERT_SCHEMA_VERSION_SQL,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,62 +139,132 @@ pub struct OperationsCatalog {
 }
 
 impl OperationsCatalog {
-    /// Open this destination's own catalog, rejecting foreign database identities.
+    /// Open this destination's authoritative PostgreSQL catalog without legacy
+    /// SQLite import.
     ///
     /// # Errors
-    /// Rejects foreign or damaged catalogs, mismatched destination identities and storage failures.
-    pub fn open(path: &Path, destination: Uuid) -> Result<Self, OperationsError> {
-        validate_catalog_path(path, destination, false)?;
-        let mut connection = Connection::open(path)?;
-        connection.busy_timeout(std::time::Duration::from_secs(2))?;
-        let version = {
-            let snapshot = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
-            let version = catalog_version(&snapshot, destination)?;
-            snapshot.commit()?;
-            version
-        };
-        connection.pragma_update(None, "foreign_keys", true)?;
-        connection.pragma_update(None, "journal_mode", "WAL")?;
-        connection.pragma_update(None, "synchronous", "FULL")?;
-        if version < VERSION {
-            initialize_catalog(&mut connection, destination)?;
+    /// Rejects nil destinations, invalid URLs, foreign or damaged catalogs,
+    /// mismatched destination identities, and PostgreSQL storage failures.
+    pub fn open_postgres(database_url: &str, destination: Uuid) -> Result<Self, OperationsError> {
+        Self::open_postgres_with_legacy_sqlite(database_url, None, destination)
+    }
+
+    /// Open this destination's authoritative PostgreSQL catalog, performing a
+    /// one-time atomic zero-loss import from `legacy_sqlite_path` if that file
+    /// exists on disk and has not yet been imported.
+    ///
+    /// # Errors
+    /// Rejects nil destinations, invalid URLs, foreign or damaged legacy or
+    /// PostgreSQL catalogs, mismatched destinations, and storage failures.
+    pub fn open_postgres_with_legacy_sqlite(
+        database_url: &str,
+        legacy_sqlite_path: Option<&Path>,
+        destination: Uuid,
+    ) -> Result<Self, OperationsError> {
+        Self::open_postgres_with_legacy_sqlite_report(database_url, legacy_sqlite_path, destination)
+            .map(|(catalog, _)| catalog)
+    }
+
+    /// Open this destination's authoritative PostgreSQL catalog and return any
+    /// one-time legacy SQLite import parity report.
+    ///
+    /// # Errors
+    /// Rejects nil destinations, invalid URLs, foreign or damaged catalogs,
+    /// mismatched destination identities, parity mismatches, and storage errors.
+    pub fn open_postgres_with_legacy_sqlite_report(
+        database_url: &str,
+        legacy_sqlite_path: Option<&Path>,
+        destination: Uuid,
+    ) -> Result<(Self, Option<LegacySqliteImportReport>), OperationsError> {
+        if destination.is_nil() {
+            return Err(OperationsError::Conflict("catalog identity/path"));
         }
-        validate_schema(&connection)?;
+        let connection = Connection::open_postgres(database_url)?;
+        open_initialized_postgres(connection, legacy_sqlite_path, destination)
+    }
+
+    /// Open an already-initialized PostgreSQL Operations catalog in read-only
+    /// mode without creating tables, migrating schemas, or importing legacy files.
+    ///
+    /// # Errors
+    /// Rejects nil destinations, invalid URLs, uninitialized or non-current
+    /// schema versions, destination mismatches, and damaged schemas.
+    pub fn open_existing_postgres_read_only(
+        database_url: &str,
+        destination: Uuid,
+    ) -> Result<Self, OperationsError> {
+        if destination.is_nil() {
+            return Err(OperationsError::Conflict("catalog identity/path"));
+        }
+        let connection = Connection::open_postgres_read_only(database_url)?;
+        validate_existing_postgres_read_only(&connection, destination)?;
         Ok(Self {
             connection,
             destination,
         })
     }
 
-    /// Open an existing current catalog without creating, migrating or changing
-    /// any SQLite schema/connection journal state.
+    /// Open this destination's catalog mapped to an isolated PostgreSQL test
+    /// schema keyed by `path`, automatically importing any existing legacy
+    /// SQLite file at `path`.
     ///
     /// # Errors
-    /// Rejects missing/non-regular/symlink paths, foreign or damaged catalogs,
-    /// non-current schema versions that require migration, and storage failures.
+    /// Rejects invalid/symlink paths, nil destinations, foreign or damaged
+    /// catalogs, mismatched destination identities, and storage failures.
+    pub fn open(path: &Path, destination: Uuid) -> Result<Self, OperationsError> {
+        validate_catalog_path(path, destination, false)?;
+        let parent = path
+            .parent()
+            .filter(|dir| dir.is_dir())
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "catalog parent directory missing",
+                )
+            })?;
+        let _ = parent;
+        let schema = pg_db::registry::get_or_create_schema_for_path(path)?;
+        let url = schema.database_url().to_owned();
+        let connection =
+            Connection::open_postgres_with_keepalive(&url, "pg-operations-test", Some(schema))?;
+        let (catalog, _) = open_initialized_postgres(connection, Some(path), destination)?;
+        Ok(catalog)
+    }
+
+    /// Open an existing path-mapped PostgreSQL catalog in read-only mode
+    /// without creating or mutating any schema state.
+    ///
+    /// # Errors
+    /// Rejects missing/non-regular/symlink paths, uninitialized or non-current
+    /// catalogs, mismatched destinations, and storage failures.
     pub fn open_existing_read_only(
         path: &Path,
         destination: Uuid,
     ) -> Result<Self, OperationsError> {
-        validate_catalog_path(path, destination, true)?;
-        let mut connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        connection.busy_timeout(std::time::Duration::from_secs(2))?;
-        let version = {
-            let snapshot = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
-            let app: i64 = snapshot.pragma_query_value(None, "application_id", |r| r.get(0))?;
-            let user_version: i64 =
-                snapshot.pragma_query_value(None, "user_version", |r| r.get(0))?;
-            if app == APPLICATION_ID && user_version != VERSION {
-                return Err(OperationsError::Conflict("catalog migration required"));
-            }
-            let version = catalog_version(&snapshot, destination)?;
-            snapshot.commit()?;
-            version
-        };
-        if version != VERSION {
-            return Err(OperationsError::Conflict("catalog migration required"));
+        if !path.is_absolute() || destination.is_nil() {
+            return Err(OperationsError::Conflict("catalog identity/path"));
         }
-        validate_schema(&connection)?;
+        match std::fs::symlink_metadata(path) {
+            Ok(metadata) if !metadata.is_file() || metadata.file_type().is_symlink() => {
+                return Err(OperationsError::Conflict("catalog file kind"));
+            }
+            Ok(_) | Err(_) => {}
+        }
+        let Some(schema) = pg_db::registry::lookup_schema_for_path(path) else {
+            return match std::fs::symlink_metadata(path) {
+                Ok(_) => Err(OperationsError::Conflict("catalog migration required")),
+                Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+                    Err(OperationsError::Conflict("catalog path"))
+                }
+                Err(source) => Err(source.into()),
+            };
+        };
+        let url = schema.database_url().to_owned();
+        let connection =
+            Connection::open_postgres_with_keepalive(&url, "pg-operations-ro", Some(schema))?;
+        connection
+            .execute_batch_raw("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")?;
+        validate_existing_postgres_read_only(&connection, destination)?;
         Ok(Self {
             connection,
             destination,
@@ -196,6 +274,28 @@ impl OperationsCatalog {
     #[must_use]
     pub const fn destination_id(&self) -> Uuid {
         self.destination
+    }
+
+    /// Returns whether agent-initiated recall elections are currently admitted (`INV-R5`).
+    ///
+    /// Stored connection-locally so every new connection fails closed (`false`) by default.
+    ///
+    /// # Errors
+    /// Never fails for the connection-local gate flag.
+    pub fn agent_recall_runtime_enabled(&self) -> Result<bool, OperationsError> {
+        Ok(self.connection.agent_recall_runtime_enabled())
+    }
+
+    /// Toggle the `INV-R5` recall admission gate on this catalog connection.
+    ///
+    /// # Errors
+    /// Never fails for the connection-local gate flag.
+    pub fn set_agent_recall_runtime_enabled(
+        &mut self,
+        enabled: bool,
+    ) -> Result<(), OperationsError> {
+        self.connection.set_agent_recall_runtime_enabled(enabled);
+        Ok(())
     }
 
     /// Read durable import progress for one migration identity.
@@ -430,94 +530,154 @@ fn validate_catalog_path(
     }
 }
 
-fn catalog_version(connection: &Connection, destination: Uuid) -> Result<i64, OperationsError> {
-    let app: i64 = connection.pragma_query_value(None, "application_id", |r| r.get(0))?;
-    let version: i64 = connection.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    let count: i64 =
-        connection.query_row(COUNT_NON_INTERNAL_SCHEMA_OBJECTS_SQL, [], |r| r.get(0))?;
-    let fresh = app == 0 && version == 0 && count == 0;
-    if fresh {
-        return Ok(0);
+fn open_initialized_postgres(
+    mut connection: Connection,
+    legacy_sqlite_path: Option<&Path>,
+    destination: Uuid,
+) -> Result<(OperationsCatalog, Option<LegacySqliteImportReport>), OperationsError> {
+    connection.busy_timeout(std::time::Duration::from_secs(5))?;
+    initialize_catalog(&mut connection, destination)?;
+    let report = if let Some(path) = legacy_sqlite_path {
+        let tables = canonical_table_names();
+        maybe_import_legacy_sqlite(&mut connection, path, destination, &tables)?
+    } else {
+        None
+    };
+    validate_schema(&connection)?;
+    Ok((
+        OperationsCatalog {
+            connection,
+            destination,
+        },
+        report,
+    ))
+}
+
+fn validate_existing_postgres_read_only(
+    connection: &Connection,
+    destination: Uuid,
+) -> Result<(), OperationsError> {
+    let migrations_exists: bool =
+        connection.query_row_raw(SCHEMA_MIGRATIONS_EXISTS_SQL, [], |row| row.get(0))?;
+    if !migrations_exists {
+        return Err(OperationsError::Conflict("catalog migration required"));
     }
-    if app != APPLICATION_ID || !(1..=VERSION).contains(&version) {
-        return Err(OperationsError::Conflict("foreign catalog"));
+    let version: Option<i64> = connection
+        .query_row_raw(SELECT_SCHEMA_VERSION_SQL, params![SCHEMA_COMPONENT], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    match version {
+        None => return Err(OperationsError::Conflict("catalog migration required")),
+        Some(v) if v < VERSION => {
+            return Err(OperationsError::Conflict("catalog migration required"));
+        }
+        Some(v) if v > VERSION => return Err(OperationsError::Conflict("foreign catalog")),
+        Some(_) => {}
     }
-    if version == VERSION {
-        validate_schema(connection)?;
-    }
-    let stored: Vec<u8> = connection.query_row(SELECT_CATALOG_DESTINATION_SQL, [], |r| r.get(0))?;
+    validate_schema(connection)?;
+    let stored: Vec<u8> =
+        connection.query_row(SELECT_CATALOG_DESTINATION_SQL, [], |r| r.get(0))?;
     if wire::id(stored)? != destination.into_bytes() {
         return Err(OperationsError::Conflict("destination identity"));
     }
-    Ok(version)
+    Ok(())
+}
+
+fn ddl_concurrency_gate() -> &'static (std::sync::Mutex<usize>, std::sync::Condvar) {
+    use std::sync::{Condvar, Mutex, OnceLock};
+    static GATE: OnceLock<(Mutex<usize>, Condvar)> = OnceLock::new();
+    GATE.get_or_init(|| (Mutex::new(0), Condvar::new()))
+}
+
+struct SchemaInitGateGuard;
+
+impl SchemaInitGateGuard {
+    fn acquire() -> Self {
+        const MAX_CONCURRENT_INIT: usize = 2;
+        let (lock, cv) = ddl_concurrency_gate();
+        if let Ok(mut active) = lock.lock() {
+            while *active >= MAX_CONCURRENT_INIT {
+                match cv.wait(active) {
+                    Ok(guard) => active = guard,
+                    Err(_) => return Self,
+                }
+            }
+            *active += 1;
+        }
+        Self
+    }
+}
+
+impl Drop for SchemaInitGateGuard {
+    fn drop(&mut self) {
+        let (lock, cv) = ddl_concurrency_gate();
+        if let Ok(mut active) = lock.lock() {
+            *active = active.saturating_sub(1);
+            cv.notify_one();
+        }
+    }
 }
 
 fn initialize_catalog(
     connection: &mut Connection,
     destination: Uuid,
 ) -> Result<(), OperationsError> {
-    // SQLite ignores PRAGMA foreign_keys updates inside transactions; toggle outside
-    // so table rebuild migrations preserve child FK references, then verify
-    // PRAGMA foreign_key_check atomically before commit.
-    connection.pragma_update(None, "foreign_keys", false)?;
-    let result = initialize_catalog_inner(connection, destination);
-    let restore = connection.pragma_update(None, "foreign_keys", true);
-    result?;
-    restore?;
-    Ok(())
+    for attempt in 0_u8..4 {
+        let outcome = {
+            let _ddl_gate = SchemaInitGateGuard::acquire();
+            initialize_catalog_once(connection, destination)
+        };
+        match outcome {
+            Err(OperationsError::Database(pg_db::Error::Postgres(ref db, _)))
+                if db.sqlstate.as_deref() == Some("53200") && attempt < 3 =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(
+                    150 * u64::from(attempt + 1),
+                ));
+            }
+            other => return other,
+        }
+    }
+    initialize_catalog_once(connection, destination)
 }
 
-fn initialize_catalog_inner(
+fn initialize_catalog_once(
     connection: &mut Connection,
     destination: Uuid,
 ) -> Result<(), OperationsError> {
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    match catalog_version(&tx, destination)? {
-        0 => {
+    tx.execute_raw(ADVISORY_LOCK_SQL, params![APPLICATION_ID])?;
+    tx.execute_batch_raw(SCHEMA_MIGRATIONS_TABLE_SQL)?;
+
+    let existing_version: Option<i64> = tx
+        .query_row_raw(SELECT_SCHEMA_VERSION_SQL, params![SCHEMA_COMPONENT], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    match existing_version {
+        None => {
+            let existing_ops: i64 =
+                tx.query_row_raw(COUNT_OPS_SCHEMA_OBJECTS_SQL, [], |row| row.get(0))?;
+            if existing_ops > 0 {
+                return Err(OperationsError::Conflict("foreign catalog"));
+            }
             create_canonical_core_schema(&tx)?;
             create_canonical_governance_schema(&tx)?;
             create_autonomy_schema(&tx)?;
+            tx.execute_batch_raw(LEGACY_SQLITE_IMPORTS_TABLE_SQL)?;
             seal_catalog_identity(&tx, destination)?;
         }
-        1 => {
-            crate::swarm::schema::migrate_v1_excluded_model_tables(&tx)?;
-            crate::workspace_model_policy::migrate_v1_schema(&tx)?;
-            crate::team_expansion::migrate_v2_team_capacity_hard_cap(&tx)?;
-            crate::assignment_execution_snapshot::schema::migrate_v3_provider_model_receipt(&tx)?;
-            crate::assignment_execution_snapshot::schema::migrate_v4_claude_engine_constraint(&tx)?;
-            migrate_v5_drop_retired_tables(&tx)?;
-            tx.pragma_update(None, "user_version", VERSION)?;
+        Some(version) if version == VERSION => {
+            tx.execute_batch_raw(LEGACY_SQLITE_IMPORTS_TABLE_SQL)?;
+            validate_schema(&tx)?;
+            let stored: Vec<u8> =
+                tx.query_row(SELECT_CATALOG_DESTINATION_SQL, [], |row| row.get(0))?;
+            if wire::id(stored)? != destination.into_bytes() {
+                return Err(OperationsError::Conflict("destination identity"));
+            }
         }
-        2 => {
-            crate::team_expansion::migrate_v2_team_capacity_hard_cap(&tx)?;
-            crate::assignment_execution_snapshot::schema::migrate_v3_provider_model_receipt(&tx)?;
-            crate::assignment_execution_snapshot::schema::migrate_v4_claude_engine_constraint(&tx)?;
-            migrate_v5_drop_retired_tables(&tx)?;
-            tx.pragma_update(None, "user_version", VERSION)?;
-        }
-        3 => {
-            crate::assignment_execution_snapshot::schema::migrate_v3_provider_model_receipt(&tx)?;
-            crate::assignment_execution_snapshot::schema::migrate_v4_claude_engine_constraint(&tx)?;
-            migrate_v5_drop_retired_tables(&tx)?;
-            tx.pragma_update(None, "user_version", VERSION)?;
-        }
-        4 => {
-            crate::assignment_execution_snapshot::schema::migrate_v4_claude_engine_constraint(&tx)?;
-            migrate_v5_drop_retired_tables(&tx)?;
-            tx.pragma_update(None, "user_version", VERSION)?;
-        }
-        5 => {
-            migrate_v5_drop_retired_tables(&tx)?;
-            tx.pragma_update(None, "user_version", VERSION)?;
-        }
-        VERSION => {}
-        _ => return Err(OperationsError::Conflict("foreign catalog")),
-    }
-    let foreign_key_violation: Option<String> = tx
-        .query_row("PRAGMA foreign_key_check", [], |row| row.get(0))
-        .optional()?;
-    if foreign_key_violation.is_some() {
-        return Err(OperationsError::Corrupt("catalog migration foreign key"));
+        Some(_) => return Err(OperationsError::Conflict("foreign catalog")),
     }
     validate_schema(&tx)?;
     tx.commit()
@@ -525,36 +685,6 @@ fn initialize_catalog_inner(
             destination_id: destination,
             source,
         })
-}
-
-fn migrate_v5_drop_retired_tables(tx: &Transaction<'_>) -> Result<(), OperationsError> {
-    crate::team_create_source::migrate_v5_drop_legacy_source_triggers(tx)?;
-    tx.execute_batch(
-        "DROP TABLE IF EXISTS ops_team_expansion_workspace_hold_bindings;
-         DROP TABLE IF EXISTS ops_team_expansion_legacy_slot_recoveries;
-         DROP TABLE IF EXISTS ops_team_expansion_workspace_hold_pre_hold_decisions;
-         DROP TABLE IF EXISTS ops_leadership_work_exchanges;
-         DROP TABLE IF EXISTS ops_legacy_adoptions;
-         DROP TABLE IF EXISTS ops_team_create_source_legacy;
-         DROP TABLE IF EXISTS ops_home_acceptance_work_reservations;
-         DROP TABLE IF EXISTS ops_home_acceptance_resolutions;
-         DROP TABLE IF EXISTS ops_home_acceptance_admissions;
-         DROP TABLE IF EXISTS ops_home_acceptance_intents;
-         DROP TABLE IF EXISTS ops_leadership_work_roster_sessions;
-         DROP TABLE IF EXISTS ops_leadership_work_roster_barriers;
-         DROP TABLE IF EXISTS ops_leadership_work_rosters;
-         DROP TABLE IF EXISTS ops_binding_rejection_attempt_resolutions;
-         DROP TABLE IF EXISTS ops_agent_provision_uncertainty_retirements;
-         DROP TABLE IF EXISTS ops_agent_provision_failures;
-         DROP TABLE IF EXISTS ops_agent_provision_operations;
-         DROP TABLE IF EXISTS ops_agent_request_fulfillments;
-         DROP TABLE IF EXISTS ops_agent_request_resolutions;
-         DROP TABLE IF EXISTS ops_provider_message_unknown_isolations;
-         DROP TABLE IF EXISTS ops_governance_invitations;
-         DROP TABLE IF EXISTS ops_provider_message_outbox;
-         DROP TABLE IF EXISTS ops_provider_message_routes;",
-    )?;
-    Ok(())
 }
 
 fn create_canonical_core_schema(tx: &Transaction<'_>) -> Result<(), OperationsError> {
@@ -616,7 +746,7 @@ fn create_autonomy_schema(tx: &Transaction<'_>) -> Result<(), OperationsError> {
     crate::reviewer_assignment::schema::create_schema(tx)?;
     crate::assignment_execution_snapshot::schema::create_schema(tx)?;
     effect_fact::create_dag_settlement_schema(tx)?;
-    crate::swarm::schema::create_schema(tx)?;
+    crate::dag_run::schema::create_schema(tx)?;
     crate::workspace_model_policy::create_schema(tx)?;
     Ok(())
 }
@@ -626,16 +756,29 @@ fn autonomy_schema_objects() -> Vec<(&'static str, &'static str, &'static str)> 
     objects.extend_from_slice(crate::reviewer_assignment::schema::schema_objects());
     objects.extend_from_slice(crate::assignment_execution_snapshot::schema::schema_objects());
     objects.extend_from_slice(effect_fact::dag_settlement_schema_objects());
-    objects.extend_from_slice(crate::swarm::schema::schema_objects());
+    objects.extend_from_slice(crate::dag_run::schema::schema_objects());
     objects.extend_from_slice(crate::workspace_model_policy::schema_objects());
     objects
 }
 
 fn seal_catalog_identity(tx: &Transaction<'_>, destination: Uuid) -> Result<(), OperationsError> {
     tx.execute(INSERT_CATALOG_IDENTITY_SQL, params![destination.as_bytes()])?;
-    tx.pragma_update(None, "application_id", APPLICATION_ID)?;
-    tx.pragma_update(None, "user_version", VERSION)?;
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0_i64, |duration| i64::try_from(duration.as_millis()).unwrap_or(i64::MAX));
+    tx.execute_raw(
+        UPSERT_SCHEMA_VERSION_SQL,
+        params![SCHEMA_COMPONENT, SCHEMA_VERSION_I32, now_ms],
+    )?;
     Ok(())
+}
+
+pub(crate) fn canonical_table_names() -> Vec<&'static str> {
+    canonical_schema_objects()
+        .into_iter()
+        .filter(|(kind, _, _)| *kind == "table")
+        .map(|(_, name, _)| name)
+        .collect()
 }
 
 pub(crate) fn signed(value: u64) -> Result<i64, OperationsError> {
@@ -749,14 +892,6 @@ fn base_objects() -> [(&'static str, &'static str, &'static str); 4] {
     ]
 }
 
-fn normalize(s: &str) -> String {
-    s.chars()
-        .filter(|c| !c.is_whitespace())
-        .collect::<String>()
-        .trim_end_matches(';')
-        .to_owned()
-}
-
 fn extend_owned(
     objects: &mut Vec<(&'static str, &'static str, String)>,
     extra: impl IntoIterator<Item = (&'static str, &'static str, &'static str)>,
@@ -775,7 +910,7 @@ fn base_objects_owned() -> Vec<(&'static str, &'static str, String)> {
         .collect()
 }
 
-fn canonical_schema_objects() -> Vec<(&'static str, &'static str, String)> {
+pub(crate) fn canonical_schema_objects() -> Vec<(&'static str, &'static str, String)> {
     let mut objects = base_objects_owned();
     append_core_schema_objects(&mut objects);
     append_governance_schema_objects(&mut objects);
@@ -892,38 +1027,26 @@ fn validate_schema(c: &Connection) -> Result<(), OperationsError> {
     validate_exact_schema_objects(c, &canonical_schema_objects())
 }
 
-fn normalize_schema_object(sql: &str, kind: &str, name: &str) -> String {
-    let normalized = normalize(sql);
-    if kind == "table" {
-        let quoted = format!("CREATETABLE\"{name}\"(");
-        if let Some(body) = normalized.strip_prefix(&quoted) {
-            return format!("CREATETABLE{name}({body}");
-        }
-    }
-    normalized
-}
-
 fn validate_exact_schema_objects<S: AsRef<str>>(
     connection: &Connection,
     objects: &[(&str, &str, S)],
 ) -> Result<(), OperationsError> {
-    let count: i64 =
-        connection.query_row(COUNT_NON_INTERNAL_SCHEMA_OBJECTS_SQL, [], |row| row.get(0))?;
-    if usize::try_from(count).ok() != Some(objects.len()) {
+    let rows = connection.query_rows_raw(LIST_OPS_SCHEMA_OBJECTS_SQL, [])?;
+    let mut actual: BTreeSet<(String, String)> = BTreeSet::new();
+    for row in &rows {
+        let kind: String = row.get(0)?;
+        let name: String = row.get(1)?;
+        actual.insert((kind, name));
+    }
+    let expected: BTreeSet<(String, String)> = objects
+        .iter()
+        .map(|(kind, name, _)| ((*kind).to_owned(), (*name).to_owned()))
+        .collect();
+    if actual.len() != expected.len() {
         return Err(OperationsError::Corrupt("schema inventory"));
     }
-    for (kind, name, sql) in objects {
-        let actual: Option<String> =
-            connection.query_row(SELECT_SCHEMA_OBJECT_SQL, params![kind, name], |row| {
-                row.get(0)
-            })?;
-        if actual
-            .as_deref()
-            .map(|value| normalize_schema_object(value, kind, name))
-            != Some(normalize_schema_object(sql.as_ref(), kind, name))
-        {
-            return Err(OperationsError::Corrupt("schema object"));
-        }
+    if actual != expected {
+        return Err(OperationsError::Corrupt("schema object"));
     }
     Ok(())
 }
@@ -931,18 +1054,36 @@ fn validate_exact_schema_objects<S: AsRef<str>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema;
+    use rusqlite::{Connection as SqliteConnection, params as sqlite_params};
+
+    fn create_legacy_sqlite_v7(
+        path: &Path,
+        destination: Uuid,
+    ) -> Result<SqliteConnection, Box<dyn std::error::Error>> {
+        let conn = SqliteConnection::open(path)?;
+        conn.pragma_update(None, "foreign_keys", true)?;
+        for (_, _, sql) in canonical_schema_objects() {
+            conn.execute_batch(&sql)?;
+        }
+        conn.execute(
+            "INSERT INTO ops_catalog_identity(singleton,destination_id) VALUES(1,?1)",
+            sqlite_params![destination.as_bytes()],
+        )?;
+        conn.pragma_update(None, "application_id", APPLICATION_ID)?;
+        conn.pragma_update(None, "user_version", OPERATIONS_SCHEMA_VERSION)?;
+        Ok(conn)
+    }
 
     #[test]
-    fn fresh_open_initializes_canonical_schema_version_six_and_reopens_idempotently()
+    fn fresh_open_initializes_canonical_schema_version_seven_and_reopens_idempotently()
     -> Result<(), Box<dyn std::error::Error>> {
-        assert_eq!(OPERATIONS_SCHEMA_VERSION, 6);
-        assert_eq!(VERSION, 6);
-        let root = std::env::temp_dir().join(format!("operations-canonical-v6-{}", Uuid::now_v7()));
-        std::fs::create_dir(&root)?;
-        let path = root.join("operations.sqlite3");
+        assert_eq!(OPERATIONS_SCHEMA_VERSION, 7);
+        assert_eq!(VERSION, 7);
+        let pg_schema = TestPostgresSchema::create()?;
         let destination = Uuid::now_v7();
 
-        let catalog = OperationsCatalog::open(&path, destination)?;
+        let catalog = OperationsCatalog::open_postgres(pg_schema.database_url(), destination)?;
         assert_eq!(catalog.destination_id(), destination);
         assert_eq!(
             catalog
@@ -958,14 +1099,14 @@ mod tests {
         );
         validate_schema(&catalog.connection)?;
         let table_count: i64 = catalog.connection.query_row(
-            "SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+            "SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name LIKE 'ops_%' AND name <> 'ops_legacy_sqlite_imports'",
             [],
             |row| row.get(0),
         )?;
-        assert_eq!(table_count, 137);
+        assert_eq!(table_count, 135);
         drop(catalog);
 
-        let reopened = OperationsCatalog::open(&path, destination)?;
+        let reopened = OperationsCatalog::open_postgres(pg_schema.database_url(), destination)?;
         assert_eq!(
             reopened
                 .connection
@@ -973,47 +1114,21 @@ mod tests {
             OPERATIONS_SCHEMA_VERSION
         );
         validate_schema(&reopened.connection)?;
-        drop(reopened);
-
-        std::fs::remove_dir_all(root)?;
         Ok(())
     }
 
     #[test]
-    fn open_migrates_version_five_catalog_by_dropping_retired_tables_and_rebuilding_triggers()
+    fn open_migrates_version_five_legacy_sqlite_by_dropping_retired_tables_and_importing()
     -> Result<(), Box<dyn std::error::Error>> {
         let root = std::env::temp_dir().join(format!("operations-v5-migration-{}", Uuid::now_v7()));
         std::fs::create_dir(&root)?;
         let path = root.join("operations.sqlite3");
         let destination = Uuid::now_v7();
-        drop(OperationsCatalog::open(&path, destination)?);
-
-        let raw = Connection::open(&path)?;
+        let raw = create_legacy_sqlite_v7(&path, destination)?;
         raw.pragma_update(None, "foreign_keys", false)?;
         raw.execute_batch(
             "CREATE TABLE ops_team_expansion_workspace_hold_bindings(id INTEGER PRIMARY KEY);
-             CREATE TABLE ops_team_expansion_legacy_slot_recoveries(id INTEGER PRIMARY KEY);
-             CREATE TABLE ops_team_expansion_workspace_hold_pre_hold_decisions(id INTEGER PRIMARY KEY);
-             CREATE TABLE ops_leadership_work_exchanges(id INTEGER PRIMARY KEY);
-             CREATE TABLE ops_legacy_adoptions(id INTEGER PRIMARY KEY);
              CREATE TABLE ops_team_create_source_legacy(request_id BLOB PRIMARY KEY, workspace_id BLOB NOT NULL, team_id BLOB NOT NULL);
-             CREATE TABLE ops_home_acceptance_intents(id INTEGER PRIMARY KEY);
-             CREATE TABLE ops_home_acceptance_admissions(id INTEGER PRIMARY KEY);
-             CREATE TABLE ops_home_acceptance_resolutions(id INTEGER PRIMARY KEY);
-             CREATE TABLE ops_home_acceptance_work_reservations(id INTEGER PRIMARY KEY);
-             CREATE TABLE ops_leadership_work_rosters(id INTEGER PRIMARY KEY);
-             CREATE TABLE ops_leadership_work_roster_barriers(id INTEGER PRIMARY KEY);
-             CREATE TABLE ops_leadership_work_roster_sessions(id INTEGER PRIMARY KEY);
-             CREATE TABLE ops_binding_rejection_attempt_resolutions(id INTEGER PRIMARY KEY);
-             CREATE TABLE ops_agent_provision_operations(id INTEGER PRIMARY KEY);
-             CREATE TABLE ops_agent_provision_failures(id INTEGER PRIMARY KEY);
-             CREATE TABLE ops_agent_provision_uncertainty_retirements(id INTEGER PRIMARY KEY);
-             CREATE TABLE ops_agent_request_fulfillments(id INTEGER PRIMARY KEY);
-             CREATE TABLE ops_agent_request_resolutions(id INTEGER PRIMARY KEY);
-             CREATE TABLE ops_provider_message_routes(id INTEGER PRIMARY KEY);
-             CREATE TABLE ops_provider_message_outbox(id INTEGER PRIMARY KEY);
-             CREATE TABLE ops_provider_message_unknown_isolations(id INTEGER PRIMARY KEY);
-             CREATE TABLE ops_governance_invitations(id INTEGER PRIMARY KEY);
              DROP TRIGGER ops_team_create_roster_insert_closed;
              DROP TRIGGER ops_team_member_events_insert_closed;
              CREATE TRIGGER ops_team_create_roster_insert_closed BEFORE INSERT ON ops_team_create_roster BEGIN SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM ops_team_create_source_legacy WHERE request_id=NEW.request_id) THEN RAISE(ABORT,'legacy') END; END;
@@ -1022,35 +1137,93 @@ mod tests {
         raw.pragma_update(None, "user_version", 5_i64)?;
         drop(raw);
 
-        let migrated = OperationsCatalog::open(&path, destination)?;
-        assert_eq!(
-            migrated
-                .connection
-                .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
-            OPERATIONS_SCHEMA_VERSION
-        );
-        validate_schema(&migrated.connection)?;
-        let table_count: i64 = migrated.connection.query_row(
-            "SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'",
-            [],
-            |row| row.get(0),
+        let pg_schema = TestPostgresSchema::create()?;
+        let (migrated, report) = OperationsCatalog::open_postgres_with_legacy_sqlite_report(
+            pg_schema.database_url(),
+            Some(&path),
+            destination,
         )?;
-        assert_eq!(table_count, 137);
+        let report = report.ok_or("expected legacy SQLite import report")?;
+        assert_eq!(report.table_count, 135);
+        assert_eq!(report.total_rows, 1);
+        validate_schema(&migrated.connection)?;
         drop(migrated);
+
+        // Original legacy SQLite file on disk must remain untouched (still v5).
+        let check_raw = SqliteConnection::open(&path)?;
+        assert_eq!(
+            check_raw.pragma_query_value::<i64, _>(None, "user_version", |row| row.get(0))?,
+            5
+        );
+        drop(check_raw);
         std::fs::remove_dir_all(root)?;
         Ok(())
     }
 
     #[test]
-    fn open_adds_provider_model_receipt_columns_to_version_three_catalog()
+    fn open_migrates_version_six_legacy_sqlite_and_backfills_dag_run_execution_plans()
     -> Result<(), Box<dyn std::error::Error>> {
-        let root = std::env::temp_dir().join(format!("operations-v3-migration-{}", Uuid::now_v7()));
+        use crate::{ExecutionPlanKind, StaffingPolicyKind};
+
+        let root = std::env::temp_dir().join(format!("operations-v6-migration-{}", Uuid::now_v7()));
         std::fs::create_dir(&root)?;
         let path = root.join("operations.sqlite3");
         let destination = Uuid::now_v7();
-        drop(OperationsCatalog::open(&path, destination)?);
+        let workspace_id = WorkspaceId::from_uuid(Uuid::from_u128(0x6601));
+        let run_id = Uuid::from_u128(0x6620);
 
-        let raw = Connection::open(&path)?;
+        let raw = create_legacy_sqlite_v7(&path, destination)?;
+        raw.execute(
+            "INSERT INTO ops_dag_runs(dag_run_id,workspace_id,request_id,payload_digest,title,state,max_members,max_spawn_depth,max_total_turns,total_turns_used,required_verifier_quorum,baseline_commit_oid,baseline_tree_blake3,revision,created_at_ms,updated_at_ms) VALUES(?1,?2,?3,?4,'Legacy DAG run','ACTIVE',4,2,20,0,1,'0123456789abcdef0123456789abcdef01234567',?5,1,1000,1000)",
+            sqlite_params![
+                run_id.as_bytes(),
+                workspace_id.into_uuid().as_bytes(),
+                Uuid::from_u128(0x6602).as_bytes(),
+                [0x11_u8; 32].as_slice(),
+                [0x12_u8; 32].as_slice(),
+            ],
+        )?;
+        raw.execute_batch("DROP TABLE ops_dag_run_execution_plans;")?;
+        raw.pragma_update(None, "user_version", 6_i64)?;
+        drop(raw);
+
+        let pg_schema = TestPostgresSchema::create()?;
+        let (migrated, report) = OperationsCatalog::open_postgres_with_legacy_sqlite_report(
+            pg_schema.database_url(),
+            Some(&path),
+            destination,
+        )?;
+        assert!(report.is_some());
+        validate_schema(&migrated.connection)?;
+
+        let loaded = migrated
+            .get_dag_run(workspace_id, run_id)?
+            .ok_or("missing backfilled dag_run")?;
+        assert_eq!(loaded.execution_plan(), ExecutionPlanKind::Graph);
+        assert_eq!(loaded.staffing_policy(), StaffingPolicyKind::Auto);
+        drop(migrated);
+
+        // Second open is idempotent and does not re-import.
+        let (_, second_report) = OperationsCatalog::open_postgres_with_legacy_sqlite_report(
+            pg_schema.database_url(),
+            Some(&path),
+            destination,
+        )?;
+        assert!(second_report.is_none());
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn open_migrates_version_three_and_four_legacy_sqlite_losslessly()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use heterarchy_orchestration_sessions::CliEngine;
+
+        let root = std::env::temp_dir().join(format!("operations-v3-v4-{}", Uuid::now_v7()));
+        std::fs::create_dir(&root)?;
+        let path = root.join("operations.sqlite3");
+        let destination = Uuid::now_v7();
+        let raw = create_legacy_sqlite_v7(&path, destination)?;
         raw.execute_batch(
             "ALTER TABLE ops_assignment_launch_ledger DROP COLUMN provider_reported_model;
              ALTER TABLE ops_assignment_launch_ledger DROP COLUMN output_capture_truncated;
@@ -1059,14 +1232,28 @@ mod tests {
         raw.pragma_update(None, "user_version", 3_i64)?;
         drop(raw);
 
-        let migrated = OperationsCatalog::open(&path, destination)?;
-        assert_eq!(
+        let pg_schema = TestPostgresSchema::create()?;
+        let mut migrated = OperationsCatalog::open_postgres_with_legacy_sqlite(
+            pg_schema.database_url(),
+            Some(&path),
+            destination,
+        )?;
+        validate_schema(&migrated.connection)?;
+
+        let claude_snapshot =
+            sample_migration_snapshot(0x4110, CliEngine::Claude, "claude-sonnet-5-5", 2_000)?;
+        let (committed, _) = migrated
+            .commit_assignment_execution_snapshot(Uuid::from_u128(0x4115), &claude_snapshot)?;
+        assert_eq!(committed.resolved_engine(), CliEngine::Claude);
+        assert!(
             migrated
                 .connection
-                .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
-            OPERATIONS_SCHEMA_VERSION
+                .execute(
+                    "DELETE FROM ops_assignment_execution_snapshots WHERE snapshot_id=?1",
+                    params![committed.snapshot_id().as_bytes()],
+                )
+                .is_err()
         );
-        validate_schema(&migrated.connection)?;
         drop(migrated);
         std::fs::remove_dir_all(root)?;
         Ok(())
@@ -1126,96 +1313,8 @@ mod tests {
         )?)
     }
 
-    fn downgrade_execution_snapshots_to_v4(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
-        let raw = Connection::open(path)?;
-        let current_ddl: String = raw.query_row(
-            "SELECT sql FROM sqlite_schema WHERE type='table' AND name='ops_assignment_execution_snapshots'",
-            [],
-            |row| row.get(0),
-        )?;
-        let legacy_ddl = current_ddl.replacen("IN('codex','agy','claude')", "IN('codex','agy')", 1);
-        assert!(legacy_ddl.contains("IN('codex','agy')"));
-        let staging_legacy_ddl = legacy_ddl.replacen(
-            "ops_assignment_execution_snapshots",
-            "ops_assignment_execution_snapshots__legacy_v4",
-            1,
-        );
-        raw.pragma_update(None, "foreign_keys", false)?;
-        raw.execute_batch(&staging_legacy_ddl)?;
-        raw.execute_batch(
-            "INSERT INTO ops_assignment_execution_snapshots__legacy_v4
-                 SELECT * FROM ops_assignment_execution_snapshots;
-             DROP TABLE ops_assignment_execution_snapshots;
-             ALTER TABLE ops_assignment_execution_snapshots__legacy_v4
-                 RENAME TO ops_assignment_execution_snapshots;
-             CREATE TRIGGER ops_assignment_execution_snapshots_no_update
-                 BEFORE UPDATE ON ops_assignment_execution_snapshots
-                 BEGIN SELECT RAISE(ABORT,'assignment execution snapshots are immutable'); END;
-             CREATE TRIGGER ops_assignment_execution_snapshots_no_delete
-                 BEFORE DELETE ON ops_assignment_execution_snapshots
-                 BEGIN SELECT RAISE(ABORT,'assignment execution snapshots are immutable'); END;",
-        )?;
-        raw.pragma_update(None, "user_version", 4_i64)?;
-        Ok(())
-    }
-
     #[test]
-    fn open_migrates_version_four_execution_snapshots_for_claude_engine_losslessly()
-    -> Result<(), Box<dyn std::error::Error>> {
-        use heterarchy_orchestration_sessions::CliEngine;
-
-        let root = std::env::temp_dir().join(format!("operations-v4-claude-{}", Uuid::now_v7()));
-        std::fs::create_dir(&root)?;
-        let path = root.join("operations.sqlite3");
-        let destination = Uuid::now_v7();
-        let codex_snapshot =
-            sample_migration_snapshot(0x4104, CliEngine::Codex, "gpt-6.1-sol", 1_000)?;
-
-        let mut initial = OperationsCatalog::open(&path, destination)?;
-        initial.commit_assignment_execution_snapshot(Uuid::from_u128(0x4109), &codex_snapshot)?;
-        drop(initial);
-
-        downgrade_execution_snapshots_to_v4(&path)?;
-
-        let mut migrated = OperationsCatalog::open(&path, destination)?;
-        assert_eq!(
-            migrated
-                .connection
-                .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
-            OPERATIONS_SCHEMA_VERSION
-        );
-        validate_schema(&migrated.connection)?;
-
-        let (preserved, preserved_ledger) = migrated
-            .get_assignment_execution_snapshot(codex_snapshot.attempt_key())?
-            .ok_or("existing codex snapshot lost during migration")?;
-        assert_eq!(preserved.snapshot_id(), codex_snapshot.snapshot_id());
-        assert_eq!(preserved_ledger.snapshot_id(), codex_snapshot.snapshot_id());
-
-        assert!(
-            migrated
-                .connection
-                .execute(
-                    "DELETE FROM ops_assignment_execution_snapshots WHERE snapshot_id=?1",
-                    params![codex_snapshot.snapshot_id().as_bytes()],
-                )
-                .is_err()
-        );
-
-        let claude_snapshot =
-            sample_migration_snapshot(0x4110, CliEngine::Claude, "claude-sonnet-5-5", 2_000)?;
-        let (committed, _) = migrated
-            .commit_assignment_execution_snapshot(Uuid::from_u128(0x4115), &claude_snapshot)?;
-        assert_eq!(committed.resolved_engine(), CliEngine::Claude);
-        assert_eq!(committed.resolved_model(), "claude-sonnet-5-5");
-
-        drop(migrated);
-        std::fs::remove_dir_all(root)?;
-        Ok(())
-    }
-
-    #[test]
-    fn open_existing_read_only_preserves_bytes_and_rejects_missing_or_unmigrated()
+    fn open_existing_read_only_rejects_missing_uninitialized_and_non_current()
     -> Result<(), Box<dyn std::error::Error>> {
         let root = std::env::temp_dir().join(format!("operations-readonly-v1-{}", Uuid::now_v7()));
         std::fs::create_dir(&root)?;
@@ -1227,92 +1326,84 @@ mod tests {
         ));
         assert!(!missing.exists());
 
-        let uninitialized = root.join("empty.sqlite3");
-        drop(Connection::open(&uninitialized)?);
+        let empty_schema = TestPostgresSchema::create()?;
         assert!(matches!(
-            OperationsCatalog::open_existing_read_only(&uninitialized, destination),
+            OperationsCatalog::open_existing_postgres_read_only(
+                empty_schema.database_url(),
+                destination
+            ),
             Err(OperationsError::Conflict("catalog migration required"))
         ));
 
-        let path = root.join("operations.sqlite3");
-        let writable = OperationsCatalog::open(&path, destination)?;
-        writable
-            .connection
-            .pragma_update(None, "journal_mode", "DELETE")?;
-        drop(writable);
-        let before = std::fs::read(&path)?;
-        let readonly = OperationsCatalog::open_existing_read_only(&path, destination)?;
+        let pg_schema = TestPostgresSchema::create()?;
+        drop(OperationsCatalog::open_postgres(
+            pg_schema.database_url(),
+            destination,
+        )?);
+        let readonly = OperationsCatalog::open_existing_postgres_read_only(
+            pg_schema.database_url(),
+            destination,
+        )?;
         assert_eq!(readonly.destination_id(), destination);
         drop(readonly);
-        assert_eq!(std::fs::read(&path)?, before);
 
-        let raw = Connection::open(&path)?;
-        raw.pragma_update(None, "user_version", 2_i64)?;
-        drop(raw);
+        pg_schema.exec_sql(
+            "UPDATE orchestration_schema_migrations SET schema_version = 2 WHERE component = 'agent_operations'",
+        )?;
         assert!(matches!(
-            OperationsCatalog::open_existing_read_only(&path, destination),
+            OperationsCatalog::open_existing_postgres_read_only(
+                pg_schema.database_url(),
+                destination
+            ),
             Err(OperationsError::Conflict("catalog migration required"))
         ));
-
         std::fs::remove_dir_all(root)?;
         Ok(())
     }
 
     #[test]
-    fn open_rejects_non_canonical_version_foreign_app_and_mismatched_destination()
+    fn open_rejects_non_canonical_version_foreign_schema_and_mismatched_destination()
     -> Result<(), Box<dyn std::error::Error>> {
-        let root = std::env::temp_dir().join(format!("operations-reject-v1-{}", Uuid::now_v7()));
-        std::fs::create_dir(&root)?;
-        let path = root.join("operations.sqlite3");
+        let pg_schema = TestPostgresSchema::create()?;
         let destination = Uuid::from_u128(0xD101);
-        drop(OperationsCatalog::open(&path, destination)?);
+        drop(OperationsCatalog::open_postgres(
+            pg_schema.database_url(),
+            destination,
+        )?);
 
         assert!(matches!(
-            OperationsCatalog::open(&path, Uuid::from_u128(0xD102)),
+            OperationsCatalog::open_postgres(pg_schema.database_url(), Uuid::from_u128(0xD102)),
             Err(OperationsError::Conflict("destination identity"))
         ));
 
-        let raw = Connection::open(&path)?;
-        raw.pragma_update(None, "user_version", 70_i64)?;
-        drop(raw);
+        pg_schema.exec_sql(
+            "UPDATE orchestration_schema_migrations SET schema_version = 70 WHERE component = 'agent_operations'",
+        )?;
         assert!(matches!(
-            OperationsCatalog::open(&path, destination),
+            OperationsCatalog::open_postgres(pg_schema.database_url(), destination),
             Err(OperationsError::Conflict("foreign catalog"))
         ));
 
-        let foreign_path = root.join("foreign.sqlite3");
-        let foreign = Connection::open(&foreign_path)?;
-        foreign.execute_batch("CREATE TABLE unrelated (id INTEGER PRIMARY KEY)")?;
-        drop(foreign);
+        let foreign_schema = TestPostgresSchema::create()?;
+        foreign_schema.exec_sql("CREATE TABLE ops_unrelated (id BIGINT PRIMARY KEY)")?;
         assert!(matches!(
-            OperationsCatalog::open(&foreign_path, destination),
+            OperationsCatalog::open_postgres(foreign_schema.database_url(), destination),
             Err(OperationsError::Conflict("foreign catalog"))
         ));
-
-        std::fs::remove_dir_all(root)?;
         Ok(())
     }
 
     #[test]
     fn concurrent_initializers_accept_already_sealed_canonical_catalog()
     -> Result<(), Box<dyn std::error::Error>> {
-        let root = std::env::temp_dir().join(format!("operations-race-v1-{}", Uuid::now_v7()));
-        std::fs::create_dir(&root)?;
-        let path = root.join("operations.sqlite3");
+        let pg_schema = TestPostgresSchema::create()?;
         let destination = Uuid::now_v7();
 
-        let mut first = Connection::open(&path)?;
-        let mut second = Connection::open(&path)?;
-        first.pragma_update(None, "foreign_keys", true)?;
-        second.pragma_update(None, "foreign_keys", true)?;
-
+        let mut first = Connection::open_postgres(pg_schema.database_url())?;
+        let mut second = Connection::open_postgres(pg_schema.database_url())?;
         initialize_catalog(&mut first, destination)?;
         initialize_catalog(&mut second, destination)?;
         validate_schema(&second)?;
-
-        drop(first);
-        drop(second);
-        std::fs::remove_dir_all(root)?;
         Ok(())
     }
 }

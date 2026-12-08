@@ -1,6 +1,10 @@
 [workspace]
 members = [
     "xtask",
+    "crates/heterarchy-contracts",
+    "crates/heterarchy-execution-substrate",
+    "crates/heterarchy-dag-engine",
+    "crates/heterarchy-discussion-engine",
     "crates/heterarchy-orchestration-policy",
     "crates/heterarchy-orchestration-auth",
     "crates/heterarchy-orchestration-sessions",
@@ -8,6 +12,7 @@ members = [
     "crates/heterarchy-orchestration-operations",
     "crates/heterarchy-orchestration-runtime",
     "crates/heterarchy-orchestration-backend",
+    "crates/heterarchy-orchestration-client",
 ]
 resolver = "3"
 
@@ -38,7 +43,7 @@ tokio = { version = "1.53.1", default-features = false, features = ["macros", "n
 tokio-util = { version = "0.7.19", default-features = false, features = ["rt"] }
 tracing = { version = "0.1.44", default-features = false, features = ["std", "attributes"] }
 tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["fmt", "json"] }
-uuid = { version = "=1.25.0", features = ["v7"] }
+uuid = { version = "=1.25.0", features = ["v5", "v7"] }
 
 [patch.crates-io]
 heterarchy-orchestration-policy = { path = "crates/heterarchy-orchestration-policy" }
