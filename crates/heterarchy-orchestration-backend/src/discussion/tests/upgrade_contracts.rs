@@ -47,9 +47,8 @@ async fn ac03_ac04_frozen_bundle_resume_digest_stability_rejection_and_fork_cont
     })
     .await?;
 
-    let pg_schema = heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema::create()?;
-    let database_url =
-        heterarchy_orchestration_auth::PostgresDatabaseUrl::parse(pg_schema.database_url())?;
+    let pg_url = DiscussionStore::database_url_for_test(dir.path())?;
+    let database_url = heterarchy_orchestration_auth::PostgresDatabaseUrl::parse(&pg_url)?;
     let catalog = McpTokenCatalog::open(&database_url)?;
     let (tokens, _worker) = McpTokenWorker::start(McpTokenService::new([0x24; 32], catalog))?;
     let issued = tokens.issue(McpTokenIssueRequest::new(
@@ -59,7 +58,7 @@ async fn ac03_ac04_frozen_bundle_resume_digest_stability_rejection_and_fork_cont
     let principal = AuthenticatedPrincipal::DirectToken(DirectTokenId::from_uuid(
         issued.metadata().id().into_uuid(),
     ));
-    let runtime = OrchestrationRuntime::open(dir.path(), pg_schema.database_url())?
+    let runtime = OrchestrationRuntime::open(dir.path(), &pg_url)?
         .with_operator_policy(OperatorPolicy::new(vec![principal])?);
     let proc_runner =
         heterarchy_orchestration_runtime::execution_supervisor::LocalProcessRunner::new(

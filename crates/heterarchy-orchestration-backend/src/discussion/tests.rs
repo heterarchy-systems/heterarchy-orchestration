@@ -668,7 +668,6 @@ async fn collect_sse_until_done(
 
 struct DiscussionBackendGuard {
     _worker: McpTokenWorker<McpTokenCatalog>,
-    _pg_schema: heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema,
 }
 
 async fn start_backend(
@@ -682,9 +681,8 @@ async fn start_backend(
     CancellationToken,
     tokio::task::JoinHandle<std::io::Result<()>>,
 )> {
-    let pg_schema = heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema::create()?;
-    let database_url =
-        heterarchy_orchestration_auth::PostgresDatabaseUrl::parse(pg_schema.database_url())?;
+    let pg_url = DiscussionStore::database_url_for_test(dir)?;
+    let database_url = heterarchy_orchestration_auth::PostgresDatabaseUrl::parse(&pg_url)?;
     let catalog = McpTokenCatalog::open(&database_url)?;
     let (tokens, worker) = McpTokenWorker::start(McpTokenService::new([0x24; 32], catalog))?;
     let issued = tokens.issue(McpTokenIssueRequest::new(
@@ -694,7 +692,7 @@ async fn start_backend(
     let principal = AuthenticatedPrincipal::DirectToken(DirectTokenId::from_uuid(
         issued.metadata().id().into_uuid(),
     ));
-    let runtime = OrchestrationRuntime::open(dir, pg_schema.database_url())?
+    let runtime = OrchestrationRuntime::open(dir, &pg_url)?
         .with_operator_policy(OperatorPolicy::new(vec![principal])?);
     let mut state = BackendState::new(runtime, Arc::new(RealtimeHub::new()));
     if let Some(addr) = runner_addr {
@@ -720,10 +718,7 @@ async fn start_backend(
         addr,
         issued.reveal().as_str().to_owned(),
         state,
-        DiscussionBackendGuard {
-            _worker: worker,
-            _pg_schema: pg_schema,
-        },
+        DiscussionBackendGuard { _worker: worker },
         shutdown,
         server,
     ))
@@ -3105,9 +3100,8 @@ async fn deep_preset_create_payload_over_512kib_succeeds_within_4mib_body_limit(
 #[tokio::test]
 async fn discussion_routes_reject_authenticated_non_operator_with_403() -> TestResult {
     let dir = TempDir::create("discussion-operator-authz")?;
-    let pg_schema = heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema::create()?;
-    let database_url =
-        heterarchy_orchestration_auth::PostgresDatabaseUrl::parse(pg_schema.database_url())?;
+    let pg_url = DiscussionStore::database_url_for_test(dir.path())?;
+    let database_url = heterarchy_orchestration_auth::PostgresDatabaseUrl::parse(&pg_url)?;
     let catalog = McpTokenCatalog::open(&database_url)?;
     let (tokens, _worker) = McpTokenWorker::start(McpTokenService::new([0x25; 32], catalog))?;
     let operator_issued = tokens.issue(McpTokenIssueRequest::new(
@@ -3121,7 +3115,7 @@ async fn discussion_routes_reject_authenticated_non_operator_with_403() -> TestR
     let operator_principal = AuthenticatedPrincipal::DirectToken(DirectTokenId::from_uuid(
         operator_issued.metadata().id().into_uuid(),
     ));
-    let runtime = OrchestrationRuntime::open(dir.path(), pg_schema.database_url())?
+    let runtime = OrchestrationRuntime::open(dir.path(), &pg_url)?
         .with_operator_policy(OperatorPolicy::new(vec![operator_principal])?);
     let state = BackendState::new(runtime, Arc::new(RealtimeHub::new()));
     state.discussion_manager.warm_up().await;
