@@ -6,6 +6,7 @@
 //! under the profiles-before-operations lock order. Authorization (local
 //! operator only in this slice) stays with the transport.
 
+mod mission;
 mod staffing;
 
 use heterarchy_orchestration_operations::OperationsCatalog;

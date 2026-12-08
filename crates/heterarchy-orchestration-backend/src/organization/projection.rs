@@ -48,7 +48,9 @@ const fn capacity_wire(capacity: OrganizationCapacity) -> OrganizationCapacityWi
     }
 }
 
-fn leadership_wire(leadership: &OrganizationTeamLeadership) -> OrganizationTeamLeadershipWire {
+pub(super) fn leadership_wire(
+    leadership: &OrganizationTeamLeadership,
+) -> OrganizationTeamLeadershipWire {
     let leader = leadership.leader();
     OrganizationTeamLeadershipWire {
         state: leadership.state().as_str().to_owned(),

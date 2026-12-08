@@ -4,6 +4,7 @@
 //! envelope with Organization-specific codes; malformed identities fail with
 //! `INVALID_IDENTITY` before any catalog work.
 
+mod mission;
 mod projection;
 
 use axum::{
@@ -57,6 +58,7 @@ pub(crate) fn routes() -> Router<BackendState> {
             "/internal/v1/organizations/{organization_id}/teams/{team_id}/retire",
             post(retire_team),
         )
+        .merge(mission::routes())
 }
 
 /// Status, code and message of one Organization domain rejection.
@@ -144,6 +146,7 @@ pub(crate) const fn error_parts(
             "INVALID_INPUT",
             "The Organization input violates a bounded contract.",
         ),
+        OrganizationError::Mission(rejection) => mission::error_parts(*rejection),
         OrganizationError::Operations(_) => (
             StatusCode::SERVICE_UNAVAILABLE,
             "ORCHESTRATION_UNAVAILABLE",

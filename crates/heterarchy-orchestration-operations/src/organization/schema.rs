@@ -107,14 +107,22 @@ pub(crate) const fn schema_objects() -> &'static [(&'static str, &'static str, &
     ]
 }
 
+/// Canonical Mission tables, index and triggers. They follow
+/// [`schema_objects`], whose tables they reference.
+pub(crate) const fn mission_schema_objects() -> &'static [(&'static str, &'static str, &'static str)]
+{
+    super::mission::schema::schema_objects()
+}
+
 pub(crate) fn create_schema(transaction: &Transaction<'_>) -> Result<(), OperationsError> {
     for &(_, _, sql) in schema_objects() {
         transaction.execute_batch(sql)?;
     }
-    Ok(())
+    super::mission::schema::create_schema(transaction)
 }
 
-/// Create the Organization tables in an existing version-7 catalog.
+/// Create the Organization and Mission objects in an existing version-7
+/// catalog.
 pub(crate) fn ensure_pg_sidecar_tables(
     transaction: &Transaction<'_>,
 ) -> Result<(), OperationsError> {
@@ -128,5 +136,5 @@ pub(crate) fn ensure_pg_sidecar_tables(
     ] {
         transaction.execute_batch(sql)?;
     }
-    Ok(())
+    super::mission::schema::ensure_pg_sidecar_objects(transaction)
 }

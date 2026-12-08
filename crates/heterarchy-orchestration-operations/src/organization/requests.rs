@@ -35,6 +35,16 @@ pub(super) enum OrganizationOperation {
     AddTeamMember,
     RemoveTeamMember,
     RetireTeam,
+    CreateMission,
+    CloseMission,
+    PublishPlan,
+    StartPlan,
+    RecordSubmission,
+    RecordVerdict,
+    RecordCandidateResponse,
+    RecordCandidateEvidence,
+    EvaluateDisposition,
+    Replan,
 }
 
 impl OrganizationOperation {
@@ -45,6 +55,16 @@ impl OrganizationOperation {
             Self::AddTeamMember => "ADD_TEAM_MEMBER",
             Self::RemoveTeamMember => "REMOVE_TEAM_MEMBER",
             Self::RetireTeam => "RETIRE_TEAM",
+            Self::CreateMission => "CREATE_MISSION",
+            Self::CloseMission => "CLOSE_MISSION",
+            Self::PublishPlan => "PUBLISH_PLAN",
+            Self::StartPlan => "START_PLAN",
+            Self::RecordSubmission => "RECORD_SUBMISSION",
+            Self::RecordVerdict => "RECORD_VERDICT",
+            Self::RecordCandidateResponse => "RECORD_CANDIDATE_RESPONSE",
+            Self::RecordCandidateEvidence => "RECORD_CANDIDATE_EVIDENCE",
+            Self::EvaluateDisposition => "EVALUATE_DISPOSITION",
+            Self::Replan => "REPLAN",
         }
     }
 
@@ -58,6 +78,16 @@ impl OrganizationOperation {
             "ADD_TEAM_MEMBER" => Ok(Self::AddTeamMember),
             "REMOVE_TEAM_MEMBER" => Ok(Self::RemoveTeamMember),
             "RETIRE_TEAM" => Ok(Self::RetireTeam),
+            "CREATE_MISSION" => Ok(Self::CreateMission),
+            "CLOSE_MISSION" => Ok(Self::CloseMission),
+            "PUBLISH_PLAN" => Ok(Self::PublishPlan),
+            "START_PLAN" => Ok(Self::StartPlan),
+            "RECORD_SUBMISSION" => Ok(Self::RecordSubmission),
+            "RECORD_VERDICT" => Ok(Self::RecordVerdict),
+            "RECORD_CANDIDATE_RESPONSE" => Ok(Self::RecordCandidateResponse),
+            "RECORD_CANDIDATE_EVIDENCE" => Ok(Self::RecordCandidateEvidence),
+            "EVALUATE_DISPOSITION" => Ok(Self::EvaluateDisposition),
+            "REPLAN" => Ok(Self::Replan),
             _ => Err(OperationsError::Corrupt("organization request operation")),
         }
     }
@@ -82,6 +112,11 @@ impl PayloadDigest {
     }
 
     pub(super) fn number(&mut self, value: u64) -> &mut Self {
+        self.0.update(value.to_le_bytes());
+        self
+    }
+
+    pub(super) fn signed(&mut self, value: i64) -> &mut Self {
         self.0.update(value.to_le_bytes());
         self
     }

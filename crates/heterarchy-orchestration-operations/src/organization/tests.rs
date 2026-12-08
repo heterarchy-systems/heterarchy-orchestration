@@ -14,17 +14,17 @@ use crate::{
     TeamMembershipState, TeamRosterMemberInput, TeamState,
 };
 
-type TestResult = Result<(), Box<dyn Error>>;
+pub(super) type TestResult = Result<(), Box<dyn Error>>;
 
 const DESTINATION_ID: Uuid = Uuid::from_u128(0x9200_0000_0001);
 const ORCHESTRATOR: u128 = 0xA0;
 
-struct TempCatalog {
+pub(super) struct TempCatalog {
     dir: PathBuf,
 }
 
 impl TempCatalog {
-    fn open() -> Result<(Self, OperationsCatalog), Box<dyn Error>> {
+    pub(super) fn open() -> Result<(Self, OperationsCatalog), Box<dyn Error>> {
         let dir = std::env::temp_dir().join(format!("organization-ops-test-{}", Uuid::now_v7()));
         std::fs::create_dir_all(&dir)?;
         let catalog = OperationsCatalog::open(&dir.join("operations.sqlite3"), DESTINATION_ID)?;
@@ -38,11 +38,11 @@ impl Drop for TempCatalog {
     }
 }
 
-fn profile(seed: u128) -> Result<AgentProfileId, Box<dyn Error>> {
+pub(super) fn profile(seed: u128) -> Result<AgentProfileId, Box<dyn Error>> {
     Ok(AgentProfileId::from_uuid(Uuid::from_u128(0xF000 + seed))?)
 }
 
-fn at(ms: i64) -> Result<TimestampMillis, Box<dyn Error>> {
+pub(super) fn at(ms: i64) -> Result<TimestampMillis, Box<dyn Error>> {
     TimestampMillis::new(ms).map_err(|_| "timestamp".into())
 }
 
@@ -50,7 +50,7 @@ fn org_id(seed: u128) -> Result<OrganizationId, Box<dyn Error>> {
     Ok(OrganizationId::from_uuid(Uuid::from_u128(0x0E00 + seed))?)
 }
 
-fn create_org(
+pub(super) fn create_org(
     catalog: &mut OperationsCatalog,
     seed: u128,
 ) -> Result<OrganizationRecord, Box<dyn Error>> {
@@ -77,7 +77,7 @@ fn members(seeds: &[u128]) -> Result<Vec<OrganizationTeamMemberInput>, Box<dyn E
         .collect()
 }
 
-fn team_cmd(
+pub(super) fn team_cmd(
     organization_id: OrganizationId,
     team_seed: u128,
     max_members: u8,
@@ -113,7 +113,7 @@ fn add_cmd(
     })
 }
 
-fn retire_cmd(
+pub(super) fn retire_cmd(
     view: &OrganizationTeamView,
     request_seed: u128,
 ) -> Result<RetireOrganizationTeamCommand, Box<dyn Error>> {
@@ -318,10 +318,11 @@ fn membership_mutations_fence_revision_and_replay_current_projection() -> TestRe
         Err(OrganizationError::TeamMemberCapReached)
     ));
 
-    // Seat a Team Leader directly; elections are outside this slice.
+    // Seat a Team Leader directly; elections are outside this slice, and a
+    // MERIT_SELECTED seat now needs its recorded merit disposition.
     let departing = added.team.members()[0].participation_id();
     catalog.connection.execute(
-        "UPDATE ops_org_team_leadership SET state='ACTIVE',leader_participation_id=?3,revision=2,basis='MERIT_SELECTED' WHERE organization_id=?1 AND team_id=?2",
+        "UPDATE ops_org_team_leadership SET state='ACTIVE',leader_participation_id=?3,revision=2,basis='SUCCESSOR' WHERE organization_id=?1 AND team_id=?2",
         params![
             org.into_uuid().as_bytes(),
             added.team.team().team_id().as_bytes(),
@@ -429,7 +430,7 @@ fn native_team_is_readable_through_legacy_reads_but_not_legacy_mutable() -> Test
     Ok(())
 }
 
-fn create_run(
+pub(super) fn create_run(
     catalog: &mut OperationsCatalog,
     workspace_id: WorkspaceId,
     seed: u128,
@@ -452,7 +453,7 @@ fn create_run(
     Ok(run.dag_run_id())
 }
 
-fn bind_cmd(
+pub(super) fn bind_cmd(
     dag_run_id: Uuid,
     run_workspace_id: WorkspaceId,
     organization: &OrganizationRecord,

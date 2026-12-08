@@ -406,6 +406,8 @@ pub enum OrganizationError {
     #[error("invalid organization input: {0}")]
     InvalidInput(&'static str),
     #[error(transparent)]
+    Mission(#[from] super::mission::OrganizationMissionRejection),
+    #[error(transparent)]
     Operations(#[from] OperationsError),
 }
 

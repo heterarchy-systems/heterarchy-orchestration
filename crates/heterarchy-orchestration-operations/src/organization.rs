@@ -9,6 +9,7 @@
 
 mod authority;
 mod ledger;
+pub mod mission;
 mod registry;
 mod requests;
 pub(crate) mod schema;
