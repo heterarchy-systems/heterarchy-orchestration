@@ -5,7 +5,7 @@
 //! the DAG-run Organization binding and acceptance tables use.
 
 use crate::OperationsError;
-use crate::pg_db::Transaction;
+use crate::pg_db::{Connection, OptionalExtension, Transaction};
 use crate::static_sql::StaticSql;
 
 macro_rules! org_registry_ddl {
@@ -114,15 +114,24 @@ pub(crate) const fn mission_schema_objects() -> &'static [(&'static str, &'stati
     super::mission::schema::schema_objects()
 }
 
+/// Canonical governance (recall and successor election) tables, index and
+/// triggers. They follow [`mission_schema_objects`], whose tables they
+/// reference.
+pub(crate) const fn governance_schema_objects()
+-> &'static [(&'static str, &'static str, &'static str)] {
+    super::governance::schema::schema_objects()
+}
+
 pub(crate) fn create_schema(transaction: &Transaction<'_>) -> Result<(), OperationsError> {
     for &(_, _, sql) in schema_objects() {
         transaction.execute_batch(sql)?;
     }
-    super::mission::schema::create_schema(transaction)
+    super::mission::schema::create_schema(transaction)?;
+    super::governance::schema::create_schema(transaction)
 }
 
-/// Create the Organization and Mission objects in an existing version-7
-/// catalog.
+/// Create the Organization, Mission and governance objects in an existing
+/// version-7 catalog.
 pub(crate) fn ensure_pg_sidecar_tables(
     transaction: &Transaction<'_>,
 ) -> Result<(), OperationsError> {
@@ -136,5 +145,45 @@ pub(crate) fn ensure_pg_sidecar_tables(
     ] {
         transaction.execute_batch(sql)?;
     }
-    super::mission::schema::ensure_pg_sidecar_objects(transaction)
+    super::mission::schema::ensure_pg_sidecar_objects(transaction)?;
+    super::governance::schema::ensure_pg_sidecar_objects(transaction)
+}
+
+/// The installed function body of one named trigger in the current schema.
+const TRIGGER_SOURCE_SQL: &str = "SELECT p.prosrc FROM pg_catalog.pg_trigger tg JOIN pg_catalog.pg_class c ON c.oid=tg.tgrelid JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace JOIN pg_catalog.pg_proc p ON p.oid=tg.tgfoid WHERE n.nspname=current_schema() AND tg.tgname=$1 AND NOT tg.tgisinternal";
+const TRIGGER_BODY_QUOTE: &str = "$ops_trig$";
+
+/// The PL/pgSQL body the translated trigger DDL installs, if the translation
+/// has the expected dollar-quoted form.
+fn expected_trigger_source(sql: &str) -> Option<String> {
+    let translated = crate::pg_db::translate::translate_statement(sql);
+    let (_, rest) = translated.split_once(TRIGGER_BODY_QUOTE)?;
+    let (body, _) = rest.split_once(TRIGGER_BODY_QUOTE)?;
+    Some(body.to_owned())
+}
+
+/// The triggers of `objects` that are missing in the current schema or whose
+/// installed body differs from the current translated DDL, with that DDL.
+/// Re-running the DDL replaces the function and the trigger, so a later body
+/// fix reaches an existing database.
+pub(super) fn stale_triggers(
+    connection: &Connection,
+    objects: &'static [(&'static str, &'static str, &'static str)],
+) -> Result<Vec<(&'static str, &'static str)>, OperationsError> {
+    let mut stale = Vec::new();
+    for &(kind, name, sql) in objects {
+        if kind != "trigger" {
+            continue;
+        }
+        let installed: Option<String> = connection
+            .query_row_raw(TRIGGER_SOURCE_SQL, crate::pg_db::params![name], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        let current = expected_trigger_source(sql);
+        if installed.is_none() || current.is_none() || installed != current {
+            stale.push((name, sql));
+        }
+    }
+    Ok(stale)
 }

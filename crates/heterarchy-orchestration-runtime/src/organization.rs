@@ -6,6 +6,7 @@
 //! under the profiles-before-operations lock order. Authorization (local
 //! operator only in this slice) stays with the transport.
 
+mod governance;
 mod mission;
 mod staffing;
 

@@ -47,6 +47,9 @@ const PG_ONLY_OPTIONAL_TABLES: &[&str] = &[
     "ops_org_mission_candidate_evidence",
     "ops_org_mission_dispositions",
     "ops_org_mission_disposition_members",
+    "ops_org_motions",
+    "ops_org_motion_electorate",
+    "ops_org_motion_ballots",
 ];
 
 /// DDL for the one-time legacy SQLite import sentinel table.
@@ -793,7 +796,7 @@ mod tests {
             dest,
         )?;
         let report = first_report.ok_or("expected initial legacy sqlite import report")?;
-        assert_eq!(report.table_count, 155);
+        assert_eq!(report.table_count, 158);
         assert_eq!(report.total_rows, 3);
         assert_eq!(report.per_table_rows.get("ops_catalog_identity"), Some(&1));
         assert_eq!(report.per_table_rows.get("ops_imports"), Some(&1));

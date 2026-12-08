@@ -7,7 +7,47 @@
 //! scope is resolved once: a registered Organization never falls back to the
 //! session-bound legacy leadership machinery.
 
+/// Closed text enums stored as UPPERCASE labels. The `@projection` form has
+/// no storage decoder, for values that are derived and never stored.
+macro_rules! label_enum {
+    ($(#[$meta:meta])* $name:ident { $($variant:ident => $label:literal),+ $(,)? }) => {
+        label_enum!(@projection $(#[$meta])* $name { $($variant => $label),+ });
+
+        impl $name {
+            pub(in crate::organization) fn decode(value: &str) -> Result<Self, OperationsError> {
+                Self::parse(value).ok_or(OperationsError::Corrupt(stringify!($name)))
+            }
+        }
+    };
+    (@projection $(#[$meta:meta])* $name:ident { $($variant:ident => $label:literal),+ $(,)? }) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum $name {
+            $($variant),+
+        }
+
+        impl $name {
+            #[must_use]
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $label),+
+                }
+            }
+
+            /// Parse an UPPERCASE wire or storage label.
+            #[must_use]
+            pub fn parse(value: &str) -> Option<Self> {
+                match value {
+                    $($label => Some(Self::$variant),)+
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
 mod authority;
+pub mod governance;
 mod ledger;
 pub mod mission;
 mod registry;
@@ -44,6 +84,17 @@ pub use types::{
     OrganizationTeamLeadershipState, OrganizationTeamMemberInput, OrganizationTeamReceipt,
     OrganizationTeamView, RemoveOrganizationTeamMemberCommand, RetireOrganizationTeamCommand,
 };
+
+/// A policy input the service built itself was refused: an invariant
+/// breach, never a client error.
+fn invariant<E>(label: &'static str) -> impl Fn(E) -> OperationsError {
+    move |_| OperationsError::Corrupt(label)
+}
+
+/// A stored, non-negative millisecond time as the policy's unsigned clock.
+fn time(value: i64) -> Result<u64, OperationsError> {
+    u64::try_from(value).map_err(|_| OperationsError::Corrupt("organization time"))
+}
 
 fn commit_read(transaction: Transaction<'_>) -> Result<(), OperationsError> {
     transaction.commit().map_err(OperationsError::Database)

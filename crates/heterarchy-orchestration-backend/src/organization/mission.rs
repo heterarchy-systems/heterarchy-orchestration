@@ -161,7 +161,7 @@ const fn message(rejection: OrganizationMissionRejection) -> &'static str {
 
 type MissionReply = OrganizationReply<OrganizationMissionResponse>;
 
-fn participation(raw: &str) -> Result<WorkspaceParticipationId, ApiError> {
+pub(super) fn participation(raw: &str) -> Result<WorkspaceParticipationId, ApiError> {
     WorkspaceParticipationId::from_uuid(canonical_uuid(raw)?).map_err(|_| ApiError::InvalidIdentity)
 }
 
@@ -170,7 +170,7 @@ fn optional_uuid(raw: Option<&str>) -> Result<Option<Uuid>, ApiError> {
 }
 
 /// The trusted server clock, sampled by Operations after its lock.
-fn trusted_now() -> Result<TimestampMillis, OperationsError> {
+pub(super) fn trusted_now() -> Result<TimestampMillis, OperationsError> {
     current_timestamp_millis()
         .ok()
         .and_then(|now| TimestampMillis::new(now).ok())

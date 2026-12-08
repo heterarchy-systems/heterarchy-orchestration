@@ -408,6 +408,8 @@ pub enum OrganizationError {
     #[error(transparent)]
     Mission(#[from] super::mission::OrganizationMissionRejection),
     #[error(transparent)]
+    Governance(#[from] super::governance::OrganizationGovernanceRejection),
+    #[error(transparent)]
     Operations(#[from] OperationsError),
 }
 

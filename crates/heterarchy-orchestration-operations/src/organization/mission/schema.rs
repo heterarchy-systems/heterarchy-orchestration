@@ -8,7 +8,7 @@
 //! serves both paths. Triggers follow every table they reference.
 
 use crate::OperationsError;
-use crate::pg_db::{Connection, OptionalExtension, Transaction};
+use crate::pg_db::{Connection, Transaction};
 use crate::static_sql::StaticSql;
 
 /// One table DDL in both its canonical and its existing-catalog form.
@@ -492,19 +492,6 @@ pub(in crate::organization) fn create_schema(
     Ok(())
 }
 
-/// The installed function body of one named trigger in the current schema.
-const TRIGGER_SOURCE_SQL: &str = "SELECT p.prosrc FROM pg_catalog.pg_trigger tg JOIN pg_catalog.pg_class c ON c.oid=tg.tgrelid JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace JOIN pg_catalog.pg_proc p ON p.oid=tg.tgfoid WHERE n.nspname=current_schema() AND tg.tgname=$1 AND NOT tg.tgisinternal";
-const TRIGGER_BODY_QUOTE: &str = "$ops_trig$";
-
-/// The PL/pgSQL body the translated trigger DDL installs, if the translation
-/// has the expected dollar-quoted form.
-fn expected_trigger_source(sql: &str) -> Option<String> {
-    let translated = crate::pg_db::translate::translate_statement(sql);
-    let (_, rest) = translated.split_once(TRIGGER_BODY_QUOTE)?;
-    let (body, _) = rest.split_once(TRIGGER_BODY_QUOTE)?;
-    Some(body.to_owned())
-}
-
 /// Create the Mission tables and index in an existing version-7 catalog and
 /// bring every Mission trigger to its current text. A trigger whose
 /// installed body already matches is left untouched, so a second start is a
@@ -528,20 +515,5 @@ pub(in crate::organization) fn ensure_pg_sidecar_objects(
 pub(super) fn stale_triggers(
     connection: &Connection,
 ) -> Result<Vec<(&'static str, &'static str)>, OperationsError> {
-    let mut stale = Vec::new();
-    for &(kind, name, sql) in OBJECTS {
-        if kind != "trigger" {
-            continue;
-        }
-        let installed: Option<String> = connection
-            .query_row_raw(TRIGGER_SOURCE_SQL, crate::pg_db::params![name], |row| {
-                row.get(0)
-            })
-            .optional()?;
-        let current = expected_trigger_source(sql);
-        if installed.is_none() || current.is_none() || installed != current {
-            stale.push((name, sql));
-        }
-    }
-    Ok(stale)
+    super::super::schema::stale_triggers(connection, OBJECTS)
 }

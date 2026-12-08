@@ -45,6 +45,10 @@ pub(super) enum OrganizationOperation {
     RecordCandidateEvidence,
     EvaluateDisposition,
     Replan,
+    OpenRecall,
+    OpenSuccessorElection,
+    RecordBallot,
+    CloseMotion,
 }
 
 impl OrganizationOperation {
@@ -65,6 +69,10 @@ impl OrganizationOperation {
             Self::RecordCandidateEvidence => "RECORD_CANDIDATE_EVIDENCE",
             Self::EvaluateDisposition => "EVALUATE_DISPOSITION",
             Self::Replan => "REPLAN",
+            Self::OpenRecall => "OPEN_RECALL",
+            Self::OpenSuccessorElection => "OPEN_SUCCESSOR_ELECTION",
+            Self::RecordBallot => "RECORD_BALLOT",
+            Self::CloseMotion => "CLOSE_MOTION",
         }
     }
 
@@ -88,6 +96,10 @@ impl OrganizationOperation {
             "RECORD_CANDIDATE_EVIDENCE" => Ok(Self::RecordCandidateEvidence),
             "EVALUATE_DISPOSITION" => Ok(Self::EvaluateDisposition),
             "REPLAN" => Ok(Self::Replan),
+            "OPEN_RECALL" => Ok(Self::OpenRecall),
+            "OPEN_SUCCESSOR_ELECTION" => Ok(Self::OpenSuccessorElection),
+            "RECORD_BALLOT" => Ok(Self::RecordBallot),
+            "CLOSE_MOTION" => Ok(Self::CloseMotion),
             _ => Err(OperationsError::Corrupt("organization request operation")),
         }
     }

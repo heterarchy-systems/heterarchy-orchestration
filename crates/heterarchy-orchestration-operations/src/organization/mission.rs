@@ -18,10 +18,13 @@ mod plan;
 mod projection;
 pub(super) mod schema;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 mod types;
 
+use std::collections::BTreeMap;
+
 use forge_domain::TimestampMillis;
+use heterarchy_orchestration_policy::performance::PerformanceEvaluation;
 use heterarchy_orchestration_sessions::AgentProfileId;
 use uuid::Uuid;
 
@@ -73,21 +76,23 @@ const fn rejected(rejection: OrganizationMissionRejection) -> OrganizationError 
     OrganizationError::Mission(rejection)
 }
 
-fn decode_uuid(raw: Vec<u8>) -> Result<Uuid, OperationsError> {
+pub(super) fn decode_uuid(raw: Vec<u8>) -> Result<Uuid, OperationsError> {
     Ok(Uuid::from_bytes(crate::wire::id(raw)?))
 }
 
-fn decode_participation(raw: Vec<u8>) -> Result<WorkspaceParticipationId, OperationsError> {
+pub(super) fn decode_participation(
+    raw: Vec<u8>,
+) -> Result<WorkspaceParticipationId, OperationsError> {
     WorkspaceParticipationId::from_uuid(decode_uuid(raw)?)
         .map_err(|_| OperationsError::Corrupt("organization mission participation"))
 }
 
-fn decode_profile(raw: Vec<u8>) -> Result<AgentProfileId, OperationsError> {
+pub(super) fn decode_profile(raw: Vec<u8>) -> Result<AgentProfileId, OperationsError> {
     AgentProfileId::from_uuid(decode_uuid(raw)?)
         .map_err(|_| OperationsError::Corrupt("organization mission profile"))
 }
 
-fn decode_count(value: i64, label: &'static str) -> Result<u64, OperationsError> {
+pub(super) fn decode_count(value: i64, label: &'static str) -> Result<u64, OperationsError> {
     u64::try_from(value).map_err(|_| OperationsError::Corrupt(label))
 }
 
@@ -154,8 +159,19 @@ impl OperationsCatalog {
     }
 }
 
+/// Per-assignee performance of the plan of `mission_id`, recomputed from its
+/// stored facts through the one slice-2 mapping.
+pub(super) fn plan_performances(
+    connection: &Connection,
+    mission_id: Uuid,
+) -> Result<BTreeMap<WorkspaceParticipationId, PerformanceEvaluation>, OperationsError> {
+    let plan = plan::load_plan(connection, mission_id)?
+        .ok_or(OperationsError::Corrupt("organization mission plan"))?;
+    evaluation::assignee_performances(&facts::load_plan_facts(connection, plan)?)
+}
+
 /// Reads accept a registered Organization in any state, like the ledger.
-fn require_registered(
+pub(super) fn require_registered(
     connection: &Connection,
     organization_id: OrganizationId,
 ) -> Result<(), OrganizationError> {
@@ -207,7 +223,7 @@ fn validate_text(
     Ok(())
 }
 
-fn require_id(value: Uuid, label: &'static str) -> Result<(), OrganizationError> {
+pub(super) fn require_id(value: Uuid, label: &'static str) -> Result<(), OrganizationError> {
     if value.is_nil() {
         return Err(OrganizationError::InvalidInput(label));
     }

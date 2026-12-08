@@ -318,17 +318,11 @@ fn membership_mutations_fence_revision_and_replay_current_projection() -> TestRe
         Err(OrganizationError::TeamMemberCapReached)
     ));
 
-    // Seat a Team Leader directly; elections are outside this slice, and a
-    // MERIT_SELECTED seat now needs its recorded merit disposition.
+    // Removing a member who is not the leader keeps the leadership row. A
+    // leader is seated only by a recorded merit selection or an elected
+    // successor, so the leader-removal path (VACATED) is covered through
+    // real seats by the Mission and governance tests.
     let departing = added.team.members()[0].participation_id();
-    catalog.connection.execute(
-        "UPDATE ops_org_team_leadership SET state='ACTIVE',leader_participation_id=?3,revision=2,basis='SUCCESSOR' WHERE organization_id=?1 AND team_id=?2",
-        params![
-            org.into_uuid().as_bytes(),
-            added.team.team().team_id().as_bytes(),
-            departing.into_uuid().as_bytes()
-        ],
-    )?;
     let remove = RemoveOrganizationTeamMemberCommand {
         request_id: Uuid::from_u128(0x6_0001),
         organization_id: org,
@@ -339,13 +333,7 @@ fn membership_mutations_fence_revision_and_replay_current_projection() -> TestRe
     };
     let removed = catalog.remove_organization_team_member(&remove)?;
     assert_eq!(removed.team.members().len(), 2);
-    let leadership = removed.team.leadership();
-    assert_eq!(
-        leadership.state(),
-        OrganizationTeamLeadershipState::Leaderless
-    );
-    assert_eq!(leadership.basis(), OrganizationTeamLeadershipBasis::Vacated);
-    assert_eq!(leadership.revision(), 3);
+    assert_eq!(removed.team.leadership(), added.team.leadership());
     assert!(
         removed
             .team

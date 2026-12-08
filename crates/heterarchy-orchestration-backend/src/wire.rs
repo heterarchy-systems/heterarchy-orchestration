@@ -20,6 +20,7 @@ pub mod node_chat;
 pub mod node_team;
 pub mod operations_import;
 pub mod organization;
+pub mod organization_governance;
 pub mod organization_mission;
 pub mod participation;
 pub mod reviewer_participation;

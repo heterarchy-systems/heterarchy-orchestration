@@ -4,6 +4,7 @@
 //! envelope with Organization-specific codes; malformed identities fail with
 //! `INVALID_IDENTITY` before any catalog work.
 
+mod governance;
 mod mission;
 mod projection;
 
@@ -59,6 +60,7 @@ pub(crate) fn routes() -> Router<BackendState> {
             post(retire_team),
         )
         .merge(mission::routes())
+        .merge(governance::routes())
 }
 
 /// Status, code and message of one Organization domain rejection.
@@ -147,6 +149,7 @@ pub(crate) const fn error_parts(
             "The Organization input violates a bounded contract.",
         ),
         OrganizationError::Mission(rejection) => mission::error_parts(*rejection),
+        OrganizationError::Governance(rejection) => governance::error_parts(*rejection),
         OrganizationError::Operations(_) => (
             StatusCode::SERVICE_UNAVAILABLE,
             "ORCHESTRATION_UNAVAILABLE",

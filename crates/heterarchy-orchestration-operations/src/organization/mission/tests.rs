@@ -22,22 +22,22 @@ use crate::{
 
 type Outcome = Result<OrganizationMissionReceipt, OrganizationError>;
 
-const CREATED_AT: i64 = 10_000;
-const STARTED_AT: i64 = 11_000;
-const T1: i64 = 20_000;
-const AFTER_T1: i64 = 21_000;
-const T2: i64 = 30_000;
+pub(in crate::organization) const CREATED_AT: i64 = 10_000;
+pub(in crate::organization) const STARTED_AT: i64 = 11_000;
+pub(in crate::organization) const T1: i64 = 20_000;
+pub(in crate::organization) const AFTER_T1: i64 = 21_000;
+pub(in crate::organization) const T2: i64 = 30_000;
 
-fn mission_id(seed: u128) -> Uuid {
+pub(in crate::organization) fn mission_id(seed: u128) -> Uuid {
     Uuid::from_u128(0xC_0000 + seed)
 }
-fn plan_id(seed: u128) -> Uuid {
+pub(in crate::organization) fn plan_id(seed: u128) -> Uuid {
     Uuid::from_u128(0xD_0000 + seed)
 }
-fn obligation_id(seed: u128) -> Uuid {
+pub(in crate::organization) fn obligation_id(seed: u128) -> Uuid {
     Uuid::from_u128(0xB_0000 + seed)
 }
-fn submission_id(seed: u128) -> Uuid {
+pub(in crate::organization) fn submission_id(seed: u128) -> Uuid {
     Uuid::from_u128(0xE_0000 + seed)
 }
 
@@ -48,11 +48,15 @@ const fn rejection(outcome: &Outcome) -> Option<OrganizationMissionRejection> {
     }
 }
 
-fn plan_of(receipt: &OrganizationMissionReceipt) -> Result<&MissionPlanView, Box<dyn Error>> {
+pub(in crate::organization) fn plan_of(
+    receipt: &OrganizationMissionReceipt,
+) -> Result<&MissionPlanView, Box<dyn Error>> {
     receipt.mission.plan.as_ref().ok_or_else(|| "plan".into())
 }
 
-fn latest(receipt: &OrganizationMissionReceipt) -> Result<&MissionDispositionView, Box<dyn Error>> {
+pub(in crate::organization) fn latest(
+    receipt: &OrganizationMissionReceipt,
+) -> Result<&MissionDispositionView, Box<dyn Error>> {
     plan_of(receipt)?
         .dispositions
         .last()
@@ -60,20 +64,33 @@ fn latest(receipt: &OrganizationMissionReceipt) -> Result<&MissionDispositionVie
 }
 
 /// One Organization with Team 1 of members 1, 2 and 3 (cap 6).
-struct Fixture {
+pub(in crate::organization) struct Fixture {
     _guard: TempCatalog,
-    catalog: OperationsCatalog,
-    organization: OrganizationRecord,
-    team: OrganizationTeamView,
-    next_request: u128,
+    pub(in crate::organization) catalog: OperationsCatalog,
+    pub(in crate::organization) organization: OrganizationRecord,
+    pub(in crate::organization) team: OrganizationTeamView,
+    pub(in crate::organization) next_request: u128,
 }
 
 impl Fixture {
-    fn open() -> Result<Self, Box<dyn Error>> {
+    pub(in crate::organization) fn open() -> Result<Self, Box<dyn Error>> {
+        Self::open_with(6, &[1, 2, 3])
+    }
+
+    /// Team 1 of the given member seeds and cap, formed at 2 000 ms.
+    pub(in crate::organization) fn open_with(
+        max_members: u8,
+        members: &[u128],
+    ) -> Result<Self, Box<dyn Error>> {
         let (guard, mut catalog) = TempCatalog::open()?;
         let organization = create_org(&mut catalog, 1)?;
         let team = catalog
-            .create_organization_team(&team_cmd(organization.organization_id(), 1, 6, &[1, 2, 3])?)?
+            .create_organization_team(&team_cmd(
+                organization.organization_id(),
+                1,
+                max_members,
+                members,
+            )?)?
             .team;
         Ok(Self {
             _guard: guard,
@@ -84,7 +101,10 @@ impl Fixture {
         })
     }
 
-    fn member(&self, seed: u128) -> Result<WorkspaceParticipationId, Box<dyn Error>> {
+    pub(in crate::organization) fn member(
+        &self,
+        seed: u128,
+    ) -> Result<WorkspaceParticipationId, Box<dyn Error>> {
         let profile = profile(seed)?.into_uuid();
         self.team
             .members()
@@ -94,11 +114,11 @@ impl Fixture {
             .ok_or_else(|| "member".into())
     }
 
-    fn orchestrator(&self) -> WorkspaceParticipationId {
+    pub(in crate::organization) fn orchestrator(&self) -> WorkspaceParticipationId {
         self.organization.orchestrator_participation_id()
     }
 
-    fn request(
+    pub(in crate::organization) fn request(
         &mut self,
         mission: Uuid,
         command: OrganizationMissionCommand,
@@ -113,18 +133,30 @@ impl Fixture {
         }
     }
 
-    fn send(&mut self, request: &OrganizationMissionRequest, now_ms: i64) -> Outcome {
+    pub(in crate::organization) fn send(
+        &mut self,
+        request: &OrganizationMissionRequest,
+        now_ms: i64,
+    ) -> Outcome {
         self.catalog.execute_organization_mission(request, move || {
             TimestampMillis::new(now_ms).map_err(|_| OperationsError::Bounds("test clock"))
         })
     }
 
-    fn run(&mut self, mission: Uuid, command: OrganizationMissionCommand, now_ms: i64) -> Outcome {
+    pub(in crate::organization) fn run(
+        &mut self,
+        mission: Uuid,
+        command: OrganizationMissionCommand,
+        now_ms: i64,
+    ) -> Outcome {
         let request = self.request(mission, command);
         self.send(&request, now_ms)
     }
 
-    fn view(&self, mission: Uuid) -> Result<OrganizationMissionView, OrganizationError> {
+    pub(in crate::organization) fn view(
+        &self,
+        mission: Uuid,
+    ) -> Result<OrganizationMissionView, OrganizationError> {
         self.catalog.organization_mission(
             self.organization.organization_id(),
             self.team.team().team_id(),
@@ -132,7 +164,7 @@ impl Fixture {
         )
     }
 
-    fn create(&mut self, mission: u128) -> Outcome {
+    pub(in crate::organization) fn create(&mut self, mission: u128) -> Outcome {
         self.run(
             mission_id(mission),
             OrganizationMissionCommand::Create {
@@ -144,7 +176,7 @@ impl Fixture {
 
     /// Plan `plan` of `mission`: `(obligation, assignee, weight)` triples and
     /// candidate member seeds.
-    fn plan(
+    pub(in crate::organization) fn plan(
         &self,
         plan: u128,
         expected_plan_revision: u64,
@@ -174,7 +206,11 @@ impl Fixture {
         })
     }
 
-    fn publish(&mut self, mission: u128, publish: PublishMissionPlan) -> Outcome {
+    pub(in crate::organization) fn publish(
+        &mut self,
+        mission: u128,
+        publish: PublishMissionPlan,
+    ) -> Outcome {
         self.run(
             mission_id(mission),
             OrganizationMissionCommand::PublishPlan(publish),
@@ -182,7 +218,12 @@ impl Fixture {
         )
     }
 
-    fn start(&mut self, mission: u128, revision: u64, now_ms: i64) -> Outcome {
+    pub(in crate::organization) fn start(
+        &mut self,
+        mission: u128,
+        revision: u64,
+        now_ms: i64,
+    ) -> Outcome {
         self.run(
             mission_id(mission),
             OrganizationMissionCommand::StartPlan {
@@ -193,7 +234,7 @@ impl Fixture {
     }
 
     /// Create, publish revision 1 and start `mission`.
-    fn started(
+    pub(in crate::organization) fn started(
         &mut self,
         mission: u128,
         obligations: &[(u128, u128, u64)],
@@ -205,7 +246,7 @@ impl Fixture {
         Ok(self.start(mission, 1, STARTED_AT)?)
     }
 
-    fn submit(
+    pub(in crate::organization) fn submit(
         &mut self,
         mission: u128,
         submission: u128,
@@ -224,7 +265,7 @@ impl Fixture {
         )
     }
 
-    fn verdict(
+    pub(in crate::organization) fn verdict(
         &mut self,
         mission: u128,
         obligation: u128,
@@ -250,7 +291,7 @@ impl Fixture {
     }
 
     /// Submit on time and have the Orchestrator accept it.
-    fn accepted(&mut self, mission: u128, obligation: u128) -> Outcome {
+    pub(in crate::organization) fn accepted(&mut self, mission: u128, obligation: u128) -> Outcome {
         self.submit(mission, obligation, obligation, STARTED_AT)?;
         let verifier = self.orchestrator();
         self.verdict(
@@ -265,7 +306,11 @@ impl Fixture {
         )
     }
 
-    fn unfulfilled(&mut self, mission: u128, obligation: u128) -> Outcome {
+    pub(in crate::organization) fn unfulfilled(
+        &mut self,
+        mission: u128,
+        obligation: u128,
+    ) -> Outcome {
         let verifier = self.orchestrator();
         self.verdict(
             mission,
@@ -277,7 +322,7 @@ impl Fixture {
         )
     }
 
-    fn respond(
+    pub(in crate::organization) fn respond(
         &mut self,
         mission: u128,
         member: u128,
@@ -296,7 +341,12 @@ impl Fixture {
         )
     }
 
-    fn evidence(&mut self, mission: u128, member: u128, kind: MissionEvidenceKind) -> Outcome {
+    pub(in crate::organization) fn evidence(
+        &mut self,
+        mission: u128,
+        member: u128,
+        kind: MissionEvidenceKind,
+    ) -> Outcome {
         let participation_id = self
             .member(member)
             .map_err(|_| OrganizationError::MemberNotFound)?;
@@ -317,7 +367,11 @@ impl Fixture {
     }
 
     /// Both evidence kinds for every listed candidate.
-    fn qualify(&mut self, mission: u128, members: &[u128]) -> TestResult {
+    pub(in crate::organization) fn qualify(
+        &mut self,
+        mission: u128,
+        members: &[u128],
+    ) -> TestResult {
         for member in members {
             self.evidence(mission, *member, MissionEvidenceKind::SubstantiveWork)?;
             self.evidence(mission, *member, MissionEvidenceKind::Qualification)?;
@@ -325,7 +379,7 @@ impl Fixture {
         Ok(())
     }
 
-    fn evaluate_with(
+    pub(in crate::organization) fn evaluate_with(
         &mut self,
         mission: u128,
         fact_revision: u64,
@@ -348,7 +402,7 @@ impl Fixture {
     }
 
     /// Evaluate at T2 against the current fact and leadership revisions.
-    fn evaluate(
+    pub(in crate::organization) fn evaluate(
         &mut self,
         mission: u128,
         revalidated: Option<Vec<WorkspaceParticipationId>>,
@@ -359,7 +413,7 @@ impl Fixture {
         Ok(self.evaluate_with(mission, fact_revision, leadership, revalidated, T2)?)
     }
 
-    fn leadership(
+    pub(in crate::organization) fn leadership(
         &self,
     ) -> Result<super::super::types::OrganizationTeamLeadership, Box<dyn Error>> {
         Ok(self
@@ -371,7 +425,7 @@ impl Fixture {
             .leadership)
     }
 
-    fn remove(&mut self, member: u128) -> TestResult {
+    pub(in crate::organization) fn remove(&mut self, member: u128) -> TestResult {
         let participation_id = self.member(member)?;
         self.next_request += 1;
         let current = self.catalog.organization_team_staffing_snapshot(
@@ -581,32 +635,24 @@ fn publish_checks_candidates_roster_and_initial_leadership_and_versions_by_revis
     assert_eq!(plan_of(&republished)?.obligations.len(), 2);
 
     // Candidates need the initial LEADERLESS/CREATED leadership; a
-    // performance-only plan does not.
-    let team_bytes = fx.team.team().team_id();
-    let org_bytes = fx.organization.organization_id().into_uuid();
-    let leader = fx.member(3)?;
-    for (state, basis, leader) in [
-        ("ACTIVE", "SUCCESSOR", Some(leader)),
-        ("LEADERLESS", "VACATED", None),
-    ] {
-        fx.catalog.connection.execute(
-            "UPDATE ops_org_team_leadership SET state=?3,leader_participation_id=?4,basis=?5,revision=revision+1 WHERE organization_id=?1 AND team_id=?2",
-            params![
-                org_bytes.as_bytes(),
-                team_bytes.as_bytes(),
-                state,
-                leader.map(|leader| leader.into_uuid().into_bytes()),
-                basis
-            ],
-        )?;
-        let with_candidates = fx.plan(1, 2, &[(1, 1, 1)], &[1])?;
-        assert_eq!(
-            rejection(&fx.publish(1, with_candidates)),
-            Some(OrganizationMissionRejection::InitialMeritNotApplicable)
-        );
-    }
-    let performance_only = fx.plan(1, 2, &[(1, 1, 1)], &[])?;
-    assert_eq!(plan_of(&fx.publish(1, performance_only)?)?.revision, 3);
+    // performance-only plan does not. A merit leader who is then removed
+    // leaves the Team VACATED, which only the successor election refills.
+    let mut vacated = Fixture::open()?;
+    ready_for_selection(&mut vacated)?;
+    vacated.evaluate(1, None)?;
+    vacated.remove(1)?;
+    assert_eq!(
+        vacated.leadership()?.basis(),
+        OrganizationTeamLeadershipBasis::Vacated
+    );
+    vacated.create(2)?;
+    let with_candidates = vacated.plan(9, 0, &[(9, 2, 1)], &[2])?;
+    assert_eq!(
+        rejection(&vacated.publish(2, with_candidates)),
+        Some(OrganizationMissionRejection::InitialMeritNotApplicable)
+    );
+    let performance_only = vacated.plan(9, 0, &[(9, 2, 1)], &[])?;
+    assert_eq!(plan_of(&vacated.publish(2, performance_only)?)?.revision, 1);
     Ok(())
 }
 

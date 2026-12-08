@@ -36,44 +36,6 @@ pub const MAX_PLAN_HORIZON_MS: i64 = 366 * 24 * 60 * 60 * 1_000;
 /// Newest Missions returned by one Team Mission list read.
 pub const MAX_MISSIONS_PER_READ: usize = 32;
 
-/// Closed text enums stored as UPPERCASE labels.
-macro_rules! label_enum {
-    ($(#[$meta:meta])* $name:ident { $($variant:ident => $label:literal),+ $(,)? }) => {
-        label_enum!(@projection $(#[$meta])* $name { $($variant => $label),+ });
-
-        impl $name {
-            pub(in crate::organization) fn decode(value: &str) -> Result<Self, OperationsError> {
-                Self::parse(value).ok_or(OperationsError::Corrupt(stringify!($name)))
-            }
-        }
-    };
-    (@projection $(#[$meta:meta])* $name:ident { $($variant:ident => $label:literal),+ $(,)? }) => {
-        $(#[$meta])*
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        pub enum $name {
-            $($variant),+
-        }
-
-        impl $name {
-            #[must_use]
-            pub const fn as_str(self) -> &'static str {
-                match self {
-                    $(Self::$variant => $label),+
-                }
-            }
-
-            /// Parse an UPPERCASE wire or storage label.
-            #[must_use]
-            pub fn parse(value: &str) -> Option<Self> {
-                match value {
-                    $($label => Some(Self::$variant),)+
-                    _ => None,
-                }
-            }
-        }
-    };
-}
-
 label_enum!(MissionState { Open => "OPEN", Closed => "CLOSED" });
 
 label_enum!(MissionCloseReason {

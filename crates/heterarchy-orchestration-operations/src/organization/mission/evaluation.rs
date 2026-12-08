@@ -23,6 +23,7 @@ use crate::{OperationsError, TeamMemberRecord, WorkspaceParticipationId};
 use super::super::types::{
     OrganizationError, OrganizationTeamLeadershipBasis, OrganizationTeamLeadershipState,
 };
+use super::super::{invariant, time};
 use super::facts::{PlanFacts, load_plan_facts};
 use super::plan::{PlanRow, close_row, require_started_plan};
 use super::types::{
@@ -58,14 +59,6 @@ const END_PLAN_SQL: &str = crate::static_sql::StaticSql::dml(
     "UPDATE ops_org_mission_plans SET state=?2 WHERE plan_id=?1 AND state='STARTED'",
 )
 .as_str();
-
-fn invariant(label: &'static str) -> impl Fn(OrganizationGovernanceError) -> OperationsError {
-    move |_| OperationsError::Corrupt(label)
-}
-
-fn time(value: i64) -> Result<u64, OperationsError> {
-    u64::try_from(value).map_err(|_| OperationsError::Corrupt("organization mission time"))
-}
 
 /// Per-assignee performance of a plan with cutoff and due time T1: the
 /// current verdict maps to `Accepted` at the cited submission's time, to
