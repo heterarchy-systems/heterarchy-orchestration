@@ -92,6 +92,10 @@ pub(crate) const fn schema_objects() -> &'static [(&'static str, &'static str, &
             "ops_dag_run_verdicts_no_delete",
             DAG_RUN_VERDICTS_NO_DELETE_SQL,
         ),
+        // Rollback note: the schema inventory is exact, so a binary that predates run
+        // acceptance criteria refuses a database holding these two tables. Rolling back to such
+        // a binary requires dropping `ops_dag_run_acceptance_criteria` and
+        // `ops_dag_run_criterion_observations` first (their rows are lost).
         (
             "table",
             "ops_dag_run_acceptance_criteria",

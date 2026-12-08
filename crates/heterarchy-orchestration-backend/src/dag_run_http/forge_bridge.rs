@@ -403,7 +403,8 @@ pub(super) async fn forge_converge_dag_run(
 }
 
 /// `POST /v1/workspaces/{workspace_id}/dag-runs/{dag_run_id}/forge-settle`:
-/// Verifies the adversarial `Verifier` quorum gate before calling Forge `dag_run_settle`,
+/// Verifies the adversarial `Verifier` quorum gate and the run acceptance criteria before
+/// calling Forge `dag_run_settle`,
 /// settles the run durably in Orchestration, optionally syncs `DAG_RUN_SETTLED_KIND = 6`
 /// from Forge's outbox, and optionally purges ephemeral DAG-run worktrees.
 #[allow(clippy::too_many_lines)]
@@ -773,6 +774,14 @@ fn preflight_forge_settle(
         }
         Err(err) => return Ok(Err(err)),
     };
+    // Forge `dag_run_settle` is irreversible, so the Orchestration acceptance gate that
+    // `settle_dag_run` applies afterwards must already pass here.
+    if run.state() == DagRunState::CandidateReady
+        && let Err(err) =
+            runtime.verify_dag_run_acceptance_criteria_met(workspace_id, dag_run_id)?
+    {
+        return Ok(Err(err));
+    }
     Ok(Ok((run, gate)))
 }
 

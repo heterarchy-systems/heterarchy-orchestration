@@ -82,7 +82,7 @@ const DEFAULT_DAG_RUN_TITLE: &str = "Heterarchy DAG Run";
 const AUTONOMOUS_COORDINATOR_OBJECTIVE: &str = "\
 You are `@coordinator`, the Stage 1 Graph Coordinator of this Heterarchy DAG run.\n\
 - Inspect the user prompt and repository context (read-only) without mutating files yourself.\n\
-- If the request is purely read-only or requires zero worker file edits, answer directly and include `NO_RECRUITMENT_NEEDED` on its own line.\n\
+- If the request is purely read-only or requires zero worker file edits, answer directly and include `NO_RECRUITMENT_NEEDED` on its own line; never do so when run acceptance criteria are declared, because they must be observed by recruited Verifiers.\n\
 - If an essential product or architecture ambiguity blocks safe execution, request user input using one ```dag-user-decision JSON block and stop.\n\
 - Otherwise decompose the work into disjoint `worker` slices (each starting its `brief` with `OWNED_FILES:` and `OUT_OF_SCOPE:`) plus at least one independent `verifier`, ending your turn with a single ```dag-recruit JSON block.";
 
@@ -131,6 +131,7 @@ struct ValidatedLaunchInput {
     capture_baseline: Option<bool>,
 }
 
+#[allow(clippy::too_many_lines)]
 pub(super) async fn launch_autonomous_dag_run(
     State(state): State<BackendState>,
     Path(workspace_path): Path<String>,
@@ -148,12 +149,15 @@ pub(super) async fn launch_autonomous_dag_run(
     if let Some(replayed_run_id) = state
         .dag_run_drivers
         .lookup_launch_replay(workspace_id.into_uuid(), request_id)
+        && let Ok(requested_criteria) =
+            parse_launch_acceptance_criteria(&request.acceptance_criteria)
         && let Some(replayed_reply) = try_build_launch_replay_response(
             &state,
             principal,
             workspace_id,
             replayed_run_id,
             requested_organization,
+            &requested_criteria,
         )
         .await?
     {
@@ -186,6 +190,7 @@ pub(super) async fn launch_autonomous_dag_run(
             workspace_id,
             run.dag_run_id(),
             validated.organization_id.map(OrganizationId::into_uuid),
+            &validated.acceptance_criteria,
         )
         .await?
         {
@@ -470,13 +475,17 @@ async fn load_driver_control_response(
 
 /// A replay that names an Organization must find the run's Organization
 /// staffing binding; otherwise the earlier launch did not finish binding and
-/// the replay fails closed instead of reporting success.
+/// the replay fails closed instead of reporting success. The replay's request
+/// acceptance criteria are reconciled with the run's stored set before success
+/// is reported (see `reconcile_replayed_acceptance_criteria`); the in-memory
+/// replay shortcut is skipped for invalid criteria, which validation then rejects.
 async fn try_build_launch_replay_response(
     state: &BackendState,
     principal: AuthenticatedPrincipal,
     workspace_id: WorkspaceId,
     dag_run_id: Uuid,
     expected_organization: Option<Uuid>,
+    requested_criteria: &[DagRunAcceptanceCriterion],
 ) -> Result<Option<DagRunReply<LaunchAutonomousDagRunResponse>>, ApiError> {
     let drivers = state.dag_run_drivers.clone();
     let loaded = state
@@ -507,7 +516,20 @@ async fn try_build_launch_replay_response(
         })
         .await?;
     match loaded {
-        Ok(Some(Ok(resp))) => Ok(Some(DagRunReply::Success(StatusCode::OK, resp))),
+        Ok(Some(Ok(resp))) => {
+            if let Err(rejected) = reconcile_replayed_acceptance_criteria(
+                state,
+                principal,
+                workspace_id,
+                dag_run_id,
+                requested_criteria,
+            )
+            .await?
+            {
+                return Ok(Some(rejected));
+            }
+            Ok(Some(DagRunReply::Success(StatusCode::OK, resp)))
+        }
         Ok(Some(Err(()))) => Ok(Some(DagRunReply::DomainRejected(
             StatusCode::CONFLICT,
             DagRunErrorResponse::permanent(
@@ -517,6 +539,61 @@ async fn try_build_launch_replay_response(
         ))),
         Ok(None) => Ok(None),
         Err(err) => map_dag_run_error(err).map(Some),
+    }
+}
+
+/// A launch replay must carry the request acceptance criteria of the run it replays. The
+/// idempotent declare stores them when the original launch stopped between creating the run and
+/// declaring its criteria; any other difference, including a replay without criteria for a run
+/// that has request criteria, is the same conflict as a replay with a different payload.
+async fn reconcile_replayed_acceptance_criteria(
+    state: &BackendState,
+    principal: AuthenticatedPrincipal,
+    workspace_id: WorkspaceId,
+    dag_run_id: Uuid,
+    requested: &[DagRunAcceptanceCriterion],
+) -> Result<Result<(), DagRunReply<LaunchAutonomousDagRunResponse>>, ApiError> {
+    let stored = if requested.is_empty() {
+        state
+            .run_catalog(move |runtime| {
+                runtime.require_operator(principal)?;
+                runtime.list_dag_run_acceptance_criteria(workspace_id, dag_run_id)
+            })
+            .await?
+    } else {
+        let command = DeclareDagRunAcceptanceCriteriaCommand {
+            workspace_id,
+            dag_run_id,
+            source: DagRunAcceptanceCriterionSource::Request,
+            criteria: requested.to_vec(),
+            declared_at_ms: current_timestamp_millis()?,
+        };
+        state
+            .run_operator_mutation(principal, move |runtime| {
+                runtime.declare_dag_run_acceptance_criteria(&command)
+            })
+            .await?
+            .map(|declaration| declaration.criteria().to_vec())
+    };
+    let stored = match stored {
+        Ok(stored) => stored,
+        Err(err) => return map_dag_run_error(err).map(Err),
+    };
+    let stored_request: BTreeMap<&str, &str> = stored
+        .iter()
+        .filter(|record| record.source() == DagRunAcceptanceCriterionSource::Request)
+        .map(|record| (record.criterion_id(), record.text()))
+        .collect();
+    let requested_set: BTreeMap<&str, &str> = requested
+        .iter()
+        .map(|criterion| (criterion.id(), criterion.text()))
+        .collect();
+    let matches = stored_request == requested_set
+        && (requested.is_empty() || stored_request.len() == stored.len());
+    if matches {
+        Ok(Ok(()))
+    } else {
+        Err(ApiError::Runtime(RuntimeError::Conflict))
     }
 }
 
@@ -1342,6 +1419,7 @@ async fn create_forge_backed_launch_run(
                 validated.workspace_id,
                 replay_resp.run.dag_run_id,
                 None,
+                &validated.acceptance_criteria,
             )
             .await?
             {

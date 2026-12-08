@@ -116,6 +116,10 @@ pub(crate) struct DagRunDriverContext {
     pub(crate) base_principal: AuthenticatedPrincipal,
     pub(crate) cancellation: CancellationToken,
     /// Launch request `captureBaseline`; `None` defers to the Coordinator's `dag-recruit` fence.
+    /// Not persisted: a resumed run starts with `None`, so the request's choice is lost and the
+    /// run relies on a baseline already posted as a `[baseline]` event (unless a fresh
+    /// autonomous resume re-reads a Coordinator fence asking for one). Without that event every
+    /// failure counts against the criteria (fails closed).
     pub(crate) capture_baseline: Option<bool>,
     /// `[baseline]` result recovered from durable events when a run is resumed.
     pub(crate) recovered_baseline: Option<String>,

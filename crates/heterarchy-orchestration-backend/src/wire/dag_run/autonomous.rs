@@ -94,6 +94,11 @@ pub struct LaunchAutonomousDagRunRequest {
     )]
     pub reused_roster_names: Vec<String>,
     /// Run-level acceptance criteria; an empty array is the same as omitting the field.
+    /// Each criterion must be observable with a focused command (scoped to the changed
+    /// crates/files, never a blind workspace-wide test run) or by direct inspection of a concrete
+    /// artifact; Verifiers report any other criterion as `unobserved`, which holds the run.
+    /// A replay of the same `requestId` must carry the same criteria set, or it is rejected with
+    /// `409`.
     #[serde(
         default,
         deserialize_with = "deserialize_null_default",
@@ -101,7 +106,9 @@ pub struct LaunchAutonomousDagRunRequest {
     )]
     pub acceptance_criteria: Vec<LaunchAcceptanceCriterionWire>,
     /// Ask one Verifier to record the pre-existing state of criterion checks before Workers run.
-    /// `None` (omitted or `null`) lets the Coordinator decide.
+    /// `None` (omitted or `null`) lets the Coordinator decide through `baseline` in its
+    /// `dag-recruit` block, whether the criteria came from this request or from the Coordinator;
+    /// a run without a Coordinator recruitment turn (Manual roster) treats `None` as `false`.
     #[serde(
         default,
         deserialize_with = "deserialize_null_default",

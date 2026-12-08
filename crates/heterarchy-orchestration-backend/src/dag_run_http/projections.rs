@@ -343,6 +343,15 @@ pub(crate) fn execute_converge_dag_run(
         return Ok(Err(gate_err));
     }
 
+    // Settling also requires every acceptance criterion to be MET; refuse before the
+    // candidate-ready transition so a refusal leaves the run state untouched.
+    if input.target != Some(DagRunConvergenceTarget::CandidateReady)
+        && let Err(acceptance_err) =
+            runtime.verify_dag_run_acceptance_criteria_met(input.workspace_id, input.dag_run_id)?
+    {
+        return Ok(Err(acceptance_err));
+    }
+
     let candidate_run = match runtime.record_dag_run_convergence_candidate(&candidate_cmd)? {
         Ok(run) => run,
         Err(err) => return Ok(Err(err)),

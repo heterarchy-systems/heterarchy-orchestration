@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use forge_domain::{AuthenticatedPrincipal, DirectTokenId, TimestampMillis};
+use forge_domain::{AuthenticatedPrincipal, DirectTokenId, TimestampMillis, WorkspaceId};
 use heterarchy_orchestration_auth::{
     McpTokenCatalog, McpTokenIssueRequest, McpTokenLabel, McpTokenRuntime, McpTokenService,
     McpTokenWorker,
@@ -56,7 +56,10 @@ use heterarchy_orchestration_backend::{
     },
 };
 use heterarchy_orchestration_operations::{
-    BrokerClusterConfig, MAX_SNAPSHOT_COALESCED_BYTES, MAX_SNAPSHOT_COALESCED_EVENTS,
+    BrokerClusterConfig, DagRunAcceptanceCriterion, DagRunAcceptanceCriterionSource,
+    DagRunCriterionObservationInput, DagRunCriterionStatus, DeclareDagRunAcceptanceCriteriaCommand,
+    MAX_SNAPSHOT_COALESCED_BYTES, MAX_SNAPSHOT_COALESCED_EVENTS,
+    RecordDagRunCriterionObservationsCommand,
 };
 use heterarchy_orchestration_runtime::{
     OrchestrationRuntime,
@@ -281,6 +284,7 @@ fn reserve_loopback_addr() -> TestResult<SocketAddr> {
 struct RunningDagRunBackend {
     dir: TempDir,
     _broker: FakeSingleNodeBroker,
+    runtime: Arc<OrchestrationRuntime>,
     token_runtime: McpTokenRuntime,
     _pg_schema: heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema,
     address: SocketAddr,
@@ -322,6 +326,7 @@ impl RunningDagRunBackend {
         Ok(Self {
             dir,
             _broker: broker,
+            runtime,
             token_runtime: tokens.token_runtime,
             _pg_schema: pg_schema,
             address,
@@ -383,6 +388,7 @@ impl RunningDagRunBackend {
             Self {
                 dir,
                 _broker: broker,
+                runtime,
                 token_runtime: tokens.token_runtime,
                 _pg_schema: pg_schema,
                 address,
@@ -922,6 +928,70 @@ async fn e2e_1_standalone_dag_run_full_lifecycle_auth_boundary_and_quorum_settle
     assert_eq!(verdict_status, StatusCode::CREATED);
     assert_eq!(verdict.outcome, "ACCEPTED");
 
+    // Converging to SETTLED while a declared acceptance criterion is not observed as MET is
+    // refused before the candidate-ready transition: the run keeps its state and revision.
+    let typed_workspace_id = WorkspaceId::from_uuid(workspace_id);
+    backend.runtime.declare_dag_run_acceptance_criteria(
+        &DeclareDagRunAcceptanceCriteriaCommand {
+            workspace_id: typed_workspace_id,
+            dag_run_id: run_id,
+            source: DagRunAcceptanceCriterionSource::Request,
+            criteria: vec![DagRunAcceptanceCriterion::try_new(
+                "parser-tests",
+                "parser and formatter slices pass their focused tests",
+            )?],
+            declared_at_ms: 1,
+        },
+    )??;
+    let run_path = format!("/v1/workspaces/{workspace_id}/dag-runs/{run_id}");
+    let (_, before): (_, DagRunInspectionResponse) = get_json(&backend, &run_path).await?;
+    let (unmet_status, unmet_err): (_, DagRunErrorResponse) = request_json(
+        &backend,
+        "POST",
+        &converge_path,
+        &ConvergeDagRunRequest {
+            request_id: Uuid::now_v7().to_string(),
+            converged_commit_oid: before
+                .run
+                .converged_commit_oid
+                .clone()
+                .ok_or("missing converged commit")?,
+            converged_tree_blake3_hex: before
+                .run
+                .converged_tree_blake3_hex
+                .clone()
+                .ok_or("missing converged tree")?,
+            converged_diff_digest_hex: before
+                .run
+                .converged_diff_digest_hex
+                .clone()
+                .ok_or("missing converged diff")?,
+            target_state: Some("SETTLED".to_owned()),
+            stage_candidate_only: false,
+        },
+    )
+    .await?;
+    assert_eq!(unmet_status, StatusCode::CONFLICT);
+    assert_eq!(unmet_err.code, "INVALID_STATE_TRANSITION");
+    let (_, after): (_, DagRunInspectionResponse) = get_json(&backend, &run_path).await?;
+    assert_eq!(after.run.state, before.run.state);
+    assert_eq!(after.run.revision, before.run.revision);
+
+    backend.runtime.record_dag_run_criterion_observations(
+        &RecordDagRunCriterionObservationsCommand {
+            workspace_id: typed_workspace_id,
+            dag_run_id: run_id,
+            attempt_token: "c0ffee".to_owned(),
+            observations: vec![DagRunCriterionObservationInput {
+                criterion_id: "parser-tests".to_owned(),
+                verifier_member_id: verifier_two.member_id,
+                status: DagRunCriterionStatus::Met,
+                evidence: "ran the parser and formatter test filters: all passed".to_owned(),
+            }],
+            recorded_at_ms: 2,
+        },
+    )??;
+
     let (settled_status, settled): (_, ConvergeDagRunResponse) = request_json(
         &backend,
         "POST",
@@ -1437,6 +1507,11 @@ mod live_east_west_bridge_e2e {
             },
         },
     };
+    use heterarchy_orchestration_operations::{
+        DagRunAcceptanceCriterion, DagRunAcceptanceCriterionSource,
+        DagRunCriterionObservationInput, DagRunCriterionStatus,
+        DeclareDagRunAcceptanceCriteriaCommand, RecordDagRunCriterionObservationsCommand,
+    };
     use heterarchy_orchestration_runtime::{
         OrchestrationRuntime,
         access::OperatorPolicy,
@@ -1570,7 +1645,7 @@ mod live_east_west_bridge_e2e {
         let ws_uuid = seeded.scope.workspace_id().into_uuid();
         let sse = connect_workspace_sse(orch_addr, &tokens.operator_bearer, ws_uuid).await?;
 
-        let flow_res = exercise_live_bridge_lifecycle(orch_addr, &tokens, &seeded).await;
+        let flow_res = exercise_live_bridge_lifecycle(orch_addr, &tokens, &seeded, &runtime).await;
         let sse_res = wait_for_expected_sse_kinds(&sse).await;
 
         orch_cancel.cancel();
@@ -1921,6 +1996,7 @@ mod live_east_west_bridge_e2e {
         orch_addr: SocketAddr,
         tokens: &IssuedTokens,
         seeded: &SeededForgeState,
+        runtime: &OrchestrationRuntime,
     ) -> TestResult {
         let profile_id = create_active_worker_profile(orch_addr, &tokens.operator_bearer).await?;
         let client = OrchestrationHttpClient::new(orch_addr, Duration::from_secs(10))?;
@@ -1962,6 +2038,7 @@ mod live_east_west_bridge_e2e {
             verifier_id,
             &diff_hex,
             seeded,
+            runtime,
         )
         .await
     }
@@ -2164,7 +2241,7 @@ mod live_east_west_bridge_e2e {
         Ok(())
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     async fn verify_settle_gating_and_finalize(
         client: &OrchestrationHttpClient,
         auth: &HeaderValue,
@@ -2173,6 +2250,7 @@ mod live_east_west_bridge_e2e {
         verifier_id: Uuid,
         diff_hex: &str,
         seeded: &SeededForgeState,
+        runtime: &OrchestrationRuntime,
     ) -> TestResult {
         let premature = client
             .forge_settle_dag_run(
@@ -2215,6 +2293,17 @@ mod live_east_west_bridge_e2e {
             )
             .await?;
         assert_eq!(verdict.outcome, "ACCEPTED");
+
+        assert_unobserved_criterion_refuses_forge_settle_before_forge(
+            client,
+            auth,
+            ws,
+            run_id,
+            verifier_id,
+            seeded,
+            runtime,
+        )
+        .await?;
 
         let settled = client
             .forge_settle_dag_run(
@@ -2283,6 +2372,80 @@ mod live_east_west_bridge_e2e {
                 code: ServiceCode::Conflict,
             })
         );
+        Ok(())
+    }
+
+    /// With the verifier quorum met, a declared criterion not yet observed as MET must refuse
+    /// forge-settle before Forge settles anything: Forge settlement is irreversible, and the
+    /// Orchestration settle gate would otherwise refuse only after it.
+    async fn assert_unobserved_criterion_refuses_forge_settle_before_forge(
+        client: &OrchestrationHttpClient,
+        auth: &HeaderValue,
+        ws: Uuid,
+        run_id: Uuid,
+        verifier_id: Uuid,
+        seeded: &SeededForgeState,
+        runtime: &OrchestrationRuntime,
+    ) -> TestResult {
+        let workspace_id = seeded.scope.workspace_id();
+        let declared = runtime.declare_dag_run_acceptance_criteria(
+            &DeclareDagRunAcceptanceCriteriaCommand {
+                workspace_id,
+                dag_run_id: run_id,
+                source: DagRunAcceptanceCriterionSource::Request,
+                criteria: vec![DagRunAcceptanceCriterion::try_new(
+                    "settled-file",
+                    "east_west_settled.txt holds the worker output",
+                )?],
+                declared_at_ms: now_ts()?.get(),
+            },
+        )??;
+        assert!(declared.applied());
+
+        let refused = client
+            .forge_settle_dag_run(
+                auth,
+                ws,
+                run_id,
+                &ForgeSettleDagRunRequest {
+                    request_id: Uuid::now_v7().to_string(),
+                    session_id: seeded.session_id.into_uuid().to_string(),
+                    activity_id: Some(seeded.activity_id.into_uuid().to_string()),
+                    coordinator_agent_id: seeded.coordinator_agent_id.into_uuid().to_string(),
+                    outbox_migration_id: Some(seeded.migration_id.to_string()),
+                    outbox_after_sequence: Some(0),
+                    purge_ephemeral: true,
+                },
+            )
+            .await;
+        assert_eq!(
+            refused,
+            Err(ClientError::Rejected {
+                status: 409,
+                code: ServiceCode::Conflict,
+            })
+        );
+        assert!(
+            !seeded.workspace_root.join("east_west_settled.txt").exists(),
+            "Forge must not settle while an acceptance criterion is unobserved"
+        );
+        let inspection = client.get_dag_run_inspection(auth, ws, run_id).await?;
+        assert_eq!(inspection.run.state, "CANDIDATE_READY");
+
+        runtime.record_dag_run_criterion_observations(
+            &RecordDagRunCriterionObservationsCommand {
+                workspace_id,
+                dag_run_id: run_id,
+                attempt_token: "a1b2c3".to_owned(),
+                observations: vec![DagRunCriterionObservationInput {
+                    criterion_id: "settled-file".to_owned(),
+                    verifier_member_id: verifier_id,
+                    status: DagRunCriterionStatus::Met,
+                    evidence: "read east_west_settled.txt in the converged candidate".to_owned(),
+                }],
+                recorded_at_ms: now_ts()?.get(),
+            },
+        )??;
         Ok(())
     }
 

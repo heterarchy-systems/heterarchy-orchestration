@@ -428,7 +428,9 @@ pub(crate) async fn run_autonomous_graph_lifecycle(
     )
     .await?;
     let directives = extract_coordinator_acceptance_directives(&plan_source);
-    apply_coordinator_directives(&ctx, &directives).await;
+    if let Some(stopped) = apply_coordinator_directives(&ctx, &directives).await {
+        return Some(stopped);
+    }
     let capture_baseline = ctx
         .capture_baseline
         .or(directives.baseline)

@@ -692,6 +692,36 @@ impl OrchestrationRuntime {
         )
     }
 
+    /// Read-only settlement acceptance gate (the check `settle_dag_run` applies).
+    ///
+    /// # Errors
+    /// Lifts [`DagRunError::Operations`] into [`RuntimeError`].
+    pub fn verify_dag_run_acceptance_criteria_met(
+        &self,
+        workspace_id: WorkspaceId,
+        dag_run_id: Uuid,
+    ) -> Result<Result<(), DagRunError>, RuntimeError> {
+        split_dag_run_result(
+            self.catalog()?
+                .verify_dag_run_acceptance_criteria_met(workspace_id, dag_run_id),
+        )
+    }
+
+    /// Every acceptance attempt token already recorded for the run.
+    ///
+    /// # Errors
+    /// Lifts [`DagRunError::Operations`] into [`RuntimeError`].
+    pub fn list_dag_run_acceptance_attempt_tokens(
+        &self,
+        workspace_id: WorkspaceId,
+        dag_run_id: Uuid,
+    ) -> Result<Result<BTreeSet<String>, DagRunError>, RuntimeError> {
+        split_dag_run_result(
+            self.catalog()?
+                .list_dag_run_acceptance_attempt_tokens(workspace_id, dag_run_id),
+        )
+    }
+
     /// Look up the durable Organization Team binding for one `DagRun`.
     ///
     /// # Errors

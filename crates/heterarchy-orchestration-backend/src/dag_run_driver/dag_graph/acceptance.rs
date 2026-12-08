@@ -10,8 +10,8 @@ use heterarchy_contracts::OrchestrationRunStatus;
 use heterarchy_dag_engine::{DagRunLifecycleController, ReplanTransitionOutcome};
 use heterarchy_execution_substrate::QuiescenceTracker;
 use heterarchy_orchestration_operations::{
-    DagRunAcceptanceCriterionSource, DagRunCriterionObservationInput, DagRunCriterionStatus,
-    DagRunRoleKind, DeclareDagRunAcceptanceCriteriaCommand,
+    DagRunAcceptanceCriterion, DagRunAcceptanceCriterionSource, DagRunCriterionObservationInput,
+    DagRunCriterionStatus, DagRunRoleKind, DeclareDagRunAcceptanceCriteriaCommand,
     RecordDagRunCriterionObservationsCommand, bound_criterion_evidence,
 };
 use heterarchy_orchestration_runtime::dag_run_autonomous::{
@@ -91,6 +91,7 @@ pub(super) async fn finish_with_acceptance_gate(
     if criteria.is_empty() {
         return commit_handoff(ctx, lifecycle, &handoff).await;
     }
+    // A run with criteria but no Verifier cannot observe them: it is held as unverified.
     if roster.verifiers.is_empty() {
         escalate_graph_human_review(
             ctx,
@@ -111,15 +112,19 @@ pub(super) async fn finish_with_acceptance_gate(
     let mut scope = all_ids.clone();
     let mut reask: Option<BTreeMap<Uuid, Vec<String>>> = None;
     let mut reask_available = true;
+    let Some(mut used_tokens) = load_used_attempt_tokens(ctx).await else {
+        return Some(CoordinatorSynthesisDisposition::HoldUnresolved);
+    };
 
     loop {
         if ctx.is_cancelled() {
             return None;
         }
-        let Some(token) = new_attempt_token() else {
+        let Some(token) = fresh_attempt_token(&used_tokens, new_attempt_token) else {
             escalate_graph_human_review(ctx, "acceptance attempt token generation failed").await;
             return Some(CoordinatorSynthesisDisposition::HoldUnresolved);
         };
+        used_tokens.insert(token.clone());
         let request = PassRequest {
             criteria: &criteria,
             scope: &scope,
@@ -252,11 +257,13 @@ async fn run_acceptance_fix_round(
 }
 
 /// Persist Coordinator-declared criteria (only when the launch request declared none) and
-/// report dropped entries.
+/// report dropped entries. Returns `Some(disposition)` when the driver must stop: criteria the
+/// Coordinator declared that cannot be persisted hold the run for human review instead of
+/// letting it continue (and possibly settle) without them.
 pub(super) async fn apply_coordinator_directives(
     ctx: &DagRunDriverContext,
     directives: &CoordinatorAcceptanceDirectives,
-) {
+) -> Option<CoordinatorSynthesisDisposition> {
     if !directives.dropped.is_empty() {
         let body = format!(
             "Dropped invalid coordinator acceptance criteria: {}",
@@ -273,34 +280,49 @@ pub(super) async fn apply_coordinator_directives(
             .await;
     }
     if directives.criteria.is_empty() {
-        return;
+        return None;
     }
-    let Ok(declared_at_ms) = current_timestamp_millis() else {
-        return;
+    let declared = match current_timestamp_millis() {
+        Ok(declared_at_ms) => {
+            let command = DeclareDagRunAcceptanceCriteriaCommand {
+                workspace_id: ctx.workspace_id,
+                dag_run_id: ctx.dag_run_id,
+                source: DagRunAcceptanceCriterionSource::Coordinator,
+                criteria: directives.criteria.clone(),
+                declared_at_ms,
+            };
+            match ctx
+                .state
+                .run_operator_mutation(ctx.principal, move |runtime| {
+                    runtime.declare_dag_run_acceptance_criteria(&command)
+                })
+                .await
+            {
+                Ok(Ok(_)) => Ok(()),
+                Ok(Err(err)) => Err(err.to_string()),
+                Err(err) => Err(format!("{err:?}")),
+            }
+        }
+        Err(err) => Err(format!("{err:?}")),
     };
-    let command = DeclareDagRunAcceptanceCriteriaCommand {
-        workspace_id: ctx.workspace_id,
-        dag_run_id: ctx.dag_run_id,
-        source: DagRunAcceptanceCriterionSource::Coordinator,
-        criteria: directives.criteria.clone(),
-        declared_at_ms,
-    };
-    let declared = ctx
-        .state
-        .run_operator_mutation(ctx.principal, move |runtime| {
-            runtime.declare_dag_run_acceptance_criteria(&command)
-        })
-        .await;
-    if !matches!(declared, Ok(Ok(_))) {
-        let _ = ctx
-            .post_event_chunks(
-                None,
-                "[acceptance]",
-                "Coordinator acceptance criteria could not be persisted; the run continues with the criteria already on record.",
-                "\n",
-                None,
+    match declared {
+        Ok(()) => None,
+        Err(reason) => {
+            escalate_graph_human_review(
+                ctx,
+                &format!(
+                    "Coordinator acceptance criteria {} could not be persisted: {reason}",
+                    list_ids(
+                        directives
+                            .criteria
+                            .iter()
+                            .map(DagRunAcceptanceCriterion::id)
+                    )
+                ),
             )
             .await;
+            Some(CoordinatorSynthesisDisposition::HoldUnresolved)
+        }
     }
 }
 
@@ -545,7 +567,7 @@ fn compose_pass_body(request: &PassRequest<'_>, omitted: Option<&[String]>) -> S
         "Check each criterion yourself now by running a command or reading a concrete artifact, then output exactly one line per criterion, each at the start of a line:\n\
          CRITERION <id> #{token}: met | unmet | unobserved - <the command you ran or artifact you read, and what it showed>\n\
          - Producer claims are not verification evidence: Worker reports, plans, and summaries do not count; only what you ran or read in this turn does.\n\
-         - Use `unmet` when the check fails and name the responsible worker by roster name with a leading at-sign; use `unobserved` when you could not check it."
+         - Use `unmet` when the check fails and name the responsible worker by roster name with a leading at-sign; use `unobserved` with the reason when you could not check it, including when the only way to check it would be a blind workspace-wide run (`make test`, `make ci`, `cargo test --workspace`, `--all-targets`) that your scoped verification rule forbids."
     );
     if let Some(baseline) = request.baseline {
         let _ = writeln!(
@@ -571,6 +593,9 @@ fn append_criteria_lines(
     }
 }
 
+/// Fix targets are every author a Verifier that reported `unmet` @mentioned anywhere in its
+/// output, not only next to the unmet line. Over-targeting costs extra author attempts only;
+/// it cannot let an unmet criterion pass, because a fresh full pass follows the fix round.
 fn resolve_fix_targets(
     roster: &AcceptanceRoster<'_>,
     unmet_reports: &[(DriverMemberSlot, String, Vec<String>)],
@@ -737,6 +762,39 @@ async fn record_observations(
     }
 }
 
+/// Every attempt token already recorded for the run. Escalates to human review and returns
+/// `None` when the ledger cannot be read.
+async fn load_used_attempt_tokens(ctx: &DagRunDriverContext) -> Option<BTreeSet<String>> {
+    let (ws, run_id, principal) = (ctx.workspace_id, ctx.dag_run_id, ctx.principal);
+    let loaded = ctx
+        .state
+        .run_catalog(move |runtime| {
+            runtime.require_operator(principal)?;
+            runtime.list_dag_run_acceptance_attempt_tokens(ws, run_id)
+        })
+        .await;
+    let reason = match loaded {
+        Ok(Ok(tokens)) => return Some(tokens),
+        Ok(Err(err)) => err.to_string(),
+        Err(err) => format!("{err:?}"),
+    };
+    escalate_graph_human_review(ctx, &format!("acceptance ledger unreadable: {reason}")).await;
+    None
+}
+
+/// Draws allowed for one unused token. The token space is 2^24 and a run records at most a few
+/// hundred passes, so repeated collisions mean a broken random source and fail closed.
+const MAX_ATTEMPT_TOKEN_DRAWS: usize = 8;
+
+/// A token never used before in this run. The newest pass is selected by its token, so a reused
+/// token would merge an older pass's observations into the new one.
+fn fresh_attempt_token(
+    used: &BTreeSet<String>,
+    mut draw: impl FnMut() -> Option<String>,
+) -> Option<String> {
+    (0..MAX_ATTEMPT_TOKEN_DRAWS).find_map(|_| draw().filter(|token| !used.contains(token)))
+}
+
 /// Fresh 6-lowercase-hex acceptance attempt token from the OS CSPRNG.
 fn new_attempt_token() -> Option<String> {
     let mut bytes = [0_u8; 3];
@@ -752,4 +810,27 @@ fn list_ids<'a>(ids: impl Iterator<Item = &'a str>) -> String {
     ids.map(|id| format!("`{id}`"))
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attempt_token_is_redrawn_until_unused_within_a_bounded_number_of_draws() {
+        let used = BTreeSet::from(["aaaaaa".to_owned()]);
+        let mut draws = ["aaaaaa", "bbbbbb"].into_iter();
+        assert_eq!(
+            fresh_attempt_token(&used, || draws.next().map(str::to_owned)).as_deref(),
+            Some("bbbbbb")
+        );
+
+        let mut attempts = 0_usize;
+        let exhausted = fresh_attempt_token(&used, || {
+            attempts += 1;
+            Some("aaaaaa".to_owned())
+        });
+        assert_eq!(exhausted, None);
+        assert_eq!(attempts, MAX_ATTEMPT_TOKEN_DRAWS);
+    }
 }

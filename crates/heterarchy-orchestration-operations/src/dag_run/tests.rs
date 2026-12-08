@@ -844,6 +844,11 @@ fn acceptance_ledger_gates_settlement_on_latest_pass_and_verifier_authority() ->
         verifier.member_id(),
         &[("tests", DagRunCriterionStatus::Met)],
     ))?;
+    // Every recorded token is reported, so a new pass can avoid reusing any of them.
+    assert_eq!(
+        catalog.list_dag_run_acceptance_attempt_tokens(workspace_id, run.dag_run_id())?,
+        BTreeSet::from(["aaaaaa".to_owned(), "bbbbbb".to_owned()])
+    );
     let ledger = catalog.get_dag_run_acceptance_ledger(workspace_id, run.dag_run_id())?;
     assert!(ledger.iter().all(|state| {
         state

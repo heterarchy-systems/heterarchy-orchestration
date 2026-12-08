@@ -474,13 +474,22 @@ fn append_direct_turn_coordinator_policy(
         );
         if policy.acceptance_criteria.is_empty() {
             prompt.push_str(
-                "- Optional run acceptance criteria: you may add top-level `\"criteria\": [{\"id\": \"tests-pass\", \"text\": \"...\"}]` (at most 12; id `^[a-z0-9][a-z0-9-]{0,31}$`; text one line, at most 400 chars) and `\"baseline\": true` to the same block. Each criterion must be checkable by running something or reading a concrete artifact; Verifiers must observe every criterion as met before the run is delivered.\n",
+                "- Optional run acceptance criteria: you may add top-level `\"criteria\": [{\"id\": \"tests-pass\", \"text\": \"...\"}]` (at most 12; id `^[a-z0-9][a-z0-9-]{0,31}$`; text one line, at most 400 chars) to the same block. Each criterion must be observable with a focused command scoped to the modified crates/files (never a blind `make test`/`make ci`/`cargo test --workspace`/`--all-targets` run, which the Scoped Minimal Verification rule forbids) or by direct inspection of a concrete artifact; Verifiers report anything they cannot observe that way as `unobserved`, which holds the run. Verifiers must observe every criterion as met before the run is delivered.\n",
             );
         } else {
             prompt.push_str(
-                "- Run acceptance criteria are already declared above; do NOT emit `criteria` or `baseline` in the recruitment block.\n",
+                "- Run acceptance criteria are already declared above; do NOT emit `criteria` in the recruitment block.\n",
             );
         }
+        prompt.push_str(
+            "- Optional baseline: you may add top-level `\"baseline\": true` to the same block so one Verifier records the current state of the checks the criteria depend on before any Worker edits. It applies only when the launch request left `captureBaseline` unset.\n",
+        );
+        let _ = writeln!(
+            prompt,
+            "- Acceptance criteria need Verifiers: whenever run acceptance criteria are declared (above or in your block), recruit at least {verifiers} independent `verifier` member(s) (`required_verifier_quorum={quorum}`, minimum 1), and `NO_RECRUITMENT_NEEDED` is NOT a valid answer, because a run whose criteria no Verifier observes is held as unverified.",
+            verifiers = policy.required_verifier_quorum.max(1),
+            quorum = policy.required_verifier_quorum,
+        );
         append_allowed_model_catalog(prompt, catalog, &policy.excluded_models);
         return;
     }

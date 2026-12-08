@@ -1031,6 +1031,163 @@ else:
     harness.shutdown().await
 }
 
+/// The Coordinator's first turn waits (bounded) until the run has acceptance criteria, so the
+/// driver never reaches the acceptance gate before a replay stored them.
+const COORDINATOR_WAITS_FOR_CRITERIA_PY: &str = r#"
+import time
+if roster_name == "coordinator" and attempt == 1:
+    for _ in range(200):
+        if snap.get("acceptanceCriteria"):
+            break
+        time.sleep(0.05)
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            snap = json.loads(resp.read().decode("utf-8"))
+"#;
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn launch_replay_stores_missing_request_criteria_and_rejects_a_different_set() -> TestResult {
+    let mock_py = format!(
+        r#"{EMIT_HELPERS_PY}{ACCEPTANCE_HELPERS_PY}{COORDINATOR_WAITS_FOR_CRITERIA_PY}{ACCEPTANCE_PLAN_PY}
+elif roster_name == "verifier-1":
+    tok = acceptance_token()
+    if tok is None:
+        emit("Ran the checks on src/engine.rs. VERDICT: ACCEPTED")
+    else:
+        emit("CRITERION engine-file #" + tok + ": met - read src/engine.rs: defines settled()")
+else:
+    emit("Unhandled member: " + roster_name)
+"#
+    );
+    let harness = AutonomousTestHarness::start("acceptance-replay", &mock_py, true).await?;
+    let workspace_id = Uuid::now_v7();
+    let launch_path = format!("/v1/workspaces/{workspace_id}/dag-runs/launch");
+    let with_criteria = launch_with_criteria(
+        &harness.worktree,
+        &[("engine-file", "src/engine.rs exists and defines settled()")],
+        None,
+    );
+    // The first launch stores the run but no criteria, which is the durable state a crash
+    // between creating the run and declaring its criteria leaves behind.
+    let mut without_criteria = with_criteria.clone();
+    without_criteria.acceptance_criteria.clear();
+    let launched = harness
+        .client
+        .launch_autonomous_dag_run(&harness.auth, workspace_id, &without_criteria)
+        .await?;
+    let dag_run_id = launched.run.dag_run_id;
+
+    let replayed = harness
+        .client
+        .launch_autonomous_dag_run(&harness.auth, workspace_id, &with_criteria)
+        .await?;
+    assert!(replayed.replayed);
+    assert_eq!(replayed.run.dag_run_id, dag_run_id);
+    let stored = harness
+        .client
+        .get_dag_run_inspection(&harness.auth, workspace_id, dag_run_id)
+        .await?;
+    let stored_ids: Vec<&str> = stored
+        .acceptance_criteria
+        .iter()
+        .map(|item| item.id.as_str())
+        .collect();
+    assert_eq!(stored_ids, vec!["engine-file"]);
+
+    let mut different = with_criteria.clone();
+    different.acceptance_criteria[0].text = "src/engine.rs is documented".to_owned();
+    for (label, request) in [
+        ("a different criteria set", &different),
+        ("no criteria", &without_criteria),
+    ] {
+        let (status, body) = raw_http_post_json(
+            harness.address,
+            &launch_path,
+            &harness.bearer_str,
+            &serde_json::to_value(request)?,
+        )
+        .await?;
+        assert_eq!(status, 409, "replay with {label}: {body}");
+        assert_eq!(
+            body["code"], "ORCHESTRATION_CONFLICT",
+            "replay with {label}"
+        );
+    }
+
+    let same = harness
+        .client
+        .launch_autonomous_dag_run(&harness.auth, workspace_id, &with_criteria)
+        .await?;
+    assert!(same.replayed);
+
+    let final_snap = wait_for_driver_stop(&harness, workspace_id, dag_run_id).await?;
+    assert_eq!(final_snap.run.state, "SETTLED", "{final_snap:?}");
+    assert_eq!(final_snap.acceptance_criteria.len(), 1);
+    assert_eq!(final_snap.acceptance_criteria[0].status, "MET");
+
+    harness.shutdown().await
+}
+
+#[tokio::test]
+async fn coordinator_criteria_that_cannot_be_persisted_hold_the_run() -> TestResult {
+    let mock_py = format!(
+        r#"{EMIT_HELPERS_PY}
+if roster_name == "coordinator" and attempt == 1:
+    emit("""Recruiting one worker and one verifier.
+
+```dag-recruit
+{{
+  "criteria": [{{ "id": "engine-file", "text": "src/engine.rs exists and defines settled()" }}],
+  "members": [
+    {{ "rosterName": "worker-1", "role": "worker", "model": "gpt-6.2-astra", "effect": "high", "brief": "OWNED_FILES: `src/engine.rs`\\nImplement engine." }},
+    {{ "rosterName": "verifier-1", "role": "verifier", "model": "gpt-6.2-astra", "effect": "high", "brief": "Independently verify engine changes." }}
+  ]
+}}
+```""")
+elif roster_name == "worker-1":
+    os.makedirs(os.path.join(os.getcwd(), "src"), exist_ok=True)
+    with open(os.path.join(os.getcwd(), "src", "engine.rs"), "w", encoding="utf-8") as fh:
+        fh.write("pub fn settled() -> bool {{ true }}\n")
+    emit("Implemented src/engine.rs.")
+elif roster_name == "verifier-1":
+    emit("Ran the checks on src/engine.rs. VERDICT: ACCEPTED")
+else:
+    emit("Unhandled member: " + roster_name)
+"#
+    );
+    let harness = AutonomousTestHarness::start("acceptance-declare-fail", &mock_py, true).await?;
+    // Fault injection at the storage boundary: every criterion insert now fails.
+    let conn = heterarchy_orchestration_operations::pg_db::Connection::open_postgres(
+        harness.runtime.database_url(),
+    )?;
+    conn.execute_batch(
+        "ALTER TABLE ops_dag_run_acceptance_criteria \
+         ADD CONSTRAINT test_reject_criteria CHECK (ordinal < 0)",
+    )?;
+    drop(conn);
+
+    let workspace_id = Uuid::now_v7();
+    let launch_req =
+        base_launch_request(Uuid::now_v7(), "Build the engine slice", &harness.worktree);
+    let launched = harness
+        .client
+        .launch_autonomous_dag_run(&harness.auth, workspace_id, &launch_req)
+        .await?;
+    let dag_run_id = launched.run.dag_run_id;
+
+    let final_snap = wait_for_driver_stop(&harness, workspace_id, dag_run_id).await?;
+    assert_ne!(final_snap.run.state, "SETTLED", "{final_snap:?}");
+    assert!(final_snap.acceptance_criteria.is_empty());
+    let bodies = read_event_bodies(&harness, workspace_id, dag_run_id).await?;
+    assert!(bodies.iter().any(|body| {
+        body.starts_with("[hold]")
+            && body.contains("`engine-file`")
+            && body.contains("could not be persisted")
+    }));
+
+    harness.shutdown().await
+}
+
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn pause_stops_inflight_turn_requeues_member_and_resume_finishes_to_settled() -> TestResult {

@@ -36,7 +36,9 @@ pub const MAX_CRITERION_EVIDENCE_BYTES: usize = 512;
 /// Exact length of a server-generated acceptance pass attempt token (lowercase hex).
 pub const ACCEPTANCE_ATTEMPT_TOKEN_LEN: usize = 6;
 /// Upper bound on persisted observations per run; replan and re-ask budgets keep real runs far
-/// below it, so reaching it indicates a runaway loop and fails closed.
+/// below it, so reaching it indicates a runaway loop and fails closed. Reaching it is terminal
+/// for the run's acceptance: no further pass can be recorded, so the driver holds the run for
+/// human review and no new all-`MET` pass can unblock settlement.
 const MAX_CRITERION_OBSERVATIONS_PER_RUN: usize = 4_096;
 
 /// Validation failure for a declared acceptance criterion list.
@@ -596,6 +598,55 @@ impl OperationsCatalog {
         let ledger = load_acceptance_ledger(&tx, &run)?;
         crate::catalog::commit_read(tx, self.destination)?;
         Ok(ledger)
+    }
+
+    /// Read-only form of the settlement acceptance gate. A caller that performs an
+    /// irreversible effect before [`OperationsCatalog::settle_dag_run`] checks this first, so it
+    /// refuses with the same error the settle gate would produce instead of half-settling.
+    ///
+    /// # Errors
+    /// Fails with [`DagRunError::InvalidStateTransition`] while any declared criterion's latest
+    /// combined verdict is not `MET`; rejects unknown runs or corrupt rows.
+    pub fn verify_dag_run_acceptance_criteria_met(
+        &self,
+        workspace_id: WorkspaceId,
+        dag_run_id: Uuid,
+    ) -> Result<(), DagRunError> {
+        validate_workspace_id(workspace_id)?;
+        validate_non_nil_uuid(dag_run_id, "dag_run_id")?;
+        let tx = self
+            .connection
+            .unchecked_transaction()
+            .map_err(OperationsError::from)?;
+        let run = require_run_by_id(&tx, workspace_id, dag_run_id)?;
+        ensure_acceptance_criteria_met(&tx, &run)?;
+        crate::catalog::commit_read(tx, self.destination)?;
+        Ok(())
+    }
+
+    /// Every attempt token already recorded for the run. The latest pass is selected by token,
+    /// so a new pass must never reuse any of these.
+    ///
+    /// # Errors
+    /// Rejects unknown runs or corrupt rows.
+    pub fn list_dag_run_acceptance_attempt_tokens(
+        &self,
+        workspace_id: WorkspaceId,
+        dag_run_id: Uuid,
+    ) -> Result<BTreeSet<String>, DagRunError> {
+        validate_workspace_id(workspace_id)?;
+        validate_non_nil_uuid(dag_run_id, "dag_run_id")?;
+        let tx = self
+            .connection
+            .unchecked_transaction()
+            .map_err(OperationsError::from)?;
+        let run = require_run_by_id(&tx, workspace_id, dag_run_id)?;
+        let tokens = load_criterion_observations(&tx, run.dag_run_id)?
+            .into_iter()
+            .map(|observation| observation.attempt_token)
+            .collect();
+        crate::catalog::commit_read(tx, self.destination)?;
+        Ok(tokens)
     }
 }
 
