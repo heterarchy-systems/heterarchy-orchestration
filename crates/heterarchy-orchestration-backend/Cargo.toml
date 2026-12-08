@@ -12,6 +12,7 @@ blake3.workspace = true
 futures-core = { version = "=0.3.34", default-features = false }
 forge-domain = { path = "../../../heterarchy-forge/crates/forge-domain" }
 forge-wire = { path = "../../../heterarchy-forge/crates/forge-wire" }
+getrandom.workspace = true
 heterarchy-contracts = { path = "../heterarchy-contracts" }
 heterarchy-dag-engine = { path = "../heterarchy-dag-engine" }
 heterarchy-discussion-engine = { path = "../heterarchy-discussion-engine" }

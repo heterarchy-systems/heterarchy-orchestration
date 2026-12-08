@@ -33,6 +33,26 @@ pub(super) const DAG_RUN_ORGANIZATION_BINDINGS_IF_NOT_EXISTS_SQL: &str = StaticS
 )
 .as_str();
 
+pub(super) const DAG_RUN_ACCEPTANCE_CRITERIA_SQL: &str = StaticSql::ddl(
+    "CREATE TABLE ops_dag_run_acceptance_criteria (dag_run_id BLOB NOT NULL REFERENCES ops_dag_runs(dag_run_id) CHECK(length(dag_run_id)=16 AND dag_run_id!=zeroblob(16)), criterion_id TEXT NOT NULL CHECK(length(CAST(criterion_id AS BLOB)) BETWEEN 1 AND 32), ordinal INTEGER NOT NULL CHECK(ordinal BETWEEN 0 AND 11), criterion_text TEXT NOT NULL CHECK(length(trim(criterion_text))>=1 AND length(CAST(criterion_text AS BLOB)) BETWEEN 1 AND 1600), source TEXT NOT NULL CHECK(source IN('REQUEST','COORDINATOR')), declared_at_ms INTEGER NOT NULL CHECK(declared_at_ms>=0), PRIMARY KEY(dag_run_id,criterion_id), UNIQUE(dag_run_id,ordinal))",
+)
+.as_str();
+
+pub(super) const DAG_RUN_ACCEPTANCE_CRITERIA_IF_NOT_EXISTS_SQL: &str = StaticSql::ddl(
+    "CREATE TABLE IF NOT EXISTS ops_dag_run_acceptance_criteria (dag_run_id BLOB NOT NULL REFERENCES ops_dag_runs(dag_run_id) CHECK(length(dag_run_id)=16 AND dag_run_id!=zeroblob(16)), criterion_id TEXT NOT NULL CHECK(length(CAST(criterion_id AS BLOB)) BETWEEN 1 AND 32), ordinal INTEGER NOT NULL CHECK(ordinal BETWEEN 0 AND 11), criterion_text TEXT NOT NULL CHECK(length(trim(criterion_text))>=1 AND length(CAST(criterion_text AS BLOB)) BETWEEN 1 AND 1600), source TEXT NOT NULL CHECK(source IN('REQUEST','COORDINATOR')), declared_at_ms INTEGER NOT NULL CHECK(declared_at_ms>=0), PRIMARY KEY(dag_run_id,criterion_id), UNIQUE(dag_run_id,ordinal))",
+)
+.as_str();
+
+pub(super) const DAG_RUN_CRITERION_OBSERVATIONS_SQL: &str = StaticSql::ddl(
+    "CREATE TABLE ops_dag_run_criterion_observations (dag_run_id BLOB NOT NULL CHECK(length(dag_run_id)=16 AND dag_run_id!=zeroblob(16)), observation_seq INTEGER NOT NULL CHECK(observation_seq>=1), criterion_id TEXT NOT NULL, verifier_member_id BLOB NOT NULL CHECK(length(verifier_member_id)=16 AND verifier_member_id!=zeroblob(16)), attempt_token TEXT NOT NULL CHECK(length(CAST(attempt_token AS BLOB))=6), status TEXT NOT NULL CHECK(status IN('MET','UNMET','UNOBSERVED')), evidence TEXT NOT NULL CHECK(length(CAST(evidence AS BLOB))<=512), recorded_at_ms INTEGER NOT NULL CHECK(recorded_at_ms>=0), PRIMARY KEY(dag_run_id,observation_seq), FOREIGN KEY(dag_run_id,criterion_id) REFERENCES ops_dag_run_acceptance_criteria(dag_run_id,criterion_id), FOREIGN KEY(dag_run_id,verifier_member_id) REFERENCES ops_dag_run_members(dag_run_id,member_id))",
+)
+.as_str();
+
+pub(super) const DAG_RUN_CRITERION_OBSERVATIONS_IF_NOT_EXISTS_SQL: &str = StaticSql::ddl(
+    "CREATE TABLE IF NOT EXISTS ops_dag_run_criterion_observations (dag_run_id BLOB NOT NULL CHECK(length(dag_run_id)=16 AND dag_run_id!=zeroblob(16)), observation_seq INTEGER NOT NULL CHECK(observation_seq>=1), criterion_id TEXT NOT NULL, verifier_member_id BLOB NOT NULL CHECK(length(verifier_member_id)=16 AND verifier_member_id!=zeroblob(16)), attempt_token TEXT NOT NULL CHECK(length(CAST(attempt_token AS BLOB))=6), status TEXT NOT NULL CHECK(status IN('MET','UNMET','UNOBSERVED')), evidence TEXT NOT NULL CHECK(length(CAST(evidence AS BLOB))<=512), recorded_at_ms INTEGER NOT NULL CHECK(recorded_at_ms>=0), PRIMARY KEY(dag_run_id,observation_seq), FOREIGN KEY(dag_run_id,criterion_id) REFERENCES ops_dag_run_acceptance_criteria(dag_run_id,criterion_id), FOREIGN KEY(dag_run_id,verifier_member_id) REFERENCES ops_dag_run_members(dag_run_id,member_id))",
+)
+.as_str();
+
 pub(super) const INSERT_DAG_RUN_EXECUTION_PLAN_SQL: &str = StaticSql::dml(
     "INSERT INTO ops_dag_run_execution_plans(dag_run_id,execution_plan,staffing_policy,created_at_ms) VALUES(?1,?2,?3,?4)",
 )
@@ -314,6 +334,33 @@ pub(super) const SELECT_DAG_RUN_VERDICT_BY_REQUEST_ID_SQL: &str = StaticSql::dml
 
 pub(super) const SELECT_DAG_RUN_VERDICTS_BY_PANEL_SQL: &str = StaticSql::dml(
     "SELECT substr(verdict_id,1,17),substr(request_id,1,17),substr(payload_digest,1,33),substr(panel_id,1,17),substr(dag_run_id,1,17),substr(verifier_member_id,1,17),outcome,substr(reviewed_diff_digest,1,33),substr(CAST(rationale AS BLOB),1,8193),recorded_at_ms FROM ops_dag_run_verdicts WHERE panel_id=?1 ORDER BY recorded_at_ms ASC, verdict_id ASC LIMIT ?2",
+)
+.as_str();
+
+// --- DML: Run Acceptance Criteria & Verifier Observation Ledger ---
+
+pub(super) const INSERT_DAG_RUN_ACCEPTANCE_CRITERION_SQL: &str = StaticSql::dml(
+    "INSERT INTO ops_dag_run_acceptance_criteria(dag_run_id,criterion_id,ordinal,criterion_text,source,declared_at_ms) VALUES(?1,?2,?3,?4,?5,?6)",
+)
+.as_str();
+
+pub(super) const SELECT_DAG_RUN_ACCEPTANCE_CRITERIA_SQL: &str = StaticSql::dml(
+    "SELECT criterion_id,ordinal,criterion_text,source,declared_at_ms FROM ops_dag_run_acceptance_criteria WHERE dag_run_id=?1 ORDER BY ordinal ASC LIMIT ?2",
+)
+.as_str();
+
+pub(super) const SELECT_NEXT_CRITERION_OBSERVATION_SEQ_SQL: &str = StaticSql::dml(
+    "SELECT COALESCE(MAX(observation_seq),0) FROM ops_dag_run_criterion_observations WHERE dag_run_id=?1",
+)
+.as_str();
+
+pub(super) const INSERT_DAG_RUN_CRITERION_OBSERVATION_SQL: &str = StaticSql::dml(
+    "INSERT INTO ops_dag_run_criterion_observations(dag_run_id,observation_seq,criterion_id,verifier_member_id,attempt_token,status,evidence,recorded_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+)
+.as_str();
+
+pub(super) const SELECT_DAG_RUN_CRITERION_OBSERVATIONS_SQL: &str = StaticSql::dml(
+    "SELECT criterion_id,observation_seq,verifier_member_id,attempt_token,status,evidence,recorded_at_ms FROM ops_dag_run_criterion_observations WHERE dag_run_id=?1 ORDER BY observation_seq ASC LIMIT ?2",
 )
 .as_str();
 

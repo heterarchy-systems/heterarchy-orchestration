@@ -26,7 +26,11 @@ const APPLICATION_ID: i64 = 0x484F_4F50;
 const CANONICAL_VERSION: i64 = 7;
 /// PostgreSQL-only sidecar tables introduced after legacy SQLite v7 that may be
 /// absent in existing on-disk v7 SQLite backups without breaking zero-loss parity.
-const PG_ONLY_OPTIONAL_TABLES: &[&str] = &["ops_dag_run_organization_bindings"];
+const PG_ONLY_OPTIONAL_TABLES: &[&str] = &[
+    "ops_dag_run_organization_bindings",
+    "ops_dag_run_acceptance_criteria",
+    "ops_dag_run_criterion_observations",
+];
 
 /// DDL for the one-time legacy SQLite import sentinel table.
 pub(crate) const LEGACY_SQLITE_IMPORTS_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS ops_legacy_sqlite_imports (\
@@ -772,7 +776,7 @@ mod tests {
             dest,
         )?;
         let report = first_report.ok_or("expected initial legacy sqlite import report")?;
-        assert_eq!(report.table_count, 136);
+        assert_eq!(report.table_count, 138);
         assert_eq!(report.total_rows, 3);
         assert_eq!(report.per_table_rows.get("ops_catalog_identity"), Some(&1));
         assert_eq!(report.per_table_rows.get("ops_imports"), Some(&1));

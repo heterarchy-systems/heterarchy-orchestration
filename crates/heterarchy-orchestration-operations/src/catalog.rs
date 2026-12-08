@@ -1103,7 +1103,7 @@ mod tests {
             [],
             |row| row.get(0),
         )?;
-        assert_eq!(table_count, 136);
+        assert_eq!(table_count, 138);
         drop(catalog);
 
         let reopened = OperationsCatalog::open_postgres(pg_schema.database_url(), destination)?;
@@ -1144,7 +1144,7 @@ mod tests {
             destination,
         )?;
         let report = report.ok_or("expected legacy SQLite import report")?;
-        assert_eq!(report.table_count, 136);
+        assert_eq!(report.table_count, 138);
         assert_eq!(report.total_rows, 1);
         validate_schema(&migrated.connection)?;
         drop(migrated);

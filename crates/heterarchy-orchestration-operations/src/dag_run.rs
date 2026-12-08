@@ -2,6 +2,7 @@
 //! structured event log, two-phase member watermarks, and lineage-separated
 //! adversarial verifier panels.
 
+mod acceptance;
 mod codecs;
 mod convergence;
 mod events;
@@ -26,6 +27,17 @@ use uuid::Uuid;
 use crate::sqlite_codecs::principal_is_valid;
 use crate::{ExecutionAuthorIdentity, OperationsError};
 
+pub use acceptance::{
+    ACCEPTANCE_ATTEMPT_TOKEN_LEN, AcceptanceCriterionError, DagRunAcceptanceCriterion,
+    DagRunAcceptanceCriterionRecord, DagRunAcceptanceCriterionSource,
+    DagRunAcceptanceCriterionState, DagRunAcceptanceDeclaration, DagRunCriterionObservationInput,
+    DagRunCriterionObservationRecord, DagRunCriterionStatus, DagRunCriterionVerdict,
+    DeclareDagRunAcceptanceCriteriaCommand, MAX_ACCEPTANCE_CRITERION_ID_BYTES,
+    MAX_ACCEPTANCE_CRITERION_TEXT_CHARS, MAX_CRITERION_EVIDENCE_BYTES,
+    MAX_DAG_RUN_ACCEPTANCE_CRITERIA, RecordDagRunCriterionObservationsCommand,
+    bound_criterion_evidence, combine_criterion_statuses, is_valid_acceptance_criterion_id,
+    validate_acceptance_criteria_list,
+};
 pub use organization::{
     BindDagRunOrganizationCommand, DagRunOrganizationBindingRecord, DagRunWorkCreditAwardOutcome,
 };

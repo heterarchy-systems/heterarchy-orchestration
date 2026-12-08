@@ -4,13 +4,16 @@ use forge_domain::WorkspaceId;
 use heterarchy_orchestration_operations::{
     AddDagRunMemberCommand, BindDagRunOrganizationCommand, ClaimDagRunTurnCommand,
     CompleteDagRunTurnCommand, CreateDagRunCommand, CreateDagRunVerificationPanelCommand,
-    DagRunClaimedTurnBatch, DagRunCommitOid, DagRunConvergenceGateOutcome, DagRunError,
-    DagRunEventRecord, DagRunEventsPage, DagRunMemberRecord, DagRunMemberState,
-    DagRunOrganizationBindingRecord, DagRunRecord, DagRunSnapshot, DagRunVerdictRecord,
-    DagRunVerificationPanelRecord, DagRunWorkCreditAwardOutcome, FailOrSuspendDagRunTurnCommand,
-    ForgeDagRunCreatePreflight, ForgeDagRunCreateSpec, KillDagRunMemberCommand,
-    LatestExecutionSnapshot, LeadershipScope, PostDagRunEventCommand, PostDagRunEventOutcome,
-    ReadDagRunEventsQuery, RecordDagRunConvergenceCommand, RecordDagRunVerdictCommand,
+    DagRunAcceptanceCriterionRecord, DagRunAcceptanceCriterionState, DagRunAcceptanceDeclaration,
+    DagRunClaimedTurnBatch, DagRunCommitOid, DagRunConvergenceGateOutcome,
+    DagRunCriterionObservationRecord, DagRunError, DagRunEventRecord, DagRunEventsPage,
+    DagRunMemberRecord, DagRunMemberState, DagRunOrganizationBindingRecord, DagRunRecord,
+    DagRunSnapshot, DagRunVerdictRecord, DagRunVerificationPanelRecord,
+    DagRunWorkCreditAwardOutcome, DeclareDagRunAcceptanceCriteriaCommand,
+    FailOrSuspendDagRunTurnCommand, ForgeDagRunCreatePreflight, ForgeDagRunCreateSpec,
+    KillDagRunMemberCommand, LatestExecutionSnapshot, LeadershipScope, PostDagRunEventCommand,
+    PostDagRunEventOutcome, ReadDagRunEventsQuery, RecordDagRunConvergenceCommand,
+    RecordDagRunCriterionObservationsCommand, RecordDagRunVerdictCommand,
     ReplaceWorkspaceModelPolicyCommand, SettleDagRunCommand, SwitchDagRunMemberProfileCommand,
     TeamMembershipState, TeamState, WorkspaceModelPolicyMutation, WorkspaceModelPolicySnapshot,
 };
@@ -632,6 +635,61 @@ impl OrchestrationRuntime {
         command: &BindDagRunOrganizationCommand,
     ) -> Result<DagRunOrganizationBindingRecord, RuntimeError> {
         Ok(self.catalog()?.bind_dag_run_organization(command)?)
+    }
+
+    /// Declare a run's acceptance criteria when it has none yet; returns the effective set.
+    ///
+    /// # Errors
+    /// Lifts [`DagRunError::Operations`] into [`RuntimeError`].
+    pub fn declare_dag_run_acceptance_criteria(
+        &self,
+        command: &DeclareDagRunAcceptanceCriteriaCommand,
+    ) -> Result<Result<DagRunAcceptanceDeclaration, DagRunError>, RuntimeError> {
+        split_dag_run_result(self.catalog()?.declare_dag_run_acceptance_criteria(command))
+    }
+
+    /// List a run's acceptance criteria in declaration order.
+    ///
+    /// # Errors
+    /// Lifts [`DagRunError::Operations`] into [`RuntimeError`].
+    pub fn list_dag_run_acceptance_criteria(
+        &self,
+        workspace_id: WorkspaceId,
+        dag_run_id: Uuid,
+    ) -> Result<Result<Vec<DagRunAcceptanceCriterionRecord>, DagRunError>, RuntimeError> {
+        split_dag_run_result(
+            self.catalog()?
+                .list_dag_run_acceptance_criteria(workspace_id, dag_run_id),
+        )
+    }
+
+    /// Append the observations of one acceptance pass.
+    ///
+    /// # Errors
+    /// Lifts [`DagRunError::Operations`] into [`RuntimeError`].
+    pub fn record_dag_run_criterion_observations(
+        &self,
+        command: &RecordDagRunCriterionObservationsCommand,
+    ) -> Result<Result<Vec<DagRunCriterionObservationRecord>, DagRunError>, RuntimeError> {
+        split_dag_run_result(
+            self.catalog()?
+                .record_dag_run_criterion_observations(command),
+        )
+    }
+
+    /// Read every criterion with its latest combined verdict.
+    ///
+    /// # Errors
+    /// Lifts [`DagRunError::Operations`] into [`RuntimeError`].
+    pub fn get_dag_run_acceptance_ledger(
+        &self,
+        workspace_id: WorkspaceId,
+        dag_run_id: Uuid,
+    ) -> Result<Result<Vec<DagRunAcceptanceCriterionState>, DagRunError>, RuntimeError> {
+        split_dag_run_result(
+            self.catalog()?
+                .get_dag_run_acceptance_ledger(workspace_id, dag_run_id),
+        )
     }
 
     /// Look up the durable Organization Team binding for one `DagRun`.

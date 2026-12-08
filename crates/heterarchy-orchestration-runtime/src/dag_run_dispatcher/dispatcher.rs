@@ -852,6 +852,7 @@ impl<R: ExecutionRunner + 'static> DagRunRuntimeDispatcher<R> {
             converged_commit_oid,
             converged_diff_digest_hex,
             upstream_candidates,
+            acceptance_criteria,
         ) = {
             let catalog = self.lock_operations()?;
             let snapshot = catalog
@@ -876,6 +877,16 @@ impl<R: ExecutionRunner + 'static> DagRunRuntimeDispatcher<R> {
                 current_role,
                 &batch_authors,
             )?;
+            let criteria = catalog
+                .list_dag_run_acceptance_criteria(workspace_id, dag_run_id)?
+                .into_iter()
+                .map(|criterion| {
+                    (
+                        criterion.criterion_id().to_owned(),
+                        criterion.text().to_owned(),
+                    )
+                })
+                .collect::<Vec<_>>();
             (
                 run.max_members(),
                 active_count,
@@ -885,6 +896,7 @@ impl<R: ExecutionRunner + 'static> DagRunRuntimeDispatcher<R> {
                 converged_oid,
                 converged_digest,
                 candidates,
+                criteria,
             )
         };
 
@@ -900,6 +912,7 @@ impl<R: ExecutionRunner + 'static> DagRunRuntimeDispatcher<R> {
             converged_commit_oid,
             converged_diff_digest_hex,
             upstream_turn_outputs,
+            acceptance_criteria,
         })
     }
 

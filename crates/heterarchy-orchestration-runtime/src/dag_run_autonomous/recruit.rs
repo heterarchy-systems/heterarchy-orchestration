@@ -168,6 +168,8 @@ fn parse_raw_recruit_members_from_json(raw_json: &str) -> Option<Vec<RawRecruitM
 struct FenceMatch {
     start: usize,
     end: usize,
+    body_start: usize,
+    body_end: usize,
     members: Vec<RawRecruitMember>,
 }
 
@@ -193,6 +195,8 @@ fn find_last_matching_fence(text: &str, expected_tag: &str) -> Option<FenceMatch
             last_match = Some(FenceMatch {
                 start: open_start,
                 end: close_end,
+                body_start,
+                body_end,
                 members,
             });
         }
@@ -230,6 +234,15 @@ pub fn extract_dag_recruit_payload(raw_response: &str) -> (Option<Vec<RawRecruit
         ),
         None => (None, trimmed.to_owned()),
     }
+}
+
+/// Parse the full JSON object of the same fence [`extract_dag_recruit_payload`] selects, so
+/// top-level directives beside `members` are read from exactly the dispatched plan.
+pub(super) fn extract_dag_recruit_fence_json(raw_response: &str) -> Option<Value> {
+    let trimmed = raw_response.trim();
+    let fence = find_last_matching_fence(trimmed, "dag-recruit")
+        .or_else(|| find_last_matching_fence(trimmed, "json"))?;
+    serde_json::from_str(trimmed[fence.body_start..fence.body_end].trim()).ok()
 }
 
 /// Compute required verifier quorum (`ceil(authors / 4).max(1)` when `author_count > 0`).

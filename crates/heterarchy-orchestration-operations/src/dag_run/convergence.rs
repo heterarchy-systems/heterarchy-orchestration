@@ -226,6 +226,7 @@ impl OperationsCatalog {
         if !is_readonly_coordinator_only_baseline_settlement(&tx, &run)? {
             let _gate = super::verifier_panel::verify_dag_run_convergence_gate_in_tx(&tx, &run)?;
         }
+        super::acceptance::ensure_acceptance_criteria_met(&tx, &run)?;
         tx.execute(
             QUIESCE_DAG_RUN_WAKE_QUEUED_MEMBERS_SQL,
             params![command.dag_run_id.as_bytes(), command.settled_at_ms],

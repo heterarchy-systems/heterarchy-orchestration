@@ -4,6 +4,8 @@ use crate::OperationsError;
 use crate::pg_db::Transaction;
 
 use super::sql::{
+    DAG_RUN_ACCEPTANCE_CRITERIA_IF_NOT_EXISTS_SQL, DAG_RUN_ACCEPTANCE_CRITERIA_SQL,
+    DAG_RUN_CRITERION_OBSERVATIONS_IF_NOT_EXISTS_SQL, DAG_RUN_CRITERION_OBSERVATIONS_SQL,
     DAG_RUN_EVENTS_SQL, DAG_RUN_EVENTS_WORKSPACE_IDX_SQL, DAG_RUN_EXCLUDED_MODELS_SQL,
     DAG_RUN_EXECUTION_PLANS_SQL, DAG_RUN_MEMBERS_COORDINATOR_IDX_SQL,
     DAG_RUN_MEMBERS_PARENT_IDX_SQL, DAG_RUN_MEMBERS_SQL, DAG_RUN_MEMBERS_STATE_IDX_SQL,
@@ -90,6 +92,16 @@ pub(crate) const fn schema_objects() -> &'static [(&'static str, &'static str, &
             "ops_dag_run_verdicts_no_delete",
             DAG_RUN_VERDICTS_NO_DELETE_SQL,
         ),
+        (
+            "table",
+            "ops_dag_run_acceptance_criteria",
+            DAG_RUN_ACCEPTANCE_CRITERIA_SQL,
+        ),
+        (
+            "table",
+            "ops_dag_run_criterion_observations",
+            DAG_RUN_CRITERION_OBSERVATIONS_SQL,
+        ),
     ]
 }
 
@@ -104,5 +116,7 @@ pub(crate) fn ensure_pg_sidecar_tables(
     transaction: &Transaction<'_>,
 ) -> Result<(), OperationsError> {
     transaction.execute_batch(DAG_RUN_ORGANIZATION_BINDINGS_IF_NOT_EXISTS_SQL)?;
+    transaction.execute_batch(DAG_RUN_ACCEPTANCE_CRITERIA_IF_NOT_EXISTS_SQL)?;
+    transaction.execute_batch(DAG_RUN_CRITERION_OBSERVATIONS_IF_NOT_EXISTS_SQL)?;
     Ok(())
 }

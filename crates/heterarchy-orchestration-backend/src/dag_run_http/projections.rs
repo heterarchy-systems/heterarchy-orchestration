@@ -275,6 +275,10 @@ pub(super) fn load_full_inspection(
         Ok(proj) => proj,
         Err(err) => return Ok(Err(err)),
     };
+    let acceptance_ledger = match runtime.get_dag_run_acceptance_ledger(workspace_id, dag_run_id)? {
+        Ok(ledger) => ledger,
+        Err(err) => return Ok(Err(err)),
+    };
     let mut response = DagRunInspectionResponse::from_parts_with_preferences_and_snapshots(
         &snapshot,
         panel.as_ref(),
@@ -288,7 +292,8 @@ pub(super) fn load_full_inspection(
             .terminal_disposition
             .map(|d| d.as_str().to_owned()),
         projection.terminal_summary,
-    );
+    )
+    .with_acceptance_criteria(&acceptance_ledger);
     let team_id = runtime
         .get_dag_run_organization_binding(workspace_id, dag_run_id)?
         .map(heterarchy_orchestration_operations::DagRunOrganizationBindingRecord::team_id);

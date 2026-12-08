@@ -36,6 +36,8 @@ pub(super) struct DagRunTurnPolicyContext {
     pub(super) converged_commit_oid: Option<String>,
     pub(super) converged_diff_digest_hex: Option<String>,
     pub(super) upstream_turn_outputs: Vec<CompletedUpstreamTurnSummary>,
+    /// Run-level acceptance criteria as `(id, text)` in declaration order.
+    pub(super) acceptance_criteria: Vec<(String, String)>,
 }
 
 pub(super) const fn resolve_node_subagent_policy(
@@ -470,6 +472,15 @@ fn append_direct_turn_coordinator_policy(
             quorum = policy.required_verifier_quorum,
             excluded = excluded_summary,
         );
+        if policy.acceptance_criteria.is_empty() {
+            prompt.push_str(
+                "- Optional run acceptance criteria: you may add top-level `\"criteria\": [{\"id\": \"tests-pass\", \"text\": \"...\"}]` (at most 12; id `^[a-z0-9][a-z0-9-]{0,31}$`; text one line, at most 400 chars) and `\"baseline\": true` to the same block. Each criterion must be checkable by running something or reading a concrete artifact; Verifiers must observe every criterion as met before the run is delivered.\n",
+            );
+        } else {
+            prompt.push_str(
+                "- Run acceptance criteria are already declared above; do NOT emit `criteria` or `baseline` in the recruitment block.\n",
+            );
+        }
         append_allowed_model_catalog(prompt, catalog, &policy.excluded_models);
         return;
     }
@@ -520,6 +531,9 @@ fn append_dag_run_policy_section(
             .join(", ")
     };
 
+    if role_kind != DagRunRoleKind::Verifier && role_kind != DagRunRoleKind::Monitor {
+        append_acceptance_criteria_section(prompt, &policy.acceptance_criteria);
+    }
     if role_kind != DagRunRoleKind::Coordinator {
         append_non_coordinator_policy_section(prompt, role_kind, policy, &excluded_summary);
         return;
@@ -550,6 +564,19 @@ fn append_dag_run_policy_section(
         remaining_slots,
         &excluded_summary,
         catalog,
+    );
+}
+
+fn append_acceptance_criteria_section(prompt: &mut String, criteria: &[(String, String)]) {
+    if criteria.is_empty() {
+        return;
+    }
+    prompt.push_str("\n## Run Acceptance Criteria (acceptance context)\n");
+    for (id, text) in criteria {
+        let _ = writeln!(prompt, "- `{id}`: {text}");
+    }
+    prompt.push_str(
+        "- Independent Verifiers will check these criteria before the run is delivered. They are context only: they do NOT widen your `OWNED_FILES` or authorize edits outside your assigned slice.\n",
     );
 }
 
@@ -817,6 +844,7 @@ mod tests {
                 attempt: 1,
                 summary: extracted,
             }],
+            acceptance_criteria: Vec::new(),
         };
         let prompt = format_dag_run_turn_prompt(
             &batch,
@@ -931,6 +959,7 @@ mod tests {
             converged_commit_oid: None,
             converged_diff_digest_hex: None,
             upstream_turn_outputs: Vec::new(),
+            acceptance_criteria: Vec::new(),
         };
         let staffing_prompt = format_dag_run_turn_prompt(
             &batch,

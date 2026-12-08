@@ -115,6 +115,10 @@ pub(crate) struct DagRunDriverContext {
     pub(crate) base_participant_id: Uuid,
     pub(crate) base_principal: AuthenticatedPrincipal,
     pub(crate) cancellation: CancellationToken,
+    /// Launch request `captureBaseline`; `None` defers to the Coordinator's `dag-recruit` fence.
+    pub(crate) capture_baseline: Option<bool>,
+    /// `[baseline]` result recovered from durable events when a run is resumed.
+    pub(crate) recovered_baseline: Option<String>,
 }
 
 impl DagRunDriverContext {

@@ -1,12 +1,18 @@
 //! Autonomous DAG-run planning, specialist model routing, clean turn output
 //! extraction, UTF-8 safe event chunking, and Verifier/Coordinator assessment.
 
+pub mod acceptance;
 pub mod event_and_assessment;
 pub mod model_catalog;
 pub mod output_extract;
 pub mod prompt_sanitize;
 pub mod recruit;
 
+pub use acceptance::{
+    CoordinatorAcceptanceDirectives, CriterionLineReport, MAX_CRITERION_LINE_BYTES,
+    MAX_CRITERION_LINES_SCANNED, defuse_event_mentions, extract_coordinator_acceptance_directives,
+    parse_acceptance_criterion_lines, verifier_criterion_reports,
+};
 pub use event_and_assessment::{
     CoordinatorSynthesisDisposition, EventChunkError, MAX_EVENT_CHUNK_BYTES, MAX_EVENT_CHUNKS,
     MAX_EVENT_TOTAL_BYTES, MAX_RELAY_BODY_BYTES, MAX_TERMINAL_SUMMARY_BYTES,

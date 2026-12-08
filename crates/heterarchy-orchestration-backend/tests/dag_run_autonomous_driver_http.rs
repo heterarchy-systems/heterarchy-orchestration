@@ -36,9 +36,9 @@ use heterarchy_orchestration_backend::{
     serve_with_runtime_and_dag_run_options,
     wire::autonomy_loop::{ExecutionAuthorWire, PrincipalIdentityWire},
     wire::dag_run::{
-        AddDagRunMemberRequest, CreateDagRunRequest, LaunchAutonomousDagRunRequest,
-        LaunchDagRunAgentSlotWire, PauseAutonomousDagRunRequest, ReadDagRunEventsQuery,
-        ResumeAutonomousDagRunRequest,
+        AddDagRunMemberRequest, CreateDagRunRequest, DagRunInspectionResponse,
+        LaunchAcceptanceCriterionWire, LaunchAutonomousDagRunRequest, LaunchDagRunAgentSlotWire,
+        PauseAutonomousDagRunRequest, ReadDagRunEventsQuery, ResumeAutonomousDagRunRequest,
     },
 };
 use heterarchy_orchestration_operations::BrokerClusterConfig;
@@ -409,6 +409,8 @@ fn base_launch_request(
         start_from_wave_index: None,
         prior_wave_context: None,
         reused_roster_names: Vec::new(),
+        acceptance_criteria: Vec::new(),
+        capture_baseline: None,
     }
 }
 
@@ -712,6 +714,318 @@ else:
         "verifier-1 must re-verify after repair (turns_used={})",
         v1.turns_used
     );
+
+    harness.shutdown().await
+}
+
+/// Mock helpers that let a Verifier read the server's current acceptance pass token from the
+/// latest event addressed to it (`None` for ordinary wave verification turns).
+const ACCEPTANCE_HELPERS_PY: &str = r#"
+import re
+
+def latest_directive_body():
+    req = urllib.request.Request(
+        f"http://{addr}/v1/workspaces/{ws_id}/dag-runs/{run_id}/events?limit=128",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        events = json.loads(resp.read().decode("utf-8"))["events"]
+    mine = [e["body"] for e in events if e["body"].lstrip().lower().startswith("@" + roster_name.lower())]
+    return mine[-1] if mine else ""
+
+def acceptance_token():
+    found = re.search(r"\[acceptance-pass #([0-9a-f]{6})\]", latest_directive_body())
+    return found.group(1) if found else None
+
+def bump(name):
+    path = os.path.join(STATE_DIR, name)
+    count = int(open(path).read()) + 1 if os.path.exists(path) else 1
+    with open(path, "w") as fh:
+        fh.write(str(count))
+    return count
+"#;
+
+const ACCEPTANCE_PLAN_PY: &str = r#"
+if roster_name == "coordinator" and attempt == 1:
+    emit("""Recruiting one worker and one verifier.
+
+```dag-recruit
+{
+  "members": [
+    { "rosterName": "worker-1", "role": "worker", "model": "gpt-6.2-astra", "effect": "high", "brief": "OWNED_FILES: `src/engine.rs`\nImplement engine." },
+    { "rosterName": "verifier-1", "role": "verifier", "model": "gpt-6.2-astra", "effect": "high", "brief": "Independently verify engine changes." }
+  ]
+}
+```""")
+elif roster_name == "worker-1":
+    os.makedirs(os.path.join(os.getcwd(), "src"), exist_ok=True)
+    with open(os.path.join(os.getcwd(), "src", "engine.rs"), "w", encoding="utf-8") as fh:
+        fh.write("pub fn settled() -> bool { true }\n")
+    emit("Implemented src/engine.rs. All criteria are met.")
+"#;
+
+fn launch_with_criteria(
+    worktree: &Path,
+    criteria: &[(&str, &str)],
+    capture_baseline: Option<bool>,
+) -> LaunchAutonomousDagRunRequest {
+    let mut request = base_launch_request(Uuid::now_v7(), "Build the engine slice", worktree);
+    request.acceptance_criteria = criteria
+        .iter()
+        .map(|(id, text)| LaunchAcceptanceCriterionWire {
+            id: (*id).to_owned(),
+            text: (*text).to_owned(),
+        })
+        .collect();
+    request.capture_baseline = capture_baseline;
+    request
+}
+
+async fn wait_for_driver_stop(
+    harness: &AutonomousTestHarness,
+    workspace_id: Uuid,
+    dag_run_id: Uuid,
+) -> TestResult<DagRunInspectionResponse> {
+    let deadline = Instant::now() + RUN_DEADLINE;
+    loop {
+        let snap = harness
+            .client
+            .get_dag_run_inspection(&harness.auth, workspace_id, dag_run_id)
+            .await?;
+        if snap.driver_status.as_deref() != Some("RUNNING") {
+            return Ok(snap);
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("timed out waiting for the driver to stop: {snap:?}").into());
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+}
+
+async fn read_event_bodies(
+    harness: &AutonomousTestHarness,
+    workspace_id: Uuid,
+    dag_run_id: Uuid,
+) -> TestResult<Vec<String>> {
+    let page = harness
+        .client
+        .read_dag_run_events(
+            &harness.auth,
+            workspace_id,
+            dag_run_id,
+            &ReadDagRunEventsQuery {
+                after_seq: None,
+                limit: Some(128),
+            },
+        )
+        .await?;
+    Ok(page.events.into_iter().map(|ev| ev.body).collect())
+}
+
+async fn raw_http_get_json(address: SocketAddr, path: &str, bearer: &str) -> TestResult<Value> {
+    let mut stream = TcpStream::connect(address).await?;
+    let request = format!(
+        "GET {path} HTTP/1.1\r\nHost: {address}\r\nAuthorization: {bearer}\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes()).await?;
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await?;
+    let text = String::from_utf8(raw)?;
+    let (_, body) = text
+        .split_once("\r\n\r\n")
+        .ok_or("malformed HTTP response")?;
+    Ok(serde_json::from_str(body)?)
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn acceptance_criteria_settle_only_after_verifier_reports_met_with_server_token() -> TestResult
+{
+    let mock_py = format!(
+        r#"{EMIT_HELPERS_PY}{ACCEPTANCE_HELPERS_PY}{ACCEPTANCE_PLAN_PY}
+elif roster_name == "verifier-1":
+    tok = acceptance_token()
+    if tok is None:
+        emit("Ran the checks on src/engine.rs. VERDICT: ACCEPTED")
+    elif bump("acceptance") == 1:
+        emit("CRITERION engine-file #zzzzzz: met - stale token\nCRITERION engine-file #" + tok + ": met")
+    else:
+        emit("Checked.\nCRITERION engine-file #" + tok + ": met - read src/engine.rs: defines settled() returning true")
+else:
+    emit("Unhandled member: " + roster_name)
+"#
+    );
+    let harness = AutonomousTestHarness::start("acceptance-met", &mock_py, true).await?;
+    let workspace_id = Uuid::now_v7();
+    let launch_req = launch_with_criteria(
+        &harness.worktree,
+        &[("engine-file", "src/engine.rs exists and defines settled()")],
+        Some(true),
+    );
+    let launched = harness
+        .client
+        .launch_autonomous_dag_run(&harness.auth, workspace_id, &launch_req)
+        .await?;
+    let dag_run_id = launched.run.dag_run_id;
+
+    let final_snap = wait_for_driver_stop(&harness, workspace_id, dag_run_id).await?;
+    assert_eq!(final_snap.run.state, "SETTLED", "{final_snap:?}");
+    assert_eq!(
+        final_snap.terminal_disposition.as_deref(),
+        Some("DELIVERED")
+    );
+    assert_eq!(final_snap.acceptance_criteria.len(), 1);
+    let criterion = &final_snap.acceptance_criteria[0];
+    assert_eq!(criterion.id, "engine-file");
+    assert_eq!(criterion.status, "MET");
+    assert_eq!(
+        criterion.evidence.as_deref(),
+        Some("read src/engine.rs: defines settled() returning true")
+    );
+
+    let bodies = read_event_bodies(&harness, workspace_id, dag_run_id).await?;
+    let passes = bodies
+        .iter()
+        .filter(|body| body.contains("[acceptance-pass #"))
+        .count();
+    assert_eq!(
+        passes, 2,
+        "a wrong-token or evidence-free line must not count, so one re-ask is required"
+    );
+    assert!(bodies.iter().any(|body| body.starts_with("[baseline]\n")));
+    assert!(
+        bodies
+            .iter()
+            .any(|body| body.contains("[acceptance-pass #") && body.contains("Baseline rule"))
+    );
+
+    let raw = raw_http_get_json(
+        harness.address,
+        &format!("/v1/workspaces/{workspace_id}/dag-runs/{dag_run_id}"),
+        &harness.bearer_str,
+    )
+    .await?;
+    assert_eq!(
+        raw["acceptanceCriteria"],
+        json!([{
+            "id": "engine-file",
+            "text": "src/engine.rs exists and defines settled()",
+            "status": "MET",
+            "evidence": "read src/engine.rs: defines settled() returning true"
+        }])
+    );
+
+    harness.shutdown().await
+}
+
+#[tokio::test]
+async fn unmet_acceptance_criterion_replans_named_author_then_settles_on_new_pass() -> TestResult {
+    let mock_py = format!(
+        r#"{EMIT_HELPERS_PY}{ACCEPTANCE_HELPERS_PY}{ACCEPTANCE_PLAN_PY}
+elif roster_name == "verifier-1":
+    tok = acceptance_token()
+    if tok is None:
+        emit("Ran the checks on src/engine.rs. VERDICT: ACCEPTED")
+    elif bump("acceptance") == 1:
+        emit("CRITERION engine-file #" + tok + ": unmet - src/engine.rs lacks a doc comment; @worker-1 must add it")
+    else:
+        emit("CRITERION engine-file #" + tok + ": met - read src/engine.rs: doc comment present")
+else:
+    emit("Unhandled member: " + roster_name)
+"#
+    );
+    let harness = AutonomousTestHarness::start("acceptance-unmet", &mock_py, true).await?;
+    let workspace_id = Uuid::now_v7();
+    let launch_req = launch_with_criteria(
+        &harness.worktree,
+        &[("engine-file", "src/engine.rs is documented")],
+        None,
+    );
+    let launched = harness
+        .client
+        .launch_autonomous_dag_run(&harness.auth, workspace_id, &launch_req)
+        .await?;
+    let dag_run_id = launched.run.dag_run_id;
+
+    let final_snap = wait_for_driver_stop(&harness, workspace_id, dag_run_id).await?;
+    assert_eq!(final_snap.run.state, "SETTLED", "{final_snap:?}");
+    assert_eq!(final_snap.acceptance_criteria[0].status, "MET");
+    let worker = final_snap
+        .members
+        .iter()
+        .find(|m| m.roster_name == "worker-1")
+        .ok_or("missing worker-1")?;
+    assert_eq!(worker.turns_used, 2, "the named author runs one fix turn");
+
+    let bodies = read_event_bodies(&harness, workspace_id, dag_run_id).await?;
+    assert!(bodies.iter().any(|body| {
+        body.starts_with("@worker-1") && body.contains("[acceptance-fix] Acceptance replan #")
+    }));
+    let passes = bodies
+        .iter()
+        .filter(|body| body.contains("[acceptance-pass #"))
+        .count();
+    assert_eq!(passes, 2, "the fix round is followed by a fresh full pass");
+
+    harness.shutdown().await
+}
+
+#[tokio::test]
+async fn acceptance_criterion_omitted_twice_holds_run_unverified_instead_of_settling() -> TestResult
+{
+    let mock_py = format!(
+        r#"{EMIT_HELPERS_PY}{ACCEPTANCE_HELPERS_PY}{ACCEPTANCE_PLAN_PY}
+elif roster_name == "verifier-1":
+    tok = acceptance_token()
+    if tok is None:
+        emit("Ran the checks on src/engine.rs. VERDICT: ACCEPTED")
+    else:
+        emit("CRITERION engine-file #" + tok + ": met - read src/engine.rs: defines settled()")
+else:
+    emit("Unhandled member: " + roster_name)
+"#
+    );
+    let harness = AutonomousTestHarness::start("acceptance-unobserved", &mock_py, true).await?;
+    let workspace_id = Uuid::now_v7();
+    let launch_req = launch_with_criteria(
+        &harness.worktree,
+        &[
+            ("engine-file", "src/engine.rs exists and defines settled()"),
+            ("docs-updated", "README.md documents the engine"),
+        ],
+        None,
+    );
+    let launched = harness
+        .client
+        .launch_autonomous_dag_run(&harness.auth, workspace_id, &launch_req)
+        .await?;
+    let dag_run_id = launched.run.dag_run_id;
+
+    let final_snap = wait_for_driver_stop(&harness, workspace_id, dag_run_id).await?;
+    assert_ne!(final_snap.run.state, "SETTLED", "{final_snap:?}");
+    assert_ne!(
+        final_snap.terminal_disposition.as_deref(),
+        Some("DELIVERED")
+    );
+    let statuses: Vec<(&str, &str)> = final_snap
+        .acceptance_criteria
+        .iter()
+        .map(|item| (item.id.as_str(), item.status.as_str()))
+        .collect();
+    assert_eq!(
+        statuses,
+        vec![("engine-file", "MET"), ("docs-updated", "UNOBSERVED")]
+    );
+
+    let bodies = read_event_bodies(&harness, workspace_id, dag_run_id).await?;
+    let passes = bodies
+        .iter()
+        .filter(|body| body.contains("[acceptance-pass #"))
+        .count();
+    assert_eq!(passes, 2, "an omitted criterion is re-asked exactly once");
+    assert!(bodies.iter().any(|body| {
+        body.starts_with("[hold]") && body.contains("unverified") && body.contains("`docs-updated`")
+    }));
 
     harness.shutdown().await
 }
@@ -1145,6 +1459,30 @@ else:
     .await?;
     assert_eq!(status_staff, 422);
     assert_eq!(err_staff["code"], "INVALID_STAFFING_POLICY");
+
+    // Acceptance criteria are validated (trim, then bounds) before any run is created.
+    let too_many: Vec<Value> = (0..13)
+        .map(|idx| json!({ "id": format!("c{idx}"), "text": "cargo test passes" }))
+        .collect();
+    for criteria in [
+        json!([{ "id": "Upper", "text": "cargo test passes" }]),
+        json!([{ "id": "ok", "text": "   " }]),
+        json!([{ "id": "ok", "text": "line one\nline two" }]),
+        json!([{ "id": "ok", "text": "x".repeat(401) }]),
+        json!([{ "id": "dup", "text": "a" }, { "id": "dup", "text": "b" }]),
+        Value::Array(too_many),
+    ] {
+        let mut body = serde_json::to_value(base_launch_request(
+            Uuid::now_v7(),
+            "Criteria prompt",
+            &harness.worktree,
+        ))?;
+        body["acceptanceCriteria"] = criteria;
+        let (status, err_json) =
+            raw_http_post_json(harness.address, &launch_path, &harness.bearer_str, &body).await?;
+        assert_eq!(status, 422, "{err_json}");
+        assert_eq!(err_json["code"], "INVALID_ACCEPTANCE_CRITERIA");
+    }
 
     let missing_wt = harness.worktree.join("does-not-exist-on-disk");
     let missing_req = base_launch_request(Uuid::now_v7(), "Missing worktree", &missing_wt);

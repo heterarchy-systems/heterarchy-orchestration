@@ -24,7 +24,8 @@ use heterarchy_execution_substrate::QuiescenceTracker;
 use heterarchy_orchestration_operations::{DagRunCommitOid, DagRunRoleKind};
 use heterarchy_orchestration_runtime::dag_run_autonomous::{
     CoordinatorSynthesisDisposition, MISSING_DAG_RECRUIT_FOLLOWUP, PlanAutonomousRecruitmentParams,
-    classify_verifier_assessment, contains_no_recruitment_needed, plan_autonomous_recruitment,
+    classify_verifier_assessment, contains_no_recruitment_needed,
+    extract_coordinator_acceptance_directives, plan_autonomous_recruitment,
 };
 use thiserror::Error;
 use tokio::task::JoinSet;
@@ -32,6 +33,14 @@ use uuid::Uuid;
 
 use super::context::{
     ApprovedVerifierInput, DagRunDriverContext, DriverMemberSlot, DriverTurnOutcome,
+};
+
+mod acceptance;
+
+pub(crate) use acceptance::BASELINE_EVENT_HEADER;
+use acceptance::{
+    AcceptanceRoster, HandoffInputs, apply_coordinator_directives, capture_acceptance_baseline,
+    finish_with_acceptance_gate,
 };
 
 #[derive(Debug, Error)]
@@ -411,13 +420,19 @@ pub(crate) async fn run_autonomous_graph_lifecycle(
         return None;
     }
 
-    let plan = plan_dag_recruitment_with_followup(
+    let (plan, plan_source) = plan_dag_recruitment_with_followup(
         &ctx,
         &coordinator,
         &turn1.clean_output,
         lifecycle.quiescence(),
     )
     .await?;
+    let directives = extract_coordinator_acceptance_directives(&plan_source);
+    apply_coordinator_directives(&ctx, &directives).await;
+    let capture_baseline = ctx
+        .capture_baseline
+        .or(directives.baseline)
+        .unwrap_or(false);
 
     if plan.members.is_empty() {
         if !plan.clean_summary.is_empty() && !ctx.is_cancelled() {
@@ -434,7 +449,20 @@ pub(crate) async fn run_autonomous_graph_lifecycle(
         if ctx.is_cancelled() {
             return None;
         }
-        return commit_graph_handoff_intent(&ctx, &lifecycle, false, &[], 1).await;
+        let members_by_id = BTreeMap::new();
+        let roster = AcceptanceRoster::new(&[], &members_by_id, &[], "", false);
+        return finish_with_acceptance_gate(
+            &ctx,
+            &mut lifecycle,
+            &roster,
+            HandoffInputs {
+                has_authors: false,
+                approved_verifiers: Vec::new(),
+                dag_revision: 1,
+                baseline: None,
+            },
+        )
+        .await;
     }
 
     let mut all_members = vec![coordinator.clone()];
@@ -455,6 +483,7 @@ pub(crate) async fn run_autonomous_graph_lifecycle(
         0,
         &BTreeSet::new(),
         true,
+        capture_baseline,
     )
     .await
 }
@@ -477,6 +506,7 @@ pub(crate) async fn run_manual_graph_lifecycle(
         .filter(|name| !name.is_empty())
         .collect();
 
+    let capture_baseline = ctx.capture_baseline.unwrap_or(false);
     run_dag_plan_and_handoff(
         &ctx,
         &mut lifecycle,
@@ -485,11 +515,12 @@ pub(crate) async fn run_manual_graph_lifecycle(
         start_from_wave_index,
         &normalized_reused,
         true,
+        capture_baseline,
     )
     .await
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 async fn run_dag_plan_and_handoff(
     ctx: &DagRunDriverContext,
     lifecycle: &mut DagRunLifecycleController,
@@ -498,22 +529,8 @@ async fn run_dag_plan_and_handoff(
     start_from_wave_index: usize,
     reused_roster_names: &BTreeSet<String>,
     relay_author_reports: bool,
+    capture_baseline: bool,
 ) -> Option<CoordinatorSynthesisDisposition> {
-    let dag_plan = match build_dag_plan_for_members(all_members, include_coordinators) {
-        Ok(Some(plan)) => plan,
-        Ok(None) => {
-            return commit_graph_handoff_intent(ctx, lifecycle, false, &[], 1).await;
-        }
-        Err(plan_err) => {
-            escalate_graph_human_review(
-                ctx,
-                &format!("DAG plan validation failed closed: {plan_err}"),
-            )
-            .await;
-            return Some(CoordinatorSynthesisDisposition::HoldUnresolved);
-        }
-    };
-
     let members_by_id: BTreeMap<Uuid, DriverMemberSlot> = all_members
         .iter()
         .map(|slot| (slot.member_id, slot.clone()))
@@ -528,9 +545,39 @@ async fn run_dag_plan_and_handoff(
         .map(|slot| format!("@{}", slot.roster_name))
         .collect::<Vec<_>>()
         .join(" ");
+    let roster = AcceptanceRoster::new(
+        all_members,
+        &members_by_id,
+        &verifiers,
+        &verifier_mentions,
+        relay_author_reports,
+    );
+
+    let dag_plan = match build_dag_plan_for_members(all_members, include_coordinators) {
+        Ok(Some(plan)) => plan,
+        Ok(None) => {
+            let handoff = HandoffInputs {
+                has_authors: false,
+                approved_verifiers: Vec::new(),
+                dag_revision: 1,
+                baseline: None,
+            };
+            return finish_with_acceptance_gate(ctx, lifecycle, &roster, handoff).await;
+        }
+        Err(plan_err) => {
+            escalate_graph_human_review(
+                ctx,
+                &format!("DAG plan validation failed closed: {plan_err}"),
+            )
+            .await;
+            return Some(CoordinatorSynthesisDisposition::HoldUnresolved);
+        }
+    };
 
     let mut latest_approved_verifiers: Vec<ApprovedVerifierInput> = Vec::new();
     let mut dag_revision: u64 = 1;
+    let mut baseline: Option<String> = None;
+    let mut baseline_pending = capture_baseline && ctx.recovered_baseline.is_none();
 
     for planned_wave in dag_plan.waves() {
         if ctx.is_cancelled() {
@@ -539,7 +586,7 @@ async fn run_dag_plan_and_handoff(
         if planned_wave.wave_index < start_from_wave_index {
             continue;
         }
-        let mut active_slots: Vec<DriverMemberSlot> = planned_wave
+        let active_slots: Vec<DriverMemberSlot> = planned_wave
             .node_ids
             .iter()
             .filter_map(|id| members_by_id.get(id).cloned())
@@ -548,133 +595,37 @@ async fn run_dag_plan_and_handoff(
         if active_slots.is_empty() {
             continue;
         }
-
-        let mut wave_accepted_candidates: BTreeMap<Uuid, NodeCandidate> = BTreeMap::new();
-
-        loop {
+        if baseline_pending
+            && active_slots
+                .iter()
+                .any(|slot| matches!(slot.role, DagRunRoleKind::Worker | DagRunRoleKind::Helper))
+        {
+            baseline_pending = false;
+            if let Some(verifier) = verifiers.first() {
+                baseline = capture_acceptance_baseline(ctx, lifecycle.quiescence(), verifier).await;
+            }
             if ctx.is_cancelled() {
                 return None;
             }
-            let mut admitted_attempts: BTreeMap<Uuid, u32> = BTreeMap::new();
-            for slot in &active_slots {
-                match lifecycle.admit_node_attempt(slot.member_id) {
-                    NodeAttemptDecision::Admitted { attempt_ordinal } => {
-                        admitted_attempts.insert(slot.member_id, attempt_ordinal);
-                    }
-                    NodeAttemptDecision::EscalatedToHumanReview { reason, .. } => {
-                        escalate_graph_human_review(ctx, &format_human_review_reason(reason)).await;
-                        return Some(CoordinatorSynthesisDisposition::HoldUnresolved);
-                    }
+        }
+
+        let wave = WaveRound {
+            label: format!("Wave {}", planned_wave.wave_index),
+            node_order: &planned_wave.node_ids,
+            members_by_id: &members_by_id,
+            verifiers: &verifiers,
+            verifier_mentions: &verifier_mentions,
+            relay_author_reports,
+        };
+        match drive_wave_until_accepted(ctx, lifecycle, &wave, active_slots, &mut dag_revision)
+            .await
+        {
+            WaveRoundOutcome::Accepted { approved_verifiers } => {
+                if let Some(approved) = approved_verifiers {
+                    latest_approved_verifiers = approved;
                 }
             }
-
-            let (completed_authors, failed_nodes) = dispatch_dag_wave_nodes(
-                ctx,
-                lifecycle.quiescence(),
-                &active_slots,
-                &admitted_attempts,
-                &verifier_mentions,
-                relay_author_reports,
-            )
-            .await;
-            if ctx.is_cancelled() {
-                return None;
-            }
-
-            for candidate in completed_authors {
-                wave_accepted_candidates.insert(candidate.node_id, candidate);
-            }
-
-            let mut retry_node_ids: BTreeSet<Uuid> = failed_nodes.into_iter().collect();
-
-            if !wave_accepted_candidates.is_empty() {
-                let ordered_candidates: Vec<NodeCandidate> = planned_wave
-                    .node_ids
-                    .iter()
-                    .filter_map(|id| wave_accepted_candidates.get(id).cloned())
-                    .collect();
-                let wave_authors: Vec<DriverMemberSlot> = ordered_candidates
-                    .iter()
-                    .filter_map(|c| members_by_id.get(&c.node_id).cloned())
-                    .collect();
-                let port = DriverWaveVerificationPort::new(
-                    ctx.clone(),
-                    lifecycle.quiescence().clone(),
-                    verifiers.clone(),
-                    &wave_authors,
-                    ctx.baseline_tree_blake3,
-                );
-                let report = match verify_wave_with_fallback(
-                    ctx.workspace_id,
-                    &ctx.state.verification_queue,
-                    &port,
-                    &ordered_candidates,
-                )
-                .await
-                {
-                    Ok(report) => report,
-                    Err(err) => {
-                        escalate_graph_human_review(
-                            ctx,
-                            &format!("DAG wave verification port failed closed: {err}"),
-                        )
-                        .await;
-                        return Some(CoordinatorSynthesisDisposition::HoldUnresolved);
-                    }
-                };
-                if ctx.is_cancelled() {
-                    return None;
-                }
-                latest_approved_verifiers = port.approved_verifiers();
-                for rejected in &report.rejected {
-                    wave_accepted_candidates.remove(&rejected.candidate.node_id);
-                    retry_node_ids.insert(rejected.candidate.node_id);
-                }
-            }
-
-            if retry_node_ids.is_empty() {
-                ctx.state
-                    .dag_run_drivers
-                    .set_lifecycle_state(ctx.dag_run_id, None);
-                break;
-            }
-
-            // Quiescence-gated replan transition before retrying ONLY failing/rejected nodes.
-            match lifecycle.request_replan().await {
-                ReplanTransitionOutcome::ReplanAdmitted { replan_ordinal, .. } => {
-                    dag_revision = dag_revision.saturating_add(1);
-                    ctx.state.dag_run_drivers.set_lifecycle_state(
-                        ctx.dag_run_id,
-                        Some(OrchestrationRunStatus::ReplanRequested),
-                    );
-                    let retry_slots: Vec<DriverMemberSlot> = retry_node_ids
-                        .iter()
-                        .filter_map(|id| members_by_id.get(id).cloned())
-                        .collect();
-                    let mentions = retry_slots
-                        .iter()
-                        .map(|slot| format!("@{}", slot.roster_name))
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    let _ = ctx
-                        .post_event_chunks(
-                            None,
-                            &mentions,
-                            &format!(
-                                "Wave {} replan #{replan_ordinal}: fix isolated node failure(s) while preserving accepted sibling work.",
-                                planned_wave.wave_index
-                            ),
-                            "\n",
-                            None,
-                        )
-                        .await;
-                    active_slots = retry_slots;
-                }
-                ReplanTransitionOutcome::EscalatedToHumanReview { reason, .. } => {
-                    escalate_graph_human_review(ctx, &format_human_review_reason(reason)).await;
-                    return Some(CoordinatorSynthesisDisposition::HoldUnresolved);
-                }
-            }
+            WaveRoundOutcome::Stopped(disposition) => return disposition,
         }
     }
 
@@ -707,7 +658,7 @@ async fn run_dag_plan_and_handoff(
         let port = DriverWaveVerificationPort::new(
             ctx.clone(),
             lifecycle.quiescence().clone(),
-            verifiers,
+            verifiers.clone(),
             &fallback_authors,
             ctx.baseline_tree_blake3,
         );
@@ -744,14 +695,177 @@ async fn run_dag_plan_and_handoff(
         }
     }
 
-    commit_graph_handoff_intent(
-        ctx,
-        lifecycle,
+    let handoff = HandoffInputs {
         has_authors,
-        &latest_approved_verifiers,
+        approved_verifiers: latest_approved_verifiers,
         dag_revision,
-    )
-    .await
+        baseline,
+    };
+    finish_with_acceptance_gate(ctx, lifecycle, &roster, handoff).await
+}
+
+/// Inputs shared by every round of one wave (or acceptance fix round) until it is accepted.
+struct WaveRound<'a> {
+    label: String,
+    node_order: &'a [Uuid],
+    members_by_id: &'a BTreeMap<Uuid, DriverMemberSlot>,
+    verifiers: &'a [DriverMemberSlot],
+    verifier_mentions: &'a str,
+    relay_author_reports: bool,
+}
+
+enum WaveRoundOutcome {
+    /// Every node was accepted; `approved_verifiers` is the latest verification result, if any ran.
+    Accepted {
+        approved_verifiers: Option<Vec<ApprovedVerifierInput>>,
+    },
+    /// The driver must stop with this disposition (`None` when cancelled).
+    Stopped(Option<CoordinatorSynthesisDisposition>),
+}
+
+/// Admit, dispatch, and verify `active_slots`, replanning only failing or rejected nodes under
+/// the lifecycle's attempt and replan budgets until every node is accepted.
+#[allow(clippy::too_many_lines)]
+async fn drive_wave_until_accepted(
+    ctx: &DagRunDriverContext,
+    lifecycle: &mut DagRunLifecycleController,
+    wave: &WaveRound<'_>,
+    mut active_slots: Vec<DriverMemberSlot>,
+    dag_revision: &mut u64,
+) -> WaveRoundOutcome {
+    let mut wave_accepted_candidates: BTreeMap<Uuid, NodeCandidate> = BTreeMap::new();
+    let mut approved_verifiers = None;
+    loop {
+        if ctx.is_cancelled() {
+            return WaveRoundOutcome::Stopped(None);
+        }
+        let mut admitted_attempts: BTreeMap<Uuid, u32> = BTreeMap::new();
+        for slot in &active_slots {
+            match lifecycle.admit_node_attempt(slot.member_id) {
+                NodeAttemptDecision::Admitted { attempt_ordinal } => {
+                    admitted_attempts.insert(slot.member_id, attempt_ordinal);
+                }
+                NodeAttemptDecision::EscalatedToHumanReview { reason, .. } => {
+                    escalate_graph_human_review(ctx, &format_human_review_reason(reason)).await;
+                    return WaveRoundOutcome::Stopped(Some(
+                        CoordinatorSynthesisDisposition::HoldUnresolved,
+                    ));
+                }
+            }
+        }
+
+        let (completed_authors, failed_nodes) = dispatch_dag_wave_nodes(
+            ctx,
+            lifecycle.quiescence(),
+            &active_slots,
+            &admitted_attempts,
+            wave.verifier_mentions,
+            wave.relay_author_reports,
+        )
+        .await;
+        if ctx.is_cancelled() {
+            return WaveRoundOutcome::Stopped(None);
+        }
+
+        for candidate in completed_authors {
+            wave_accepted_candidates.insert(candidate.node_id, candidate);
+        }
+
+        let mut retry_node_ids: BTreeSet<Uuid> = failed_nodes.into_iter().collect();
+
+        if !wave_accepted_candidates.is_empty() {
+            let ordered_candidates: Vec<NodeCandidate> = wave
+                .node_order
+                .iter()
+                .filter_map(|id| wave_accepted_candidates.get(id).cloned())
+                .collect();
+            let wave_authors: Vec<DriverMemberSlot> = ordered_candidates
+                .iter()
+                .filter_map(|c| wave.members_by_id.get(&c.node_id).cloned())
+                .collect();
+            let port = DriverWaveVerificationPort::new(
+                ctx.clone(),
+                lifecycle.quiescence().clone(),
+                wave.verifiers.to_vec(),
+                &wave_authors,
+                ctx.baseline_tree_blake3,
+            );
+            let report = match verify_wave_with_fallback(
+                ctx.workspace_id,
+                &ctx.state.verification_queue,
+                &port,
+                &ordered_candidates,
+            )
+            .await
+            {
+                Ok(report) => report,
+                Err(err) => {
+                    escalate_graph_human_review(
+                        ctx,
+                        &format!("DAG wave verification port failed closed: {err}"),
+                    )
+                    .await;
+                    return WaveRoundOutcome::Stopped(Some(
+                        CoordinatorSynthesisDisposition::HoldUnresolved,
+                    ));
+                }
+            };
+            if ctx.is_cancelled() {
+                return WaveRoundOutcome::Stopped(None);
+            }
+            approved_verifiers = Some(port.approved_verifiers());
+            for rejected in &report.rejected {
+                wave_accepted_candidates.remove(&rejected.candidate.node_id);
+                retry_node_ids.insert(rejected.candidate.node_id);
+            }
+        }
+
+        if retry_node_ids.is_empty() {
+            ctx.state
+                .dag_run_drivers
+                .set_lifecycle_state(ctx.dag_run_id, None);
+            return WaveRoundOutcome::Accepted { approved_verifiers };
+        }
+
+        // Quiescence-gated replan transition before retrying ONLY failing/rejected nodes.
+        match lifecycle.request_replan().await {
+            ReplanTransitionOutcome::ReplanAdmitted { replan_ordinal, .. } => {
+                *dag_revision = dag_revision.saturating_add(1);
+                ctx.state.dag_run_drivers.set_lifecycle_state(
+                    ctx.dag_run_id,
+                    Some(OrchestrationRunStatus::ReplanRequested),
+                );
+                let retry_slots: Vec<DriverMemberSlot> = retry_node_ids
+                    .iter()
+                    .filter_map(|id| wave.members_by_id.get(id).cloned())
+                    .collect();
+                let mentions = retry_slots
+                    .iter()
+                    .map(|slot| format!("@{}", slot.roster_name))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let _ = ctx
+                    .post_event_chunks(
+                        None,
+                        &mentions,
+                        &format!(
+                            "{} replan #{replan_ordinal}: fix isolated node failure(s) while preserving accepted sibling work.",
+                            wave.label
+                        ),
+                        "\n",
+                        None,
+                    )
+                    .await;
+                active_slots = retry_slots;
+            }
+            ReplanTransitionOutcome::EscalatedToHumanReview { reason, .. } => {
+                escalate_graph_human_review(ctx, &format_human_review_reason(reason)).await;
+                return WaveRoundOutcome::Stopped(Some(
+                    CoordinatorSynthesisDisposition::HoldUnresolved,
+                ));
+            }
+        }
+    }
 }
 
 async fn dispatch_dag_wave_nodes(
@@ -946,7 +1060,10 @@ async fn plan_dag_recruitment_with_followup(
     coordinator: &DriverMemberSlot,
     raw_coordinator_response: &str,
     quiescence: &QuiescenceTracker,
-) -> Option<heterarchy_orchestration_runtime::dag_run_autonomous::AutonomousRecruitmentPlan> {
+) -> Option<(
+    heterarchy_orchestration_runtime::dag_run_autonomous::AutonomousRecruitmentPlan,
+    String,
+)> {
     let available_providers = ctx.available_cli_providers();
     let excluded_models = ctx.effective_excluded_models().await;
     let existing_names = vec![coordinator.roster_name.clone()];
@@ -966,6 +1083,7 @@ async fn plan_dag_recruitment_with_followup(
     };
 
     let mut plan = run_plan(raw_coordinator_response, false);
+    let mut plan_source = raw_coordinator_response.to_owned();
     if plan.members.is_empty()
         && ctx.max_members > 1
         && !raw_coordinator_response.trim().is_empty()
@@ -980,8 +1098,9 @@ async fn plan_dag_recruitment_with_followup(
             None => raw_coordinator_response.to_owned(),
         };
         plan = run_plan(&combined, true);
+        plan_source = combined;
     }
-    Some(plan)
+    Some((plan, plan_source))
 }
 
 async fn request_missing_dag_recruit_fence(

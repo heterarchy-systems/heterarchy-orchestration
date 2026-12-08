@@ -21,13 +21,15 @@ use heterarchy_execution_substrate::{
     ExecutionSubstrateMode, SubstrateResumeRoute, classify_resume_route,
 };
 use heterarchy_orchestration_operations::{
-    AddDagRunMemberCommand, BindDagRunOrganizationCommand, CreateDagRunCommand, DagRunCommitOid,
-    DagRunError, DagRunEventAuthor, DagRunEventAuthorKind, DagRunEventRecord, DagRunMemberRecord,
-    DagRunMemberState, DagRunRecord, DagRunRoleKind, DagRunWorkspaceMode, ExecutionPermissions,
-    ForgeDagRunCreateSpec, ForgeWorktreeRef, MAX_DAG_RUN_EVENTS_PAGE_SIZE,
-    MAX_DAG_RUN_ROSTER_NAME_BYTES, MAX_DAG_RUN_TITLE_BYTES, MAX_DAG_RUN_VERIFIER_QUORUM,
-    MAX_EXCLUDED_MODEL_ID_BYTES, MAX_EXCLUDED_MODELS, PostDagRunEventCommand,
-    ReadDagRunEventsQuery,
+    AddDagRunMemberCommand, BindDagRunOrganizationCommand, CreateDagRunCommand,
+    DagRunAcceptanceCriterion, DagRunAcceptanceCriterionSource, DagRunCommitOid, DagRunError,
+    DagRunEventAuthor, DagRunEventAuthorKind, DagRunEventRecord, DagRunMemberRecord,
+    DagRunMemberState, DagRunRecord, DagRunRoleKind, DagRunWorkspaceMode,
+    DeclareDagRunAcceptanceCriteriaCommand, ExecutionPermissions, ForgeDagRunCreateSpec,
+    ForgeWorktreeRef, MAX_DAG_RUN_EVENTS_PAGE_SIZE, MAX_DAG_RUN_ROSTER_NAME_BYTES,
+    MAX_DAG_RUN_TITLE_BYTES, MAX_DAG_RUN_VERIFIER_QUORUM, MAX_EXCLUDED_MODEL_ID_BYTES,
+    MAX_EXCLUDED_MODELS, PostDagRunEventCommand, ReadDagRunEventsQuery,
+    validate_acceptance_criteria_list,
 };
 use heterarchy_orchestration_runtime::RuntimeError;
 use heterarchy_orchestration_runtime::dag_run_autonomous::{
@@ -59,16 +61,16 @@ use crate::dag_run_driver::context::{
     extract_owned_files_from_brief,
 };
 use crate::dag_run_driver::dag_graph::{
-    run_autonomous_graph_lifecycle, run_manual_graph_lifecycle,
+    BASELINE_EVENT_HEADER, run_autonomous_graph_lifecycle, run_manual_graph_lifecycle,
 };
 use crate::dag_run_driver::{DagRunDriverStatus, DagRunExecutionStyle};
 use crate::realtime::RealtimeEventKind;
 use crate::wire::WorkspaceQueryScope;
 use crate::wire::dag_run::{
-    DagRunDriverControlResponse, DagRunErrorResponse, LaunchAutonomousDagRunRequest,
-    LaunchAutonomousDagRunResponse, LaunchDagRunAgentSlotWire, PauseAutonomousDagRunRequest,
-    ResumeAutonomousDagRunRequest, parse_dag_run_role_kind, parse_optional_staffing_policy,
-    resolve_launch_permissions,
+    DagRunDriverControlResponse, DagRunErrorResponse, LaunchAcceptanceCriterionWire,
+    LaunchAutonomousDagRunRequest, LaunchAutonomousDagRunResponse, LaunchDagRunAgentSlotWire,
+    PauseAutonomousDagRunRequest, ResumeAutonomousDagRunRequest, parse_dag_run_role_kind,
+    parse_optional_staffing_policy, resolve_launch_permissions,
 };
 use crate::{ApiError, BackendState, canonical_uuid, current_timestamp_millis};
 
@@ -119,6 +121,8 @@ struct ValidatedLaunchInput {
     start_from_wave_index: usize,
     prior_wave_context: Option<String>,
     reused_roster_names: Vec<String>,
+    acceptance_criteria: Vec<DagRunAcceptanceCriterion>,
+    capture_baseline: Option<bool>,
 }
 
 pub(super) async fn launch_autonomous_dag_run(
@@ -182,6 +186,12 @@ pub(super) async fn launch_autonomous_dag_run(
                 runtime.bind_dag_run_organization(&bind_cmd)
             })
             .await?;
+    }
+
+    if let Err(err) =
+        declare_request_acceptance_criteria(&state, principal, &validated, run.dag_run_id()).await?
+    {
+        return map_dag_run_error(err);
     }
 
     let (driver_members, member_wires) = match bootstrap_launch_roster_and_events(
@@ -496,6 +506,15 @@ async fn validate_launch_request(
     if request.prompt.trim().is_empty() || request.prompt.len() > MAX_EVENT_TOTAL_BYTES {
         return Err(ApiError::Runtime(RuntimeError::InvalidInput));
     }
+    let acceptance_criteria = match parse_launch_acceptance_criteria(&request.acceptance_criteria) {
+        Ok(criteria) => criteria,
+        Err(reason) => {
+            return Ok(Err(DagRunReply::DomainRejected(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                DagRunErrorResponse::permanent("INVALID_ACCEPTANCE_CRITERIA", reason),
+            )));
+        }
+    };
     if request.excluded_models.len() > MAX_EXCLUDED_MODELS
         || request
             .excluded_models
@@ -837,7 +856,52 @@ async fn validate_launch_request(
         start_from_wave_index,
         prior_wave_context,
         reused_roster_names: request.reused_roster_names,
+        acceptance_criteria,
+        capture_baseline: request.capture_baseline,
     }))
+}
+
+/// Persist the launch request's acceptance criteria before any member turn is dispatched.
+async fn declare_request_acceptance_criteria(
+    state: &BackendState,
+    principal: AuthenticatedPrincipal,
+    validated: &ValidatedLaunchInput,
+    dag_run_id: Uuid,
+) -> Result<Result<(), DagRunError>, ApiError> {
+    if validated.acceptance_criteria.is_empty() {
+        return Ok(Ok(()));
+    }
+    let command = DeclareDagRunAcceptanceCriteriaCommand {
+        workspace_id: validated.workspace_id,
+        dag_run_id,
+        source: DagRunAcceptanceCriterionSource::Request,
+        criteria: validated.acceptance_criteria.clone(),
+        declared_at_ms: current_timestamp_millis()?,
+    };
+    let declared = state
+        .run_operator_mutation(principal, move |runtime| {
+            runtime.declare_dag_run_acceptance_criteria(&command)
+        })
+        .await?;
+    Ok(declared.map(|_| ()))
+}
+
+/// Validate requested acceptance criteria (at most 12, unique ids matching
+/// `^[a-z0-9][a-z0-9-]{0,31}$`, single-line text of 1..=400 characters after trimming).
+fn parse_launch_acceptance_criteria(
+    items: &[LaunchAcceptanceCriterionWire],
+) -> Result<Vec<DagRunAcceptanceCriterion>, String> {
+    let criteria = items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| {
+            DagRunAcceptanceCriterion::try_new(&item.id, &item.text)
+                .map_err(|err| format!("acceptanceCriteria[{index}]: {err}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    validate_acceptance_criteria_list(&criteria)
+        .map_err(|err| format!("acceptanceCriteria: {err}"))?;
+    Ok(criteria)
 }
 
 type ParsedManualSlotsOutcome = Result<
@@ -1547,6 +1611,8 @@ fn spawn_launched_graph_driver(
         validated.base_participant_id,
         lease_policy,
     );
+    let mut base_ctx = base_ctx;
+    base_ctx.capture_baseline = validated.capture_baseline;
     let is_auto = validated.substrate_mode.is_auto_staffed();
     let start_from_wave_index = validated.start_from_wave_index;
     let reused_roster_names = validated.reused_roster_names.clone();
@@ -1693,8 +1759,9 @@ async fn spawn_resumed_graph_driver(
     }
 
     let original_prompt = recover_original_prompt(events, run.title());
+    let recovered_baseline = recover_acceptance_baseline(events);
     let lease_policy = RuntimePolicy::default().lease;
-    let base_ctx = build_driver_context_template(
+    let mut base_ctx = build_driver_context_template(
         state,
         principal,
         run,
@@ -1706,6 +1773,7 @@ async fn spawn_resumed_graph_driver(
         base_participant_id,
         lease_policy,
     );
+    base_ctx.recovered_baseline = recovered_baseline;
 
     let _ = state
         .dag_run_drivers
@@ -1770,6 +1838,8 @@ fn build_driver_context_template(
         base_participant_id,
         base_principal: principal,
         cancellation: tokio_util::sync::CancellationToken::new(),
+        capture_baseline: None,
+        recovered_baseline: None,
     }
 }
 
@@ -1806,6 +1876,22 @@ fn hydrate_driver_slot(
         allow_subagents: false,
         write_files,
     })
+}
+
+/// Recover the latest SYSTEM `[baseline]` acceptance baseline from durable events.
+fn recover_acceptance_baseline(events: &[DagRunEventRecord]) -> Option<String> {
+    events
+        .iter()
+        .rev()
+        .filter(|ev| ev.author_kind() == DagRunEventAuthorKind::System)
+        .find_map(|ev| {
+            ev.body()
+                .strip_prefix(BASELINE_EVENT_HEADER)
+                .and_then(|rest| rest.strip_prefix('\n'))
+                .map(str::trim)
+                .filter(|baseline| !baseline.is_empty())
+                .map(str::to_owned)
+        })
 }
 
 fn recover_original_prompt(events: &[DagRunEventRecord], fallback_title: &str) -> String {

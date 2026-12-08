@@ -90,6 +90,29 @@ pub struct LaunchAutonomousDagRunRequest {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub reused_roster_names: Vec<String>,
+    /// Run-level acceptance criteria; an empty array is the same as omitting the field.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub acceptance_criteria: Vec<LaunchAcceptanceCriterionWire>,
+    /// Ask one Verifier to record the pre-existing state of criterion checks before Workers run.
+    /// `None` (omitted or `null`) lets the Coordinator decide.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub capture_baseline: Option<bool>,
+}
+
+/// One requested run-level acceptance criterion.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LaunchAcceptanceCriterionWire {
+    pub id: String,
+    pub text: String,
 }
 
 /// Immediate response returned by `POST /v1/workspaces/{workspace_id}/dag-runs/launch`.

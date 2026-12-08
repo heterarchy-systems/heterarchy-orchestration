@@ -178,6 +178,17 @@ pub use dag_harness::{
     is_safe_relative_repo_path, verify_scoped_write_preimages,
 };
 pub use dag_run::{
+    ACCEPTANCE_ATTEMPT_TOKEN_LEN, AcceptanceCriterionError, DagRunAcceptanceCriterion,
+    DagRunAcceptanceCriterionRecord, DagRunAcceptanceCriterionSource,
+    DagRunAcceptanceCriterionState, DagRunAcceptanceDeclaration, DagRunCriterionObservationInput,
+    DagRunCriterionObservationRecord, DagRunCriterionStatus, DagRunCriterionVerdict,
+    DeclareDagRunAcceptanceCriteriaCommand, MAX_ACCEPTANCE_CRITERION_ID_BYTES,
+    MAX_ACCEPTANCE_CRITERION_TEXT_CHARS, MAX_CRITERION_EVIDENCE_BYTES,
+    MAX_DAG_RUN_ACCEPTANCE_CRITERIA, RecordDagRunCriterionObservationsCommand,
+    bound_criterion_evidence, combine_criterion_statuses, is_valid_acceptance_criterion_id,
+    validate_acceptance_criteria_list,
+};
+pub use dag_run::{
     AddDagRunMemberCommand, BindDagRunOrganizationCommand, ClaimDagRunTurnCommand,
     CompleteDagRunTurnCommand, CreateDagRunCommand, CreateDagRunVerificationPanelCommand,
     DEFAULT_DAG_RUN_MAX_MEMBERS, DagRunClaimedTurnBatch, DagRunCommitOid,

@@ -767,6 +767,7 @@ dependencies = [
  "forge-wire",
  "forge-workspace",
  "futures-core",
+ "getrandom 0.4.3",
  "heterarchy-contracts",
  "heterarchy-dag-engine",
  "heterarchy-discussion-engine",

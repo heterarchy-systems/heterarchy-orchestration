@@ -11,11 +11,11 @@ use std::str::FromStr;
 
 use heterarchy_contracts::StaffingPolicyKind;
 use heterarchy_orchestration_operations::{
-    DagRunClaimedTurnBatch, DagRunCommitOid, DagRunConvergenceGateOutcome, DagRunEventRecord,
-    DagRunEventsPage, DagRunMemberIdentity, DagRunMemberRecord, DagRunPanelSeatRecord,
-    DagRunRecord, DagRunRoleKind, DagRunSnapshot, DagRunVerdictRecord,
-    DagRunVerificationPanelRecord, DagRunWorkspaceMode, ForgeWorktreeRef, LatestExecutionSnapshot,
-    PostDagRunEventOutcome,
+    DagRunAcceptanceCriterionState, DagRunClaimedTurnBatch, DagRunCommitOid,
+    DagRunConvergenceGateOutcome, DagRunEventRecord, DagRunEventsPage, DagRunMemberIdentity,
+    DagRunMemberRecord, DagRunPanelSeatRecord, DagRunRecord, DagRunRoleKind, DagRunSnapshot,
+    DagRunVerdictRecord, DagRunVerificationPanelRecord, DagRunWorkspaceMode, ForgeWorktreeRef,
+    LatestExecutionSnapshot, PostDagRunEventOutcome,
 };
 use heterarchy_orchestration_runtime::{DagRunModelSwitchOutcome, DagRunModelSwitchTarget};
 use heterarchy_orchestration_sessions::{
@@ -36,8 +36,9 @@ mod forge_bridge;
 
 pub(crate) use autonomous::resolve_launch_permissions;
 pub use autonomous::{
-    DagRunDriverControlResponse, LaunchAutonomousDagRunRequest, LaunchAutonomousDagRunResponse,
-    LaunchDagRunAgentSlotWire, PauseAutonomousDagRunRequest, ResumeAutonomousDagRunRequest,
+    DagRunDriverControlResponse, LaunchAcceptanceCriterionWire, LaunchAutonomousDagRunRequest,
+    LaunchAutonomousDagRunResponse, LaunchDagRunAgentSlotWire, PauseAutonomousDagRunRequest,
+    ResumeAutonomousDagRunRequest,
 };
 pub use dispatch::{
     CommittedExecutionSnapshotWire, DispatchDagRunTurnRequest, DispatchDagRunTurnResponse,
@@ -742,9 +743,51 @@ pub struct DagRunInspectionResponse {
     pub terminal_disposition: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_summary: Option<String>,
+    /// Run-level acceptance criteria with their latest combined status; always serialized
+    /// (`[]` when the run declared none).
+    #[serde(default)]
+    pub acceptance_criteria: Vec<DagRunAcceptanceCriterionWire>,
+}
+
+/// One run-level acceptance criterion with its latest combined Verifier status.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DagRunAcceptanceCriterionWire {
+    pub id: String,
+    pub text: String,
+    /// `PENDING` | `MET` | `UNMET` | `UNOBSERVED`.
+    pub status: String,
+    /// Bounded evidence of the latest pass; always serialized, `null` when absent.
+    pub evidence: Option<String>,
+}
+
+impl From<&DagRunAcceptanceCriterionState> for DagRunAcceptanceCriterionWire {
+    fn from(state: &DagRunAcceptanceCriterionState) -> Self {
+        let latest = state.latest();
+        Self {
+            id: state.criterion().criterion_id().to_owned(),
+            text: state.criterion().text().to_owned(),
+            status: latest
+                .map_or("PENDING", |verdict| verdict.status().as_str())
+                .to_owned(),
+            evidence: latest
+                .and_then(|verdict| verdict.evidence())
+                .map(str::to_owned),
+        }
+    }
 }
 
 impl DagRunInspectionResponse {
+    /// Attach the run's acceptance ledger projection.
+    #[must_use]
+    pub fn with_acceptance_criteria(mut self, ledger: &[DagRunAcceptanceCriterionState]) -> Self {
+        self.acceptance_criteria = ledger
+            .iter()
+            .map(DagRunAcceptanceCriterionWire::from)
+            .collect();
+        self
+    }
+
     /// Attach live autonomous driver status, optional terminal synthesis disposition, and optional
     /// authoritative terminal summary.
     #[must_use]
@@ -811,6 +854,7 @@ impl DagRunInspectionResponse {
             driver_status: None,
             terminal_disposition: None,
             terminal_summary: None,
+            acceptance_criteria: Vec::new(),
         }
     }
 }

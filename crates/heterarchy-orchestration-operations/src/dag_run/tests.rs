@@ -740,3 +740,117 @@ fn sybil_three_axis_lineage_verifier_panel_immutability_and_quorum_settlement_ga
     );
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn acceptance_ledger_gates_settlement_on_latest_pass_and_verifier_authority() -> TestResult {
+    let (_guard, mut catalog) = TempCatalog::open()?;
+    let workspace_id = ws(0x6001);
+    let run = catalog.create_dag_run(&run_cmd(0x6002, workspace_id)?)?;
+    let (_coord, worker, verifier) = setup_triad(&mut catalog, &run, 0x6101)?;
+    let criterion = |id: &str| DagRunAcceptanceCriterion::try_new(id, "cargo test passes");
+    let declare = |source, criteria| DeclareDagRunAcceptanceCriteriaCommand {
+        workspace_id,
+        dag_run_id: run.dag_run_id(),
+        source,
+        criteria,
+        declared_at_ms: 1_150,
+    };
+
+    let declared = catalog.declare_dag_run_acceptance_criteria(&declare(
+        DagRunAcceptanceCriterionSource::Request,
+        vec![criterion("build")?, criterion("tests")?],
+    ))?;
+    assert!(declared.applied());
+    // A later Coordinator declaration never overrides request criteria.
+    let ignored = catalog.declare_dag_run_acceptance_criteria(&declare(
+        DagRunAcceptanceCriterionSource::Coordinator,
+        vec![criterion("other")?],
+    ))?;
+    assert!(!ignored.applied());
+    assert_eq!(ignored.criteria().len(), 2);
+
+    let observe = |token: &str, member: Uuid, rows: &[(&str, DagRunCriterionStatus)]| {
+        RecordDagRunCriterionObservationsCommand {
+            workspace_id,
+            dag_run_id: run.dag_run_id(),
+            attempt_token: token.to_owned(),
+            observations: rows
+                .iter()
+                .map(|(id, status)| DagRunCriterionObservationInput {
+                    criterion_id: (*id).to_owned(),
+                    verifier_member_id: member,
+                    status: *status,
+                    evidence: "ran cargo test".to_owned(),
+                })
+                .collect(),
+            recorded_at_ms: 1_200,
+        }
+    };
+    // Only Verifier members may observe criteria.
+    assert!(matches!(
+        catalog.record_dag_run_criterion_observations(&observe(
+            "aaaaaa",
+            worker.member_id(),
+            &[("build", DagRunCriterionStatus::Met)],
+        )),
+        Err(DagRunError::SybilLineageViolation { .. })
+    ));
+
+    catalog.record_dag_run_criterion_observations(&observe(
+        "aaaaaa",
+        verifier.member_id(),
+        &[
+            ("build", DagRunCriterionStatus::Met),
+            ("tests", DagRunCriterionStatus::Unmet),
+        ],
+    ))?;
+
+    let candidate_diff = digest(0x55);
+    catalog.record_dag_run_convergence_candidate(&RecordDagRunConvergenceCommand {
+        workspace_id,
+        dag_run_id: run.dag_run_id(),
+        converged_commit_oid: commit('d')?,
+        converged_tree_blake3: digest(0x66),
+        converged_diff_digest: candidate_diff,
+        recorded_at_ms: 1_300,
+    })?;
+    catalog.record_dag_run_verdict(&RecordDagRunVerdictCommand {
+        request_id: Uuid::from_u128(0x6401),
+        workspace_id,
+        dag_run_id: run.dag_run_id(),
+        panel_id: None,
+        verifier_member_id: verifier.member_id(),
+        outcome: ReviewVerdictOutcome::Accepted,
+        reviewed_diff_digest: candidate_diff,
+        rationale: "Diff verified cleanly".to_owned(),
+        recorded_at_ms: 1_340,
+    })?;
+    let settle = |request: u128| SettleDagRunCommand {
+        request_id: Uuid::from_u128(request),
+        workspace_id,
+        dag_run_id: run.dag_run_id(),
+        settled_at_ms: 1_350,
+    };
+    // A quorum-accepted candidate still cannot settle while a criterion is UNMET.
+    assert!(matches!(
+        catalog.settle_dag_run(settle(0x6501)),
+        Err(DagRunError::InvalidStateTransition(_))
+    ));
+
+    // A re-ask pass covering only `tests` supersedes it; `build` keeps its earlier MET.
+    catalog.record_dag_run_criterion_observations(&observe(
+        "bbbbbb",
+        verifier.member_id(),
+        &[("tests", DagRunCriterionStatus::Met)],
+    ))?;
+    let ledger = catalog.get_dag_run_acceptance_ledger(workspace_id, run.dag_run_id())?;
+    assert!(ledger.iter().all(|state| {
+        state
+            .latest()
+            .is_some_and(|verdict| verdict.status() == DagRunCriterionStatus::Met)
+    }));
+    let settled = catalog.settle_dag_run(settle(0x6502))?;
+    assert_eq!(settled.state(), DagRunState::Settled);
+    Ok(())
+}
