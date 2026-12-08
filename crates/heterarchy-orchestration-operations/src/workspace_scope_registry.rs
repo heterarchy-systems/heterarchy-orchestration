@@ -247,8 +247,9 @@ impl OperationsCatalog {
     /// Register a new `WorkspaceProjectScope` or update an existing scope's revision and generation.
     ///
     /// # Errors
-    /// Rejects invalid inputs, conflicting `request_id` reuse, stale `expected_revision`,
-    /// active-scope cap overflow, and storage or unconfirmed-commit failures.
+    /// Rejects invalid inputs, conflicting `request_id` reuse, a scope id that is a registered
+    /// native Organization, stale `expected_revision`, active-scope cap overflow, and storage or
+    /// unconfirmed-commit failures.
     pub fn register_workspace_scope(
         &mut self,
         command: &ScopeRegistrationCommand,
@@ -264,6 +265,13 @@ impl OperationsCatalog {
         {
             tx.commit()?;
             return Ok(replayed);
+        }
+        // Workspace scopes and native Organizations stay disjoint; Organization
+        // creation checks the reverse direction.
+        if crate::organization::is_registered_organization(&tx, workspace_id)? {
+            return Err(OperationsError::Conflict(
+                "workspace scope is a native organization",
+            ));
         }
         let current = load_registry_row(&tx, command.scope.workspace_id())?;
         let adds_active = current.as_ref().is_none_or(|row| !row.active);

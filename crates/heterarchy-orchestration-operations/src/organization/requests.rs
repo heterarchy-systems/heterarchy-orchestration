@@ -3,6 +3,11 @@
 //! Every command carries a request id and a canonical payload digest. The
 //! same id with the same operation, Organization and digest replays; any
 //! other reuse of the id is rejected.
+//!
+//! A replay returns the CURRENT projection of the Organization or Team, not a
+//! stored copy of the original response: later mutations are visible in it.
+//! Team member lists are digested in request order, so the same members in a
+//! different order are a different payload and reuse the id.
 
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -97,6 +102,8 @@ impl PayloadDigest {
         }
     }
 
+    /// Digest one member input. Callers digest members in request order;
+    /// the order is part of the payload.
     pub(super) fn member(&mut self, member: &OrganizationTeamMemberInput) -> &mut Self {
         self.id(member.profile_id.into_uuid());
         self.optional_text(member.role.as_deref())
@@ -107,7 +114,8 @@ impl PayloadDigest {
     }
 }
 
-/// Outcome of looking up a request id before any state-dependent check.
+/// Outcome of looking up a request id before any state-dependent check. On
+/// `Replay` the caller answers with the current projection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RequestLookup {
     Fresh,

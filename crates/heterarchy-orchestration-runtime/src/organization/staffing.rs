@@ -200,19 +200,6 @@ impl OrchestrationRuntime {
         split_organization_result(self.catalog()?.bind_dag_run_organization_staffing(command))
     }
 
-    /// The Organization staffing binding of one `DagRun`, if any.
-    ///
-    /// # Errors
-    /// Infrastructure failures.
-    pub fn get_dag_run_organization_staffing(
-        &self,
-        dag_run_id: Uuid,
-    ) -> Result<Option<DagRunOrganizationStaffingRecord>, RuntimeError> {
-        Ok(self
-            .catalog()?
-            .get_dag_run_organization_staffing(dag_run_id)?)
-    }
-
     /// Team projection of one `DagRun` from either binding kind.
     ///
     /// # Errors

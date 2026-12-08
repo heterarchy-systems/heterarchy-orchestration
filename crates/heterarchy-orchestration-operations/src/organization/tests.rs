@@ -592,3 +592,94 @@ fn dag_run_staffing_binds_observed_roster_once_and_excludes_legacy_binding() -> 
     assert_eq!(legacy_binding.team_id(), team.team().team_id());
     Ok(())
 }
+
+#[test]
+fn team_view_reads_joined_members_past_many_historical_rows() -> TestResult {
+    let (_guard, mut catalog) = TempCatalog::open()?;
+    let org = create_org(&mut catalog, 6)?.organization_id();
+    let team = catalog
+        .create_organization_team(&team_cmd(org, 1, 3, &[1, 2])?)?
+        .team;
+    let team_id = team.team().team_id();
+
+    // LEFT rows are never deleted. Seed more of them than the shared Team
+    // member page holds, sorted before every joined participation.
+    for seed in 1..=(crate::MAX_TEAM_MEMBERS_PER_READ as u128 + 1) {
+        let participation = Uuid::from_u128(seed);
+        catalog.connection.execute(
+            "INSERT INTO ops_workspace_participations(workspace_id,agent_profile_id,participation_id,created_at_ms,revision) VALUES(?1,?2,?3,2000,1)",
+            params![
+                org.into_uuid().as_bytes(),
+                Uuid::from_u128(0xE_0000 + seed).as_bytes(),
+                participation.as_bytes()
+            ],
+        )?;
+        catalog.connection.execute(
+            "INSERT INTO ops_team_members(workspace_id,team_id,participation_id,state,revision,joined_at_ms,left_at_ms,role) VALUES(?1,?2,?3,'LEFT',2,2000,2500,NULL)",
+            params![
+                org.into_uuid().as_bytes(),
+                team_id.as_bytes(),
+                participation.as_bytes()
+            ],
+        )?;
+    }
+
+    let added = catalog.add_organization_team_member(&add_cmd(&team, 1, 3)?)?;
+    assert_eq!(added.team.members().len(), 3);
+    // The cap counts every joined member, not a truncated page of history.
+    assert!(matches!(
+        catalog.add_organization_team_member(&add_cmd(&added.team, 2, 4)?),
+        Err(OrganizationError::TeamMemberCapReached)
+    ));
+
+    let last = added
+        .team
+        .members()
+        .iter()
+        .map(crate::TeamMemberRecord::participation_id)
+        .max_by_key(|participation| participation.into_uuid())
+        .ok_or("joined members")?;
+    let removed =
+        catalog.remove_organization_team_member(&RemoveOrganizationTeamMemberCommand {
+            request_id: Uuid::from_u128(0x6_1001),
+            organization_id: org,
+            team_id,
+            expected_team_revision: added.team.team().revision(),
+            participation_id: last,
+            observed_at: at(5_000)?,
+        })?;
+    assert_eq!(removed.team.members().len(), 2);
+    assert!(
+        removed
+            .team
+            .members()
+            .iter()
+            .all(|member| member.participation_id() != last)
+    );
+    Ok(())
+}
+
+#[test]
+fn workspace_scope_registration_rejects_a_native_organization_id() -> TestResult {
+    let (_guard, mut catalog) = TempCatalog::open()?;
+    let org = create_org(&mut catalog, 7)?.organization_id();
+    let scope = crate::WorkspaceProjectScope::new(
+        org.into_uuid(),
+        Uuid::from_u128(0x7_7001),
+        1,
+        1,
+        "file:///organization".to_owned(),
+    )?;
+    let registered = catalog.register_workspace_scope(&crate::ScopeRegistrationCommand::new(
+        Uuid::from_u128(0x7_7002),
+        0,
+        scope,
+        8_000,
+    )?);
+    assert!(matches!(
+        registered,
+        Err(crate::OperationsError::Conflict(_))
+    ));
+    assert!(catalog.list_active_workspace_scopes()?.is_empty());
+    Ok(())
+}

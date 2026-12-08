@@ -151,17 +151,27 @@ pub(super) async fn launch_autonomous_dag_run(
         .lookup_launch_replay(workspace_id.into_uuid(), request_id)
         && let Ok(requested_criteria) =
             parse_launch_acceptance_criteria(&request.acceptance_criteria)
-        && let Some(replayed_reply) = try_build_launch_replay_response(
+    {
+        let requested_team = request.team_id.as_deref().map(canonical_uuid).transpose()?;
+        let (_, expected_organization) = effective_launch_organization(
+            &state,
+            workspace_id,
+            requested_team,
+            requested_organization,
+        )
+        .await?;
+        if let Some(replayed_reply) = try_build_launch_replay_response(
             &state,
             principal,
             workspace_id,
             replayed_run_id,
-            requested_organization,
+            expected_organization,
             &requested_criteria,
         )
         .await?
-    {
-        return Ok(replayed_reply);
+        {
+            return Ok(replayed_reply);
+        }
     }
 
     let validated = match validate_launch_request(&state, workspace_id, request_id, request).await?
@@ -178,13 +188,8 @@ pub(super) async fn launch_autonomous_dag_run(
         Err(rejected) => return Ok(rejected),
     };
 
-    if run.replayed() {
-        state.dag_run_drivers.record_launch_replay(
-            workspace_id.into_uuid(),
-            request_id,
-            run.dag_run_id(),
-        );
-        if let Some(replayed_reply) = try_build_launch_replay_response(
+    if run.replayed()
+        && let Some(replayed_reply) = try_build_launch_replay_response(
             &state,
             principal,
             workspace_id,
@@ -193,9 +198,17 @@ pub(super) async fn launch_autonomous_dag_run(
             &validated.acceptance_criteria,
         )
         .await?
-        {
-            return Ok(replayed_reply);
+    {
+        // Only a successful replay may short-circuit later retries; a rejected
+        // one (an unbound Organization-staffed run) must be re-checked durably.
+        if matches!(replayed_reply, DagRunReply::Success(..)) {
+            state.dag_run_drivers.record_launch_replay(
+                workspace_id.into_uuid(),
+                request_id,
+                run.dag_run_id(),
+            );
         }
+        return Ok(replayed_reply);
     }
 
     if let Err(rejected) = bind_launch_team(&state, principal, &validated, &run).await? {
@@ -605,6 +618,25 @@ fn launch_rejection<T>(
     DagRunReply::DomainRejected(status, DagRunErrorResponse::permanent(code, message))
 }
 
+/// The native Organization that staffs a launch, and whether the run
+/// Workspace is itself a registered Organization: the requested Organization,
+/// otherwise the run Workspace when it is an Organization and a Team is named.
+/// Fresh launches and launch replays resolve it the same way.
+async fn effective_launch_organization(
+    state: &BackendState,
+    workspace_id: WorkspaceId,
+    team_id: Option<Uuid>,
+    requested: Option<Uuid>,
+) -> Result<(bool, Option<Uuid>), ApiError> {
+    let workspace_is_organization = state
+        .run_catalog(move |runtime| runtime.is_native_organization(workspace_id))
+        .await?;
+    let effective = requested.or_else(|| {
+        (workspace_is_organization && team_id.is_some()).then(|| workspace_id.into_uuid())
+    });
+    Ok((workspace_is_organization, effective))
+}
+
 /// Select the native Organization staffing a launch. `organizationId`
 /// requires `teamId`; a run Workspace that is itself a registered
 /// Organization staffs from its own Teams and may not name another one.
@@ -617,11 +649,14 @@ async fn resolve_launch_organization(
 ) -> Result<Result<Option<OrganizationId>, DagRunReply<LaunchAutonomousDagRunResponse>>, ApiError> {
     let requested = raw_organization.map(canonical_uuid).transpose()?;
     if requested.is_some() && team_id.is_none() {
-        return Err(ApiError::Runtime(RuntimeError::InvalidInput));
+        return Ok(Err(launch_rejection(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "INVALID_INPUT",
+            "organizationId requires teamId",
+        )));
     }
-    let workspace_is_organization = state
-        .run_catalog(move |runtime| runtime.is_native_organization(workspace_id))
-        .await?;
+    let (workspace_is_organization, effective) =
+        effective_launch_organization(state, workspace_id, team_id, requested).await?;
     if workspace_is_organization
         && requested.is_some_and(|organization| organization != workspace_id.into_uuid())
     {
@@ -631,9 +666,6 @@ async fn resolve_launch_organization(
             "the run Workspace is a different native Organization",
         )));
     }
-    let effective = requested.or_else(|| {
-        (workspace_is_organization && team_id.is_some()).then(|| workspace_id.into_uuid())
-    });
     let Some(organization) = effective else {
         return Ok(Ok(None));
     };
@@ -693,12 +725,18 @@ async fn bind_launch_team(
                 }
                 Err(error) => Err(error),
             };
+            // A fresh run whose bind failed is aborted. If the abort itself
+            // fails, that error is surfaced: the run stays ACTIVE and unbound,
+            // and its replay never answers success without a binding.
             if !run.replayed() {
-                let _ = state
+                let aborted = state
                     .run_operator_mutation(principal, move |runtime| {
                         runtime.abort_dag_run(workspace_id, dag_run_id, bound_at_ms)
                     })
-                    .await;
+                    .await?;
+                if let Err(err) = aborted {
+                    return map_dag_run_error(err).map(Err);
+                }
             }
             rejection
         }
@@ -825,6 +863,22 @@ async fn validate_launch_request(
     {
         Ok(organization) => organization,
         Err(rejected) => return Ok(Err(rejected)),
+    };
+    // The roster of an Organization-staffed run is its Team. The request names
+    // no slots, and whatever staffingPolicy it carries the Team policy applies:
+    // every joined member is seeded and the run is persisted MANUAL, so the
+    // Coordinator never recruits (fresh or on resume).
+    if organization_id.is_some() && !request.agent_slots.is_empty() {
+        return Ok(Err(launch_rejection(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "INVALID_INPUT",
+            "Organization-staffed DAG runs are staffed by the Team and accept no agentSlots",
+        )));
+    }
+    let explicit_staffing = if organization_id.is_some() {
+        Some(StaffingPolicyKind::Manual)
+    } else {
+        explicit_staffing
     };
 
     let resolver = state.process_runner.current_resolver().unwrap_or_default();
@@ -1011,7 +1065,10 @@ async fn validate_launch_request(
     };
     let total_manual_roster = u32::try_from(manual_slots.len().saturating_add(1))
         .map_err(|_| ApiError::Runtime(RuntimeError::InvalidInput))?;
-    let max_members = if manual_slots.is_empty() {
+    let max_members = if organization_id.is_some() {
+        // No member can join an Organization-staffed run beyond its Team.
+        total_manual_roster
+    } else if manual_slots.is_empty() {
         roster_budget.max_members()
     } else {
         roster_budget.max_members().max(total_manual_roster)
@@ -2231,3 +2288,6 @@ fn derive_dag_run_title(
     };
     clamp_utf8_text(candidate, MAX_DAG_RUN_TITLE_BYTES.min(96))
 }
+
+#[cfg(test)]
+mod tests;

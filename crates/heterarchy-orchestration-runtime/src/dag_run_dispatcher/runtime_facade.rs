@@ -722,34 +722,6 @@ impl OrchestrationRuntime {
         )
     }
 
-    /// Look up the durable Organization Team binding for one `DagRun`.
-    ///
-    /// # Errors
-    /// Returns [`RuntimeError`] on invalid identities or storage failure.
-    pub fn get_dag_run_organization_binding(
-        &self,
-        workspace_id: WorkspaceId,
-        dag_run_id: Uuid,
-    ) -> Result<Option<DagRunOrganizationBindingRecord>, RuntimeError> {
-        Ok(self
-            .catalog()?
-            .get_dag_run_organization_binding(workspace_id, dag_run_id)?)
-    }
-
-    /// Bulk-lookup `dag_run_id -> team_id` bindings for DAG runs in `workspace_id`.
-    ///
-    /// # Errors
-    /// Returns [`RuntimeError`] on invalid workspace identity or storage failure.
-    pub fn list_dag_run_team_bindings(
-        &self,
-        workspace_id: WorkspaceId,
-        dag_run_ids: &[Uuid],
-    ) -> Result<BTreeMap<Uuid, Uuid>, RuntimeError> {
-        Ok(self
-            .catalog()?
-            .list_dag_run_team_bindings(workspace_id, dag_run_ids)?)
-    }
-
     /// Idempotently award `WorkCredit` ledger entries for participating verified members of a
     /// `SETTLED` `DagRun`.
     ///

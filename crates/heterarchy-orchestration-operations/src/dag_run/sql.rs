@@ -384,11 +384,6 @@ pub(super) const SELECT_DAG_RUN_ORGANIZATION_BINDING_SQL: &str = StaticSql::dml(
 )
 .as_str();
 
-pub(super) const SELECT_DAG_RUN_TEAM_BINDINGS_FOR_WORKSPACE_SQL: &str = StaticSql::dml(
-    "SELECT substr(dag_run_id,1,17),substr(team_id,1,17) FROM ops_dag_run_organization_bindings WHERE workspace_id=?1",
-)
-.as_str();
-
 pub(super) const SELECT_DAG_RUN_SETTLED_CREDIT_MEMBERS_SQL: &str = StaticSql::dml(
     "SELECT substr(member_id,1,17),role_kind,substr(participant_id,1,17) FROM ops_dag_run_members WHERE workspace_id=?1 AND dag_run_id=?2 AND member_state!='KILLED' AND turns_used>0 ORDER BY member_id ASC",
 )

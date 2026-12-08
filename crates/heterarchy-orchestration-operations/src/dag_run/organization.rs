@@ -1,8 +1,6 @@
 //! Durable Organization Team binding for DAG runs and idempotent settlement
 //! `WorkCredit` ledger awards.
 
-use std::collections::{BTreeMap, BTreeSet};
-
 use forge_domain::{WorkCreditBudget, WorkspaceId};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -15,7 +13,7 @@ use super::sql::{
     EXISTS_REGISTERED_WORKSPACE_PARTICIPANT_SQL, INSERT_DAG_RUN_ORGANIZATION_BINDING_SQL,
     INSERT_DAG_RUN_WORK_CREDIT_ENTRY_SQL, SELECT_DAG_RUN_ORGANIZATION_BINDING_SQL,
     SELECT_DAG_RUN_SETTLED_CREDIT_MEMBERS_SQL, SELECT_DAG_RUN_STATE_SQL,
-    SELECT_DAG_RUN_TEAM_BINDINGS_FOR_WORKSPACE_SQL, SELECT_TEAM_EXISTS_IN_WORKSPACE_SQL,
+    SELECT_TEAM_EXISTS_IN_WORKSPACE_SQL,
 };
 use super::types::DagRunRoleKind;
 
@@ -179,62 +177,6 @@ impl OperationsCatalog {
                 source,
             })?;
         Ok(stored)
-    }
-
-    /// Look up the Organization Team binding for a single `DagRun`, if any.
-    ///
-    /// # Errors
-    /// Rejects nil identities or storage/decoding errors.
-    pub fn get_dag_run_organization_binding(
-        &self,
-        workspace_id: WorkspaceId,
-        dag_run_id: Uuid,
-    ) -> Result<Option<DagRunOrganizationBindingRecord>, OperationsError> {
-        if workspace_id.into_uuid().is_nil() || dag_run_id.is_nil() {
-            return Err(OperationsError::Bounds(
-                "dag_run organization binding lookup",
-            ));
-        }
-        let tx = self.connection.unchecked_transaction()?;
-        let found = load_binding_in_tx(&tx, workspace_id, dag_run_id)?;
-        commit_read(tx, self.destination)?;
-        Ok(found)
-    }
-
-    /// Bulk-lookup `dag_run_id -> team_id` bindings for a set of DAG runs in `workspace_id`.
-    ///
-    /// # Errors
-    /// Rejects nil workspace identity or storage/decoding errors.
-    pub fn list_dag_run_team_bindings(
-        &self,
-        workspace_id: WorkspaceId,
-        dag_run_ids: &[Uuid],
-    ) -> Result<BTreeMap<Uuid, Uuid>, OperationsError> {
-        if workspace_id.into_uuid().is_nil() {
-            return Err(OperationsError::Bounds("dag_run team bindings workspace"));
-        }
-        if dag_run_ids.is_empty() {
-            return Ok(BTreeMap::new());
-        }
-        let filter: BTreeSet<Uuid> = dag_run_ids.iter().copied().collect();
-        let tx = self.connection.unchecked_transaction()?;
-        let mut stmt = tx.prepare(SELECT_DAG_RUN_TEAM_BINDINGS_FOR_WORKSPACE_SQL)?;
-        let rows = stmt
-            .query_map(params![workspace_id.into_uuid().as_bytes()], |row| {
-                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        drop(stmt);
-        let mut out = BTreeMap::new();
-        for (raw_run_id, raw_team_id) in rows {
-            let run_id = Uuid::from_bytes(wire::id(raw_run_id)?);
-            if filter.contains(&run_id) {
-                let team_id = Uuid::from_bytes(wire::id(raw_team_id)?);
-                out.insert(run_id, team_id);
-            }
-        }
-        commit_read(tx, self.destination)?;
-        Ok(out)
     }
 
     /// Idempotently award durable `ops_work_credit_entries` rows for participating

@@ -1856,7 +1856,9 @@ fn load_team_member(
     Ok(connection.query_row("SELECT m.workspace_id,m.team_id,m.participation_id,m.state,m.revision,m.joined_at_ms,m.left_at_ms,p.agent_profile_id,m.role FROM ops_team_members AS m LEFT JOIN ops_workspace_participations AS p ON p.workspace_id=m.workspace_id AND p.participation_id=m.participation_id WHERE m.workspace_id=?1 AND m.team_id=?2 AND m.participation_id=?3 LIMIT 1", params![workspace_id.into_uuid().as_bytes(), team_id.as_bytes(), participation_id.into_uuid().as_bytes()], decode_team_member_row).optional()?)
 }
 
-fn decode_team_member_row(row: &crate::pg_db::Row<'_>) -> crate::pg_db::Result<TeamMemberRecord> {
+pub(crate) fn decode_team_member_row(
+    row: &crate::pg_db::Row<'_>,
+) -> crate::pg_db::Result<TeamMemberRecord> {
     let workspace = WorkspaceId::from_uuid(Uuid::from_bytes(
         wire::id(row.get(0)?).map_err(to_sql_error)?,
     ));

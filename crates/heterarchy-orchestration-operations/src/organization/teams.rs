@@ -17,8 +17,8 @@ use uuid::Uuid;
 use crate::pg_db::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use crate::teams::{MAX_TEAM_NAME_BYTES, MAX_TEAM_PURPOSE_BYTES, MIN_FORMING_TEAM_MEMBERS};
 use crate::{
-    MAX_TEAM_MEMBERS_PER_READ, OperationsError, TeamMembershipState, TeamState,
-    WorkspaceParticipationId, wire,
+    OperationsError, TeamMemberRecord, TeamMembershipState, TeamState, WorkspaceParticipationId,
+    wire,
 };
 
 use super::authority::{ProfileGoverned, require_profile_authority};
@@ -43,6 +43,10 @@ const SELECT_TEAM_SETTINGS_SQL: &str = crate::static_sql::StaticSql::dml(
 .as_str();
 const LIST_TEAM_IDS_SQL: &str = crate::static_sql::StaticSql::dml(
     "SELECT s.team_id FROM ops_org_team_settings AS s JOIN ops_teams AS t ON t.workspace_id=s.organization_id AND t.team_id=s.team_id WHERE s.organization_id=?1 ORDER BY t.created_at_ms ASC, t.team_id ASC",
+)
+.as_str();
+const LIST_JOINED_MEMBERS_SQL: &str = crate::static_sql::StaticSql::dml(
+    "SELECT m.workspace_id,m.team_id,m.participation_id,m.state,m.revision,m.joined_at_ms,m.left_at_ms,p.agent_profile_id,m.role FROM ops_team_members AS m LEFT JOIN ops_workspace_participations AS p ON p.workspace_id=m.workspace_id AND p.participation_id=m.participation_id WHERE m.workspace_id=?1 AND m.team_id=?2 AND m.state='JOINED' ORDER BY m.participation_id LIMIT ?3",
 )
 .as_str();
 const SELECT_LEADERSHIP_SQL: &str = crate::static_sql::StaticSql::dml(
@@ -127,25 +131,46 @@ pub(super) fn load_team_view(
                 "organization team settings without team",
             ))?;
     let leadership = load_leadership(connection, organization_id, team_id)?;
-    let page = crate::teams::list_team_members_in_transaction(
-        connection,
-        organization_id.scope(),
-        team_id,
-        u32::try_from(MAX_TEAM_MEMBERS_PER_READ)
-            .map_err(|_| OperationsError::Bounds("organization team member read"))?,
-    )?;
-    let members = page
-        .items()
-        .iter()
-        .filter(|member| member.state() == TeamMembershipState::Joined)
-        .cloned()
-        .collect();
+    let members = load_joined_members(connection, organization_id, team_id)?;
     Ok(Some(OrganizationTeamView {
         team,
         max_members,
         leadership,
         members,
     }))
+}
+
+/// The joined members of one Organization Team. LEFT rows are kept forever,
+/// so the read selects JOINED rows only; more than
+/// [`MAX_ORGANIZATION_TEAM_MEMBERS`] of them breaks the member-cap invariant
+/// and fails closed.
+fn load_joined_members(
+    connection: &Connection,
+    organization_id: OrganizationId,
+    team_id: Uuid,
+) -> Result<Vec<TeamMemberRecord>, OperationsError> {
+    let limit = i64::try_from(MAX_ORGANIZATION_TEAM_MEMBERS.saturating_add(1))
+        .map_err(|_| OperationsError::Bounds("organization team member read"))?;
+    let mut statement = connection.prepare(LIST_JOINED_MEMBERS_SQL)?;
+    let members = statement
+        .query_map(
+            params![
+                organization_id.into_uuid().as_bytes(),
+                team_id.as_bytes(),
+                limit
+            ],
+            crate::teams::decode_team_member_row,
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(statement);
+    if members.len() > MAX_ORGANIZATION_TEAM_MEMBERS
+        || members
+            .iter()
+            .any(|member| member.state() != TeamMembershipState::Joined)
+    {
+        return Err(OperationsError::Corrupt("organization team joined members"));
+    }
+    Ok(members)
 }
 
 /// Every Team of the Organization, ordered by creation.

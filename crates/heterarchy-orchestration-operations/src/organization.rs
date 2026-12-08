@@ -213,11 +213,10 @@ impl OperationsCatalog {
         Ok(record)
     }
 
-    /// The Organization staffing binding of one `DagRun`, if any.
-    ///
-    /// # Errors
-    /// Storage or decoding failures.
-    pub fn get_dag_run_organization_staffing(
+    /// The Organization staffing binding of one `DagRun`, if any. Tests only;
+    /// production reads the Team projection through [`Self::get_dag_run_team_ref`].
+    #[cfg(test)]
+    fn get_dag_run_organization_staffing(
         &self,
         dag_run_id: Uuid,
     ) -> Result<Option<DagRunOrganizationStaffingRecord>, OperationsError> {

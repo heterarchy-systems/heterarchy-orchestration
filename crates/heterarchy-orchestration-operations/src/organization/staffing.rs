@@ -466,6 +466,7 @@ fn load_staffing(
     }))
 }
 
+#[cfg(test)]
 pub(super) fn staffing_record(
     connection: &Connection,
     dag_run_id: Uuid,

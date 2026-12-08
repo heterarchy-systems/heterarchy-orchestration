@@ -9,6 +9,8 @@ use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use harness::{TestHost, TestResult, create_test_profile, send_json_request};
+use heterarchy_orchestration_operations::organization::{OrganizationId, OrganizationStaffingRole};
+use heterarchy_orchestration_runtime::organization::OrganizationTeamDagRunStaffingSnapshot;
 use heterarchy_orchestration_sessions::CliEngine;
 use hyper::StatusCode;
 use serde_json::{Value, json};
@@ -511,7 +513,12 @@ async fn organization_team_staffs_dag_run_in_foreign_workspace_without_work_cred
         .ok_or("launch body")?
         .remove("teamId");
     let (status, body) = post(&host, &launch_path, &without_team).await?;
-    assert_rejected(status, &body, StatusCode::BAD_REQUEST, "INVALID_INPUT");
+    assert_rejected(
+        status,
+        &body,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "INVALID_INPUT",
+    );
 
     // A run Workspace that is itself a different Organization is rejected.
     let other_organization = Uuid::now_v7();
@@ -570,6 +577,114 @@ async fn organization_team_staffs_dag_run_in_foreign_workspace_without_work_cred
     .await?;
     assert_eq!(status, StatusCode::OK, "unexpected scores: {scores}");
     assert_eq!(scores["totalCredits"], json!(0));
+
+    host.shutdown().await
+}
+
+fn participants_with_role(roster: &[Value], role: &str) -> BTreeSet<String> {
+    roster
+        .iter()
+        .filter(|member| member["roleKind"] == role)
+        .filter_map(|member| {
+            member["identity"]["participantId"]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
+/// The roster of an Organization-staffed run is its Team: request slots are
+/// rejected before anything is created, and an AUTO launch still seeds every
+/// joined member, records exactly that roster in the staffing binding and
+/// admits nobody else.
+#[tokio::test]
+async fn organization_staffed_launch_roster_is_exactly_the_team() -> TestResult {
+    let host = TestHost::start("organization-roster", ORG_DAG_MOCK_CLI_PY).await?;
+    let orchestrator = profiles(&host, "orch", 1)?[0];
+    let members = profiles(&host, "member", 3)?;
+    let organization_id = Uuid::now_v7();
+    create_organization(&host, organization_id, orchestrator).await?;
+    let team_id = Uuid::now_v7();
+    let (status, body) = post(
+        &host,
+        &format!("/internal/v1/organizations/{organization_id}/teams/create"),
+        &team_body(
+            team_id,
+            &[(members[0], None), (members[1], None), (members[2], None)],
+        ),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "unexpected body: {body}");
+
+    let run_workspace = Uuid::now_v7();
+    let launch_path = format!("/v1/workspaces/{run_workspace}/dag-runs/launch");
+    let runs_path = format!("/v1/workspaces/{run_workspace}/dag-runs");
+    let worktree = host.worktree.to_string_lossy().into_owned();
+
+    let mut with_slots = launch_body(&worktree, Uuid::now_v7(), team_id, Some(organization_id));
+    with_slots["agentSlots"] =
+        json!([{ "role": "worker", "provider": "agy", "modelId": MODEL, "effect": "high" }]);
+    let (status, body) = post(&host, &launch_path, &with_slots).await?;
+    assert_rejected(
+        status,
+        &body,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "INVALID_INPUT",
+    );
+    let (status, listed) = get(&host, &runs_path).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(listed["runs"], json!([]), "a rejected launch created a run");
+
+    let request_id = Uuid::now_v7();
+    let mut auto = launch_body(&worktree, request_id, team_id, Some(organization_id));
+    auto["staffingPolicy"] = json!("AUTO");
+    let (status, launched) = post(&host, &launch_path, &auto).await?;
+    assert_eq!(status, StatusCode::CREATED, "unexpected launch: {launched}");
+    assert_org_staffed_roster(&launched, orchestrator, &members)?;
+    // The Team policy is persisted, so neither the launch nor a resume recruits.
+    assert_eq!(launched["run"]["staffingPolicy"], json!("MANUAL"));
+    let roster = launched["members"].as_array().ok_or("missing members")?;
+    // Coordinator, one Worker per joined member, and the independent Verifier.
+    assert_eq!(roster.len(), members.len() + 2);
+    assert_eq!(participants_with_role(roster, "VERIFIER").len(), 1);
+    assert_eq!(launched["run"]["maxMembers"], json!(roster.len()));
+
+    // The staffing binding records the roster resolved for this request; its
+    // participants are exactly the run's Coordinator and Workers.
+    let organization = OrganizationId::from_uuid(organization_id)?;
+    let OrganizationTeamDagRunStaffingSnapshot::Ready(staffing) = host
+        .runtime
+        .resolve_organization_team_dag_run_staffing(organization, team_id, request_id)?
+    else {
+        return Err("organization team staffing not ready".into());
+    };
+    let bound = |role: OrganizationStaffingRole| -> BTreeSet<String> {
+        staffing
+            .roster
+            .iter()
+            .filter(|member| member.role == role)
+            .map(|member| member.participant_id.to_string())
+            .collect()
+    };
+    assert_eq!(
+        bound(OrganizationStaffingRole::Coordinator),
+        participants_with_role(roster, "COORDINATOR")
+    );
+    assert_eq!(
+        bound(OrganizationStaffingRole::Worker),
+        participants_with_role(roster, "WORKER")
+    );
+
+    let dag_run_id: Uuid = launched["run"]["dagRunId"]
+        .as_str()
+        .ok_or("missing dagRunId")?
+        .parse()?;
+    let settled = wait_for_settled(&host, run_workspace, dag_run_id).await?;
+    assert_eq!(
+        settled["members"].as_array().map(Vec::len),
+        Some(roster.len()),
+        "a member joined the run beyond its Team roster: {settled}"
+    );
 
     host.shutdown().await
 }
