@@ -138,9 +138,6 @@ pub enum TeamExpansionMutationActionWire {
     Request {
         command: TeamExpansionRequestAction,
     },
-    Decide {
-        command: TeamExpansionDecisionAction,
-    },
     FinalizeAnchor {
         command: TeamExpansionFinalizeAnchorAction,
     },
@@ -448,24 +445,6 @@ pub fn valid_mutation_request(request: &TeamExpansionMutationRequest) -> bool {
                 && !command.reason.trim().is_empty()
                 && command.reason.len() <= 2048
         }
-        TeamExpansionMutationActionWire::Decide { command } => {
-            !command.team_id.is_nil()
-                && !command.request_id.is_nil()
-                && !command.decision_id.is_nil()
-                && valid_revision_pair(
-                    command.expected_team_revision,
-                    command.expected_capacity_revision,
-                )
-                && command.expected_leadership_revision > 0
-                && command.expected_requester_leadership_revision > 0
-                && matches!(
-                    command.decision,
-                    TeamExpansionDecisionWire::Reject
-                        | TeamExpansionDecisionWire::Approve {
-                            approved_count: 1..=8
-                        }
-                )
-        }
         TeamExpansionMutationActionWire::FinalizeAnchor { command } => {
             !command.request_id.is_nil()
                 && !command.decision_id.is_nil()
@@ -523,34 +502,6 @@ fn valid_actor_receipt(receipt: &TeamExpansionActorReceiptWire) -> bool {
     .all(|identity| !identity.is_nil())
         && !receipt.display_name.trim().is_empty()
         && receipt.display_name.len() <= 128
-}
-
-fn valid_decision_response(
-    command: &TeamExpansionDecisionAction,
-    receipt: &TeamExpansionDecisionReceiptWire,
-    actor: &TeamExpansionActorWire,
-) -> bool {
-    receipt.decision_id == command.decision_id
-        && receipt.request_id == command.request_id
-        && receipt.workspace_id == actor.scope.workspace_id
-        && receipt.team_id == command.team_id
-        && receipt.expected_team_revision == command.expected_team_revision
-        && receipt.leadership_revision == command.expected_leadership_revision
-        && receipt.capacity_revision == command.expected_capacity_revision
-        && actor_receipt_matches_selector(&receipt.actor, actor)
-        && match command.decision {
-            TeamExpansionDecisionWire::Reject => {
-                receipt.state == TeamExpansionDecisionStateWire::Rejected
-                    && receipt.approved_count == 0
-                    && receipt.cooldown_started_at_ms.is_none()
-                    && receipt.cooldown_until_ms.is_none()
-                    && receipt.finalized_by.is_none()
-                    && receipt.finalized_by_leadership_revision.is_none()
-            }
-            TeamExpansionDecisionWire::Approve { approved_count } => {
-                receipt.approved_count == approved_count && valid_decision_anchor(receipt)
-            }
-        }
 }
 
 fn valid_finalize_response(
@@ -623,10 +574,6 @@ pub fn valid_mutation_response(
                 && actor_receipt_matches_selector(&receipt.actor, &request.actor)
         }
         (
-            TeamExpansionMutationActionWire::Decide { command },
-            TeamExpansionMutationResultWire::Decision { receipt },
-        ) => valid_decision_response(command, receipt, &request.actor),
-        (
             TeamExpansionMutationActionWire::FinalizeAnchor { command },
             TeamExpansionMutationResultWire::Decision { receipt },
         ) => valid_finalize_response(command, receipt, &request.actor),
@@ -644,22 +591,6 @@ pub fn valid_mutation_response(
                 && actor_receipt_matches_selector(&receipt.actor, &request.actor)
         }
         _ => false,
-    }
-}
-
-fn valid_decision_anchor(receipt: &TeamExpansionDecisionReceiptWire) -> bool {
-    if receipt.leadership_revision <= 0 {
-        return false;
-    }
-    match receipt.state {
-        TeamExpansionDecisionStateWire::ApprovedPendingAnchor => {
-            receipt.cooldown_started_at_ms.is_none()
-                && receipt.cooldown_until_ms.is_none()
-                && receipt.finalized_by.is_none()
-                && receipt.finalized_by_leadership_revision.is_none()
-        }
-        TeamExpansionDecisionStateWire::Approved => valid_anchored_decision(receipt),
-        TeamExpansionDecisionStateWire::Rejected => false,
     }
 }
 
@@ -788,49 +719,6 @@ mod tests {
     }
 
     #[test]
-    fn approved_pending_anchor_is_a_durable_typed_state() {
-        let request = TeamExpansionMutationRequest {
-            actor: selector(Uuid::from_u128(10)),
-            action: TeamExpansionMutationActionWire::Decide {
-                command: TeamExpansionDecisionAction {
-                    team_id: Uuid::from_u128(11),
-                    request_id: Uuid::from_u128(12),
-                    decision_id: Uuid::from_u128(13),
-                    expected_team_revision: 2,
-                    expected_capacity_revision: 3,
-                    expected_leadership_revision: 4,
-                    expected_requester_leadership_revision: 5,
-                    decision: TeamExpansionDecisionWire::Approve { approved_count: 1 },
-                },
-            },
-        };
-        let response = TeamExpansionMutationResponse {
-            request: request.clone(),
-            result: TeamExpansionMutationResultWire::Decision {
-                receipt: Box::new(TeamExpansionDecisionReceiptWire {
-                    decision_id: Uuid::from_u128(13),
-                    request_id: Uuid::from_u128(12),
-                    workspace_id: request.actor.scope.workspace_id,
-                    team_id: Uuid::from_u128(11),
-                    state: TeamExpansionDecisionStateWire::ApprovedPendingAnchor,
-                    approved_count: 1,
-                    cooldown_started_at_ms: None,
-                    cooldown_until_ms: None,
-                    finalized_by: None,
-                    finalized_by_leadership_revision: None,
-                    expected_team_revision: 2,
-                    capacity_revision: 3,
-                    leadership_revision: 4,
-                    actor: actor_receipt(Uuid::from_u128(10)),
-                    recorded_at_ms: 100,
-                    replayed: false,
-                }),
-            },
-        };
-        assert!(valid_mutation_response(&response, &request));
-    }
-
-    #[test]
     fn finalize_anchor_readback_correlates_decision_but_keeps_original_actor()
     -> Result<(), Box<dyn std::error::Error>> {
         let original_actor = selector(Uuid::from_u128(10));
@@ -933,18 +821,6 @@ mod tests {
                     reason: "explicit request".to_owned(),
                 },
             },
-            TeamExpansionMutationActionWire::Decide {
-                command: TeamExpansionDecisionAction {
-                    team_id: Uuid::from_u128(7),
-                    request_id: Uuid::from_u128(9),
-                    decision_id: Uuid::from_u128(10),
-                    expected_team_revision: 1,
-                    expected_capacity_revision: 1,
-                    expected_leadership_revision: 3,
-                    expected_requester_leadership_revision: 2,
-                    decision: TeamExpansionDecisionWire::Approve { approved_count: 1 },
-                },
-            },
             TeamExpansionMutationActionWire::FinalizeAnchor {
                 command: TeamExpansionFinalizeAnchorAction {
                     request_id: Uuid::from_u128(9),
@@ -1045,58 +921,6 @@ mod tests {
             .remove("snapshot");
         assert!(serde_json::from_value::<TeamCapacityQueryResponse>(missing).is_err());
         Ok(())
-    }
-
-    #[test]
-    fn pending_anchor_is_typed_and_not_a_finalized_approval() {
-        let request = TeamExpansionMutationRequest {
-            actor: actor(),
-            action: TeamExpansionMutationActionWire::Decide {
-                command: TeamExpansionDecisionAction {
-                    team_id: Uuid::from_u128(7),
-                    request_id: Uuid::from_u128(8),
-                    decision_id: Uuid::from_u128(9),
-                    expected_team_revision: 1,
-                    expected_capacity_revision: 1,
-                    expected_leadership_revision: 3,
-                    expected_requester_leadership_revision: 2,
-                    decision: TeamExpansionDecisionWire::Approve { approved_count: 1 },
-                },
-            },
-        };
-        let receipt = TeamExpansionDecisionReceiptWire {
-            decision_id: Uuid::from_u128(9),
-            request_id: Uuid::from_u128(8),
-            workspace_id: request.actor.scope.workspace_id,
-            team_id: Uuid::from_u128(7),
-            state: TeamExpansionDecisionStateWire::ApprovedPendingAnchor,
-            approved_count: 1,
-            cooldown_started_at_ms: None,
-            cooldown_until_ms: None,
-            finalized_by: None,
-            finalized_by_leadership_revision: None,
-            expected_team_revision: 1,
-            capacity_revision: 1,
-            leadership_revision: 3,
-            actor: TeamExpansionActorReceiptWire {
-                activity_id: request.actor.activity_id,
-                agent_id: Uuid::from_u128(14),
-                session_id: request.actor.session_id,
-                participation_id: Uuid::from_u128(15),
-                profile_id: Uuid::from_u128(16),
-                participant_id: Uuid::from_u128(17),
-                display_name: "orchestrator".to_owned(),
-            },
-            recorded_at_ms: 100,
-            replayed: false,
-        };
-        let response = TeamExpansionMutationResponse {
-            request: request.clone(),
-            result: TeamExpansionMutationResultWire::Decision {
-                receipt: Box::new(receipt),
-            },
-        };
-        assert!(valid_mutation_response(&response, &request));
     }
 
     #[test]

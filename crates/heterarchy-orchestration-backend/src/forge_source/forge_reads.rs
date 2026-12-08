@@ -8,9 +8,9 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use forge_backend::ops::{LocatorDto, ScopeDto};
-use forge_control::{FileActivityScope, WorkspaceLocator};
 use forge_domain::{RuntimeInstanceId, TimestampMillis, WorkspaceRelativePath};
+use forge_wire::ops::{LocatorDto, ScopeDto};
+use forge_wire::{FileActivityScope, WorkspaceLocator};
 use serde_json::Value;
 use std::os::unix::ffi::OsStringExt;
 use uuid::Uuid;

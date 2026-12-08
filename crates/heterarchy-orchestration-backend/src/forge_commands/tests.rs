@@ -1,7 +1,7 @@
 use std::{error::Error, io, net::SocketAddr, time::Duration};
 
-use forge_backend::ops::CommandOp;
-use forge_backend::{ForgeHttpClientConfigError, ForgeHttpClientError, ForgeHttpServiceCode};
+use forge_wire::ops::CommandOp;
+use forge_wire::{ForgeHttpClientConfigError, ForgeHttpClientError, ForgeHttpServiceCode};
 use hyper::StatusCode;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -56,7 +56,7 @@ async fn departure_revision_rejection_retains_the_known_domain_class() -> Result
     ] {
         let (authority, server) = one_exchange(move |request| {
             http_response("503 Service Unavailable", "", json!({
-                "forge_api":forge_backend::FORGE_API_VERSION, "request_id":request["request_id"], "ok":false,
+                "forge_api":forge_wire::FORGE_API_VERSION, "request_id":request["request_id"], "ok":false,
                 "error":{"code":"FORGE_UNAVAILABLE","message":"redacted rejection","category":"revision_conflict",
                     "retryable":retryable,"recovery_action":action,"recovery_hint":"read exact state","readback":readback},
             }).to_string().as_bytes())
@@ -75,7 +75,7 @@ async fn departure_revision_rejection_retains_the_known_domain_class() -> Result
 #[tokio::test]
 async fn command_uses_typed_op_endpoint_and_redacts_the_bearer() -> Result<(), Box<dyn Error>> {
     let (authority, server) = one_exchange(|request| {
-        success_response(&request["request_id"], forge_backend::FORGE_API_VERSION)
+        success_response(&request["request_id"], forge_wire::FORGE_API_VERSION)
     })
     .await?;
     let client = ForgeCommandHttpClient::new(authority, SERVICE_SECRET, Duration::from_secs(1))?;
@@ -127,7 +127,7 @@ async fn durable_command_preserves_envelope_and_payload_request_identity()
         ),
     ] {
         let (authority, server) = one_exchange(|request| {
-            success_response(&request["request_id"], forge_backend::FORGE_API_VERSION)
+            success_response(&request["request_id"], forge_wire::FORGE_API_VERSION)
         })
         .await?;
         let client =
@@ -183,7 +183,7 @@ async fn durable_command_preserves_envelope_and_payload_request_identity()
 async fn command_rejects_wrong_request_nonce_and_protocol_version() -> Result<(), Box<dyn Error>> {
     let wrong_nonce = json!(Uuid::now_v7());
     let (authority, nonce_server) =
-        one_exchange(move |_| success_response(&wrong_nonce, forge_backend::FORGE_API_VERSION))
+        one_exchange(move |_| success_response(&wrong_nonce, forge_wire::FORGE_API_VERSION))
             .await?;
     let client = ForgeCommandHttpClient::new(authority, SERVICE_SECRET, Duration::from_secs(1))?;
     assert_eq!(
@@ -193,7 +193,7 @@ async fn command_rejects_wrong_request_nonce_and_protocol_version() -> Result<()
     let _nonce_request = nonce_server.await??;
 
     let (authority, version_server) = one_exchange(|request| {
-        success_response(&request["request_id"], forge_backend::FORGE_API_VERSION + 1)
+        success_response(&request["request_id"], forge_wire::FORGE_API_VERSION + 1)
     })
     .await?;
     let client = ForgeCommandHttpClient::new(authority, SERVICE_SECRET, Duration::from_secs(1))?;
@@ -210,7 +210,7 @@ async fn canonical_rich_forge_failure_envelope_maps_to_a_redacted_service_error(
 -> Result<(), Box<dyn Error>> {
     let (authority, server) = one_exchange(|request| {
         let body = json!({
-            "forge_api": forge_backend::FORGE_API_VERSION,
+            "forge_api": forge_wire::FORGE_API_VERSION,
             "request_id": request["request_id"],
             "ok": false,
             "error": {
@@ -317,17 +317,13 @@ async fn immediate_capacity_rejects_a_fifth_exchange_then_recovers() -> Result<(
             .await
             .map_err(|_| io::Error::other("test did not release held exchanges"))?;
         for (mut stream, request) in held {
-            let response =
-                success_response(&request["request_id"], forge_backend::FORGE_API_VERSION);
+            let response = success_response(&request["request_id"], forge_wire::FORGE_API_VERSION);
             stream.write_all(&response).await?;
         }
         let (mut stream, _) = listener.accept().await?;
         let request = read_request(&mut stream).await?;
         let request_body = request_value(&request)?;
-        let response = success_response(
-            &request_body["request_id"],
-            forge_backend::FORGE_API_VERSION,
-        );
+        let response = success_response(&request_body["request_id"], forge_wire::FORGE_API_VERSION);
         stream.write_all(&response).await?;
         Ok::<_, io::Error>(request)
     });
@@ -377,10 +373,7 @@ async fn timed_out_exchange_closes_inline_connection_and_releases_capacity()
         let (mut recovered, _) = listener.accept().await?;
         let request = read_request(&mut recovered).await?;
         let request_body = request_value(&request)?;
-        let response = success_response(
-            &request_body["request_id"],
-            forge_backend::FORGE_API_VERSION,
-        );
+        let response = success_response(&request_body["request_id"], forge_wire::FORGE_API_VERSION);
         recovered.write_all(&response).await?;
         Ok::<_, io::Error>(request)
     });
@@ -523,7 +516,7 @@ fn header_end(bytes: &[u8]) -> Option<usize> {
 
 fn success_reply(request: &Value) -> Value {
     json!({
-        "forge_api": forge_backend::FORGE_API_VERSION,
+        "forge_api": forge_wire::FORGE_API_VERSION,
         "request_id": request["request_id"],
         "ok": true,
         "result": {"resolved": true}

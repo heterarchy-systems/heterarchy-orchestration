@@ -6,12 +6,11 @@ use axum::{
     routing::post,
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use forge_backend::ops::{Command, CommandOp, parse_command};
-use forge_control::AgentAssignmentMutation;
 use forge_domain::{
     ActivityId, AgentAssignmentId, AgentInstanceId, AgentSessionId, AuthenticatedPrincipal,
     DagNodeId, DagRevisionNumber, GoalId, GoalRevision, TimestampMillis, WorkspaceId,
 };
+use forge_wire::{AgentAssignmentMutation, parse_agent_assignment_mutate_payload};
 use heterarchy_orchestration_operations::{
     AssignmentAffinityCommand, AssignmentAffinityDisposition, AssignmentAffinityReceipt,
     NodeTeamBindingScope, OperationalActor,
@@ -164,23 +163,17 @@ fn validate_request(
     }
     let payload: Value =
         serde_json::from_slice(&offer_bytes).map_err(|_| ApiError::InvalidIdentity)?;
-    let parsed = parse_command(CommandOp::AgentAssignmentMutate, Uuid::now_v7(), &payload)
-        .map_err(|_| ApiError::InvalidIdentity)?;
-    let Command::AgentAssignmentMutate {
-        request: parsed, ..
-    } = parsed
-    else {
-        return Err(ApiError::InvalidIdentity);
-    };
-    let AgentAssignmentMutation::Offer(offer) = parsed.mutation else {
+    let (parsed_scope, parsed_mutation) =
+        parse_agent_assignment_mutate_payload(&payload).map_err(|_| ApiError::InvalidIdentity)?;
+    let AgentAssignmentMutation::Offer(offer) = parsed_mutation else {
         return Err(ApiError::InvalidIdentity);
     };
     let coordinator = offer.coordinator();
     let target = offer.target();
     let target_principal = target.principal();
-    let locator = parsed.scope.locator();
-    if parsed.scope.workspace_id().into_uuid() != request.scope.workspace_id
-        || parsed.scope.workspace_revision().get() != request.scope.workspace_revision
+    let locator = parsed_scope.locator();
+    if parsed_scope.workspace_id().into_uuid() != request.scope.workspace_id
+        || parsed_scope.workspace_revision().get() != request.scope.workspace_revision
         || locator.location_id().into_uuid() != request.scope.location_id
         || locator.expected_revision().get() != request.scope.location_revision
         || locator.encode() != request.scope.locator

@@ -114,8 +114,8 @@ fn sample_run_request(run_id: &str) -> CliRunRequest {
         timeout_ms: Some(15_000),
         env_context: RunnerEnvContext {
             workspace_id: Some(Uuid::from_u128(1).to_string()),
-            swarm_run_id: Some(Uuid::from_u128(2).to_string()),
-            swarm_member_id: Some(Uuid::from_u128(3).to_string()),
+            dag_run_id: Some(Uuid::from_u128(2).to_string()),
+            dag_member_id: Some(Uuid::from_u128(3).to_string()),
             orchestration_backend_addr: Some("127.0.0.1:8798".to_owned()),
             bearer_file: Some("/tmp/secret-bearer-path.tok".to_owned()),
         },
@@ -520,8 +520,8 @@ fn builds_cli_run_request_from_snapshot_and_context() -> TestResult {
     let context = CliExecutionContext::new()
         .with_prompt("Review architecture")?
         .with_workspace_id(WorkspaceId::from_uuid(Uuid::from_u128(0x10)))?
-        .with_swarm_run_id(Uuid::from_u128(0x90))?
-        .with_swarm_member_id(Uuid::from_u128(0xA0))?
+        .with_dag_run_id(Uuid::from_u128(0x90))?
+        .with_dag_member_id(Uuid::from_u128(0xA0))?
         .with_orchestration_backend_addr(SocketAddr::from(([127, 0, 0, 1], 8798)))?;
     let resolver = CliExecutableResolver::new().with_agy_binary("/usr/local/bin/agy");
 
@@ -878,7 +878,7 @@ async fn stream_run_returns_immediately_on_final_frame_without_waiting_for_eof()
 #[test]
 fn prepare_wire_run_request_translates_custom_catalog_effect_without_mutating_caller() -> TestResult
 {
-    use crate::swarm_autonomous::model_catalog::{
+    use crate::dag_run_autonomous::model_catalog::{
         BUNDLED_MODEL_CATALOG_TOML, parse_and_validate_model_catalog,
     };
 

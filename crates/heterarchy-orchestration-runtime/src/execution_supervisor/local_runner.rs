@@ -325,6 +325,11 @@ impl ExecutionRunner for LocalProcessRunner {
             return Err(ExecutionSupervisorError::CancelledBeforeSpawn);
         }
         let resolver = self.current_resolver()?;
+        if !resolver.is_engine_enabled(snapshot.resolved_engine()) {
+            return Err(ExecutionSupervisorError::CliProviderDisabled {
+                engine: snapshot.resolved_engine(),
+            });
+        }
         let mut plan = resolver.resolve_with_context(snapshot, context)?;
         let ephemeral_dir = if snapshot.resolved_engine() == CliEngine::Agy
             && resolver.command_override().is_none()
@@ -497,6 +502,29 @@ impl ExecutionRunner for LocalProcessRunner {
         from_offset: u64,
     ) -> Result<Option<SnapshotOutputChunk>, SnapshotOutputError> {
         self.read_snapshot_output(snapshot_id, attempt_key, from_offset)
+    }
+
+    fn remote_runner_addr(&self) -> Option<SocketAddr> {
+        self.runtime.config.runner_addr
+    }
+
+    fn remote_cli_resolver(
+        &self,
+    ) -> Result<Option<CliExecutableResolver>, ExecutionSupervisorError> {
+        self.current_resolver().map(Some)
+    }
+
+    fn begin_remote_output_capture(
+        &self,
+        snapshot_id: uuid::Uuid,
+        attempt_key: heterarchy_orchestration_operations::ExecutionAttemptKey,
+        engine: CliEngine,
+    ) -> Result<Option<super::RemoteOutputSink>, ExecutionSupervisorError> {
+        self.runtime
+            .output_store
+            .begin_remote_capture(snapshot_id, attempt_key, engine)
+            .map(Some)
+            .map_err(|error| ExecutionSupervisorError::OutputCapture(error.to_string()))
     }
 }
 

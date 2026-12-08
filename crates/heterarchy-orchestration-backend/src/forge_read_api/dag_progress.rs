@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use axum::extract::{Path, State};
 use axum::{Extension, Json};
-use forge_backend::ops::ScopeDto;
 use forge_domain::AuthenticatedPrincipal;
+use forge_wire::ops::ScopeDto;
 use heterarchy_orchestration_runtime::RuntimeError;
 use uuid::Uuid;
 

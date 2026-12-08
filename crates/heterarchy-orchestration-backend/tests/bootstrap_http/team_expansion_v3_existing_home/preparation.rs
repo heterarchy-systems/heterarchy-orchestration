@@ -258,7 +258,7 @@ async fn prepare_with_reply_loss(
     context: &ExistingHomeV3FlowContext<'_>,
     request: &transfer_wire::TeamPermanentTransferPreparationRequest,
 ) -> TestResult<transfer_wire::TeamPermanentTransferPreparationReceiptWire> {
-    use heterarchy_orchestration_backend::client::ReadbackTarget;
+    use heterarchy_orchestration_client::ReadbackTarget;
     let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
     let proxy_client =
         OrchestrationHttpClient::new(listener.local_addr()?, super::super::DEADLINE)?;

@@ -25,10 +25,12 @@
 
 mod invocation;
 mod local_runner;
+mod remote_runner;
 mod runner_client;
 mod snapshot_output;
 
 use std::fs;
+use std::net::SocketAddr;
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ExitStatus};
@@ -39,10 +41,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use forge_domain::WorkspaceId;
 use heterarchy_orchestration_operations::{
-    AssignmentExecutionSnapshot, ExecutionAttemptKey, LaunchLedgerRecord, LaunchLedgerState,
-    LaunchUnknownReason, OperationsCatalog, OperationsError, ProcessOwnershipIdentity,
-    ProviderModelCapture, SnapshotValidationError, SwarmMemberState, SwarmRunState,
+    AssignmentExecutionSnapshot, DagRunMemberState, DagRunState, ExecutionAttemptKey,
+    LaunchLedgerRecord, LaunchLedgerState, LaunchUnknownReason, OperationsCatalog, OperationsError,
+    ProcessOwnershipIdentity, ProviderModelCapture, SnapshotValidationError,
 };
+use heterarchy_orchestration_sessions::CliEngine;
 use thiserror::Error;
 use tokio::sync::{Notify, Semaphore};
 
@@ -65,13 +68,14 @@ pub use runner_client::{
     default_runner_addr, prepare_wire_run_request_in, validate_runner_addr,
 };
 pub use snapshot_output::{
-    CliJsonStreamEvent, SnapshotCliEvents, SnapshotOutputChunk, SnapshotOutputError,
-    parse_agy_stream_json_line, parse_claude_stream_json_line, parse_codex_jsonl_line,
+    CliJsonStreamEvent, RemoteOutputSink, SnapshotCliEvents, SnapshotOutputChunk,
+    SnapshotOutputError, parse_agy_stream_json_line, parse_claude_stream_json_line,
+    parse_codex_jsonl_line,
 };
 
 const DEFAULT_MAX_CONCURRENT_SUPERVISIONS: usize = 8;
 const SUPERVISION_POLL_INTERVAL: Duration = Duration::from_millis(5);
-const SWARM_ABORT_CATALOG_POLL_INTERVAL: Duration = Duration::from_millis(200);
+const DAG_RUN_ABORT_CATALOG_POLL_INTERVAL: Duration = Duration::from_millis(200);
 const REAP_PRE_CLOSE_POLL_TIMEOUT: Duration = Duration::from_millis(20);
 const FORCE_REAP_GRACE_POLL_TIMEOUT: Duration = Duration::from_millis(50);
 const FORCE_REAP_KILL_POLL_TIMEOUT: Duration = Duration::from_millis(500);
@@ -234,6 +238,8 @@ pub enum ExecutionSupervisorError {
     InvalidExecutablePath(PathBuf),
     #[error("CLI executable inside forbidden SSD build root is prohibited: {0}")]
     ForbiddenSsdBuildExecutable(PathBuf),
+    #[error("CLI provider '{engine}' is disabled by operator configuration")]
+    CliProviderDisabled { engine: CliEngine },
     #[error("CLI argument {field} violates canonical safety rules")]
     InvalidCliArgument { field: &'static str },
     #[error("CLI execution context is invalid: {0}")]
@@ -276,6 +282,8 @@ pub enum ExecutionSupervisorError {
     OutputCapture(String),
     #[error("execution attempt was cancelled before process spawn")]
     CancelledBeforeSpawn,
+    #[error("remote heterarchy-runner request failed: {0}")]
+    RemoteRunner(#[from] RunnerClientError),
 }
 
 impl ExecutionSupervisorError {
@@ -775,6 +783,35 @@ pub trait ExecutionRunner: Send + Sync {
     ) -> Result<Option<SnapshotOutputChunk>, SnapshotOutputError> {
         Ok(None)
     }
+
+    /// Return the configured loopback `heterarchy-runner` daemon address, if remote execution
+    /// is enabled.
+    fn remote_runner_addr(&self) -> Option<SocketAddr> {
+        None
+    }
+
+    /// Read the active [`CliExecutableResolver`] for remote runner request construction.
+    ///
+    /// # Errors
+    /// Returns [`ExecutionSupervisorError::CatalogPoisoned`] if the resolver lock is poisoned.
+    fn remote_cli_resolver(
+        &self,
+    ) -> Result<Option<CliExecutableResolver>, ExecutionSupervisorError> {
+        Ok(None)
+    }
+
+    /// Begin bounded snapshot output capture for an execution delegated to `heterarchy-runner`.
+    ///
+    /// # Errors
+    /// Returns [`ExecutionSupervisorError::OutputCapture`] when capture registration fails.
+    fn begin_remote_output_capture(
+        &self,
+        _snapshot_id: uuid::Uuid,
+        _attempt_key: ExecutionAttemptKey,
+        _engine: heterarchy_orchestration_sessions::CliEngine,
+    ) -> Result<Option<RemoteOutputSink>, ExecutionSupervisorError> {
+        Ok(None)
+    }
 }
 
 /// Terminal supervision result recorded in `OperationsCatalog` for one attempt.
@@ -978,6 +1015,13 @@ impl<R: ExecutionRunner + 'static> ExecutionSupervisor<R> {
         if cancellation.is_cancelled() {
             return Err(ExecutionSupervisorError::CancelledBeforeSpawn);
         }
+        if let Some(runner_addr) = self.runner.remote_runner_addr() {
+            let _permit = permit;
+            let _owner = self.owner_pin.as_ref();
+            return self
+                .supervise_attempt_remote(runner_addr, attempt_key, &context, &cancellation)
+                .await;
+        }
         let supervisor = self.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
@@ -1037,10 +1081,28 @@ impl<R: ExecutionRunner + 'static> ExecutionSupervisor<R> {
         context: &CliExecutionContext,
         cancellation: &ExecutionCancellation,
     ) -> Result<SupervisionOutcome, ExecutionSupervisorError> {
+        if let Some(runner_addr) = self.runner.remote_runner_addr() {
+            let supervisor = self.clone();
+            let context = context.clone();
+            let cancellation = cancellation.clone();
+            return thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                runtime.block_on(supervisor.supervise_attempt_remote(
+                    runner_addr,
+                    attempt_key,
+                    &context,
+                    &cancellation,
+                ))
+            })
+            .join()
+            .map_err(|_| ExecutionSupervisorError::BlockingTaskJoinFailed)?;
+        }
         let (snapshot, prepared_revision) = self.load_prepared_snapshot(attempt_key)?;
         context.validate_against_snapshot(&snapshot, None)?;
         if cancellation.is_cancelled()
-            || self.is_swarm_context_aborted_in_catalog(attempt_key.workspace_id(), context)
+            || self.is_dag_run_context_aborted_in_catalog(attempt_key.workspace_id(), context)
         {
             return Err(ExecutionSupervisorError::CancelledBeforeSpawn);
         }
@@ -1133,6 +1195,12 @@ impl<R: ExecutionRunner + 'static> ExecutionSupervisor<R> {
         snapshot_id: uuid::Uuid,
         grace_period: Duration,
     ) -> Result<Option<TerminationDisposition>, ExecutionSupervisorError> {
+        if let Some(runner_addr) = self.runner.remote_runner_addr() {
+            let _owner = self.owner_pin.as_ref();
+            return self
+                .terminate_spawned_snapshot_remote(runner_addr, snapshot_id)
+                .await;
+        }
         let supervisor = self.clone();
         tokio::task::spawn_blocking(move || {
             let _owner = supervisor.owner_pin.as_ref();
@@ -1232,41 +1300,41 @@ impl<R: ExecutionRunner + 'static> ExecutionSupervisor<R> {
         }
     }
 
-    fn is_swarm_context_aborted_in_catalog(
+    fn is_dag_run_context_aborted_in_catalog(
         &self,
         workspace_id: WorkspaceId,
         context: &CliExecutionContext,
     ) -> bool {
-        let Some(swarm_run_id) = context.swarm_run_id() else {
+        let Some(dag_run_id) = context.dag_run_id() else {
             return false;
         };
         let Ok(catalog) = self.lock_catalog() else {
             return false;
         };
-        swarm_context_aborted(
+        dag_run_context_aborted(
             &catalog,
             workspace_id,
-            swarm_run_id,
-            context.swarm_member_id(),
+            dag_run_id,
+            context.dag_member_id(),
         )
     }
 
-    fn try_is_swarm_context_aborted_in_catalog(
+    fn try_is_dag_run_context_aborted_in_catalog(
         &self,
         workspace_id: WorkspaceId,
         context: &CliExecutionContext,
     ) -> bool {
-        let Some(swarm_run_id) = context.swarm_run_id() else {
+        let Some(dag_run_id) = context.dag_run_id() else {
             return false;
         };
         let Ok(catalog) = self.operations.try_lock() else {
             return false;
         };
-        swarm_context_aborted(
+        dag_run_context_aborted(
             &catalog,
             workspace_id,
-            swarm_run_id,
-            context.swarm_member_id(),
+            dag_run_id,
+            context.dag_member_id(),
         )
     }
 
@@ -1282,7 +1350,7 @@ impl<R: ExecutionRunner + 'static> ExecutionSupervisor<R> {
         let deadline = (!snapshot.timeouts().is_execution_unbounded()).then(|| {
             Instant::now() + Duration::from_millis(snapshot.timeouts().execution_timeout_ms())
         });
-        let mut last_swarm_state_check = Instant::now();
+        let mut last_dag_run_state_check = Instant::now();
 
         loop {
             if cancellation.is_cancelled() {
@@ -1321,11 +1389,11 @@ impl<R: ExecutionRunner + 'static> ExecutionSupervisor<R> {
                     spawned_ledger,
                 );
             }
-            if context.swarm_run_id().is_some()
-                && last_swarm_state_check.elapsed() >= SWARM_ABORT_CATALOG_POLL_INTERVAL
+            if context.dag_run_id().is_some()
+                && last_dag_run_state_check.elapsed() >= DAG_RUN_ABORT_CATALOG_POLL_INTERVAL
             {
-                last_swarm_state_check = Instant::now();
-                if self.try_is_swarm_context_aborted_in_catalog(attempt_key.workspace_id(), context)
+                last_dag_run_state_check = Instant::now();
+                if self.try_is_dag_run_context_aborted_in_catalog(attempt_key.workspace_id(), context)
                 {
                     return self.finalize_cancelled_attempt(
                         attempt_key,
@@ -1584,23 +1652,23 @@ impl<R: ExecutionRunner + 'static> ExecutionSupervisor<R> {
     }
 }
 
-fn swarm_context_aborted(
+fn dag_run_context_aborted(
     catalog: &OperationsCatalog,
     workspace_id: WorkspaceId,
-    swarm_run_id: uuid::Uuid,
-    swarm_member_id: Option<uuid::Uuid>,
+    dag_run_id: uuid::Uuid,
+    dag_member_id: Option<uuid::Uuid>,
 ) -> bool {
-    let Ok(Some(snapshot)) = catalog.get_swarm_run_snapshot(workspace_id, swarm_run_id) else {
+    let Ok(Some(snapshot)) = catalog.get_dag_run_snapshot(workspace_id, dag_run_id) else {
         return false;
     };
-    if snapshot.run().state() == SwarmRunState::Aborted {
+    if snapshot.run().state() == DagRunState::Aborted {
         return true;
     }
-    swarm_member_id.is_some_and(|member_id| {
+    dag_member_id.is_some_and(|member_id| {
         snapshot
             .members()
             .iter()
-            .any(|m| m.member_id() == member_id && m.member_state() == SwarmMemberState::Killed)
+            .any(|m| m.member_id() == member_id && m.member_state() == DagRunMemberState::Killed)
     })
 }
 

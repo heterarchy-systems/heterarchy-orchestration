@@ -4,11 +4,11 @@ use axum::{
     extract::{Extension, Path, State},
     routing::post,
 };
-use forge_backend::{ForgeHttpHomeTransferSourceError, HomeTransferSourceRecord};
-use forge_control::{
+use forge_domain::{AuthenticatedPrincipal, HomeTransferSourceAction, TimestampMillis};
+use forge_wire::{ForgeHttpHomeTransferSourceError, HomeTransferSourceRecord};
+use forge_wire::{
     HomeTransferSourceCommand, HomeTransferSourceOperation, HomeTransferSourceResponse,
 };
-use forge_domain::{AuthenticatedPrincipal, HomeTransferSourceAction, TimestampMillis};
 use heterarchy_orchestration_operations::{
     TeamPermanentTransferSourceDispatchOutcome, TeamPermanentTransferSourceDispatchReadback,
     TeamPermanentTransferSourceDispatchReceipt, TeamPermanentTransferSourceReceiptCommand,
@@ -374,7 +374,7 @@ fn configured_source(
     scope: &WorkspaceQueryScope,
 ) -> Result<
     (
-        forge_control::ResolvedWorkspaceScope,
+        forge_wire::ResolvedWorkspaceScope,
         ConfiguredHomeTransferSource,
     ),
     ApiError,
@@ -412,7 +412,7 @@ fn validate_recovery_route(
 
 async fn source_get(
     source: &ConfiguredHomeTransferSource,
-    scope: forge_control::ResolvedWorkspaceScope,
+    scope: forge_wire::ResolvedWorkspaceScope,
     request: &forge_domain::HomeTransferSourceRequest,
 ) -> Result<Option<HomeTransferSourceRecord>, ApiError> {
     let command = HomeTransferSourceCommand {
@@ -491,7 +491,7 @@ fn authority_error(error: CoordinatorAuthorityError) -> ApiError {
     }
 }
 fn source_error(error: &ForgeHttpHomeTransferSourceError) -> ApiError {
-    if matches!(error.cause(), forge_backend::ForgeHttpClientError::Capacity) {
+    if matches!(error.cause(), forge_wire::ForgeHttpClientError::Capacity) {
         ApiError::Capacity
     } else if error.is_unknown_outcome() {
         ApiError::SourceBindingUnconfirmed

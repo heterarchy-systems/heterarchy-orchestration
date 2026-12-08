@@ -635,8 +635,8 @@ mod tests {
     }
 
     fn loopback_network_is_unavailable() -> bool {
-        std::env::var(forge_control::RUST_CI_SANDBOX_MARKER_ENV).as_deref()
-            == Ok(forge_control::RUST_CI_SANDBOX_MARKER_VALUE)
+        std::env::var(forge_wire::RUST_CI_SANDBOX_MARKER_ENV).as_deref()
+            == Ok(forge_wire::RUST_CI_SANDBOX_MARKER_VALUE)
     }
 
     async fn wait_for_listener(address: std::net::SocketAddr) {

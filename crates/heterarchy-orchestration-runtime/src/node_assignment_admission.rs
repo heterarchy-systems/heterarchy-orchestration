@@ -242,7 +242,7 @@ mod tests {
         DirectTokenId, GoalId, GoalRevision, TimestampMillis,
     };
     use heterarchy_orchestration_operations::NodeTeamBindingScope;
-    use rusqlite::{Connection, params};
+    use heterarchy_orchestration_operations::pg_db::{Connection, params};
     use uuid::Uuid;
 
     #[test]
@@ -276,7 +276,7 @@ mod tests {
         let target_profile = Uuid::from_u128(11);
         let requester_participation = Uuid::from_u128(12);
         let target_participation = Uuid::from_u128(13);
-        let connection = Connection::open(root.join("agent-operations.sqlite3"))?;
+        let connection = Connection::open_postgres(runtime.database_url())?;
         connection.execute(
             "INSERT INTO ops_imports(migration_id,workspace_id,destination_id,source_revision,phase,next_cursor,page_count,record_count,import_digest,verified_pages,verify_digest) VALUES(?1,?2,?3,1,2,NULL,5,0,?4,5,?4)",
             params![

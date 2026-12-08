@@ -48,18 +48,14 @@ pub enum RealtimeEventKind {
     ReviewerVerdictRecorded,
     /// An execution snapshot was committed.
     ExecutionSnapshotCommitted,
-    /// A Swarm run lifecycle state changed.
-    SwarmRunChanged,
-    /// A Swarm communication channel changed.
-    SwarmChannelChanged,
-    /// A Swarm member state changed.
-    SwarmMemberStateChanged,
-    /// A Swarm board message was posted.
-    SwarmBoardMessagePosted,
-    /// A Swarm verdict was recorded.
-    SwarmVerdictRecorded,
-    /// A Swarm stall check was evaluated.
-    SwarmStallEvaluated,
+    /// A DAG run lifecycle state changed.
+    DagRunChanged,
+    /// A DAG-run member state changed.
+    DagRunMemberStateChanged,
+    /// A structured DAG-run event was posted.
+    DagRunEventPosted,
+    /// A DAG-run verifier verdict was recorded.
+    DagRunVerdictRecorded,
     /// A Forge settlement was projected into Orchestration.
     SettlementProjected,
 }
@@ -150,26 +146,18 @@ mod tests {
                 RealtimeEventKind::ExecutionSnapshotCommitted,
                 "\"execution_snapshot_committed\"",
             ),
-            (RealtimeEventKind::SwarmRunChanged, "\"swarm_run_changed\""),
+            (RealtimeEventKind::DagRunChanged, "\"dag_run_changed\""),
             (
-                RealtimeEventKind::SwarmChannelChanged,
-                "\"swarm_channel_changed\"",
+                RealtimeEventKind::DagRunMemberStateChanged,
+                "\"dag_run_member_state_changed\"",
             ),
             (
-                RealtimeEventKind::SwarmMemberStateChanged,
-                "\"swarm_member_state_changed\"",
+                RealtimeEventKind::DagRunEventPosted,
+                "\"dag_run_event_posted\"",
             ),
             (
-                RealtimeEventKind::SwarmBoardMessagePosted,
-                "\"swarm_board_message_posted\"",
-            ),
-            (
-                RealtimeEventKind::SwarmVerdictRecorded,
-                "\"swarm_verdict_recorded\"",
-            ),
-            (
-                RealtimeEventKind::SwarmStallEvaluated,
-                "\"swarm_stall_evaluated\"",
+                RealtimeEventKind::DagRunVerdictRecorded,
+                "\"dag_run_verdict_recorded\"",
             ),
             (
                 RealtimeEventKind::SettlementProjected,

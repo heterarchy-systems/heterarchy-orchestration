@@ -3,9 +3,6 @@
 use std::time::Duration;
 
 use forge_domain::AgentAssignmentRevision;
-use heterarchy_orchestration_backend::client::{
-    ClientError, OrchestrationHttpClient, ReadbackTarget,
-};
 use heterarchy_orchestration_backend::wire::mission_evaluation::MissionEvaluationMutationContextWire;
 use heterarchy_orchestration_backend::wire::mission_evidence::{
     MissionEvidenceCandidateMemberWire, MissionEvidenceCandidatePartitionWire,
@@ -17,6 +14,7 @@ use heterarchy_orchestration_backend::wire::mission_evidence::{
 use heterarchy_orchestration_backend::wire::participation::{
     ParticipantTarget, PresenceQueryRequest,
 };
+use heterarchy_orchestration_client::{ClientError, OrchestrationHttpClient, ReadbackTarget};
 use hyper::header::HeaderValue;
 use uuid::Uuid;
 

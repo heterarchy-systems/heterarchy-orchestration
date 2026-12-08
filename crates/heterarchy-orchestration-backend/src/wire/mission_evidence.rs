@@ -1,6 +1,6 @@
 //! Strict HTTP requests and readbacks for configured Forge Mission evidence.
 
-use forge_backend::ops::evaluation_evidence::wire::{
+use forge_wire::ops::evaluation_evidence::wire::{
     EvaluationRegisteredManifestWire, EvaluationReviewCutMemberWire, EvaluationReviewCutWire,
     EvaluationT1CoverageCutWire,
 };
@@ -246,8 +246,7 @@ pub struct MissionEvidenceManifestPrepareResponse {
     pub plan_id: Uuid,
     pub plan_revision: u64,
     pub status: MissionEvidencePreparationStatusWire,
-    pub proposals:
-        Vec<forge_backend::ops::evaluation_evidence::wire::EvaluationManifestProposalWire>,
+    pub proposals: Vec<forge_wire::ops::evaluation_evidence::wire::EvaluationManifestProposalWire>,
     pub pending_targets: Vec<MissionEvidencePendingTargetWire>,
 }
 

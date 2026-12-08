@@ -55,9 +55,9 @@ use heterarchy_orchestration_backend::{
     },
 };
 use heterarchy_orchestration_operations::BrokerClusterConfig;
+use heterarchy_orchestration_operations::pg_db::{Connection, params};
 use heterarchy_orchestration_runtime::{OrchestrationRuntime, access::OperatorPolicy};
 use hyper::StatusCode;
-use rusqlite::{Connection, params};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -450,7 +450,7 @@ impl RunningBackend {
         label: &str,
         workspace_id: Uuid,
         workspace_revision: i64,
-        pre_serve_seed: Option<&(dyn Fn(&Path) -> TestResult + Sync)>,
+        pre_serve_seed: Option<&(dyn Fn(&str) -> TestResult + Sync)>,
     ) -> TestResult<Self> {
         let forge_stub = FakeForgeHttpStub::start(workspace_id, workspace_revision).await?;
         Self::start_internal(TempDir::create(label)?, Some(forge_stub), pre_serve_seed).await
@@ -459,7 +459,7 @@ impl RunningBackend {
     async fn start_internal(
         dir: TempDir,
         forge_stub: Option<FakeForgeHttpStub>,
-        pre_serve_seed: Option<&(dyn Fn(&Path) -> TestResult + Sync)>,
+        pre_serve_seed: Option<&(dyn Fn(&str) -> TestResult + Sync)>,
     ) -> TestResult<Self> {
         let broker = FakeSingleNodeBroker::start().await?;
         let pg_schema =
@@ -476,7 +476,7 @@ impl RunningBackend {
         )?
         .with_operator_policy(OperatorPolicy::new(vec![auth.principal])?);
         if let Some(seed_fn) = pre_serve_seed {
-            seed_fn(&runtime_root)?;
+            seed_fn(runtime.database_url())?;
         }
         let coordinator_authority = forge_stub
             .as_ref()
@@ -1025,8 +1025,8 @@ fn candidate_wire(
     }
 }
 
-fn seed_interested_reviewer_sqlite(
-    runtime_root: &Path,
+fn seed_interested_reviewer_pg(
+    database_url: &str,
     workspace_id: Uuid,
     candidate: &ReviewerCandidateWire,
 ) -> TestResult {
@@ -1038,7 +1038,7 @@ fn seed_interested_reviewer_sqlite(
     let receipt_req_id = Uuid::from_u128(0xD391);
     let activity_uuid = Uuid::from_u128(0xD392);
 
-    let conn = Connection::open(runtime_root.join("agent-operations.sqlite3"))?;
+    let conn = Connection::open_postgres(database_url)?;
     conn.execute(
         "INSERT INTO ops_imports(migration_id,workspace_id,destination_id,source_revision,phase,next_cursor,page_count,record_count,import_digest,verified_pages,verify_digest) SELECT ?1,?2,destination_id,1,2,NULL,5,0,?3,5,?3 FROM ops_catalog_identity WHERE singleton=1",
         params![
@@ -1147,8 +1147,12 @@ async fn publish_qualification_rule_over_http(
 async fn slice_3_independent_reviewer_assignment_verdict_and_diff_digest_gate_over_http()
 -> TestResult {
     let fixture = ReviewerHttpFixture::build();
-    let seed = |root: &Path| {
-        seed_interested_reviewer_sqlite(root, fixture.workspace_id, &fixture.qualified_candidate)
+    let seed = |database_url: &str| {
+        seed_interested_reviewer_pg(
+            database_url,
+            fixture.workspace_id,
+            &fixture.qualified_candidate,
+        )
     };
     let backend = RunningBackend::start_with_empty_http_scopes(
         "autonomy-slice3-reviewer",
@@ -1610,7 +1614,7 @@ async fn assert_purge_validation_rejections(
         snapshot_ids: (0..=MAX_PURGE_EXECUTION_SNAPSHOT_IDS)
             .map(|_| Uuid::now_v7().to_string())
             .collect(),
-        swarm_run_id: None,
+        dag_run_id: None,
     };
     let (oversized_status, _) = send_http_raw(
         backend.address,
@@ -1731,7 +1735,7 @@ async fn execution_snapshots_purge_deletes_run_and_explicit_files_and_fences_wor
         &purge_path,
         &PurgeExecutionSnapshotsRequest {
             snapshot_ids: vec![orphan_id.to_string(), other_ws_snap.to_string()],
-            swarm_run_id: Some(run_id.to_string()),
+            dag_run_id: Some(run_id.to_string()),
         },
     )
     .await?;

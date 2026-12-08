@@ -45,6 +45,12 @@ pub struct CliConfigUpdateRequest {
     #[serde(default)]
     pub claude_binary: Option<String>,
     #[serde(default)]
+    pub codex_enabled: Option<bool>,
+    #[serde(default)]
+    pub agy_enabled: Option<bool>,
+    #[serde(default)]
+    pub claude_enabled: Option<bool>,
+    #[serde(default)]
     pub json_stream: Option<bool>,
     #[serde(default)]
     pub excluded_build_root: Option<String>,
@@ -56,6 +62,9 @@ pub struct CliConfigResponse {
     pub codex_binary: String,
     pub agy_binary: String,
     pub claude_binary: String,
+    pub codex_enabled: bool,
+    pub agy_enabled: bool,
+    pub claude_enabled: bool,
     pub json_stream: bool,
     pub codex_json_flag: String,
     pub agy_json_flag: String,
@@ -72,6 +81,9 @@ impl CliConfigResponse {
             codex_binary: resolver.codex_binary().to_string_lossy().into_owned(),
             agy_binary: resolver.agy_binary().to_string_lossy().into_owned(),
             claude_binary: resolver.claude_binary().to_string_lossy().into_owned(),
+            codex_enabled: resolver.codex_enabled(),
+            agy_enabled: resolver.agy_enabled(),
+            claude_enabled: resolver.claude_enabled(),
             json_stream,
             codex_json_flag: if json_stream {
                 "exec --json".to_owned()

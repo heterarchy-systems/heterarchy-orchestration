@@ -1,12 +1,12 @@
 //! Typed Forge HTTP boundary for logical Agent departure reconciliation.
 
-use forge_backend::ops::{CommandOp, ScopeDto};
-use forge_control::ResolvedWorkspaceScope;
 use forge_domain::{
     ActivityCoordinatorRevision, ActivityId, AgentHandoff, AgentInstanceId, AgentInstanceRevision,
     AgentSessionId, CoordinationSnapshot, DagHeadRevision, DagRevisionNumber, TimestampMillis,
     WorkspaceId,
 };
+use forge_wire::ResolvedWorkspaceScope;
+use forge_wire::ops::{CommandOp, ScopeDto};
 use heterarchy_orchestration_operations::{
     AgentDepartureCommand, AgentDepartureKind, AgentDepartureReconciliationRequest,
     DepartureObservation, DepartureObservationParts,
@@ -602,12 +602,12 @@ mod tests {
     use super::*;
     use uuid::Uuid;
 
-    use forge_backend::ops::LocatorDto;
     use forge_domain::{
         ActivityCoordinatorActor, AgentEventId, AgentFocusNode, AuthenticatedPrincipal,
         DagHeadRevision, DagNodeId, DagNodeRevision, DagRevisionNumber, DetachAgent, DirectTokenId,
         GoalAttribution, GoalId, GoalRevision,
     };
+    use forge_wire::ops::LocatorDto;
     use serde_json::json;
     use std::error::Error;
 

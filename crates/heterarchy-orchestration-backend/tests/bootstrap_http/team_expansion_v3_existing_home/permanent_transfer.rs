@@ -736,7 +736,7 @@ async fn renew_with_reply_loss(
     context: &ExistingHomeV3FlowContext<'_>,
     request: &transfer_wire::TeamPermanentTransferRenewalRequest,
 ) -> TestResult<transfer_wire::TeamPermanentTransferRenewalResponse> {
-    use heterarchy_orchestration_backend::client::ReadbackTarget;
+    use heterarchy_orchestration_client::ReadbackTarget;
     let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
     let proxy_client =
         OrchestrationHttpClient::new(listener.local_addr()?, super::super::DEADLINE)?;
@@ -895,7 +895,7 @@ async fn record_with_reply_loss(
     context: &ExistingHomeV3FlowContext<'_>,
     request: &transfer_wire::TeamPermanentTransferConsentRequest,
 ) -> TestResult<transfer_wire::TeamPermanentTransferConsentResponse> {
-    use heterarchy_orchestration_backend::client::ReadbackTarget;
+    use heterarchy_orchestration_client::ReadbackTarget;
     let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
     let proxy_client =
         OrchestrationHttpClient::new(listener.local_addr()?, super::super::DEADLINE)?;

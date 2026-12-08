@@ -162,6 +162,28 @@ pub struct LeadershipConfirmationQueryResponse {
     pub confirmation: Option<LeadershipConfirmationSnapshotWire>,
 }
 
+/// Operator-only command body for `POST .../leadership/failover` and `POST .../leadership/vacate`
+/// (`INV-OP1`..`INV-OP4`). Does not require an open agent session.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OperatorLeadershipScopeRequest {
+    #[serde(default)]
+    pub scope: Option<WorkspaceQueryScope>,
+    #[serde(default)]
+    pub activity_id: Option<Uuid>,
+    #[serde(default)]
+    pub team_id: Option<Uuid>,
+    pub expected_leadership_revision: i64,
+}
+
+/// Durable receipt and projected leadership view after an operator failover/vacate transition.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorLeadershipMutationResponse {
+    pub record: LeadershipReceiptWire,
+    pub leadership: Option<LeadershipWire>,
+}
+
 fn deserialize_required_option<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: Deserializer<'de>,

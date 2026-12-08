@@ -45,6 +45,10 @@ pub(crate) fn workspace_selector(
 }
 
 /// Validate routing/selector syntax only. These fields never grant permission.
+/// Validate workspace scope identifiers and locator format before source queries.
+///
+/// # Errors
+/// Returns [`ApiError::InvalidIdentity`] when any UUID, revision, or locator fails canonical bounds.
 pub(crate) fn validate_workspace_reference(
     scope: &crate::wire::WorkspaceQueryScope,
     session: Option<Uuid>,
@@ -61,6 +65,15 @@ pub(crate) fn validate_workspace_reference(
         return Err(crate::ApiError::InvalidIdentity);
     }
     Ok(())
+}
+
+/// Returns whether routing/selector syntax for a workspace reference is valid.
+#[must_use]
+pub fn is_valid_workspace_reference(
+    scope: &crate::wire::WorkspaceQueryScope,
+    session: Option<Uuid>,
+) -> bool {
+    validate_workspace_reference(scope, session).is_ok()
 }
 
 /// Resolve the adapter wall clock once per operation.
@@ -272,6 +285,12 @@ fn operations_classification(
         );
     }
     match error {
+        OperationsError::Conflict("leadership recall runtime disabled") => (
+            StatusCode::CONFLICT,
+            LaneError::CONFLICT,
+            "leadership recall runtime disabled",
+            false,
+        ),
         OperationsError::Conflict(_) => runtime_classification(&RuntimeError::Conflict),
         OperationsError::Bounds(_) => runtime_classification(&RuntimeError::InvalidInput),
         OperationsError::ResyncRequired(_) => runtime_classification(&RuntimeError::ResyncRequired),
@@ -394,15 +413,9 @@ mod tests {
     }
 
     fn corrupt_catalog_error() -> Result<OperationsError, Box<dyn std::error::Error>> {
-        let root =
-            std::env::temp_dir().join(format!("participation-commit-error-{}", Uuid::now_v7()));
-        std::fs::create_dir(&root)?;
-        let path = root.join("invalid.sqlite3");
-        std::fs::write(&path, b"invalid sqlite header")?;
-        let error = OperationsCatalog::open(&path, Uuid::now_v7())
+        let error = OperationsCatalog::open_postgres("invalid://database-url", Uuid::now_v7())
             .err()
             .ok_or("invalid catalog unexpectedly opened")?;
-        std::fs::remove_dir_all(root)?;
         Ok(error)
     }
 
@@ -410,8 +423,8 @@ mod tests {
     async fn uncertain_operations_commit_never_advertises_blind_retry()
     -> Result<(), Box<dyn std::error::Error>> {
         for kind in 0..6 {
-            let OperationsError::Sqlite(source) = corrupt_catalog_error()? else {
-                return Err("expected SQLite failure fixture".into());
+            let OperationsError::Database(source) = corrupt_catalog_error()? else {
+                return Err("expected database failure fixture".into());
             };
             let failure = match kind {
                 0 => OperationsError::CommitUnconfirmed {

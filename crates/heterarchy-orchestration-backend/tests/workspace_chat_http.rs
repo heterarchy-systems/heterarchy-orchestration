@@ -27,7 +27,6 @@ use heterarchy_orchestration_auth::{
 };
 use heterarchy_orchestration_backend::{
     CoordinatorAuthority,
-    client::{ClientError, OrchestrationHttpClient},
     forge_commands::ForgeCommandHttpClient,
     forge_source::ForgeSourceHttpClient,
     serve_with_runtime,
@@ -53,6 +52,8 @@ use heterarchy_orchestration_backend::{
         },
     },
 };
+use heterarchy_orchestration_client::{ClientError, OrchestrationHttpClient};
+use heterarchy_orchestration_operations::pg_db::{Connection, params};
 use heterarchy_orchestration_operations::{
     BrokerClusterConfig, ConfigureAdmissionIssuerCommand, NodeTeamBindingScope,
     native_session_participation_id,
@@ -65,7 +66,6 @@ use heterarchy_orchestration_runtime::{
     teams::{TeamCreateSpec, TeamRosterMemberSpec},
 };
 use hyper::header::HeaderValue;
-use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use tokio_util::sync::CancellationToken;
@@ -583,7 +583,7 @@ fn provision_routes() -> FixtureRoutes {
 }
 
 fn seed_operations_catalog(
-    root: &Path,
+    _root: &Path,
     runtime: &OrchestrationRuntime,
     principal: AuthenticatedPrincipal,
     workspace_id: Uuid,
@@ -601,7 +601,7 @@ fn seed_operations_catalog(
         AuthenticatedPrincipal::DirectToken(id) => id.into_uuid(),
         _ => return Err("fixture principal kind".into()),
     };
-    let connection = Connection::open(root.join("agent-operations.sqlite3"))?;
+    let connection = Connection::open_postgres(runtime.database_url())?;
     connection.execute(
         "INSERT INTO ops_imports(migration_id,workspace_id,destination_id,source_revision,phase,next_cursor,page_count,record_count,import_digest,verified_pages,verify_digest) VALUES(?1,?2,?3,1,2,NULL,5,0,?4,5,?4)",
         params![Uuid::from_u128(0x60c).as_bytes(),workspace_id.as_bytes(),runtime.destination_id().as_bytes(),[0xA7_u8;32].as_slice()],
@@ -1267,7 +1267,7 @@ async fn fake_forge_backend_routes_preserve_admission_history_and_restart_contra
         Some(native_activation.activation.clone())
     );
     let native_agent = native_activation.activation.agent_id;
-    let registrations = Connection::open(fixture.root.join("agent-operations.sqlite3"))?;
+    let registrations = Connection::open_postgres(fixture.runtime.database_url())?;
     let schema_version: i64 =
         registrations.pragma_query_value(None, "user_version", |row| row.get(0))?;
     assert_eq!(
@@ -1317,7 +1317,7 @@ async fn fake_forge_backend_routes_preserve_admission_history_and_restart_contra
     .into_uuid();
     let native_target_agent =
         member_agent_id(scope.workspace_id, native_activity, distinct_target_session).into_uuid();
-    let target_bindings = Connection::open(fixture.root.join("agent-operations.sqlite3"))?;
+    let target_bindings = Connection::open_postgres(fixture.runtime.database_url())?;
     target_bindings.execute(
         "INSERT INTO ops_workspace_participations(
             workspace_id,agent_profile_id,participation_id,created_at_ms,revision
@@ -1454,7 +1454,7 @@ async fn fake_forge_backend_routes_preserve_admission_history_and_restart_contra
         (409, Some("ORCHESTRATION_CONFLICT".to_owned()))
     );
     assert_eq!(
-        Connection::open(fixture.root.join("agent-operations.sqlite3"))?.query_row(
+        Connection::open_postgres(fixture.runtime.database_url())?.query_row(
             "SELECT COUNT(*) FROM ops_assignment_team_affinities WHERE workspace_id=?1 AND assignment_id=?2",
             params![scope.workspace_id.as_bytes(), stale_source_target_revision.assignment_id.as_bytes()],
             |row| row.get::<_, i64>(0),
@@ -1488,7 +1488,7 @@ async fn fake_forge_backend_routes_preserve_admission_history_and_restart_contra
         None,
         principal_id,
     )?;
-    let registrations = Connection::open(fixture.root.join("agent-operations.sqlite3"))?;
+    let registrations = Connection::open_postgres(fixture.runtime.database_url())?;
     assert_eq!(
         registrations.execute(
             "UPDATE ops_current_effect_bindings SET activity_id=?1
@@ -1510,7 +1510,7 @@ async fn fake_forge_backend_routes_preserve_admission_history_and_restart_contra
             .await
             .is_err()
     );
-    let registrations = Connection::open(fixture.root.join("agent-operations.sqlite3"))?;
+    let registrations = Connection::open_postgres(fixture.runtime.database_url())?;
     assert_eq!(
         registrations.execute(
             "UPDATE ops_current_effect_bindings SET activity_id=?1
@@ -1692,7 +1692,7 @@ async fn fake_forge_backend_routes_preserve_admission_history_and_restart_contra
             .is_err()
     );
     assert_eq!(
-        Connection::open(fixture.root.join("agent-operations.sqlite3"))?.query_row(
+        Connection::open_postgres(fixture.runtime.database_url())?.query_row(
             "SELECT COUNT(*) FROM ops_assignment_team_affinities WHERE workspace_id=?1 AND assignment_id=?2",
             params![scope.workspace_id.as_bytes(), coordinator_principal_as_peer_target.assignment_id.as_bytes()],
             |row| row.get::<_, i64>(0),
@@ -1713,7 +1713,7 @@ async fn fake_forge_backend_routes_preserve_admission_history_and_restart_contra
         principal_id,
         alternate_principal_id,
     )?;
-    let registrations = Connection::open(fixture.root.join("agent-operations.sqlite3"))?;
+    let registrations = Connection::open_postgres(fixture.runtime.database_url())?;
     assert_eq!(
         registrations.execute(
             "UPDATE ops_logical_members SET principal_id=?1
@@ -1734,14 +1734,14 @@ async fn fake_forge_backend_routes_preserve_admission_history_and_restart_contra
             .is_err()
     );
     assert_eq!(
-        Connection::open(fixture.root.join("agent-operations.sqlite3"))?.query_row(
+        Connection::open_postgres(fixture.runtime.database_url())?.query_row(
             "SELECT COUNT(*) FROM ops_assignment_team_affinities WHERE workspace_id=?1 AND assignment_id=?2",
             params![scope.workspace_id.as_bytes(), target_principal_request.assignment_id.as_bytes()],
             |row| row.get::<_, i64>(0),
         )?,
         0
     );
-    let registrations = Connection::open(fixture.root.join("agent-operations.sqlite3"))?;
+    let registrations = Connection::open_postgres(fixture.runtime.database_url())?;
     assert_eq!(
         registrations.execute(
             "UPDATE ops_logical_members SET principal_id=?1
@@ -1795,7 +1795,7 @@ async fn fake_forge_backend_routes_preserve_admission_history_and_restart_contra
     assert!(!native_first.admission.target_participation_id.is_nil());
     assert!(!native_first.admission.target_participant_id.is_nil());
 
-    let stored_native_requester = Connection::open(fixture.root.join("agent-operations.sqlite3"))?
+    let stored_native_requester = Connection::open_postgres(fixture.runtime.database_url())?
         .query_row(
             "SELECT substr(requester_activity_id,1,17),substr(requester_agent_id,1,17),
                 substr(requester_session_id,1,17),substr(requester_participation_id,1,17),
@@ -1880,7 +1880,7 @@ async fn fake_forge_backend_routes_preserve_admission_history_and_restart_contra
     );
 
     let native_request_registration_id = native_request_id;
-    let registrations = Connection::open(fixture.root.join("agent-operations.sqlite3"))?;
+    let registrations = Connection::open_postgres(fixture.runtime.database_url())?;
     registrations.execute(
         "INSERT INTO ops_registration_profile_scopes(
             request_id,workspace_id,profile_id,link_request_id,profile_revision,
@@ -1901,7 +1901,7 @@ async fn fake_forge_backend_routes_preserve_admission_history_and_restart_contra
             .await
             .is_err()
     );
-    let registrations = Connection::open(fixture.root.join("agent-operations.sqlite3"))?;
+    let registrations = Connection::open_postgres(fixture.runtime.database_url())?;
     registrations.execute(
         "DELETE FROM ops_registration_profile_scopes WHERE request_id=?1",
         params![native_request_registration_id.as_bytes()],
@@ -1924,7 +1924,7 @@ async fn fake_forge_backend_routes_preserve_admission_history_and_restart_contra
             .await
             .is_err()
     );
-    let registrations = Connection::open(fixture.root.join("agent-operations.sqlite3"))?;
+    let registrations = Connection::open_postgres(fixture.runtime.database_url())?;
     registrations.execute(
         "UPDATE ops_current_effect_bindings SET activity_id=?1
          WHERE workspace_id=?2 AND activity_id=?3 AND session_id=?4 AND agent_id=?5",
@@ -2012,7 +2012,7 @@ async fn fake_forge_backend_routes_preserve_admission_history_and_restart_contra
     .await??;
     assert!(before_unassigned_admission.admission.is_none());
 
-    let registrations = Connection::open(fixture.root.join("agent-operations.sqlite3"))?;
+    let registrations = Connection::open_postgres(fixture.runtime.database_url())?;
     let unknown_assignment = Uuid::from_u128(0x741);
     registrations.execute(
         "INSERT INTO ops_assignment_team_affinities(
@@ -2039,14 +2039,14 @@ async fn fake_forge_backend_routes_preserve_admission_history_and_restart_contra
             .is_err()
     );
     assert_eq!(
-        Connection::open(fixture.root.join("agent-operations.sqlite3"))?.query_row(
+        Connection::open_postgres(fixture.runtime.database_url())?.query_row(
             "SELECT COUNT(*) FROM ops_assignment_team_affinities WHERE workspace_id=?1 AND assignment_id=?2",
             params![scope.workspace_id.as_bytes(), unassigned_request.assignment_id.as_bytes()],
             |row| row.get::<_, i64>(0),
         )?,
         0
     );
-    let registrations = Connection::open(fixture.root.join("agent-operations.sqlite3"))?;
+    let registrations = Connection::open_postgres(fixture.runtime.database_url())?;
     assert_eq!(
         registrations.execute(
             "DELETE FROM ops_assignment_team_affinities WHERE workspace_id=?1 AND assignment_id=?2",
@@ -2074,14 +2074,14 @@ async fn fake_forge_backend_routes_preserve_admission_history_and_restart_contra
             .is_err()
     );
     assert_eq!(
-        Connection::open(fixture.root.join("agent-operations.sqlite3"))?.query_row(
+        Connection::open_postgres(fixture.runtime.database_url())?.query_row(
             "SELECT COUNT(*) FROM ops_assignment_team_affinities WHERE workspace_id=?1 AND assignment_id=?2",
             params![scope.workspace_id.as_bytes(), unassigned_request.assignment_id.as_bytes()],
             |row| row.get::<_, i64>(0),
         )?,
         0
     );
-    let registrations = Connection::open(fixture.root.join("agent-operations.sqlite3"))?;
+    let registrations = Connection::open_postgres(fixture.runtime.database_url())?;
     assert_eq!(
         registrations.execute(
             "DELETE FROM ops_dag_node_team_bindings
@@ -2142,18 +2142,18 @@ async fn fake_forge_backend_routes_preserve_admission_history_and_restart_contra
             .await,
         Err(ClientError::Rejected {
             status: 409,
-            code: heterarchy_orchestration_backend::client::ServiceCode::Conflict
+            code: heterarchy_orchestration_client::ServiceCode::Conflict
         })
     ));
     assert_eq!(
-        Connection::open(fixture.root.join("agent-operations.sqlite3"))?.query_row(
+        Connection::open_postgres(fixture.runtime.database_url())?.query_row(
             "SELECT COUNT(*) FROM ops_assignment_team_affinities WHERE workspace_id=?1 AND assignment_id=?2",
             params![scope.workspace_id.as_bytes(), second_unassigned_request.assignment_id.as_bytes()],
             |row| row.get::<_, i64>(0),
         )?,
         0
     );
-    let stored_unassigned_scope = Connection::open(fixture.root.join("agent-operations.sqlite3"))?
+    let stored_unassigned_scope = Connection::open_postgres(fixture.runtime.database_url())?
         .query_row(
             "SELECT activity_id,node_goal_id,goal_created_at_ms,node_dag_revision,node_dag_base_goal_revision,node_id,disposition FROM ops_assignment_team_affinities WHERE workspace_id=?1 AND assignment_id=?2",
             params![scope.workspace_id.as_bytes(), unassigned_request.assignment_id.as_bytes()],
@@ -2254,7 +2254,7 @@ async fn fake_forge_backend_routes_preserve_admission_history_and_restart_contra
             .await,
         Err(ClientError::Rejected {
             status: 409,
-            code: heterarchy_orchestration_backend::client::ServiceCode::Conflict
+            code: heterarchy_orchestration_client::ServiceCode::Conflict
         })
     ));
     let recovered = client
@@ -2364,7 +2364,7 @@ async fn fake_forge_backend_routes_preserve_admission_history_and_restart_contra
             .unavailable_reason
             .is_some()
     );
-    let detach = Connection::open(root.join("agent-operations.sqlite3"))?;
+    let detach = Connection::open_postgres(reopened.database_url())?;
     assert_eq!(
         detach.execute(
             "DELETE FROM ops_current_effect_bindings WHERE workspace_id=?1 AND activity_id=?2 AND agent_id=?3",

@@ -10,12 +10,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use forge_backend::ops::{CommandOp, ScopeDto};
 use forge_domain::{
     DagHeadRevision, DagNodeId, DagNodeOrdinal, DagNodeRevision, DagRevisionId, DagRevisionNumber,
     ExecutionCommandId, GoalId, GoalListLimit, GoalRevision, MAX_DAG_EDGES,
     MAX_DAG_NODE_VERIFICATION_PATHS, MAX_DAG_NODES, TimestampMillis, WorkspaceRelativePath,
 };
+use forge_wire::ops::{CommandOp, ScopeDto};
 use heterarchy_orchestration_operations::{DagHarnessNode, compile_dag_wave_schedule};
 use serde::Deserialize;
 use serde_json::{Value, json};

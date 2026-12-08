@@ -587,7 +587,7 @@ async fn purge_execution_snapshots(
     Json(request): Json<PurgeExecutionSnapshotsRequest>,
 ) -> Result<Json<PurgeExecutionSnapshotsResponse>, ApiError> {
     let workspace_id = canonical_uuid(&workspace_path)?;
-    if (request.snapshot_ids.is_empty() && request.swarm_run_id.is_none())
+    if (request.snapshot_ids.is_empty() && request.dag_run_id.is_none())
         || request.snapshot_ids.len() > MAX_PURGE_EXECUTION_SNAPSHOT_IDS
     {
         return Err(ApiError::Runtime(RuntimeError::InvalidInput));
@@ -596,8 +596,8 @@ async fn purge_execution_snapshots(
     for raw in &request.snapshot_ids {
         explicit_ids.push(canonical_uuid(raw)?);
     }
-    let swarm_run_id = request
-        .swarm_run_id
+    let dag_run_id = request
+        .dag_run_id
         .as_deref()
         .map(canonical_uuid)
         .transpose()?;
@@ -607,7 +607,7 @@ async fn purge_execution_snapshots(
             runtime.resolve_purgeable_execution_snapshot_ids(
                 WorkspaceId::from_uuid(workspace_id),
                 &explicit_ids,
-                swarm_run_id,
+                dag_run_id,
             )
         })
         .await?;

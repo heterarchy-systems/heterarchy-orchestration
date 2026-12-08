@@ -129,16 +129,16 @@ where
         "HETERARCHY_ATTEMPT".to_owned(),
         OsString::from(attempt_key.attempt().to_string()),
     );
-    if let Some(swarm_run_id) = context.swarm_run_id() {
+    if let Some(dag_run_id) = context.dag_run_id() {
         env.insert(
-            "HETERARCHY_SWARM_RUN_ID".to_owned(),
-            OsString::from(swarm_run_id.to_string()),
+            "HETERARCHY_DAG_RUN_ID".to_owned(),
+            OsString::from(dag_run_id.to_string()),
         );
     }
-    if let Some(swarm_member_id) = context.swarm_member_id() {
+    if let Some(dag_member_id) = context.dag_member_id() {
         env.insert(
-            "HETERARCHY_SWARM_MEMBER_ID".to_owned(),
-            OsString::from(swarm_member_id.to_string()),
+            "HETERARCHY_DAG_MEMBER_ID".to_owned(),
+            OsString::from(dag_member_id.to_string()),
         );
     }
     if let Some(backend_addr) = context.orchestration_backend_addr() {

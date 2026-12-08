@@ -14,9 +14,8 @@ use heterarchy_orchestration_runtime::{
     leadership::member_agent_id,
     participation::ParticipationTarget,
     team_expansion::{
-        TeamCapacitySetSpec, TeamExpansionActorTarget, TeamExpansionDecideSpec,
-        TeamExpansionDecisionSpec, TeamExpansionFinalizeAnchorSpec, TeamExpansionRequestSpec,
-        TeamExpansionSlotAssignSpec, TeamExpansionTarget,
+        TeamCapacitySetSpec, TeamExpansionActorTarget, TeamExpansionFinalizeAnchorSpec,
+        TeamExpansionRequestSpec, TeamExpansionSlotAssignSpec, TeamExpansionTarget,
     },
 };
 use uuid::Uuid;
@@ -180,9 +179,6 @@ async fn mutate_expansion(
         wire::TeamExpansionMutationActionWire::Request { command } => {
             request_expansion(&state, scope, actor, principal, command).await?
         }
-        wire::TeamExpansionMutationActionWire::Decide { command } => {
-            decide_expansion(&state, scope, actor, principal, command).await?
-        }
         wire::TeamExpansionMutationActionWire::FinalizeAnchor { command } => {
             finalize_expansion_anchor(&state, scope, actor, principal, command).await?
         }
@@ -226,40 +222,6 @@ async fn request_expansion(
         })
         .await?;
     Ok(wire::TeamExpansionMutationResultWire::Request {
-        receipt: Box::new((&receipt).into()),
-    })
-}
-
-async fn decide_expansion(
-    state: &BackendState,
-    scope: WorkspaceQueryScope,
-    actor: TeamExpansionActorTarget,
-    principal: AuthenticatedPrincipal,
-    command: wire::TeamExpansionDecisionAction,
-) -> Result<wire::TeamExpansionMutationResultWire, ApiError> {
-    let decision = match command.decision {
-        wire::TeamExpansionDecisionWire::Approve { approved_count } => {
-            TeamExpansionDecisionSpec::Approve { approved_count }
-        }
-        wire::TeamExpansionDecisionWire::Reject => TeamExpansionDecisionSpec::Reject,
-    };
-    let spec = TeamExpansionDecideSpec {
-        actor,
-        team_id: command.team_id,
-        request_id: command.request_id,
-        decision_id: command.decision_id,
-        expected_team_revision: command.expected_team_revision,
-        expected_capacity_revision: command.expected_capacity_revision,
-        expected_leadership_revision: command.expected_leadership_revision,
-        expected_requester_leadership_revision: command.expected_requester_leadership_revision,
-        decision,
-    };
-    let receipt =
-        run_expansion_mutation(state, scope, actor, Vec::new(), principal, move |runtime| {
-            runtime.decide_team_expansion(spec, principal)
-        })
-        .await?;
-    Ok(wire::TeamExpansionMutationResultWire::Decision {
         receipt: Box::new((&receipt).into()),
     })
 }
@@ -351,13 +313,6 @@ async fn readback_expansion(
                 .team_expansion_request(actor, command.request_id, principal)
                 .map(|receipt| {
                     receipt.map(|receipt| wire::TeamExpansionMutationResultWire::Request {
-                        receipt: Box::new((&receipt).into()),
-                    })
-                }),
-            wire::TeamExpansionMutationActionWire::Decide { command } => runtime
-                .team_expansion_decision(actor, command.decision_id, principal)
-                .map(|receipt| {
-                    receipt.map(|receipt| wire::TeamExpansionMutationResultWire::Decision {
                         receipt: Box::new((&receipt).into()),
                     })
                 }),

@@ -32,10 +32,12 @@ use forge_domain::{
 };
 use heterarchy_orchestration_operations::{
     BallotChoice, CastBallotCommand, LeadershipConfirmIntent, LeadershipConfirmIntentState,
-    LeadershipConfirmReadback, LeadershipElectionSummary, LeadershipRecoveryResolution,
-    LeadershipReviewCommand, LeadershipReviewHistoryEntry, LeadershipReviewPhase, LeadershipScope,
-    LeadershipState, LeadershipStatementKind, LeadershipView, OperationsError,
-    PrepareLeadershipConfirmCommand, PrepareLeadershipConfirmOutcome, ReconcileRecoveryCommand,
+    LeadershipConfirmReadback, LeadershipElectionSummary, LeadershipFailoverReason,
+    LeadershipMutationReceipt, LeadershipRecoveryResolution, LeadershipReviewCommand,
+    LeadershipReviewHistoryEntry, LeadershipReviewPhase, LeadershipScope, LeadershipState,
+    LeadershipStatementKind, LeadershipView, MarkFailoverCommand, MarkVacantCommand,
+    OperationsError, PrepareLeadershipConfirmCommand, PrepareLeadershipConfirmOutcome,
+    ReconcileRecoveryCommand,
 };
 use uuid::Uuid;
 
@@ -89,6 +91,23 @@ fn stamped_uuid(digest_prefix: &[u8]) -> Uuid {
     bytes[6] = (bytes[6] & 0x0f) | 0x80;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     Uuid::from_bytes(bytes)
+}
+
+/// Operator-scoped failover or vacancy command for one leadership scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OperatorLeadershipScopeCommand {
+    pub workspace_id: Uuid,
+    pub activity_id: Option<Uuid>,
+    pub team_id: Option<Uuid>,
+    pub expected_revision: i64,
+    pub now_ms: i64,
+}
+
+/// Durable receipt and current readback summary after an operator failover/vacate transition.
+#[derive(Debug, Clone)]
+pub struct OperatorLeadershipMutationSummary {
+    pub receipt: LeadershipMutationReceipt,
+    pub leadership: Option<LeadershipViewSummary>,
 }
 
 /// Which leadership scope a recall request targets.
@@ -431,6 +450,100 @@ impl OrchestrationRuntime {
         })
     }
 
+    /// Toggle whether agent-initiated recall elections are admitted (`INV-R5`).
+    ///
+    /// # Errors
+    /// Returns a poisoned-owner error if the catalog mutex is poisoned.
+    pub fn set_agent_recall_runtime_enabled(&self, enabled: bool) -> Result<(), RuntimeError> {
+        let mut catalog = self.catalog()?;
+        catalog.set_agent_recall_runtime_enabled(enabled)?;
+        Ok(())
+    }
+
+    /// Advance all due local deterministic leadership edges across up to `limit` scopes.
+    ///
+    /// Never performs remote Broker confirmation calls; returns only scopes that committed a
+    /// local state/revision transition.
+    ///
+    /// # Errors
+    /// Returns invalid clock, durable catalog failures, or a poisoned-owner error.
+    pub fn advance_due_leadership_scopes(
+        &self,
+        now_ms: i64,
+        limit: u32,
+    ) -> Result<Vec<(LeadershipScope, LeadershipView)>, RuntimeError> {
+        let now = timestamp(now_ms)?;
+        let mut catalog = self.catalog()?;
+        let scopes = catalog.list_advancable_leadership_scopes(limit)?;
+        let mut changed = Vec::new();
+        for scope in scopes {
+            if let Ok((true, Some(view))) = catalog.advance_leadership(scope, now) {
+                changed.push((scope, view));
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Transition an active or stabilizing leadership scope to `FAILOVER_REQUIRED` under
+    /// explicit operator authority (`INV-OP1`, `INV-OP2`, `INV-OP4`).
+    ///
+    /// # Errors
+    /// Rejects non-operators, invalid scope/revision inputs, live confirm intents, or stale revisions.
+    pub fn operator_failover_leadership(
+        &self,
+        principal: AuthenticatedPrincipal,
+        command: OperatorLeadershipScopeCommand,
+    ) -> Result<OperatorLeadershipMutationSummary, RuntimeError> {
+        self.require_operator(principal)?;
+        if command.expected_revision < 1 {
+            return Err(RuntimeError::InvalidInput);
+        }
+        let scope = leadership_scope(command.workspace_id, command.activity_id, command.team_id)?;
+        let now = timestamp(command.now_ms)?;
+        let mut catalog = self.catalog()?;
+        let receipt = catalog.mark_failover(MarkFailoverCommand {
+            scope,
+            expected_revision: command.expected_revision,
+            reason: LeadershipFailoverReason::OperatorDemanded,
+            now_ms: now,
+        })?;
+        let view = catalog.leadership_scope_view(scope, now)?;
+        Ok(OperatorLeadershipMutationSummary {
+            receipt,
+            leadership: view.as_ref().map(LeadershipViewSummary::from_view),
+        })
+    }
+
+    /// Transition a `FAILOVER_REQUIRED` leadership scope to `VACANT` under explicit operator
+    /// authority so subsequent work assignment deterministically bootstraps a new leader
+    /// (`INV-OP1`..`INV-OP4`).
+    ///
+    /// # Errors
+    /// Rejects non-operators, invalid scope/revision inputs, live confirm intents, or non-failed-over scopes.
+    pub fn operator_vacate_leadership(
+        &self,
+        principal: AuthenticatedPrincipal,
+        command: OperatorLeadershipScopeCommand,
+    ) -> Result<OperatorLeadershipMutationSummary, RuntimeError> {
+        self.require_operator(principal)?;
+        if command.expected_revision < 1 {
+            return Err(RuntimeError::InvalidInput);
+        }
+        let scope = leadership_scope(command.workspace_id, command.activity_id, command.team_id)?;
+        let now = timestamp(command.now_ms)?;
+        let mut catalog = self.catalog()?;
+        let receipt = catalog.mark_vacant(MarkVacantCommand {
+            scope,
+            expected_revision: command.expected_revision,
+            now_ms: now,
+        })?;
+        let view = catalog.leadership_scope_view(scope, now)?;
+        Ok(OperatorLeadershipMutationSummary {
+            receipt,
+            leadership: view.as_ref().map(LeadershipViewSummary::from_view),
+        })
+    }
+
     /// Start one recall election with the calling Ready member as candidate.
     ///
     /// The caller must revalidate the Broker owner authority immediately
@@ -454,16 +567,22 @@ impl OrchestrationRuntime {
         // requiring readiness again. Any new candidate must be the caller's
         // Ready participant, resolved to the frozen-electorate subject by the
         // durable authority itself.
-        let candidate = match catalog.leadership_review_replay_candidate(
+        let candidate = if let Some(candidate) = catalog.leadership_review_replay_candidate(
             context.workspace,
             context.scope,
             command.request_id,
             context.actor,
         )? {
-            Some(candidate) => candidate,
-            None => catalog
+            candidate
+        } else {
+            if !catalog.agent_recall_runtime_enabled()? {
+                return Err(RuntimeError::persistence(OperationsError::Conflict(
+                    "leadership recall runtime disabled",
+                )));
+            }
+            catalog
                 .ready_participant_for_agent(context.workspace, context.activity, context.agent_id)?
-                .ok_or(OperationsError::Conflict("leadership candidate not ready"))?,
+                .ok_or(OperationsError::Conflict("leadership candidate not ready"))?
         };
         let receipt = catalog.request_leadership_review(LeadershipReviewCommand {
             request_id: command.request_id,

@@ -10,9 +10,9 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use forge_backend::ops::ScopeDto;
-use forge_control::{ResolvedWorkspaceScope, WorkspaceLocator};
 use forge_domain::{LocationId, LocationRevision, WorkspaceId, WorkspaceRevision};
+use forge_wire::ops::ScopeDto;
+use forge_wire::{ResolvedWorkspaceScope, WorkspaceLocator};
 use heterarchy_orchestration_operations::MAX_WORKSPACE_AUTHORITY_SCOPES;
 use serde::Deserialize;
 use thiserror::Error;
@@ -145,7 +145,7 @@ pub fn load(path: &Path) -> Result<crate::CoordinatorAuthority, ForgeSourceConfi
     let mut authority = crate::CoordinatorAuthority::from_http(source, scopes)
         .map_err(|_| ForgeSourceConfigError::CoordinatorAuthority)?;
     if let Some(identity) = config.effect_facts {
-        let client = forge_backend::ForgeHttpClient::new(
+        let client = forge_wire::ForgeHttpClient::new(
             config.address,
             bearer,
             forge_domain::ForgeBackendId::from_uuid(identity.backend_id),
@@ -156,12 +156,12 @@ pub fn load(path: &Path) -> Result<crate::CoordinatorAuthority, ForgeSourceConfi
         authority = authority.with_effect_facts(client);
     }
     if let Some(identity) = config.home_transfer {
-        let service = forge_control::HomeTransferSourceService {
+        let service = forge_wire::HomeTransferSourceService {
             issuer: forge_domain::OrchestrationIssuerId::from_uuid(identity.issuer_id),
             backend_id: forge_domain::ForgeBackendId::from_uuid(identity.backend_id),
             destination_id: identity.destination_id,
         };
-        let client = forge_backend::ForgeHttpClient::new(
+        let client = forge_wire::ForgeHttpClient::new(
             config.address,
             bearer,
             service.backend_id,

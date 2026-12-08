@@ -20,7 +20,7 @@ use heterarchy_orchestration_sessions::CliEngine;
 use uuid::Uuid;
 
 use super::ExecutionSupervisorError;
-use crate::swarm_autonomous::model_catalog::active_model_catalog;
+use crate::dag_run_autonomous::model_catalog::active_model_catalog;
 use environment::{
     build_scrubbed_environment, resolve_effective_search_path, sanitize_ambient_host_env,
 };
@@ -105,8 +105,8 @@ pub struct CliExecutionContext {
     prompt: Option<String>,
     image_paths: Vec<String>,
     workspace_id: Option<WorkspaceId>,
-    swarm_run_id: Option<Uuid>,
-    swarm_member_id: Option<Uuid>,
+    dag_run_id: Option<Uuid>,
+    dag_member_id: Option<Uuid>,
     orchestration_backend_addr: Option<SocketAddr>,
     bearer_file: Option<PathBuf>,
     subagent_policy: SubagentExecutionPolicy,
@@ -121,8 +121,8 @@ impl fmt::Debug for CliExecutionContext {
             .field("prompt", &self.prompt)
             .field("image_paths", &self.image_paths)
             .field("workspace_id", &self.workspace_id)
-            .field("swarm_run_id", &self.swarm_run_id)
-            .field("swarm_member_id", &self.swarm_member_id)
+            .field("dag_run_id", &self.dag_run_id)
+            .field("dag_member_id", &self.dag_member_id)
             .field(
                 "orchestration_backend_addr",
                 &self.orchestration_backend_addr,
@@ -139,15 +139,15 @@ impl fmt::Debug for CliExecutionContext {
 }
 
 impl CliExecutionContext {
-    /// Construct an empty execution context with no prompt or optional Swarm metadata.
+    /// Construct an empty execution context with no prompt or optional DAG-run metadata.
     #[must_use]
     pub const fn new() -> Self {
         Self {
             prompt: None,
             image_paths: Vec::new(),
             workspace_id: None,
-            swarm_run_id: None,
-            swarm_member_id: None,
+            dag_run_id: None,
+            dag_member_id: None,
             orchestration_backend_addr: None,
             bearer_file: None,
             subagent_policy: SubagentExecutionPolicy::Disabled,
@@ -205,37 +205,37 @@ impl CliExecutionContext {
         Ok(self)
     }
 
-    /// Attach the active `SwarmRunId` exposed via `HETERARCHY_SWARM_RUN_ID`.
+    /// Attach the active `DagRunId` exposed via `HETERARCHY_DAG_RUN_ID`.
     ///
     /// # Errors
-    /// Rejects a nil `swarm_run_id`.
-    pub fn with_swarm_run_id(
+    /// Rejects a nil `dag_run_id`.
+    pub fn with_dag_run_id(
         mut self,
-        swarm_run_id: Uuid,
+        dag_run_id: Uuid,
     ) -> Result<Self, ExecutionSupervisorError> {
-        if swarm_run_id.is_nil() {
+        if dag_run_id.is_nil() {
             return Err(ExecutionSupervisorError::InvalidExecutionContext(
-                "swarm_run_id cannot be nil",
+                "dag_run_id cannot be nil",
             ));
         }
-        self.swarm_run_id = Some(swarm_run_id);
+        self.dag_run_id = Some(dag_run_id);
         Ok(self)
     }
 
-    /// Attach the active Swarm `member_id` exposed via `HETERARCHY_SWARM_MEMBER_ID`.
+    /// Attach the active DAG-run `member_id` exposed via `HETERARCHY_DAG_MEMBER_ID`.
     ///
     /// # Errors
-    /// Rejects a nil `swarm_member_id`.
-    pub fn with_swarm_member_id(
+    /// Rejects a nil `dag_member_id`.
+    pub fn with_dag_member_id(
         mut self,
-        swarm_member_id: Uuid,
+        dag_member_id: Uuid,
     ) -> Result<Self, ExecutionSupervisorError> {
-        if swarm_member_id.is_nil() {
+        if dag_member_id.is_nil() {
             return Err(ExecutionSupervisorError::InvalidExecutionContext(
-                "swarm_member_id cannot be nil",
+                "dag_member_id cannot be nil",
             ));
         }
-        self.swarm_member_id = Some(swarm_member_id);
+        self.dag_member_id = Some(dag_member_id);
         Ok(self)
     }
 
@@ -284,13 +284,13 @@ impl CliExecutionContext {
     }
 
     #[must_use]
-    pub const fn swarm_run_id(&self) -> Option<Uuid> {
-        self.swarm_run_id
+    pub const fn dag_run_id(&self) -> Option<Uuid> {
+        self.dag_run_id
     }
 
     #[must_use]
-    pub const fn swarm_member_id(&self) -> Option<Uuid> {
-        self.swarm_member_id
+    pub const fn dag_member_id(&self) -> Option<Uuid> {
+        self.dag_member_id
     }
 
     #[must_use]
@@ -306,7 +306,7 @@ impl CliExecutionContext {
     }
 
     /// Enable unsandboxed Full Access CLI flags even when the sealed snapshot keeps
-    /// `allow_workspace_write == false` (e.g. Swarm Coordinator/Verifier turns under
+    /// `allow_workspace_write == false` (e.g. DAG-run Coordinator/Verifier turns under
     /// user-selected Full Access so verification tools run freely while prompt and
     /// subagent policies enforce source-read-only discipline).
     #[must_use]
@@ -315,7 +315,7 @@ impl CliExecutionContext {
         self
     }
 
-    /// Allow read-only sandboxed Agy turns (e.g. Swarm Verifier under Approve for me)
+    /// Allow read-only sandboxed Agy turns (e.g. DAG-run Verifier under Approve for me)
     /// to mount `/Volumes/256.SSD/RustBuild` via `--add-dir` for Rust build/test caches
     /// while keeping source file writes denied.
     #[must_use]
@@ -366,18 +366,18 @@ impl CliExecutionContext {
                 ));
             }
         }
-        if let Some(run_id) = self.swarm_run_id
+        if let Some(run_id) = self.dag_run_id
             && run_id.is_nil()
         {
             return Err(ExecutionSupervisorError::InvalidExecutionContext(
-                "swarm_run_id cannot be nil",
+                "dag_run_id cannot be nil",
             ));
         }
-        if let Some(member_id) = self.swarm_member_id
+        if let Some(member_id) = self.dag_member_id
             && member_id.is_nil()
         {
             return Err(ExecutionSupervisorError::InvalidExecutionContext(
-                "swarm_member_id cannot be nil",
+                "dag_member_id cannot be nil",
             ));
         }
         if let Some(addr) = self.orchestration_backend_addr {
@@ -674,6 +674,9 @@ pub struct CliExecutableResolver {
     codex_binary: PathBuf,
     agy_binary: PathBuf,
     claude_binary: PathBuf,
+    codex_enabled: bool,
+    agy_enabled: bool,
+    claude_enabled: bool,
     json_stream: bool,
     command_override: Option<CommandOverride>,
     excluded_build_root: Option<PathBuf>,
@@ -697,6 +700,9 @@ impl CliExecutableResolver {
             codex_binary: PathBuf::from(DEFAULT_CODEX_BINARY),
             agy_binary: PathBuf::from(DEFAULT_AGY_BINARY),
             claude_binary: PathBuf::from(DEFAULT_CLAUDE_BINARY),
+            codex_enabled: true,
+            agy_enabled: true,
+            claude_enabled: true,
             json_stream: false,
             command_override: None,
             excluded_build_root,
@@ -721,6 +727,27 @@ impl CliExecutableResolver {
     #[must_use]
     pub fn with_claude_binary<P: Into<PathBuf>>(mut self, binary: P) -> Self {
         self.claude_binary = binary.into();
+        self
+    }
+
+    /// Enable or disable [`CliEngine::Codex`] execution.
+    #[must_use]
+    pub const fn with_codex_enabled(mut self, enabled: bool) -> Self {
+        self.codex_enabled = enabled;
+        self
+    }
+
+    /// Enable or disable [`CliEngine::Agy`] execution.
+    #[must_use]
+    pub const fn with_agy_enabled(mut self, enabled: bool) -> Self {
+        self.agy_enabled = enabled;
+        self
+    }
+
+    /// Enable or disable [`CliEngine::Claude`] execution.
+    #[must_use]
+    pub const fn with_claude_enabled(mut self, enabled: bool) -> Self {
+        self.claude_enabled = enabled;
         self
     }
 
@@ -761,6 +788,31 @@ impl CliExecutableResolver {
     #[must_use]
     pub fn claude_binary(&self) -> &Path {
         &self.claude_binary
+    }
+
+    #[must_use]
+    pub const fn codex_enabled(&self) -> bool {
+        self.codex_enabled
+    }
+
+    #[must_use]
+    pub const fn agy_enabled(&self) -> bool {
+        self.agy_enabled
+    }
+
+    #[must_use]
+    pub const fn claude_enabled(&self) -> bool {
+        self.claude_enabled
+    }
+
+    /// Returns whether `engine` is currently enabled by operator configuration.
+    #[must_use]
+    pub const fn is_engine_enabled(&self, engine: CliEngine) -> bool {
+        match engine {
+            CliEngine::Codex => self.codex_enabled,
+            CliEngine::Agy => self.agy_enabled,
+            CliEngine::Claude => self.claude_enabled,
+        }
     }
 
     #[must_use]
@@ -858,6 +910,11 @@ impl CliExecutableResolver {
         K: AsRef<OsStr>,
         V: Into<OsString>,
     {
+        if !self.is_engine_enabled(snapshot.resolved_engine()) {
+            return Err(ExecutionSupervisorError::CliProviderDisabled {
+                engine: snapshot.resolved_engine(),
+            });
+        }
         let excluded_root = self.excluded_build_root();
         let worktree = snapshot.worktree().as_path();
         validate_worktree_dir_with_excluded(worktree, excluded_root)?;

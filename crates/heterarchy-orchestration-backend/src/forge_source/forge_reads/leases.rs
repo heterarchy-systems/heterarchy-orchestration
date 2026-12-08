@@ -10,8 +10,8 @@
 //! algorithm-prefixed form, Writer Lease scope pages re-composed at the
 //! native page limits, and the status-derived blocking/recovery hints.
 
-use forge_backend::ForgeHttpClientError;
-use forge_backend::ops::CommandOp;
+use forge_wire::ForgeHttpClientError;
+use forge_wire::ops::CommandOp;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -576,7 +576,7 @@ pub fn writer_lease_list_truncated(readback_next_cursor: Option<&Value>) -> bool
     readback_next_cursor.is_some_and(|cursor| !cursor.is_null())
 }
 
-fn scope_json(scope: &forge_backend::ops::ScopeDto) -> Value {
+fn scope_json(scope: &forge_wire::ops::ScopeDto) -> Value {
     json!({
         "workspace_id": scope.workspace_id,
         "workspace_revision": scope.workspace_revision,
@@ -596,7 +596,7 @@ impl ForgeSourceHttpClient {
     /// error.
     pub async fn command_list(
         &self,
-        scope: &forge_backend::ops::ScopeDto,
+        scope: &forge_wire::ops::ScopeDto,
         activity_id: Uuid,
         runtime_instance_id: Uuid,
         observed_at_ms: i64,
@@ -629,7 +629,7 @@ impl ForgeSourceHttpClient {
     /// error.
     pub async fn diff_read(
         &self,
-        scope: &forge_backend::ops::ScopeDto,
+        scope: &forge_wire::ops::ScopeDto,
         diff_id: Uuid,
     ) -> Result<ForgeDiffRead, ForgeSourceError> {
         if diff_id.is_nil() {
@@ -650,7 +650,7 @@ impl ForgeSourceHttpClient {
                 // into the unavailable bucket while retaining the `evidence`
                 // control category; that combination is the absent-subject
                 // observation the native surface reports.
-                if failure.wire_code == forge_backend::ForgeHttpServiceCode::ForgeUnavailable
+                if failure.wire_code == forge_wire::ForgeHttpServiceCode::ForgeUnavailable
                     && failure.category == "evidence"
                     && !failure.retryable
                 {
@@ -672,7 +672,7 @@ impl ForgeSourceHttpClient {
     /// error.
     pub async fn writer_lease_get(
         &self,
-        scope: &forge_backend::ops::ScopeDto,
+        scope: &forge_wire::ops::ScopeDto,
         lease_id: Uuid,
         scope_offset: u64,
         expected_revision: Option<i64>,
@@ -706,7 +706,7 @@ impl ForgeSourceHttpClient {
     /// error.
     pub async fn diff_list(
         &self,
-        scope: &forge_backend::ops::ScopeDto,
+        scope: &forge_wire::ops::ScopeDto,
         activity_id: Uuid,
         limit: u32,
     ) -> Result<Vec<ForgeDiffEvidence>, ForgeSourceError> {
@@ -736,7 +736,7 @@ impl ForgeSourceHttpClient {
     /// error.
     pub async fn diff_doctor(
         &self,
-        scope: &forge_backend::ops::ScopeDto,
+        scope: &forge_wire::ops::ScopeDto,
         diff_id: Uuid,
     ) -> Result<ForgeDiffDoctor, ForgeSourceError> {
         if diff_id.is_nil() {
@@ -763,7 +763,7 @@ impl ForgeSourceHttpClient {
     /// error.
     pub async fn writer_lease_list(
         &self,
-        scope: &forge_backend::ops::ScopeDto,
+        scope: &forge_wire::ops::ScopeDto,
         limit: u64,
         cursor: Option<Uuid>,
     ) -> Result<(Vec<ForgeWriterLeaseProjection>, bool), ForgeSourceError> {

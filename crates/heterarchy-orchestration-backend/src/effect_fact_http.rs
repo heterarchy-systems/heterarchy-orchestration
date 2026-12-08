@@ -1,15 +1,16 @@
 //! Convert validated Forge wire observations into the existing operations input port.
 
-use forge_backend::ops::effect_facts::wire::{
+use forge_domain::{
+    ActivityId, AgentAssignmentId, AgentInstanceId, AgentSessionId, ChangeSetId, ChangeSetState,
+    DagNodeId, DagRunId, DiffEvidenceState, DiffId, ExecutionId, ExecutionState,
+    FileMutationFailureCode, GoalEvidenceRef, GoalId, RuntimeInstanceId, WorkCreditBudget,
+    WorkspaceId,
+};
+use forge_wire::ops::effect_facts::wire::{
     AssignmentReviewedOutcomeWire, ChangeSetStateWire, DiffEvidenceStateWire,
     EffectFactOutboxEntryWire, EffectFactOutboxResponse, EffectFactWire, ExecutionStateWire,
     FileMutationFailureCodeWire, GoalEvidenceKindWire, SourceKindWire, VerificationEvidenceWire,
     VerificationOutputIntegrityWire, VerificationRunDispositionWire, WorkCreditBudgetWire,
-};
-use forge_domain::{
-    ActivityId, AgentAssignmentId, AgentInstanceId, AgentSessionId, ChangeSetId, ChangeSetState,
-    DagNodeId, DiffEvidenceState, DiffId, ExecutionId, ExecutionState, FileMutationFailureCode,
-    GoalEvidenceRef, GoalId, RuntimeInstanceId, SwarmRunId, WorkCreditBudget, WorkspaceId,
 };
 use heterarchy_orchestration_operations::AssignmentSubmittedSourceRef;
 use heterarchy_orchestration_operations::{
@@ -19,7 +20,7 @@ use heterarchy_orchestration_operations::{
 };
 use heterarchy_orchestration_runtime::{
     AutonomyOutboxApplyReport, AutonomyOutboxBridge, AutonomySettlementOutboxFact,
-    SwarmDispatchError, SwarmSettledFact,
+    DagRunDispatchError, DagRunSettledFact,
 };
 use uuid::Uuid;
 
@@ -51,14 +52,14 @@ pub fn apply_runtime_page(
     })
 }
 
-/// Apply wire observations (including `SWARM_SETTLED_KIND = 6`) through [`AutonomyOutboxBridge`].
+/// Apply wire observations (including `DAG_RUN_SETTLED_KIND = 6`) through [`AutonomyOutboxBridge`].
 ///
 /// # Errors
 /// Rejects invalid bounds, mismatched workspace identities, or bridge fence/persistence failures.
 pub fn apply_autonomy_outbox_page(
     bridge: &AutonomyOutboxBridge,
     page: &EffectFactOutboxResponse,
-) -> Result<AutonomyOutboxApplyReport, Box<SwarmDispatchError>> {
+) -> Result<AutonomyOutboxApplyReport, Box<DagRunDispatchError>> {
     if page.entries.len() > MAX_PAGE_SIZE {
         return Err(Box::new(OperationsError::Bounds("effect fact page").into()));
     }
@@ -84,8 +85,8 @@ fn autonomy_fact_from_entry<'a>(
     entry: &'a EffectFactOutboxEntryWire,
     submitted_source_refs: Option<&'a [AssignmentSubmittedSourceRef]>,
 ) -> Result<AutonomySettlementOutboxFact<'a>, OperationsError> {
-    if matches!(&entry.fact, EffectFactWire::SwarmSettled { .. }) {
-        return swarm_settled_fact_input(entry).map(AutonomySettlementOutboxFact::SwarmSettled);
+    if matches!(&entry.fact, EffectFactWire::DagRunSettled { .. }) {
+        return dag_run_settled_fact_input(entry).map(AutonomySettlementOutboxFact::DagRunSettled);
     }
     input_from_entry(entry, submitted_source_refs).map(AutonomySettlementOutboxFact::CoreEffect)
 }
@@ -128,8 +129,8 @@ fn input_from_entry<'a>(
             submitted_fact_input(entry, submitted_source_refs)
         }
         EffectFactWire::DagSettled { .. } => dag_settled_fact_input(entry),
-        EffectFactWire::SwarmSettled { .. } => Err(OperationsError::Conflict(
-            "swarm settled outbox fact is unsupported in core effect fact input",
+        EffectFactWire::DagRunSettled { .. } => Err(OperationsError::Conflict(
+            "dag run settled outbox fact is unsupported in core effect fact input",
         )),
     }
 }
@@ -410,14 +411,14 @@ fn dag_settled_fact_input(
     }))
 }
 
-fn swarm_settled_fact_input(
+fn dag_run_settled_fact_input(
     entry: &EffectFactOutboxEntryWire,
-) -> Result<SwarmSettledFact, OperationsError> {
-    let EffectFactWire::SwarmSettled {
+) -> Result<DagRunSettledFact, OperationsError> {
+    let EffectFactWire::DagRunSettled {
         settlement_id,
         workspace_id: payload_workspace_id,
         activity_id,
-        swarm_run_id,
+        dag_run_id,
         settled_file_count,
         settled_tree_digest,
         converged_diff_digest,
@@ -432,14 +433,14 @@ fn swarm_settled_fact_input(
         return Err(OperationsError::Conflict("effect fact workspace"));
     }
     let (sequence, migration_id, destination_id, workspace_id) = shared_fact_headers(entry);
-    Ok(SwarmSettledFact {
+    Ok(DagRunSettledFact {
         sequence,
         migration_id,
         destination_id,
         settlement_id: *settlement_id,
         workspace_id,
         activity_id: activity_id.map(ActivityId::from_uuid),
-        swarm_run_id: SwarmRunId::from_uuid(*swarm_run_id),
+        dag_run_id: DagRunId::from_uuid(*dag_run_id),
         settled_file_count: *settled_file_count,
         settled_tree_digest: decode_digest(settled_tree_digest)?,
         converged_diff_digest: decode_digest(converged_diff_digest)?,
@@ -513,9 +514,7 @@ fn source_kinds_array(values: &[SourceKindWire], count: u8) -> Result<[u8; 32], 
     Ok(result)
 }
 
-fn evidence_ref(
-    value: &forge_backend::ops::effect_facts::wire::GoalEvidenceWire,
-) -> GoalEvidenceRef {
+fn evidence_ref(value: &forge_wire::ops::effect_facts::wire::GoalEvidenceWire) -> GoalEvidenceRef {
     match value.kind {
         GoalEvidenceKindWire::ChangeSet => {
             GoalEvidenceRef::ChangeSet(ChangeSetId::from_uuid(value.id))

@@ -2220,6 +2220,34 @@ impl SnapshotOutputStore {
         })
     }
 
+    pub(super) fn begin_remote_capture(
+        &self,
+        snapshot_id: Uuid,
+        attempt_key: ExecutionAttemptKey,
+        engine: CliEngine,
+    ) -> Result<RemoteOutputSink, SnapshotOutputError> {
+        let state = Arc::new(Mutex::new(SnapshotOutputState {
+            attempt_key,
+            output: Vec::with_capacity(MAX_OUTPUT_BYTES.min(64 * 1024)),
+            diagnostics: Vec::with_capacity(MAX_DIAGNOSTIC_BYTES),
+            events: Vec::new(),
+            streams: OutputStreams::default(),
+            process: ProcessCaptureState::Running,
+            diagnostic_truncated: false,
+            diagnostic_surfaced_in_output: false,
+            marker: TruncationMarkerState::NotRequired,
+        }));
+        self.insert(snapshot_id, Arc::clone(&state))?;
+        Ok(RemoteOutputSink {
+            snapshot_id,
+            store: self.clone(),
+            state,
+            engine,
+            completed: false,
+            persisted: false,
+        })
+    }
+
     fn insert(
         &self,
         snapshot_id: Uuid,
@@ -2798,6 +2826,167 @@ impl Drop for SnapshotOutputCapture {
             if state.process == ProcessCaptureState::Running {
                 state.process = ProcessCaptureState::Abandoned;
             }
+            state.append_failure_diagnostics_if_closed(self.engine);
+            state.append_truncation_marker_if_finished();
+            (!self.persisted && self.store.has_persistence())
+                .then(|| state.to_persisted(self.snapshot_id))
+        } else {
+            None
+        };
+        if let Some(record) = persisted {
+            self.store.persist_snapshot(&record);
+            self.persisted = true;
+        }
+    }
+}
+
+/// Bounded live/terminal output sink attached to one snapshot executed remotely
+/// through `heterarchy-runner`.
+#[derive(Debug)]
+pub struct RemoteOutputSink {
+    snapshot_id: Uuid,
+    store: SnapshotOutputStore,
+    state: Arc<Mutex<SnapshotOutputState>>,
+    engine: CliEngine,
+    completed: bool,
+    persisted: bool,
+}
+
+impl RemoteOutputSink {
+    /// Append one normalized CLI stream event into the bounded snapshot buffer.
+    ///
+    /// # Errors
+    /// Returns [`SnapshotOutputError::LockPoisoned`] if the capture state mutex is poisoned.
+    pub fn push_event(&mut self, event: CliJsonStreamEvent) -> Result<(), SnapshotOutputError> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| SnapshotOutputError::LockPoisoned)?;
+        state.append_event(event);
+        Ok(())
+    }
+
+    /// Append bounded diagnostic text (e.g. runner error/stderr summary) for the snapshot.
+    ///
+    /// # Errors
+    /// Returns [`SnapshotOutputError::LockPoisoned`] if the capture state mutex is poisoned.
+    pub fn push_diagnostic(&mut self, text: &str) -> Result<(), SnapshotOutputError> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| SnapshotOutputError::LockPoisoned)?;
+        state.append_diagnostic(text.as_bytes());
+        if !text.ends_with('\n') {
+            state.append_diagnostic(b"\n");
+        }
+        Ok(())
+    }
+
+    /// Record upstream stdout/stderr truncation reported by `heterarchy-runner`.
+    ///
+    /// # Errors
+    /// Returns [`SnapshotOutputError::LockPoisoned`] if the capture state mutex is poisoned.
+    pub fn mark_truncated(
+        &mut self,
+        stdout_truncated: bool,
+        stderr_truncated: bool,
+    ) -> Result<(), SnapshotOutputError> {
+        if !stdout_truncated && !stderr_truncated {
+            return Ok(());
+        }
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| SnapshotOutputError::LockPoisoned)?;
+        if stdout_truncated {
+            state.mark_stdout_truncated();
+        }
+        if stderr_truncated {
+            state.mark_diagnostic_truncated();
+        }
+        Ok(())
+    }
+
+    /// Finalize remote output capture, flush diagnostics/truncation markers, and
+    /// persist to disk when snapshot persistence is configured.
+    ///
+    /// # Errors
+    /// Returns [`SnapshotOutputError::LockPoisoned`] if the capture state mutex is poisoned.
+    pub fn complete(&mut self) -> Result<(), SnapshotOutputError> {
+        if self.completed {
+            return Ok(());
+        }
+        self.completed = true;
+        let persisted = {
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| SnapshotOutputError::LockPoisoned)?;
+            state.streams.stdout = OutputStreamState::Eof;
+            state.streams.stderr = OutputStreamState::Eof;
+            state.process = ProcessCaptureState::Completed;
+            state.append_failure_diagnostics_if_closed(self.engine);
+            state.append_truncation_marker_if_finished();
+            (!self.persisted && self.store.has_persistence())
+                .then(|| state.to_persisted(self.snapshot_id))
+        };
+        if let Some(record) = persisted {
+            self.store.persist_snapshot(&record);
+            self.persisted = true;
+        }
+        Ok(())
+    }
+
+    /// Derive the deterministic [`ProviderModelCapture`] for launch-ledger recording.
+    #[must_use]
+    pub fn provider_model_capture(
+        &self,
+        snapshot_id: Uuid,
+        attempt_key: ExecutionAttemptKey,
+    ) -> ProviderModelCapture {
+        if self.snapshot_id != snapshot_id {
+            return ProviderModelCapture::new(snapshot_id, attempt_key, false, true, None);
+        }
+        let Ok(state) = self.state.lock() else {
+            return ProviderModelCapture::new(snapshot_id, attempt_key, false, true, None);
+        };
+        if state.attempt_key != attempt_key {
+            return ProviderModelCapture::new(snapshot_id, attempt_key, false, true, None);
+        }
+        let output_closed = state.is_cleanly_closed();
+        let output_truncated =
+            state.marker != TruncationMarkerState::NotRequired || state.diagnostic_truncated;
+        let observed_model = if output_closed && !output_truncated {
+            unambiguous_session_model(&state.events, self.engine)
+        } else {
+            None
+        };
+        ProviderModelCapture::new(
+            snapshot_id,
+            attempt_key,
+            output_closed,
+            output_truncated,
+            observed_model,
+        )
+    }
+}
+
+impl Drop for RemoteOutputSink {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        self.completed = true;
+        let persisted = if let Ok(mut state) = self.state.lock() {
+            state.streams.stdout = OutputStreamState::Failed;
+            state.streams.stderr = OutputStreamState::Failed;
+            if state.process == ProcessCaptureState::Running {
+                state.process = ProcessCaptureState::Abandoned;
+            }
+            state.mark_stdout_truncated();
             state.append_failure_diagnostics_if_closed(self.engine);
             state.append_truncation_marker_if_finished();
             (!self.persisted && self.store.has_persistence())

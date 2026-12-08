@@ -1,16 +1,13 @@
-//! Durable Discussion Room session execution, SQLite persistence, and SSE streaming.
+//! Axum HTTP/SSE adapter and backward-compatible re-exports for the durable
+//! Discussion Room engine.
 
-mod backoff;
-mod engine;
-mod handoff;
-mod personas;
-pub(crate) mod prompt;
 mod routes;
-mod store;
-pub mod wire;
 
 #[cfg(test)]
 mod tests;
 
-pub(crate) use engine::DiscussionManager;
+pub use heterarchy_discussion_engine::discussion::wire;
+pub(crate) use heterarchy_discussion_engine::discussion::{DiscussionManager, engine, handoff};
+#[cfg(test)]
+pub(crate) use heterarchy_discussion_engine::discussion::{prompt, store};
 pub(crate) use routes::routes;

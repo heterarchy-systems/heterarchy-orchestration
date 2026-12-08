@@ -1,21 +1,26 @@
 //! Binding witness transport under the already configured source authority.
 
-use super::{
-    CoordinatorAuthority, CoordinatorAuthorityError, SourceTransport, control_job,
-    map_control_error, map_source_error,
-};
+use super::{CoordinatorAuthority, CoordinatorAuthorityError, SourceTransport, map_source_error};
+#[cfg(test)]
+use super::{control_job, map_control_error};
 use crate::forge_membership::{ForgeMembershipHttpClient, MembershipSourceReference};
 use crate::wire::WorkspaceQueryScope;
+#[cfg(test)]
 use forge_control::{
     AgentBindingActivateRequest, AgentBindingActivationReadRequest, AgentBindingRejectRequest,
     AgentBindingRejectionReadRequest, AgentBindingReservationReadRequest,
     AgentBindingReserveRequest, AgentOperationsDelegationReadRequest,
 };
-use forge_domain::{AgentBindingRejectionReason, TimestampMillis};
+#[cfg(test)]
+use forge_domain::AgentBindingRejectionReason;
+use forge_domain::TimestampMillis;
 use heterarchy_orchestration_operations::{
-    AgentBindingActivationRequest, AgentBindingRejectionOperation, AgentBindingReservationRequest,
-    AgentOperationsDelegation, BindingActivationObservation, BindingRejectionObservation,
-    BindingReservationObservation,
+    AgentBindingActivationRequest, AgentBindingReservationRequest, BindingActivationObservation,
+    BindingRejectionObservation, BindingReservationObservation,
+};
+#[cfg(test)]
+use heterarchy_orchestration_operations::{
+    AgentBindingRejectionOperation, AgentOperationsDelegation,
 };
 use tokio::sync::OwnedSemaphorePermit;
 
@@ -38,6 +43,7 @@ impl CoordinatorAuthority {
                     .ok_or(CoordinatorAuthorityError::Unavailable)?;
                 Ok(())
             }
+            #[cfg(test)]
             SourceTransport::Control { .. } => {
                 let authority = self.clone();
                 control_job(permit, move || {
@@ -65,6 +71,7 @@ impl CoordinatorAuthority {
                     .await
                     .map_err(map_source_error)
             }
+            #[cfg(test)]
             SourceTransport::Control { .. } => {
                 let authority = self.clone();
                 control_job(permit, move || {
@@ -106,6 +113,7 @@ impl CoordinatorAuthority {
                     .await
                     .map_err(map_source_error)
             }
+            #[cfg(test)]
             SourceTransport::Control { .. } => {
                 let authority = self.clone();
                 control_job(permit, move || {
@@ -144,6 +152,7 @@ impl CoordinatorAuthority {
                     .await
                     .map_err(map_source_error)
             }
+            #[cfg(test)]
             SourceTransport::Control { .. } => {
                 let authority = self.clone();
                 control_job(permit, move || {
@@ -195,6 +204,7 @@ impl CoordinatorAuthority {
                     .await
                     .map_err(map_source_error)
             }
+            #[cfg(test)]
             SourceTransport::Control { .. } => {
                 let authority = self.clone();
                 control_job(permit, move || {
@@ -236,6 +246,7 @@ impl CoordinatorAuthority {
                     .await
                     .map_err(map_source_error)
             }
+            #[cfg(test)]
             SourceTransport::Control { .. } => {
                 let authority = self.clone();
                 control_job(permit, move || {
@@ -285,6 +296,7 @@ impl CoordinatorAuthority {
                     .await
                     .map_err(map_source_error)
             }
+            #[cfg(test)]
             SourceTransport::Control { .. } => {
                 let authority = self.clone();
                 control_job(permit, move || {
@@ -316,9 +328,10 @@ impl CoordinatorAuthority {
         }
     }
 
+    #[cfg(test)]
     fn exact_delegation(
         &self,
-        scope: forge_control::ResolvedWorkspaceScope,
+        scope: forge_wire::ResolvedWorkspaceScope,
         reference: MembershipSourceReference,
     ) -> Result<AgentOperationsDelegation, CoordinatorAuthorityError> {
         let delegation = self

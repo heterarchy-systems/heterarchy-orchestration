@@ -1,15 +1,15 @@
 //! Exact departure observations through the configured Forge source transport.
 
+#[cfg(test)]
 use forge_control::{AgentDepartureReconcileReadRequest, AgentDepartureReconcileRequest};
 use heterarchy_orchestration_operations::{
     AgentDepartureReconciliationRequest, DepartureObservation,
 };
 use tokio::sync::OwnedSemaphorePermit;
 
-use super::{
-    CoordinatorAuthority, CoordinatorAuthorityError, SourceTransport, control_job,
-    map_control_error, map_source_error,
-};
+use super::{CoordinatorAuthority, CoordinatorAuthorityError, SourceTransport, map_source_error};
+#[cfg(test)]
+use super::{control_job, map_control_error};
 use crate::{
     forge_membership::{ForgeMembershipHttpClient, MembershipSourceReference},
     wire::WorkspaceQueryScope,
@@ -34,6 +34,7 @@ impl CoordinatorAuthority {
                     .await
                     .map_err(map_source_error)
             }
+            #[cfg(test)]
             SourceTransport::Control { .. } => {
                 let authority = self.clone();
                 control_job(permit, move || {
@@ -65,7 +66,29 @@ impl CoordinatorAuthority {
         permit: OwnedSemaphorePermit,
     ) -> Result<forge_domain::AuthenticatedPrincipal, CoordinatorAuthorityError> {
         match &self.transport {
-            SourceTransport::Http(_) => Err(CoordinatorAuthorityError::Unavailable),
+            SourceTransport::Http(client) => {
+                let _permit = permit;
+                let trusted = self.trusted_scope(&scope)?;
+                let target = client
+                    .node_assignment_target_agent(
+                        &trusted,
+                        selector.activity_id.into_uuid(),
+                        selector.agent_id.into_uuid(),
+                    )
+                    .await
+                    .map_err(map_source_error)?
+                    .ok_or(CoordinatorAuthorityError::Denied)?;
+                if target.agent_id() != selector.agent_id
+                    || target.activity_id() != selector.activity_id
+                    || target.session_id() != Some(selector.session_id)
+                    || target.revision() != selector.revision
+                    || !target.attachment_state().is_attached()
+                {
+                    return Err(CoordinatorAuthorityError::Stale);
+                }
+                Ok(target.principal())
+            }
+            #[cfg(test)]
             SourceTransport::Control { .. } => {
                 let authority = self.clone();
                 control_job(permit, move || {
@@ -118,6 +141,7 @@ impl CoordinatorAuthority {
                     .await
                     .map_err(map_source_error)
             }
+            #[cfg(test)]
             SourceTransport::Control { .. } => {
                 let authority = self.clone();
                 control_job(permit, move || {
@@ -158,6 +182,7 @@ impl CoordinatorAuthority {
                     .await
                     .map_err(map_source_error)
             }
+            #[cfg(test)]
             SourceTransport::Control { .. } => {
                 let authority = self.clone();
                 control_job(permit, move || {
@@ -184,6 +209,7 @@ pub(crate) struct HandoffTargetSelector {
     pub revision: forge_domain::AgentInstanceRevision,
 }
 
+#[cfg(test)]
 fn validate_reference(
     observation: DepartureObservation,
     reference: MembershipSourceReference,

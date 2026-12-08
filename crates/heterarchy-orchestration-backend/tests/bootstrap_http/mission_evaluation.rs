@@ -1,7 +1,6 @@
 //! Mission HTTP steps run inside the existing ignored real-Broker fixture.
 
 use super::{MemberTarget, ReadyFixtureMember, TestResult, current_test_time};
-use heterarchy_orchestration_backend::client::OrchestrationHttpClient;
 use heterarchy_orchestration_backend::wire::TeamGetQueryRequest;
 use heterarchy_orchestration_backend::wire::mission_evaluation::{
     MissionCreateRequest, MissionCreateResponse, MissionEvaluationMutationContextWire,
@@ -11,6 +10,7 @@ use heterarchy_orchestration_backend::wire::mission_evaluation::{
     MissionEvaluationRecordedMutationWire, MissionEvaluationRequestReadActor,
     MissionObligationReadRequest, MissionObligationRecordRequest, MissionReadRequest,
 };
+use heterarchy_orchestration_client::OrchestrationHttpClient;
 use hyper::header::HeaderValue;
 use uuid::Uuid;
 

@@ -13,10 +13,10 @@ use std::{
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use forge_backend::{HomeTransferSourceRecord, HomeTransferSourceState};
 use forge_domain::AgentSessionId;
-use heterarchy_orchestration_backend::{
-    client::{ClientError, OrchestrationHttpClient, ReadbackTarget},
-    wire::{AgentSessionCloseRequest, team_permanent_transfer as transfer_wire},
+use heterarchy_orchestration_backend::wire::{
+    AgentSessionCloseRequest, team_permanent_transfer as transfer_wire,
 };
+use heterarchy_orchestration_client::{ClientError, OrchestrationHttpClient, ReadbackTarget};
 use hyper::StatusCode;
 use hyper::header::HeaderValue;
 use sha2::{Digest, Sha256};

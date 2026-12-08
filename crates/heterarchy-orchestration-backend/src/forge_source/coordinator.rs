@@ -1,12 +1,12 @@
 //! Read-only Activity Coordinator observations from the configured Forge source.
 
-use forge_backend::ops::CommandOp;
-use forge_control::ResolvedWorkspaceScope;
 use forge_domain::{
     ActivityCoordinatorActor, ActivityCoordinatorBinding, ActivityCoordinatorRevision, ActivityId,
     AgentInstanceId, AgentSessionId, AuthenticatedPrincipal, DirectTokenId, OAuthGrantId,
     TimestampMillis, WorkspaceId,
 };
+use forge_wire::ResolvedWorkspaceScope;
+use forge_wire::ops::CommandOp;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -266,7 +266,7 @@ mod tests {
     use std::error::Error;
 
     use forge_domain::{LocationId, LocationRevision, WorkspaceRevision};
-    use forge_workspace::WorkspaceLocator;
+    use forge_wire::WorkspaceLocator;
 
     fn scope() -> Result<ResolvedWorkspaceScope, Box<dyn Error>> {
         let workspace_id = WorkspaceId::from_uuid(Uuid::from_u128(0x301));

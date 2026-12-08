@@ -33,7 +33,7 @@ mod auth_tests {
     use super::*;
     use crate::access::OperatorPolicy;
     use heterarchy_orchestration_operations::AppendWorkspaceMessageCommand;
-    use rusqlite::{Connection, params};
+    use heterarchy_orchestration_operations::pg_db::{Connection, params};
     #[test]
     fn participant_cannot_use_operator_or_foreign_or_closed_session()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -146,7 +146,7 @@ mod auth_tests {
         let runtime = OrchestrationRuntime::open(&root, pg_schema.database_url())?
             .with_operator_policy(OperatorPolicy::new(vec![principal])?);
         let workspace = WorkspaceId::from_uuid(Uuid::from_u128(12));
-        let seed = Connection::open(root.join("agent-operations.sqlite3"))?;
+        let seed = Connection::open_postgres(runtime.database_url())?;
         seed.execute(
             "INSERT INTO ops_imports(migration_id,workspace_id,destination_id,source_revision,phase,next_cursor,page_count,record_count,import_digest,verified_pages,verify_digest) VALUES(?1,?2,?3,1,2,NULL,5,0,?4,5,?4)",
             params![

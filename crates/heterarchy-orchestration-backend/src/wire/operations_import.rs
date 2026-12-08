@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use super::leadership::WorkspaceQueryScope;
 
-pub use forge_backend::ops::agent_operations_migration::ExportCursorWire;
+pub use forge_wire::ops::agent_operations_migration::ExportCursorWire;
 
 /// Prepare or exactly replay one destination import from a trusted Forge
 /// freeze observation.

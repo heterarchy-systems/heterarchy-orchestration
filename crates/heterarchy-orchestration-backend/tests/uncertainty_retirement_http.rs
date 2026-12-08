@@ -7,10 +7,10 @@ use heterarchy_orchestration_auth::{
     McpTokenCatalog, McpTokenIssueRequest, McpTokenLabel, McpTokenService, McpTokenWorker,
 };
 use heterarchy_orchestration_backend::{
-    client::OrchestrationHttpClient,
     serve_with_runtime,
     wire::{WorkspaceQueryScope, provisioning_operations::*},
 };
+use heterarchy_orchestration_client::OrchestrationHttpClient;
 use heterarchy_orchestration_runtime::{OrchestrationRuntime, access::OperatorPolicy};
 use hyper::{StatusCode, header::HeaderValue};
 use tokio::{

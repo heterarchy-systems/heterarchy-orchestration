@@ -1,5 +1,4 @@
 mod compaction_contracts;
-mod gate_contracts;
 mod recovery_contracts;
 mod roundtable_contracts;
 mod upgrade_contracts;
@@ -94,8 +93,8 @@ struct RecordedRunnerCall {
 
 fn parse_recorded_runner_call(parsed: &Value) -> RecordedRunnerCall {
     let env_ctx = &parsed["env_context"];
-    let has_privileged_env = env_ctx["swarm_run_id"].is_string()
-        || env_ctx["swarm_member_id"].is_string()
+    let has_privileged_env = env_ctx["dag_run_id"].is_string()
+        || env_ctx["dag_member_id"].is_string()
         || env_ctx["orchestration_backend_addr"].is_string()
         || env_ctx["bearer_file"].is_string();
     let image_paths = parsed["image_paths"]
@@ -1995,14 +1994,14 @@ async fn discussion_assistant_allowlist_constitutions_private_scouts_and_legacy_
         }
     }
 
-    // 4. Historical SQLite JSON lacking `assistantCount`/`assistant` deserializes losslessly.
-    let legacy_conn = rusqlite::Connection::open(dir.path().join("discussions.sqlite3"))?;
+    // 4. Historical JSON lacking `assistantCount`/`assistant` deserializes losslessly.
+    let legacy_db = DiscussionStore::test_db_for_data_root(dir.path())?;
     let legacy_models_json = r#"{"a":{"id":"gpt-6.2-sol","label":"Sol","provider":"codex","modelId":"gpt-6.2-sol","effect":"high"},"moderator":{"id":"gpt-6.2-astra","label":"Astra","provider":"codex","modelId":"gpt-6.2-astra","effect":"high"},"b":{"id":"gemini-4-argon","label":"Argon","provider":"agy","modelId":"gemini-4-argon","effect":"high"}}"#;
-    legacy_conn.execute(
+    legacy_db.execute(
         "UPDATE discussion_sessions SET models_json = ?1 WHERE session_id = ?2",
-        rusqlite::params![legacy_models_json, sid],
+        heterarchy_discussion_engine::discussion_pg_params![legacy_models_json, sid],
     )?;
-    drop(legacy_conn);
+    drop(legacy_db);
 
     let (legacy_status, legacy_session) = http_json(
         addr,
@@ -2992,8 +2991,8 @@ async fn ui_mockup_mode_persists_inherits_on_fork_and_migrates_idempotently() ->
     state.stop_admission();
     state.drain().await;
 
-    // Verify idempotent SQLite migration when an existing v6 DB lacks `enable_ui_mockups`.
-    let db_path = dir.path().join("discussions.sqlite3");
+    // Verify idempotent legacy SQLite v6 upgrade + PG import when an existing v6 DB lacks `enable_ui_mockups`.
+    let db_path = DiscussionStore::export_to_legacy_sqlite_and_reset_for_test(dir.path())?;
     {
         let conn = rusqlite::Connection::open(&db_path)?;
         conn.execute_batch(

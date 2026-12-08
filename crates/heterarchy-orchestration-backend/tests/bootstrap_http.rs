@@ -56,7 +56,6 @@ use heterarchy_orchestration_auth::{
     McpTokenCatalog, McpTokenIssueRequest, McpTokenLabel, McpTokenRuntime, McpTokenService,
     McpTokenWorker,
 };
-use heterarchy_orchestration_backend::client::{ClientError, OrchestrationHttpClient};
 use heterarchy_orchestration_backend::forge_commands::ForgeCommandHttpClient;
 use heterarchy_orchestration_backend::forge_source::ForgeSourceHttpClient;
 use heterarchy_orchestration_backend::internal_session::{
@@ -101,6 +100,7 @@ use heterarchy_orchestration_backend::wire::{
     WorkspaceQueryScope,
 };
 use heterarchy_orchestration_backend::{CoordinatorAuthority, serve_with_runtime};
+use heterarchy_orchestration_client::{ClientError, OrchestrationHttpClient};
 use heterarchy_orchestration_operations::{BrokerClusterConfig, ConfigureAdmissionIssuerCommand};
 use heterarchy_orchestration_runtime::OrchestrationRuntime;
 use heterarchy_orchestration_runtime::access::OperatorPolicy;
@@ -426,7 +426,7 @@ async fn assert_session_open_fails_closed_without_broker(
         .await;
     match attempted {
         Err(ClientError::UnknownOutcome {
-            readback: heterarchy_orchestration_backend::client::ReadbackTarget::SessionRequest(id),
+            readback: heterarchy_orchestration_client::ReadbackTarget::SessionRequest(id),
         }) if id == request_id => {}
         Err(ClientError::Rejected { status, .. })
             if status == StatusCode::SERVICE_UNAVAILABLE.as_u16() => {}

@@ -257,7 +257,7 @@ async fn stale_service_errors_are_stale_and_peer_details_stay_redacted()
 async fn non_utf8_locator_is_rejected_before_the_http_exchange()
 -> Result<(), Box<dyn std::error::Error>> {
     let original = scope()?;
-    let locator = forge_workspace::WorkspaceLocator::new(
+    let locator = forge_wire::WorkspaceLocator::new(
         original.locator().location_id(),
         original.locator().expected_revision(),
         PathBuf::from(OsString::from_vec(vec![0xff])),
@@ -325,7 +325,7 @@ fn scope() -> Result<ResolvedWorkspaceScope, Box<dyn std::error::Error>> {
     let location_id = forge_domain::LocationId::from_uuid(Uuid::from_u128(0x302));
     let workspace_revision = forge_domain::WorkspaceRevision::new(8)?;
     let location_revision = forge_domain::LocationRevision::new(5)?;
-    let locator = forge_workspace::WorkspaceLocator::new(location_id, location_revision, ".")?;
+    let locator = forge_wire::WorkspaceLocator::new(location_id, location_revision, ".")?;
     Ok(ResolvedWorkspaceScope::from_observation(
         workspace_id,
         workspace_revision,

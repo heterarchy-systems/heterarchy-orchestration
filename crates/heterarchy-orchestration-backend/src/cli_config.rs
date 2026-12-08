@@ -290,6 +290,9 @@ pub(crate) fn apply_cli_config_update(
     if body.codex_binary.is_none()
         && body.agy_binary.is_none()
         && body.claude_binary.is_none()
+        && body.codex_enabled.is_none()
+        && body.agy_enabled.is_none()
+        && body.claude_enabled.is_none()
         && body.json_stream.is_none()
         && body.excluded_build_root.is_none()
     {
@@ -320,6 +323,18 @@ pub(crate) fn apply_cli_config_update(
             "claude",
         );
         resolver = resolver.with_claude_binary(validated);
+    }
+    if let Some(codex_enabled) = body.codex_enabled {
+        resolver = resolver.with_codex_enabled(codex_enabled);
+    }
+    if let Some(agy_enabled) = body.agy_enabled {
+        resolver = resolver.with_agy_enabled(agy_enabled);
+    }
+    if let Some(claude_enabled) = body.claude_enabled {
+        resolver = resolver.with_claude_enabled(claude_enabled);
+    }
+    if !resolver.codex_enabled() && !resolver.agy_enabled() && !resolver.claude_enabled() {
+        return Err(LaneError::Runtime(RuntimeError::InvalidInput));
     }
     if let Some(json_stream) = body.json_stream {
         resolver = resolver.with_json_stream(json_stream);
@@ -387,6 +402,9 @@ mod tests {
             codex_binary: codex_binary.map(str::to_owned),
             agy_binary: None,
             claude_binary: claude_binary.map(str::to_owned),
+            codex_enabled: None,
+            agy_enabled: None,
+            claude_enabled: None,
             json_stream: None,
             excluded_build_root: excluded_build_root.map(str::to_owned),
         }
@@ -404,6 +422,9 @@ mod tests {
                 codex_binary: Some("/usr/local/bin/codex".to_owned()),
                 agy_binary: Some("/usr/local/bin/agy".to_owned()),
                 claude_binary: Some("/usr/local/bin/claude".to_owned()),
+                codex_enabled: None,
+                agy_enabled: None,
+                claude_enabled: None,
                 json_stream: Some(true),
                 excluded_build_root: Some("/Volumes/ExternalSSD/RustBuild/".to_owned()),
             },
@@ -424,6 +445,9 @@ mod tests {
                 codex_binary: None,
                 agy_binary: None,
                 claude_binary: None,
+                codex_enabled: None,
+                agy_enabled: None,
+                claude_enabled: None,
                 json_stream: Some(false),
                 excluded_build_root: None,
             },
@@ -686,6 +710,9 @@ mod tests {
                 codex_binary: Some("/usr/local/bin/codex".to_owned()),
                 agy_binary: Some("/usr/local/bin/agy".to_owned()),
                 claude_binary: Some("/usr/local/bin/claude".to_owned()),
+                codex_enabled: None,
+                agy_enabled: None,
+                claude_enabled: None,
                 json_stream: Some(true),
                 excluded_build_root: Some("/Volumes/ExternalSSD/RustBuild/".to_owned()),
             }),
@@ -725,6 +752,9 @@ mod tests {
                 codex_binary: Some("/usr/bin/true".to_owned()),
                 agy_binary: None,
                 claude_binary: None,
+                codex_enabled: None,
+                agy_enabled: None,
+                claude_enabled: None,
                 json_stream: None,
                 excluded_build_root: None,
             }),
@@ -773,6 +803,9 @@ mod tests {
                 codex_binary: Some("/usr/local/bin/codex".to_owned()),
                 agy_binary: None,
                 claude_binary: None,
+                codex_enabled: None,
+                agy_enabled: None,
+                claude_enabled: None,
                 json_stream: None,
                 excluded_build_root: None,
             }),

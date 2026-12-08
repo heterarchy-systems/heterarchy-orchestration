@@ -122,7 +122,8 @@ pub struct TemporaryDispatchReadbackResponse {
     pub receipt: Option<TemporaryDispatchReceiptWire>,
 }
 
-pub(crate) fn valid_admission_request(request: &TemporaryDispatchAdmissionRequest) -> bool {
+#[must_use]
+pub fn valid_admission_request(request: &TemporaryDispatchAdmissionRequest) -> bool {
     valid_scope(&request.scope)
         && !request.requesting_team_id.is_nil()
         && !request.request_id.is_nil()
@@ -135,7 +136,8 @@ pub(crate) fn valid_admission_request(request: &TemporaryDispatchAdmissionReques
         && request.requested_end_at_ms >= 0
 }
 
-pub(crate) fn valid_readback_request(request: &TemporaryDispatchReadbackRequest) -> bool {
+#[must_use]
+pub fn valid_readback_request(request: &TemporaryDispatchReadbackRequest) -> bool {
     valid_admission_request(&request.intent)
         && valid_scope(&request.current_scope)
         && request.current_scope.workspace_id == request.intent.scope.workspace_id
@@ -143,7 +145,8 @@ pub(crate) fn valid_readback_request(request: &TemporaryDispatchReadbackRequest)
         && !request.current_actor.session_id.is_nil()
 }
 
-pub(crate) fn valid_receipt(receipt: &TemporaryDispatchReceiptWire) -> bool {
+#[must_use]
+pub fn valid_receipt(receipt: &TemporaryDispatchReceiptWire) -> bool {
     !receipt.request_id.is_nil()
         && !receipt.workspace_id.is_nil()
         && !receipt.requesting_team_id.is_nil()
@@ -171,7 +174,8 @@ pub(crate) fn valid_receipt(receipt: &TemporaryDispatchReceiptWire) -> bool {
         })
 }
 
-pub(crate) fn receipt_matches_intent(
+#[must_use]
+pub fn receipt_matches_intent(
     receipt: &TemporaryDispatchReceiptWire,
     intent: &TemporaryDispatchReadbackIntent,
 ) -> bool {

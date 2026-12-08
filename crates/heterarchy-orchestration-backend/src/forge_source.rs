@@ -4,10 +4,10 @@
 //! mutation permission, establish lease ownership, or prove request replay
 //! equivalence.
 
-use forge_backend::ops::{CommandOp, LocatorDto, ScopeDto};
-use forge_backend::{ForgeHttpClientError, ForgeHttpServiceCode};
-use forge_control::ResolvedWorkspaceScope;
 use forge_domain::{ActivityId, ActivityState, WorkspaceId};
+use forge_wire::ResolvedWorkspaceScope;
+use forge_wire::ops::{CommandOp, LocatorDto, ScopeDto};
+use forge_wire::{ForgeHttpClientError, ForgeHttpServiceCode};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use thiserror::Error;

@@ -421,7 +421,7 @@ impl OrchestrationRuntime {
     }
 
     /// Resolve the deduplicated, workspace-fenced execution snapshot identifiers
-    /// eligible for output purge from explicit `snapshot_ids` and/or `swarm_run_id`.
+    /// eligible for output purge from explicit `snapshot_ids` and/or `dag_run_id`.
     ///
     /// # Errors
     /// Rejects nil identifiers or catalog read/corruption failures.
@@ -429,12 +429,12 @@ impl OrchestrationRuntime {
         &self,
         workspace_id: WorkspaceId,
         explicit_ids: &[Uuid],
-        swarm_run_id: Option<Uuid>,
+        dag_run_id: Option<Uuid>,
     ) -> Result<Vec<Uuid>, RuntimeError> {
         Ok(self.catalog()?.resolve_purgeable_execution_snapshot_ids(
             workspace_id,
             explicit_ids,
-            swarm_run_id,
+            dag_run_id,
         )?)
     }
 }
@@ -452,7 +452,7 @@ fn split_reviewer_assignment_result(
 #[cfg(test)]
 mod tests {
     use std::error::Error;
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
 
     use forge_domain::{
         ActivityId, AgentAssignmentId, AuthenticatedPrincipal, DagNodeId, DagRevisionNumber,
@@ -468,7 +468,6 @@ mod tests {
     };
 
     use super::*;
-    use crate::OPERATIONS_CATALOG_FILE_NAME;
 
     type TestResult = Result<(), Box<dyn Error>>;
 
@@ -813,16 +812,18 @@ mod tests {
     }
 
     fn seed_interested_reviewer(
-        root: &Path,
+        database_url: &str,
         workspace_uuid: Uuid,
         candidate: &ReviewerCandidateIdentity,
     ) -> TestResult {
-        let conn = rusqlite::Connection::open(root.join(OPERATIONS_CATALOG_FILE_NAME))?;
+        let conn = heterarchy_orchestration_operations::pg_db::Connection::open_postgres(
+            database_url,
+        )?;
         conn.execute(
             "INSERT INTO ops_workspace_participations(
                 workspace_id,agent_profile_id,participation_id,created_at_ms,revision
              ) VALUES(?1,?2,?3,1,1)",
-            rusqlite::params![
+            heterarchy_orchestration_operations::pg_db::params![
                 workspace_uuid.as_bytes(),
                 candidate.profile_id().into_uuid().as_bytes(),
                 candidate.participation_id().into_uuid().as_bytes(),
@@ -835,7 +836,7 @@ mod tests {
                 revision,expected_revision,statement,withdraws_request_id,withdraws_revision,
                 activity_id,agent_id,session_id,display_name,recorded_at_ms
              ) VALUES(?1,?2,?3,?4,?5,1,0,'INTERESTED',NULL,NULL,?6,?7,?8,'Reviewer',10)",
-            rusqlite::params![
+            heterarchy_orchestration_operations::pg_db::params![
                 workspace_uuid.as_bytes(),
                 candidate.participation_id().into_uuid().as_bytes(),
                 candidate.profile_id().into_uuid().as_bytes(),
@@ -850,7 +851,7 @@ mod tests {
             "INSERT INTO ops_reviewer_participation_heads(
                 workspace_id,participation_id,current_revision,request_id
              ) VALUES(?1,?2,1,?3)",
-            rusqlite::params![
+            heterarchy_orchestration_operations::pg_db::params![
                 workspace_uuid.as_bytes(),
                 candidate.participation_id().into_uuid().as_bytes(),
                 receipt_req_id.as_bytes(),
@@ -917,7 +918,7 @@ mod tests {
         let fixture = ReviewerGateFixture::build()?;
 
         seed_interested_reviewer(
-            &root.0,
+            runtime.database_url(),
             fixture.workspace_uuid,
             &fixture.independent_candidate,
         )?;

@@ -7,7 +7,6 @@
 
 use std::time::Duration;
 
-use heterarchy_orchestration_backend::client::OrchestrationHttpClient;
 use heterarchy_orchestration_backend::wire::mission_evaluation::{
     MissionEvaluationMutationContextWire, MissionEvaluationPlanVersionReadRequest,
     MissionEvaluationPlanVersionWire,
@@ -16,6 +15,7 @@ use heterarchy_orchestration_backend::wire::mission_t2_checkpoint::{
     MissionT2CheckpointReaderWire, MissionT2DeferContentWire, MissionT2DeferReadbackRequest,
     MissionT2DeferRequest,
 };
+use heterarchy_orchestration_client::OrchestrationHttpClient;
 use hyper::header::HeaderValue;
 use tokio::time::{Instant, sleep};
 use uuid::Uuid;

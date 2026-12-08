@@ -9,7 +9,7 @@
 use std::time::Instant;
 
 use axum::extract::Request;
-use axum::http::{HeaderName, HeaderValue};
+use axum::http::{HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::Response;
 use tracing::Instrument;
@@ -17,6 +17,30 @@ use uuid::Uuid;
 
 /// Response header carrying the minted request correlation identifier.
 pub(crate) const REQUEST_ID_HEADER: HeaderName = HeaderName::from_static("x-request-id");
+
+/// Latency threshold above which even quiet polling requests are logged at `INFO`.
+const SLOW_REQUEST_THRESHOLD_MS: u64 = 1_000;
+
+/// High-frequency read-only polling endpoints downgraded from `INFO` to `DEBUG`
+/// on fast `200 OK` responses to prevent unbounded daemon log growth.
+const QUIET_POLLING_GET_PATHS: &[&str] = &[
+    "/health",
+    "/v1/discussion-completions",
+    "/internal/v1/cli-config",
+    "/internal/v1/broker-config",
+];
+
+fn should_log_request_completed_at_debug(
+    method: &Method,
+    path: &str,
+    status: u16,
+    elapsed_ms: u64,
+) -> bool {
+    *method == Method::GET
+        && status == StatusCode::OK.as_u16()
+        && elapsed_ms <= SLOW_REQUEST_THRESHOLD_MS
+        && QUIET_POLLING_GET_PATHS.contains(&path)
+}
 
 /// Request-scoped correlation identifier minted per accepted request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,12 +75,22 @@ pub(crate) async fn middleware(request: Request, next: Next) -> Response {
     );
     let response = next.run(request).instrument(span.clone()).await;
     let status = response.status().as_u16();
-    tracing::info!(
-        parent: &span,
-        http_status = status,
-        elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-        "request completed"
-    );
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    if should_log_request_completed_at_debug(&method, &path, status, elapsed_ms) {
+        tracing::debug!(
+            parent: &span,
+            http_status = status,
+            elapsed_ms,
+            "request completed"
+        );
+    } else {
+        tracing::info!(
+            parent: &span,
+            http_status = status,
+            elapsed_ms,
+            "request completed"
+        );
+    }
     // Uuid Display output is visible ASCII, so this conversion cannot fail
     // for any identifier this module mints; the invariant does not depend on
     // request data.
@@ -101,8 +135,8 @@ mod tests {
     }
 
     fn loopback_network_is_unavailable() -> bool {
-        std::env::var(forge_control::RUST_CI_SANDBOX_MARKER_ENV).as_deref()
-            == Ok(forge_control::RUST_CI_SANDBOX_MARKER_VALUE)
+        std::env::var(forge_wire::RUST_CI_SANDBOX_MARKER_ENV).as_deref()
+            == Ok(forge_wire::RUST_CI_SANDBOX_MARKER_VALUE)
     }
 
     async fn serve_probe() -> Result<std::net::SocketAddr, Box<dyn std::error::Error>> {
@@ -196,5 +230,71 @@ mod tests {
             .ok_or("denied response is missing x-request-id")?;
         assert!(!id.is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn quiet_polling_log_downgrade_respects_method_status_latency_and_path_boundaries() {
+        for path in [
+            "/health",
+            "/v1/discussion-completions",
+            "/internal/v1/cli-config",
+            "/internal/v1/broker-config",
+        ] {
+            assert!(should_log_request_completed_at_debug(
+                &Method::GET,
+                path,
+                200,
+                0
+            ));
+            assert!(should_log_request_completed_at_debug(
+                &Method::GET,
+                path,
+                200,
+                SLOW_REQUEST_THRESHOLD_MS
+            ));
+            assert!(!should_log_request_completed_at_debug(
+                &Method::GET,
+                path,
+                200,
+                SLOW_REQUEST_THRESHOLD_MS + 1
+            ));
+            assert!(!should_log_request_completed_at_debug(
+                &Method::GET,
+                path,
+                500,
+                5
+            ));
+            assert!(!should_log_request_completed_at_debug(
+                &Method::GET,
+                path,
+                401,
+                5
+            ));
+            assert!(!should_log_request_completed_at_debug(
+                &Method::PUT,
+                path,
+                200,
+                5
+            ));
+            assert!(!should_log_request_completed_at_debug(
+                &Method::POST,
+                path,
+                200,
+                5
+            ));
+        }
+
+        for active_path in [
+            "/v1/discussions",
+            "/v1/workspaces/00000000-0000-0000-0000-000000000001/dag-runs",
+            "/internal/v1/agent-profiles",
+        ] {
+            assert!(!should_log_request_completed_at_debug(
+                &Method::GET,
+                active_path,
+                200,
+                5
+            ));
+        }
     }
 }

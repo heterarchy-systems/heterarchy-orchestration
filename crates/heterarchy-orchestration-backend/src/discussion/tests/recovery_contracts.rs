@@ -3,7 +3,8 @@
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use rusqlite::Connection;
+use heterarchy_discussion_engine::discussion::store::DiscussionStore;
+use heterarchy_discussion_engine::discussion_pg_params;
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
@@ -47,18 +48,19 @@ struct DurableRow {
 }
 
 fn durable_row(dir: &Path, session_id: &str) -> TestResult<Option<DurableRow>> {
-    let conn = Connection::open(dir.join("discussions.sqlite3"))?;
-    let mut stmt = conn.prepare(
+    let db = DiscussionStore::test_db_for_data_root(dir)?;
+    let row = db.query_row_opt(
         "SELECT status, revision, run_generation FROM discussion_sessions WHERE session_id = ?1",
+        discussion_pg_params![session_id],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?)),
     )?;
-    let mut rows = stmt.query([session_id])?;
-    let Some(row) = rows.next()? else {
+    let Some((status, revision, run_generation)) = row else {
         return Ok(None);
     };
     Ok(Some(DurableRow {
-        status: row.get(0)?,
-        revision: u64::try_from(row.get::<_, i64>(1)?)?,
-        run_generation: u64::try_from(row.get::<_, i64>(2)?)?,
+        status,
+        revision: u64::try_from(revision)?,
+        run_generation: u64::try_from(run_generation)?,
     }))
 }
 
@@ -67,22 +69,22 @@ fn required_row(dir: &Path, session_id: &str) -> TestResult<DurableRow> {
 }
 
 fn session_row_count(dir: &Path) -> TestResult<i64> {
-    let conn = Connection::open(dir.join("discussions.sqlite3"))?;
-    Ok(
-        conn.query_row("SELECT COUNT(*) FROM discussion_sessions", [], |row| {
-            row.get(0)
-        })?,
-    )
+    let db = DiscussionStore::test_db_for_data_root(dir)?;
+    Ok(db.query_row(
+        "SELECT COUNT(*) FROM discussion_sessions",
+        discussion_pg_params![],
+        |row| row.get(0),
+    )?)
 }
 
 /// `(run_id, state)` of every Runner attempt the session registered.
 fn attempt_rows(dir: &Path, session_id: &str) -> TestResult<Vec<(String, String)>> {
-    let conn = Connection::open(dir.join("discussions.sqlite3"))?;
-    let mut stmt = conn.prepare(
+    let db = DiscussionStore::test_db_for_data_root(dir)?;
+    Ok(db.query_rows(
         "SELECT run_id, state FROM discussion_step_attempts WHERE session_id = ?1 ORDER BY created_at_ms, run_id",
-    )?;
-    let rows = stmt.query_map([session_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
-    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        discussion_pg_params![session_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?)
 }
 
 fn attempt_state(dir: &Path, session_id: &str, run_id: &str) -> TestResult<String> {
@@ -1314,10 +1316,10 @@ async fn extension_approval_recovers_attempts_first_and_refuses_while_unresolved
         .ok_or("the paused session registered no attempts")?
         .0;
     {
-        let conn = Connection::open(dir.path().join("discussions.sqlite3"))?;
-        let changed = conn.execute(
+        let db = DiscussionStore::test_db_for_data_root(dir.path())?;
+        let changed = db.execute(
             "UPDATE discussion_step_attempts SET state = 'unknown' WHERE session_id = ?1 AND run_id = ?2",
-            [sid.as_str(), unresolved_run.as_str()],
+            discussion_pg_params![sid.as_str(), unresolved_run.as_str()],
         )?;
         assert_eq!(changed, 1);
     }

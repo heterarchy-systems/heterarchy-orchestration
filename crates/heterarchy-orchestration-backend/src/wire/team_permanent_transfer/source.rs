@@ -4,14 +4,14 @@
 use std::{net::SocketAddr, str::FromStr};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use forge_backend::{
-    HomeTransferSourceRecord, HomeTransferSourceState, decode_home_transfer_source_request,
-    encode_home_transfer_source_request,
-};
 use forge_domain::{
     ActivityId, AgentInstanceId, AgentSessionId, ForgeBackendId, HomeTransferSourceAction,
     HomeTransferSourceGrant, HomeTransferSourceRequest, OrchestrationIssuerId, TimestampMillis,
     WorkspaceId,
+};
+use forge_wire::{
+    HomeTransferSourceRecord, HomeTransferSourceState, decode_home_transfer_source_request,
+    encode_home_transfer_source_request,
 };
 use heterarchy_orchestration_operations::{
     OperationalActor, TeamPermanentTransferSourceDispatchCommand,
@@ -881,29 +881,13 @@ fn json_within_limit<T: Serialize>(value: &T, maximum: usize) -> bool {
 }
 
 #[cfg(test)]
-/// Shared canonical dispatch fixture for sibling client-boundary tests.
-///
-/// # Errors
-///
-/// Returns an error if the canonical fixture cannot be built.
-pub fn test_dispatch_fixture_parts() -> Result<
-    (
-        TeamPermanentTransferSourceDispatchRequest,
-        TeamPermanentTransferSourceDispatchRecordWire,
-    ),
-    Box<dyn std::error::Error>,
-> {
-    tests::dispatch_fixture_parts()
-}
-
-#[cfg(test)]
 mod tests {
     use base64::Engine;
-    use forge_backend::{HomeTransferSourceRecordParts, HomeTransferSourceState};
     use forge_domain::{
         AuthenticatedPrincipal, HomeTransferSourceBinding, HomeTransferSourceScope,
         HomeTransferSourceSubject, HomeTransferSourceWitness, WorkspaceRevision,
     };
+    use forge_wire::{HomeTransferSourceRecordParts, HomeTransferSourceState};
     use heterarchy_orchestration_operations::{
         OperationalActor, TeamPermanentTransferSourceDispatchCommand,
         TeamPermanentTransferSourceWireIdentity, WorkspaceProjectScope,
@@ -1030,7 +1014,7 @@ mod tests {
             wire_identity,
         )?;
         let source_request_envelope =
-            forge_backend::encode_home_transfer_source_request(&source_request)?;
+            forge_wire::encode_home_transfer_source_request(&source_request)?;
         let dispatch = TeamPermanentTransferSourceDispatchRecordWire {
             workspace_id: id(100),
             preparation_id: id(105),
@@ -1071,14 +1055,6 @@ mod tests {
             source_request,
             dispatch,
         })
-    }
-
-    pub(super) fn dispatch_fixture_parts() -> TestResult<(
-        TeamPermanentTransferSourceDispatchRequest,
-        TeamPermanentTransferSourceDispatchRecordWire,
-    )> {
-        let fixture = fixture()?;
-        Ok((fixture.request, fixture.dispatch))
     }
 
     fn workspace_id() -> WorkspaceId {

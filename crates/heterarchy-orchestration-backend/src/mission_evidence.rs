@@ -7,12 +7,12 @@ use axum::extract::DefaultBodyLimit;
 use axum::extract::{Path, State};
 use axum::routing::post;
 use axum::{Extension, Json, Router};
-use forge_backend::ForgeHttpClient;
-use forge_control::ResolvedWorkspaceScope;
 use forge_domain::{
     AuthenticatedPrincipal, EvaluationManifestProposal, EvaluationRegisteredManifest,
     EvaluationT1CoverageCut,
 };
+use forge_wire::ForgeHttpClient;
+use forge_wire::ResolvedWorkspaceScope;
 use heterarchy_orchestration_operations::mission_evidence::{
     MissionEvidenceIdentityPendingReason, MissionEvidenceIdentityResolution,
     MissionEvidenceManifestBindingOutcome, MissionEvidenceManifestBindingRecord,

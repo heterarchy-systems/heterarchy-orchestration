@@ -4,7 +4,7 @@
 //! receipt remains an absent legacy/unsealed observation; only a found record
 //! with an exact echoed selector can be projected further by the host.
 
-use forge_backend::ops::{CommandOp, ScopeDto};
+use forge_wire::ops::{CommandOp, ScopeDto};
 use std::collections::BTreeSet;
 
 use base64::Engine as _;
@@ -2588,7 +2588,7 @@ fn is_prefixed_or_hex_digest(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use forge_backend::ops::{LocatorDto, ScopeDto};
+    use forge_wire::ops::{LocatorDto, ScopeDto};
 
     fn request() -> DagNodeReceiptGetRequest {
         DagNodeReceiptGetRequest {

@@ -5,17 +5,15 @@ use hyper::StatusCode;
 use hyper::header::HeaderValue;
 use uuid::Uuid;
 
-use heterarchy_orchestration_backend::client::{
-    ClientError, OrchestrationHttpClient, ReadbackTarget,
-};
 use heterarchy_orchestration_backend::wire::leadership::LeadershipQueryRequest;
 use heterarchy_orchestration_backend::wire::profiles::WorkspaceProfilesQueryRequest;
 use heterarchy_orchestration_backend::wire::team_commands::{
     TeamExpansionSlotV2Request, TeamJoinV2Request, TeamMutationReaderV2Wire, TeamMutationV2Response,
 };
 use heterarchy_orchestration_backend::wire::team_expansion as wire;
-use heterarchy_orchestration_backend::wire::team_expansion_v2 as wire_v2;
+use heterarchy_orchestration_backend::wire::team_expansion_v3 as wire_v3;
 use heterarchy_orchestration_backend::wire::teams::{TeamGetQueryRequest, TeamListQueryRequest};
+use heterarchy_orchestration_client::{ClientError, OrchestrationHttpClient, ReadbackTarget};
 
 use super::{ForgeHost, MemberTarget, ReadyFixtureMember, TestResult, assert_ready_profile_member};
 
@@ -669,54 +667,81 @@ async fn approve_pending_anchor(
     target: &ReadyFixtureMember,
     request_receipt: &wire::TeamExpansionRequestReceiptWire,
 ) -> TestResult<wire::TeamExpansionDecisionReceiptWire> {
-    assert_fresh_v1_approval_is_denied(context, actors, coordinates, request_receipt).await?;
-    assert_team_leader_v2_approval_is_denied(context, actors, coordinates, target, request_receipt)
-        .await?;
-    record_v2_approval_and_readback(context, actors, coordinates, target, request_receipt).await
-}
-
-async fn assert_fresh_v1_approval_is_denied(
-    context: &TeamExpansionFlowContext<'_>,
-    actors: &ExpansionActors,
-    coordinates: TeamCoordinates,
-    request_receipt: &wire::TeamExpansionRequestReceiptWire,
-) -> TestResult {
-    let unsupported_v1_approval = decision_intent(
+    assert_retired_v1_decide_and_v2_routes_are_rejected(
         context,
-        &actors.workspace_orchestrator,
+        actors,
         coordinates,
+        target,
         request_receipt,
-        Uuid::now_v7(),
-    );
-    assert_conflict(
-        &context
-            .client
-            .mutate_team_expansion(context.bearer, &unsupported_v1_approval)
-            .await,
-        "fresh V1 approval without a slot plan",
-    )?;
-    assert!(
-        read_expansion(
-            context,
-            &unsupported_v1_approval,
-            &actors.workspace_orchestrator,
-            "fresh V1 approval exact no-write readback",
-        )
-        .await?
-        .is_none(),
-        "V1 approval without an exact target plan created a decision"
-    );
-    Ok(())
+    )
+    .await?;
+    assert_team_leader_v3_approval_is_denied(context, actors, coordinates, target, request_receipt)
+        .await?;
+    record_v3_approval_and_readback(context, actors, coordinates, target, request_receipt).await
 }
 
-async fn assert_team_leader_v2_approval_is_denied(
+async fn assert_retired_v1_decide_and_v2_routes_are_rejected(
     context: &TeamExpansionFlowContext<'_>,
     actors: &ExpansionActors,
     coordinates: TeamCoordinates,
     target: &ReadyFixtureMember,
     request_receipt: &wire::TeamExpansionRequestReceiptWire,
 ) -> TestResult {
-    let unauthorized = decision_v2_intent(
+    let legacy_v1_decide = serde_json::json!({
+        "actor": &actors.workspace_orchestrator,
+        "action": {
+            "type": "decide",
+            "command": {
+                "teamId": context.team_id,
+                "requestId": request_receipt.request_id,
+                "decisionId": Uuid::now_v7(),
+                "expectedTeamRevision": coordinates.team_revision,
+                "expectedCapacityRevision": coordinates.capacity_revision,
+                "expectedLeadershipRevision": context.workspace_leadership_revision,
+                "expectedRequesterLeadershipRevision": request_receipt.requester_leadership_revision,
+                "decision": { "type": "approve", "approved_count": 1 }
+            }
+        }
+    });
+    let v1_path = format!(
+        "/internal/v1/workspaces/{}/teams/expansion",
+        actors.workspace_orchestrator.scope.workspace_id
+    );
+    let (v1_status, _) = super::raw_post_json(
+        context.backend_address,
+        &v1_path,
+        context.bearer,
+        &legacy_v1_decide,
+    )
+    .await?;
+    assert_eq!(v1_status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let v2_path = format!(
+        "/internal/v2/workspaces/{}/teams/expansion/decide",
+        actors.workspace_orchestrator.scope.workspace_id
+    );
+    let (v2_status, _) = super::raw_post_json(
+        context.backend_address,
+        &v2_path,
+        context.bearer,
+        &serde_json::json!({
+            "actor": &actors.workspace_orchestrator,
+            "targetProfileId": target.profile_id,
+        }),
+    )
+    .await?;
+    assert_eq!(v2_status, StatusCode::NOT_FOUND);
+    Ok(())
+}
+
+async fn assert_team_leader_v3_approval_is_denied(
+    context: &TeamExpansionFlowContext<'_>,
+    actors: &ExpansionActors,
+    coordinates: TeamCoordinates,
+    target: &ReadyFixtureMember,
+    request_receipt: &wire::TeamExpansionRequestReceiptWire,
+) -> TestResult {
+    let unauthorized = decision_v3_intent(
         context,
         &actors.team_leader,
         coordinates,
@@ -727,32 +752,32 @@ async fn assert_team_leader_v2_approval_is_denied(
     assert_conflict(
         &context
             .client
-            .mutate_team_expansion_decision_v2(context.bearer, &unauthorized)
+            .mutate_team_expansion_decision_v3(context.bearer, &unauthorized)
             .await,
-        "Team Leader V2 approval attempt",
+        "Team Leader V3 approval attempt",
     )?;
-    let readback = read_decision_v2(
+    let readback = read_decision_v3(
         context,
         &unauthorized,
         &actors.team_leader,
-        "TeamExpansion denied Team Leader V2 approval exact no-write readback",
+        "TeamExpansion denied Team Leader V3 approval exact no-write readback",
     )
     .await?;
     assert!(
         readback.is_none(),
-        "unauthorized V2 approval created a durable decision"
+        "unauthorized V3 approval created a durable decision"
     );
     Ok(())
 }
 
-async fn record_v2_approval_and_readback(
+async fn record_v3_approval_and_readback(
     context: &TeamExpansionFlowContext<'_>,
     actors: &ExpansionActors,
     coordinates: TeamCoordinates,
     target: &ReadyFixtureMember,
     request_receipt: &wire::TeamExpansionRequestReceiptWire,
 ) -> TestResult<wire::TeamExpansionDecisionReceiptWire> {
-    let approval = decision_v2_intent(
+    let approval = decision_v3_intent(
         context,
         &actors.workspace_orchestrator,
         coordinates,
@@ -762,12 +787,12 @@ async fn record_v2_approval_and_readback(
     );
     let response = stage_result(
         &format!(
-            "TeamExpansion Orchestrator V2 approval mutation decision_id={}",
+            "TeamExpansion Orchestrator V3 approval mutation decision_id={}",
             approval.command.decision_id
         ),
         context
             .client
-            .mutate_team_expansion_decision_v2(context.bearer, &approval)
+            .mutate_team_expansion_decision_v3(context.bearer, &approval)
             .await,
     )?;
     assert_eq!(response.request, approval);
@@ -787,10 +812,10 @@ async fn record_v2_approval_and_readback(
     );
 
     let replay = stage_result(
-        "TeamExpansion exact V2 decision replay with frozen target plan",
+        "TeamExpansion exact V3 decision replay with frozen target plan",
         context
             .client
-            .mutate_team_expansion_decision_v2(context.bearer, &approval)
+            .mutate_team_expansion_decision_v3(context.bearer, &approval)
             .await,
     )?;
     assert_eq!(replay.request, approval);
@@ -804,14 +829,14 @@ async fn record_v2_approval_and_readback(
         context.workspace_leader,
     );
 
-    let stored = read_decision_v2(
+    let stored = read_decision_v3(
         context,
         &approval,
         &actors.workspace_orchestrator,
-        "TeamExpansion exact V2 target-plan decision readback",
+        "TeamExpansion exact V3 target-plan decision readback",
     )
     .await?;
-    let stored = stored.ok_or("approved V2 decision readback is absent")?;
+    let stored = stored.ok_or("approved V3 decision readback is absent")?;
     assert_eq!(stored.slot_plan, approval.slot_plan);
     assert_eq!(stored.decision, pending);
     assert_pending_anchor(
@@ -898,39 +923,15 @@ async fn finalize_anchor_and_check_lock(
     Ok(*finalized)
 }
 
-fn decision_intent(
-    context: &TeamExpansionFlowContext<'_>,
-    actor: &wire::TeamExpansionActorWire,
-    coordinates: TeamCoordinates,
-    request: &wire::TeamExpansionRequestReceiptWire,
-    decision_id: Uuid,
-) -> wire::TeamExpansionMutationRequest {
-    wire::TeamExpansionMutationRequest {
-        actor: actor.clone(),
-        action: wire::TeamExpansionMutationActionWire::Decide {
-            command: wire::TeamExpansionDecisionAction {
-                team_id: context.team_id,
-                request_id: request.request_id,
-                decision_id,
-                expected_team_revision: coordinates.team_revision,
-                expected_capacity_revision: coordinates.capacity_revision,
-                expected_leadership_revision: context.workspace_leadership_revision,
-                expected_requester_leadership_revision: request.requester_leadership_revision,
-                decision: wire::TeamExpansionDecisionWire::Approve { approved_count: 1 },
-            },
-        },
-    }
-}
-
-fn decision_v2_intent(
+fn decision_v3_intent(
     context: &TeamExpansionFlowContext<'_>,
     actor: &wire::TeamExpansionActorWire,
     coordinates: TeamCoordinates,
     request: &wire::TeamExpansionRequestReceiptWire,
     target: &ReadyFixtureMember,
     decision_id: Uuid,
-) -> wire_v2::TeamExpansionDecisionV2Request {
-    wire_v2::TeamExpansionDecisionV2Request {
+) -> wire_v3::TeamExpansionDecisionV3Request {
+    wire_v3::TeamExpansionDecisionV3Request {
         actor: actor.clone(),
         command: wire::TeamExpansionDecisionAction {
             team_id: context.team_id,
@@ -942,9 +943,9 @@ fn decision_v2_intent(
             expected_requester_leadership_revision: request.requester_leadership_revision,
             decision: wire::TeamExpansionDecisionWire::Approve { approved_count: 1 },
         },
-        slot_plan: vec![wire_v2::TeamExpansionApprovalSlotV2Wire {
+        slot_plan: vec![wire_v3::TeamExpansionApprovalSlotV3Wire {
             ordinal: 0,
-            target: wire_v2::TeamExpansionApprovalTargetV2Wire {
+            target: wire_v3::TeamExpansionApprovalTargetV3Wire::ExistingWorkspaceProfile {
                 profile_id: target.profile_id,
                 // Profile-backed registration uses the stable participant ID
                 // as the WorkspaceParticipation ID. The owner validates this
@@ -1426,13 +1427,13 @@ async fn read_expansion(
     Ok(response.result)
 }
 
-async fn read_decision_v2(
+async fn read_decision_v3(
     context: &TeamExpansionFlowContext<'_>,
-    intent: &wire_v2::TeamExpansionDecisionV2Request,
+    intent: &wire_v3::TeamExpansionDecisionV3Request,
     current_actor: &wire::TeamExpansionActorWire,
     stage: &str,
-) -> TestResult<Option<wire_v2::TeamExpansionDecisionV2ReceiptWire>> {
-    let request = wire_v2::TeamExpansionDecisionV2ReadbackRequest {
+) -> TestResult<Option<wire_v3::TeamExpansionDecisionV3ReceiptWire>> {
+    let request = wire_v3::TeamExpansionDecisionV3ReadbackRequest {
         intent: intent.clone(),
         current_actor: current_actor.clone(),
     };
@@ -1440,7 +1441,7 @@ async fn read_decision_v2(
         stage,
         context
             .client
-            .team_expansion_decision_v2_readback(context.bearer, &request)
+            .team_expansion_decision_v3_readback(context.bearer, &request)
             .await,
     )?;
     assert_eq!(response.request, request);

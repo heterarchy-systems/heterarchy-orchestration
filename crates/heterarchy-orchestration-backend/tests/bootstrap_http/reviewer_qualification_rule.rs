@@ -2,7 +2,6 @@
 
 use forge_domain::{AgentSessionId, AuthenticatedPrincipal, DirectTokenId, TimestampMillis};
 use heterarchy_orchestration_auth::{McpTokenIssueRequest, McpTokenLabel, McpTokenRuntime};
-use heterarchy_orchestration_backend::client::{ClientError, OrchestrationHttpClient};
 use heterarchy_orchestration_backend::wire::WorkspaceQueryScope;
 use heterarchy_orchestration_backend::wire::reviewer_qualification_rule::{
     ActualRuntimeFactWire, EvidenceOwnerNamespaceWire, EvidenceSourceOwnerWire,
@@ -12,6 +11,7 @@ use heterarchy_orchestration_backend::wire::reviewer_qualification_rule::{
     ReviewerQualificationRuleStateWire, RuntimeFactDigestWire, RuntimeFactPredicateWire,
 };
 use heterarchy_orchestration_backend::wire::{AgentSessionCloseRequest, AgentSessionOpenRequest};
+use heterarchy_orchestration_client::{ClientError, OrchestrationHttpClient};
 use hyper::StatusCode;
 use hyper::header::HeaderValue;
 use uuid::Uuid;

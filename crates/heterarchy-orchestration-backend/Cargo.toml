@@ -8,10 +8,14 @@ publish = false
 [dependencies]
 axum.workspace = true
 base64.workspace = true
+blake3.workspace = true
 futures-core = { version = "=0.3.34", default-features = false }
-forge-backend = { path = "../../../heterarchy-forge/crates/forge-backend" }
-forge-control = { path = "../../../heterarchy-forge/crates/forge-control" }
 forge-domain = { path = "../../../heterarchy-forge/crates/forge-domain" }
+forge-wire = { path = "../../../heterarchy-forge/crates/forge-wire" }
+heterarchy-contracts = { path = "../heterarchy-contracts" }
+heterarchy-dag-engine = { path = "../heterarchy-dag-engine" }
+heterarchy-discussion-engine = { path = "../heterarchy-discussion-engine" }
+heterarchy-execution-substrate = { path = "../heterarchy-execution-substrate" }
 heterarchy-orchestration-auth = { path = "../heterarchy-orchestration-auth" }
 heterarchy-orchestration-sessions = { path = "../heterarchy-orchestration-sessions" }
 heterarchy-orchestration-operations = { path = "../heterarchy-orchestration-operations" }
@@ -34,7 +38,11 @@ uuid.workspace = true
 
 [dev-dependencies]
 agent-broker-client = { path = "../../../heterarchy-broker/crates/agent-broker-client", features = ["async"] }
+heterarchy-discussion-engine = { path = "../heterarchy-discussion-engine", features = ["test-support"] }
+heterarchy-orchestration-client = { path = "../heterarchy-orchestration-client" }
 rcgen = "0.14.8"
+forge-backend = { path = "../../../heterarchy-forge/crates/forge-backend" }
+forge-control = { path = "../../../heterarchy-forge/crates/forge-control" }
 forge-execution = { path = "../../../heterarchy-forge/crates/forge-execution" }
 forge-persistence = { path = "../../../heterarchy-forge/crates/forge-persistence" }
 forge-workspace = { path = "../../../heterarchy-forge/crates/forge-workspace" }

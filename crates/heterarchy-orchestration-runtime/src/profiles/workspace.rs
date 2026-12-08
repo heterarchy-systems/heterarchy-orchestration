@@ -239,14 +239,14 @@ mod tests {
     }
 
     fn seed_participation(
-        connection: &rusqlite::Connection,
+        connection: &heterarchy_orchestration_operations::pg_db::Connection,
         seed: ParticipationSeed,
-    ) -> Result<(), rusqlite::Error> {
+    ) -> Result<(), heterarchy_orchestration_operations::pg_db::Error> {
         connection.execute(
             "INSERT INTO ops_workspace_participations(
                 workspace_id,agent_profile_id,participation_id,created_at_ms,revision
              ) VALUES(?1,?2,?3,10,1)",
-            rusqlite::params![
+            heterarchy_orchestration_operations::pg_db::params![
                 seed.workspace_id.as_bytes(),
                 seed.profile_id.as_bytes(),
                 seed.participation_id.as_bytes(),
@@ -257,7 +257,7 @@ mod tests {
                 workspace_id,participant_id,session_id,principal_kind,principal_id,
                 display_name,declared_role,transport_kind,membership_revision,created_at_ms
              ) VALUES(?1,?2,?3,1,?4,'projection member','researcher',2,1,10)",
-            rusqlite::params![
+            heterarchy_orchestration_operations::pg_db::params![
                 seed.workspace_id.as_bytes(),
                 seed.participant_id.as_bytes(),
                 seed.session_id.as_bytes(),
@@ -270,7 +270,7 @@ mod tests {
                 profile_mapping_request_id,session_id,session_revision,participant_id,
                 participant_membership_revision,mapped_at_ms
              ) VALUES(?1,?2,?3,?4,?5,?1,?6,1,?7,1,10)",
-            rusqlite::params![
+            heterarchy_orchestration_operations::pg_db::params![
                 seed.request_id.as_bytes(),
                 seed.workspace_id.as_bytes(),
                 seed.participation_id.as_bytes(),
@@ -307,7 +307,9 @@ mod tests {
         let participant_id = Uuid::from_u128(0xA204);
         let session_id = Uuid::from_u128(0xA205);
         let mapping_request_id = Uuid::from_u128(0xA206);
-        let seed = rusqlite::Connection::open(root.0.join("agent-operations.sqlite3"))?;
+        let seed = heterarchy_orchestration_operations::pg_db::Connection::open_postgres(
+            runtime.database_url(),
+        )?;
         seed_participation(
             &seed,
             ParticipationSeed {
@@ -340,7 +342,9 @@ mod tests {
         );
 
         let missing_profile_id = Uuid::from_u128(0xA208);
-        let seed = rusqlite::Connection::open(root.0.join("agent-operations.sqlite3"))?;
+        let seed = heterarchy_orchestration_operations::pg_db::Connection::open_postgres(
+            runtime.database_url(),
+        )?;
         seed_participation(
             &seed,
             ParticipationSeed {
@@ -410,7 +414,9 @@ mod tests {
             &first
         };
 
-        let seed = rusqlite::Connection::open(root.0.join("agent-operations.sqlite3"))?;
+        let seed = heterarchy_orchestration_operations::pg_db::Connection::open_postgres(
+            runtime.database_url(),
+        )?;
         seed_participation(
             &seed,
             ParticipationSeed {

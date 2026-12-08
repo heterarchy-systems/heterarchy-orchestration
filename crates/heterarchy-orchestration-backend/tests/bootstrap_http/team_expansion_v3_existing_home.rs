@@ -12,7 +12,6 @@ use hyper::StatusCode;
 use hyper::header::HeaderValue;
 use uuid::Uuid;
 
-use heterarchy_orchestration_backend::client::{ClientError, OrchestrationHttpClient};
 use heterarchy_orchestration_backend::wire::leadership::LeadershipQueryRequest;
 use heterarchy_orchestration_backend::wire::leadership_lifecycle::{
     LeadershipAdvanceRequest, LeadershipLifecycleTarget,
@@ -24,10 +23,10 @@ use heterarchy_orchestration_backend::wire::participation::{
 use heterarchy_orchestration_backend::wire::profiles::WorkspaceProfilesQueryRequest;
 use heterarchy_orchestration_backend::wire::team_expansion as expansion_wire;
 use heterarchy_orchestration_backend::wire::team_expansion;
-use heterarchy_orchestration_backend::wire::team_expansion_v2 as v2_wire;
 use heterarchy_orchestration_backend::wire::team_expansion_v3 as v3_wire;
 use heterarchy_orchestration_backend::wire::team_permanent_transfer as transfer_wire;
 use heterarchy_orchestration_backend::wire::teams::{TeamGetQueryRequest, TeamListQueryRequest};
+use heterarchy_orchestration_client::{ClientError, OrchestrationHttpClient};
 
 use super::{ForgeHost, MemberTarget, ReadyFixtureMember, TestResult, assert_ready_profile_member};
 
@@ -863,15 +862,11 @@ async fn approve_and_read_exact_v3(
         Err(
             ClientError::ReadbackRequired {
                 readback:
-                    heterarchy_orchestration_backend::client::ReadbackTarget::TeamExpansionDecisionV3(
-                        original,
-                    ),
+                    heterarchy_orchestration_client::ReadbackTarget::TeamExpansionDecisionV3(original),
             }
             | ClientError::UnknownOutcome {
                 readback:
-                    heterarchy_orchestration_backend::client::ReadbackTarget::TeamExpansionDecisionV3(
-                        original,
-                    ),
+                    heterarchy_orchestration_client::ReadbackTarget::TeamExpansionDecisionV3(original),
             },
         ) if original.as_ref() == intent => None,
         Err(error) => return Err(format!("v3 approval mutation failed: {error:?}").into()),
@@ -907,42 +902,24 @@ async fn assert_v2_downgrade_is_rejected(
     v3_intent: &v3_wire::TeamExpansionDecisionV3Request,
     v3_receipt: &v3_wire::TeamExpansionDecisionV3ReceiptWire,
 ) -> TestResult {
-    let v3_wire::TeamExpansionApprovalTargetV3Wire::ExistingHomeTransfer {
-        profile_id,
-        participation_id,
-        ..
-    } = v3_intent.slot_plan[0].target
-    else {
-        return Err("v2 downgrade fixture is not a Home transfer".into());
-    };
-    let downgrade = v2_wire::TeamExpansionDecisionV2Request {
-        actor: v3_intent.actor.clone(),
-        command: v3_intent.command.clone(),
-        slot_plan: vec![v2_wire::TeamExpansionApprovalSlotV2Wire {
-            ordinal: 0,
-            target: v2_wire::TeamExpansionApprovalTargetV2Wire {
-                profile_id,
-                participation_id,
-            },
-        }],
-    };
-    let mutation = context
-        .client
-        .mutate_team_expansion_decision_v2(context.bearer, &downgrade)
-        .await;
-    expect_conflict(&mutation, "v2 downgrade of a v3 Home approval")?;
-
-    let readback = context
-        .client
-        .team_expansion_decision_v2_readback(
+    let ws = v3_intent.actor.scope.workspace_id;
+    for path in [
+        format!("/internal/v2/workspaces/{ws}/teams/expansion/decide"),
+        format!("/internal/v2/workspaces/{ws}/teams/expansion/readback"),
+    ] {
+        let (status, _) = super::raw_post_json(
+            context.backend_address,
+            &path,
             context.bearer,
-            &v2_wire::TeamExpansionDecisionV2ReadbackRequest {
-                intent: downgrade,
-                current_actor: actor(context, context.workspace_leader),
-            },
+            &serde_json::json!({}),
         )
-        .await;
-    expect_conflict(&readback, "v2 readback of a v3 Home approval")?;
+        .await?;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "retired v2 route {path} must return 404"
+        );
+    }
 
     let exact = read_v3_exact(context, v3_intent).await?;
     assert_eq!(exact, *v3_receipt);

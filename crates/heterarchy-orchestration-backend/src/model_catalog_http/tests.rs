@@ -10,7 +10,7 @@ use heterarchy_orchestration_auth::{
     McpTokenCatalog, McpTokenIssueRequest, McpTokenLabel, McpTokenService, McpTokenWorker,
 };
 use heterarchy_orchestration_runtime::execution_supervisor::RunnerProvider;
-use heterarchy_orchestration_runtime::swarm_autonomous::model_catalog::{
+use heterarchy_orchestration_runtime::dag_run_autonomous::model_catalog::{
     BUNDLED_MODEL_CATALOG_TOML, CatalogSource, ModelCatalogStore, SUPPORTED_RUNNER_EFFORTS,
 };
 use heterarchy_orchestration_runtime::{OrchestrationRuntime, access::OperatorPolicy};

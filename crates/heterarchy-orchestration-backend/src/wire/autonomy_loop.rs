@@ -885,7 +885,7 @@ pub struct PurgeExecutionSnapshotsRequest {
     #[serde(default)]
     pub snapshot_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub swarm_run_id: Option<String>,
+    pub dag_run_id: Option<String>,
 }
 
 /// Response body for `POST /internal/v1/workspaces/{workspace_id}/execution-snapshots/purge`.

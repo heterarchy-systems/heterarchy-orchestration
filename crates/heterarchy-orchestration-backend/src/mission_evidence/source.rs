@@ -1,11 +1,6 @@
 //! Source adapter for the configured Forge evaluation-evidence HTTP owner.
 
 use crate::wire::mission_evidence::MissionEvidencePendingReasonWire;
-use forge_backend::client::ForgeHttpEvaluationEvidenceError;
-use forge_backend::{ForgeHttpClient, ops::evaluation_evidence::wire as source_wire};
-use forge_control::{
-    EvaluationEvidenceOperation, EvaluationEvidenceRequest, ResolvedWorkspaceScope,
-};
 use forge_domain::{
     AgentAssignmentId, AgentAssignmentRevision, AgentInstanceId, AgentSessionId,
     EvaluationAdmissionTiming, EvaluationClockUncertainty, EvaluationCoverageUnknownReason,
@@ -17,6 +12,9 @@ use forge_domain::{
     EvaluationSourceSequence, EvaluationSubmissionReceipt, EvaluationT1CloseRequest,
     EvaluationT1Coverage, EvaluationT1CoverageCut, EvaluationT1CoverageMember, TimestampMillis,
 };
+use forge_wire::client::ForgeHttpEvaluationEvidenceError;
+use forge_wire::{EvaluationEvidenceOperation, EvaluationEvidenceRequest, ResolvedWorkspaceScope};
+use forge_wire::{ForgeHttpClient, ops::evaluation_evidence::wire as source_wire};
 use heterarchy_orchestration_runtime::RuntimeError;
 
 use crate::{ApiError, BackendState};

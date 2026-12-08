@@ -1,5 +1,5 @@
 //! Shared secret-safe argument parsing, bounded file I/O, and loopback client
-//! bootstrap helpers for the `profile`, `swarm`, and `autonomy` CLI subcommands.
+//! bootstrap helpers for the `profile` and `autonomy` CLI subcommands.
 //!
 //! Raw bearer tokens are never accepted on `argv`, never echoed in error
 //! messages, and redacted from `Debug` representations.
@@ -29,10 +29,6 @@ pub const BEARER_FILE_ENV: &str = "HETERARCHY_ORCHESTRATION_BEARER_FILE";
 pub const BACKEND_ADDR_ENV: &str = "HETERARCHY_ORCHESTRATION_BACKEND_ADDR";
 /// Environment variable supplying the active Workspace UUID for spawned workers when `--workspace-id` is omitted.
 pub const WORKSPACE_ID_ENV: &str = "HETERARCHY_WORKSPACE_ID";
-/// Environment variable supplying the active Swarm run UUID for spawned workers when `--swarm-run-id` is omitted.
-pub const SWARM_RUN_ID_ENV: &str = "HETERARCHY_SWARM_RUN_ID";
-/// Environment variable supplying the active Swarm member UUID for spawned workers when member flags are omitted.
-pub const SWARM_MEMBER_ID_ENV: &str = "HETERARCHY_SWARM_MEMBER_ID";
 /// Default loopback backend listener address.
 pub const DEFAULT_BACKEND_ADDR: &str = "127.0.0.1:8798";
 /// Hard upper bound (`4 KiB`) when reading a bearer token file.
@@ -559,7 +555,7 @@ pub(crate) fn parse_principal_kind_flag(raw: &str) -> Result<&'static str, CliSu
     }
 }
 
-/// Shared flag accumulator for [`ExecutionPreferenceWire`] across `profile` and `swarm model-switch` CLIs.
+/// Shared flag accumulator for [`ExecutionPreferenceWire`] across `profile` CLI subcommands.
 #[derive(Default)]
 pub(crate) struct ExecutionPreferenceFlagBuilder {
     pub(crate) cli_engine: Option<String>,
@@ -659,21 +655,5 @@ impl ExecutionPreferenceFlagBuilder {
                 execution_preference: None,
             })
         }
-    }
-
-    pub(crate) fn into_required_preference(
-        self,
-    ) -> Result<ExecutionPreferenceWire, CliSupportError> {
-        let cli_engine = self.cli_engine.ok_or(CliSupportError::InvalidArguments)?;
-        let preferred_model = self
-            .preferred_model
-            .ok_or(CliSupportError::InvalidArguments)?;
-        Ok(ExecutionPreferenceWire {
-            cli_engine,
-            preferred_model,
-            preferred_reasoning: self.preferred_reasoning,
-            capabilities: self.capabilities,
-            role_prompt_digest_hex: self.role_prompt_digest_hex,
-        })
     }
 }

@@ -10,30 +10,33 @@ pub(crate) use departure::HandoffTargetSelector;
 mod home_transfer;
 mod membership;
 #[cfg_attr(not(test), allow(dead_code))]
-mod swarm_bridge;
+mod dag_run_bridge;
 pub(crate) use home_transfer::ConfiguredHomeTransferSource;
 #[allow(unused_imports)]
-pub(crate) use swarm_bridge::{
-    ForgeAutonomyOutboxPageInput, ForgeSwarmCaptureInput, ForgeSwarmConvergeBridgeOutcome,
-    ForgeSwarmConvergeInput, ForgeSwarmHybridMaterializeBridgeOutcome,
-    ForgeSwarmHybridMaterializeInput, ForgeSwarmProvisionInput, ForgeSwarmPurgeInput,
-    ForgeSwarmSettleBridgeOutcome, ForgeSwarmSettleInput, ForgeSwarmWorkspaceProvisioned,
+pub(crate) use dag_run_bridge::{
+    ForgeAutonomyOutboxPageInput, ForgeDagRunCaptureInput, ForgeDagRunConvergeBridgeOutcome,
+    ForgeDagRunConvergeInput, ForgeDagRunProvisionInput, ForgeDagRunPurgeInput,
+    ForgeDagRunSettleBridgeOutcome, ForgeDagRunSettleInput, ForgeDagRunWorkspaceProvisioned,
 };
 
-use forge_backend::{ForgeHttpClientError, ForgeHttpServiceCode};
-use forge_control::{
-    AgentOperationsExportRequest, AgentOperationsFreezeReadRequest, ControlClientError,
-    CoordinatorActorRequest, ForgeControlClient,
+#[cfg(test)]
+use forge_control::{ControlClientError, CoordinatorActorRequest, ForgeControlClient};
+use forge_domain::{ActivityCoordinatorActor, AuthenticatedPrincipal};
+#[cfg(test)]
+use forge_domain::{ActivityId, TimestampMillis};
+use forge_wire::control::{
+    AgentOperationsExportRequest, AgentOperationsFreezeReadRequest, EffectFactOutboxReadRequest,
+    ResolvedWorkspaceScope,
 };
-use forge_domain::{ActivityCoordinatorActor, ActivityId, AuthenticatedPrincipal, TimestampMillis};
+#[cfg(test)]
+use forge_wire::control::{ControlErrorCode, ControlOperationOutcome};
+use forge_wire::{ForgeHttpClient, ForgeHttpClientError, ForgeHttpServiceCode, WorkspaceLocator};
 use heterarchy_orchestration_operations::{
     AgentOperationsExportCursor, AgentOperationsExportPage, AgentOperationsFreeze,
     MAX_WORKSPACE_AUTHORITY_SCOPES,
 };
 use heterarchy_orchestration_runtime::provisioning::AgentRequestSubmit;
 use thiserror::Error;
-
-use forge_control::{ControlErrorCode, ResolvedWorkspaceScope};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum CoordinatorAuthorityError {
@@ -60,7 +63,7 @@ pub struct CoordinatorAuthority {
             heterarchy_orchestration_operations::OperationsCatalog,
         >,
     >,
-    effect_facts: Option<forge_backend::ForgeHttpClient>,
+    effect_facts: Option<ForgeHttpClient>,
     home_transfer_source: Option<ConfiguredHomeTransferSource>,
 }
 
@@ -79,8 +82,21 @@ impl std::fmt::Debug for CoordinatorAuthority {
 
 #[derive(Debug, Clone)]
 enum SourceTransport {
-    Control { client: ForgeControlClient },
+    #[cfg(test)]
+    Control {
+        client: ForgeControlClient,
+    },
     Http(crate::forge_source::ForgeSourceHttpClient),
+}
+
+impl SourceTransport {
+    const fn is_http(&self) -> bool {
+        match self {
+            Self::Http(_) => true,
+            #[cfg(test)]
+            Self::Control { .. } => false,
+        }
+    }
 }
 
 impl CoordinatorAuthority {
@@ -138,6 +154,7 @@ impl CoordinatorAuthority {
                     .ok_or(CoordinatorAuthorityError::Stale)?;
                 Ok((actor, observation, target_agent))
             }
+            #[cfg(test)]
             SourceTransport::Control { .. } => {
                 let authority = self.clone();
                 control_job(permit, move || {
@@ -195,6 +212,7 @@ impl CoordinatorAuthority {
     /// # Errors
     /// Rejects more than 64 scopes, nil Workspace identities, or duplicate
     /// Workspace identities.
+    #[cfg(test)]
     pub fn new(
         control: ForgeControlClient,
         scopes: Vec<ResolvedWorkspaceScope>,
@@ -266,6 +284,7 @@ impl CoordinatorAuthority {
             .collect()
     }
 
+    #[cfg(test)]
     fn control(&self) -> Result<&ForgeControlClient, CoordinatorAuthorityError> {
         match &self.transport {
             SourceTransport::Control { client, .. } => Ok(client),
@@ -276,7 +295,7 @@ impl CoordinatorAuthority {
     /// Attach the existing destination/backend-pinned HTTP effect observation client.
     /// No alternate transport is selected when this client fails.
     #[must_use]
-    pub fn with_effect_facts(mut self, client: forge_backend::ForgeHttpClient) -> Self {
+    pub fn with_effect_facts(mut self, client: ForgeHttpClient) -> Self {
         self.effect_facts = Some(client);
         self
     }
@@ -287,9 +306,8 @@ impl CoordinatorAuthority {
     pub(crate) fn mission_evidence_source(
         &self,
         request: &crate::wire::WorkspaceQueryScope,
-    ) -> Result<(ResolvedWorkspaceScope, forge_backend::ForgeHttpClient), CoordinatorAuthorityError>
-    {
-        if !matches!(&self.transport, SourceTransport::Http(_)) {
+    ) -> Result<(ResolvedWorkspaceScope, ForgeHttpClient), CoordinatorAuthorityError> {
+        if !self.transport.is_http() {
             return Err(CoordinatorAuthorityError::Unavailable);
         }
         let trusted = self.trusted_scope(request)?;
@@ -304,9 +322,11 @@ impl CoordinatorAuthority {
     /// queries. Control-backed hosts return `None`: source reads stay
     /// fail-closed instead of switching transports.
     #[must_use]
+    #[cfg_attr(not(test), allow(clippy::unnecessary_wraps))]
     pub(crate) fn http_source(&self) -> Option<&crate::forge_source::ForgeSourceHttpClient> {
         match &self.transport {
             SourceTransport::Http(client) => Some(client),
+            #[cfg(test)]
             SourceTransport::Control { .. } => None,
         }
     }
@@ -317,7 +337,7 @@ impl CoordinatorAuthority {
         cursor: heterarchy_orchestration_operations::EffectFactConsumerProgress,
         permit: tokio::sync::OwnedSemaphorePermit,
     ) -> Result<
-        forge_backend::ops::effect_facts::wire::EffectFactOutboxResponse,
+        forge_wire::ops::effect_facts::wire::EffectFactOutboxResponse,
         CoordinatorAuthorityError,
     > {
         let _permit = permit;
@@ -330,7 +350,7 @@ impl CoordinatorAuthority {
             .as_ref()
             .ok_or(CoordinatorAuthorityError::Unavailable)?;
         client
-            .effect_fact_outbox(&forge_control::EffectFactOutboxReadRequest {
+            .effect_fact_outbox(&EffectFactOutboxReadRequest {
                 scope: trusted.clone(),
                 migration_id: cursor.migration_id(),
                 destination_id: cursor.destination_id(),
@@ -353,7 +373,7 @@ impl CoordinatorAuthority {
     ) -> Result<Option<AgentOperationsFreeze>, CoordinatorAuthorityError> {
         let _permit = permit;
         let trusted = self.trusted_scope(&scope)?;
-        if !matches!(&self.transport, SourceTransport::Http(_)) {
+        if !self.transport.is_http() {
             return Err(CoordinatorAuthorityError::Unavailable);
         }
         let client = self
@@ -385,7 +405,7 @@ impl CoordinatorAuthority {
     ) -> Result<AgentOperationsExportPage, CoordinatorAuthorityError> {
         let _permit = permit;
         let trusted = self.trusted_scope(&scope)?;
-        if !matches!(&self.transport, SourceTransport::Http(_)) {
+        if !self.transport.is_http() {
             return Err(CoordinatorAuthorityError::Unavailable);
         }
         let client = self
@@ -504,6 +524,7 @@ impl CoordinatorAuthority {
                     .await
                     .map_err(map_source_error)
             }
+            #[cfg(test)]
             SourceTransport::Control { .. } => {
                 let authority = self.clone();
                 control_job(permit, move || {
@@ -547,6 +568,7 @@ impl CoordinatorAuthority {
                     .await
                     .map_err(map_source_error)
             }
+            #[cfg(test)]
             SourceTransport::Control { .. } => {
                 let authority = self.clone();
                 control_job(permit, move || {
@@ -574,6 +596,7 @@ impl CoordinatorAuthority {
                     .await
                     .map_err(map_source_error)
             }
+            #[cfg(test)]
             SourceTransport::Control { .. } => {
                 let authority = self.clone();
                 control_job(permit, move || authority.resolve_workspace(&request)).await
@@ -611,6 +634,7 @@ impl CoordinatorAuthority {
                     _ => Err(CoordinatorAuthorityError::Denied),
                 }
             }
+            #[cfg(test)]
             SourceTransport::Control { .. } => {
                 let authority = self.clone();
                 control_job(permit, move || {
@@ -638,6 +662,7 @@ impl CoordinatorAuthority {
                     .ok_or(CoordinatorAuthorityError::Denied)?;
                 validate_actor(&command, principal, actor)
             }
+            #[cfg(test)]
             SourceTransport::Control { .. } => {
                 let authority = self.clone();
                 control_job(permit, move || authority.resolve(&command, principal)).await
@@ -652,6 +677,7 @@ impl CoordinatorAuthority {
     /// # Errors
     /// Rejects unconfigured Workspace routes, changed caller references,
     /// stale durable Location/Workspace revisions, and unavailable Forge.
+    #[cfg(test)]
     pub fn resolve_workspace(
         &self,
         request: &crate::wire::leadership::WorkspaceQueryScope,
@@ -659,6 +685,7 @@ impl CoordinatorAuthority {
         self.fresh_workspace(request).map(|_| ())
     }
 
+    #[cfg(test)]
     fn fresh_workspace(
         &self,
         request: &crate::wire::leadership::WorkspaceQueryScope,
@@ -686,6 +713,7 @@ impl CoordinatorAuthority {
     /// # Errors
     /// Rejects nil identities, stale source routing, closed/missing Activities,
     /// or unavailable control authority.
+    #[cfg(test)]
     pub fn authorize_activity(
         &self,
         request: &crate::wire::WorkspaceQueryScope,
@@ -717,6 +745,7 @@ impl CoordinatorAuthority {
     /// Returns `Denied` for an unconfigured/unregistered `Workspace` or
     /// missing/foreign actor identity, `Unavailable` for transport failure, and
     /// `Stale` for scope or Coordinator revision fences.
+    #[cfg(test)]
     pub fn resolve(
         &self,
         command: &AgentRequestSubmit,
@@ -741,7 +770,7 @@ fn parse_candidate_scope(
     request: &crate::wire::WorkspaceQueryScope,
 ) -> Option<(
     heterarchy_orchestration_operations::WorkspaceProjectScope,
-    forge_control::WorkspaceLocator,
+    WorkspaceLocator,
 )> {
     let candidate = heterarchy_orchestration_operations::WorkspaceProjectScope::new(
         request.workspace_id,
@@ -751,7 +780,7 @@ fn parse_candidate_scope(
         request.locator.clone(),
     )
     .ok()?;
-    let locator = forge_control::WorkspaceLocator::decode(candidate.locator()).ok()?;
+    let locator = WorkspaceLocator::decode(candidate.locator()).ok()?;
     if locator.location_id().into_uuid() != candidate.location_id()
         || locator.expected_revision().get() != candidate.location_revision()
     {
@@ -765,7 +794,7 @@ fn resolved_scope_from_project_scope(
 ) -> Result<ResolvedWorkspaceScope, CoordinatorAuthorityError> {
     let workspace_revision = forge_domain::WorkspaceRevision::new(scope.workspace_revision())
         .map_err(|_| CoordinatorAuthorityError::Unavailable)?;
-    let locator = forge_control::WorkspaceLocator::decode(scope.locator())
+    let locator = WorkspaceLocator::decode(scope.locator())
         .map_err(|_| CoordinatorAuthorityError::Unavailable)?;
     if locator.location_id().into_uuid() != scope.location_id()
         || locator.expected_revision().get() != scope.location_revision()
@@ -876,6 +905,7 @@ fn validate_scopes(scopes: &[ResolvedWorkspaceScope]) -> Result<(), CoordinatorA
     Ok(())
 }
 
+#[cfg(test)]
 async fn control_job<T, F>(
     permit: tokio::sync::OwnedSemaphorePermit,
     operation: F,
@@ -951,6 +981,7 @@ fn map_operations_source_error(error: ForgeHttpClientError) -> CoordinatorAuthor
     }
 }
 
+#[cfg(test)]
 fn map_control_error(error: ControlClientError) -> CoordinatorAuthorityError {
     match error {
         ControlClientError::QueueFull
@@ -963,14 +994,14 @@ fn map_control_error(error: ControlClientError) -> CoordinatorAuthorityError {
     }
 }
 
+#[cfg(test)]
 fn map_control_service(
     code: ControlErrorCode,
-    outcome: forge_control::ControlOperationOutcome,
+    outcome: ControlOperationOutcome,
 ) -> CoordinatorAuthorityError {
     if matches!(
         outcome,
-        forge_control::ControlOperationOutcome::Unknown
-            | forge_control::ControlOperationOutcome::CommittedButUnconfirmed
+        ControlOperationOutcome::Unknown | ControlOperationOutcome::CommittedButUnconfirmed
     ) {
         return CoordinatorAuthorityError::Unavailable;
     }
@@ -1003,8 +1034,8 @@ mod tests {
             ControlErrorCode::WorkspaceRevisionConflict,
         ] {
             for outcome in [
-                forge_control::ControlOperationOutcome::Unknown,
-                forge_control::ControlOperationOutcome::CommittedButUnconfirmed,
+                ControlOperationOutcome::Unknown,
+                ControlOperationOutcome::CommittedButUnconfirmed,
             ] {
                 assert_eq!(
                     map_control_service(code, outcome),
@@ -1015,7 +1046,7 @@ mod tests {
         assert_eq!(
             map_control_service(
                 ControlErrorCode::AgentConflict,
-                forge_control::ControlOperationOutcome::NotAdmitted
+                ControlOperationOutcome::NotAdmitted
             ),
             CoordinatorAuthorityError::Stale
         );
@@ -1149,7 +1180,7 @@ mod tests {
     > {
         let workspace_rev = forge_domain::WorkspaceRevision::new(workspace_revision)?;
         let location_rev = forge_domain::LocationRevision::new(location_revision)?;
-        let locator = forge_control::WorkspaceLocator::new(
+        let locator = WorkspaceLocator::new(
             forge_domain::LocationId::from_uuid(location_id),
             location_rev,
             std::path::Path::new("."),

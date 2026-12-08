@@ -185,7 +185,8 @@ where
     Option::<T>::deserialize(deserializer)
 }
 
-pub(crate) fn valid_actor(actor: &TemporaryDispatchLifecycleActorWire) -> bool {
+#[must_use]
+pub fn valid_actor(actor: &TemporaryDispatchLifecycleActorWire) -> bool {
     let scope = &actor.scope;
     !scope.workspace_id.is_nil()
         && !scope.location_id.is_nil()
@@ -198,7 +199,8 @@ pub(crate) fn valid_actor(actor: &TemporaryDispatchLifecycleActorWire) -> bool {
         && !actor.session_id.is_nil()
 }
 
-pub(crate) fn valid_mutation_request(request: &TemporaryDispatchLifecycleMutationRequest) -> bool {
+#[must_use]
+pub fn valid_mutation_request(request: &TemporaryDispatchLifecycleMutationRequest) -> bool {
     if !valid_actor(&request.actor) || request.request_id.is_nil() {
         return false;
     }
@@ -231,7 +233,8 @@ pub(crate) fn valid_mutation_request(request: &TemporaryDispatchLifecycleMutatio
     }
 }
 
-pub(crate) fn valid_readback_request(request: &TemporaryDispatchLifecycleReadbackRequest) -> bool {
+#[must_use]
+pub fn valid_readback_request(request: &TemporaryDispatchLifecycleReadbackRequest) -> bool {
     valid_mutation_request(&request.intent)
         && valid_actor(&request.current_actor)
         && request.current_actor.scope.workspace_id == request.intent.actor.scope.workspace_id
@@ -289,7 +292,8 @@ fn valid_reservation_receipt(receipt: &TemporaryDispatchReservationReceiptWire) 
         && valid_actor_receipt(&receipt.actor)
 }
 
-pub(crate) fn valid_mutation_response(
+#[must_use]
+pub fn valid_mutation_response(
     response: &TemporaryDispatchLifecycleMutationResponse,
     request: &TemporaryDispatchLifecycleMutationRequest,
 ) -> bool {
@@ -345,7 +349,8 @@ pub(crate) fn valid_mutation_response(
     }
 }
 
-pub(crate) fn valid_readback_response(
+#[must_use]
+pub fn valid_readback_response(
     response: &TemporaryDispatchLifecycleReadbackResponse,
     request: &TemporaryDispatchLifecycleReadbackRequest,
 ) -> bool {

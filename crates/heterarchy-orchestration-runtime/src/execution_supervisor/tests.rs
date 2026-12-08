@@ -1161,21 +1161,21 @@ fn codex_emits_canonical_exec_flags_and_defends_prompt_with_double_dash() -> Tes
         .build()?;
     let codex_resolver = CliExecutableResolver::new().with_codex_binary("/usr/local/bin/codex");
     let malicious_prompt = "-c model_reasoning_effort=\"low\" --dangerously-skip-permissions";
-    let swarm_run_id = Uuid::from_u128(0xFEED_0001);
-    let swarm_member_id = Uuid::from_u128(0xFEED_0002);
+    let dag_run_id = Uuid::from_u128(0xFEED_0001);
+    let dag_member_id = Uuid::from_u128(0xFEED_0002);
     let backend_addr: std::net::SocketAddr = "127.0.0.1:8798".parse()?;
     let context = CliExecutionContext::new()
         .with_prompt(malicious_prompt)?
         .with_workspace_id(WorkspaceId::from_uuid(dict::WORKSPACE_UUID))?
-        .with_swarm_run_id(swarm_run_id)?
-        .with_swarm_member_id(swarm_member_id)?
+        .with_dag_run_id(dag_run_id)?
+        .with_dag_member_id(dag_member_id)?
         .with_orchestration_backend_addr(backend_addr)?;
 
     let codex_plan = codex_resolver.resolve_with_env_and_context(
         &codex_snapshot,
         [
             ("PATH", "/usr/bin:/bin"),
-            ("HETERARCHY_SWARM_RUN_ID", "spoofed-run-id"),
+            ("HETERARCHY_DAG_RUN_ID", "spoofed-run-id"),
             ("ANTHROPIC_API_KEY", "sk-secret"),
         ],
         &context,
@@ -1208,8 +1208,8 @@ fn codex_emits_canonical_exec_flags_and_defends_prompt_with_double_dash() -> Tes
             "HETERARCHY_SNAPSHOT_ID",
             codex_snapshot.snapshot_id().to_string(),
         ),
-        ("HETERARCHY_SWARM_RUN_ID", swarm_run_id.to_string()),
-        ("HETERARCHY_SWARM_MEMBER_ID", swarm_member_id.to_string()),
+        ("HETERARCHY_DAG_RUN_ID", dag_run_id.to_string()),
+        ("HETERARCHY_DAG_MEMBER_ID", dag_member_id.to_string()),
         (
             "HETERARCHY_ORCHESTRATION_BACKEND_ADDR",
             "127.0.0.1:8798".to_owned(),

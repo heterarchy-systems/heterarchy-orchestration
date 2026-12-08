@@ -20,11 +20,9 @@ use heterarchy_orchestration_auth::{
     McpTokenCatalog, McpTokenIssueRequest, McpTokenLabel, McpTokenRuntime, McpTokenService,
     McpTokenWorker,
 };
-use heterarchy_orchestration_backend::client::{
-    ClientError, OrchestrationHttpClient, ReadbackTarget,
-};
 use heterarchy_orchestration_backend::serve_with_runtime;
 use heterarchy_orchestration_backend::wire::{AgentSessionCloseRequest, AgentSessionOpenRequest};
+use heterarchy_orchestration_client::{ClientError, OrchestrationHttpClient, ReadbackTarget};
 use heterarchy_orchestration_operations::{
     BrokerClusterConfig, BrokerOwnerAuthority, BrokerOwnerAuthorityError,
 };

@@ -5,8 +5,8 @@
 
 use std::{fmt, net::SocketAddr, sync::Arc, time::Duration};
 
-use forge_backend::ops::CommandOp;
-use forge_backend::{ForgeHttpClientConfigError, ForgeHttpClientError, ForgeHttpServiceCode};
+use forge_wire::ops::CommandOp;
+use forge_wire::{ForgeHttpClientConfigError, ForgeHttpClientError, ForgeHttpServiceCode};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Bytes;
 use hyper::header::{
@@ -23,7 +23,7 @@ const COMMANDS_PATH_PREFIX: &str = "/api/v1/commands/";
 const MAX_HEADER_BYTES: usize = 8 * 1024;
 const MAX_HEADER_FIELDS: usize = 16;
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
-const MAX_RESPONSE_BYTES: usize = forge_backend::MAX_BODY_BYTES;
+const MAX_RESPONSE_BYTES: usize = forge_wire::MAX_BODY_BYTES;
 const TRANSPORT_CONCURRENCY: usize = 4;
 
 /// One bounded one-shot Forge command transport. The bearer is always marked
@@ -118,7 +118,7 @@ impl ForgeCommandHttpClient {
             .try_acquire_owned()
             .map_err(|_| ForgeHttpClientError::Capacity)?;
         let envelope = json!({
-            "forge_api": forge_backend::FORGE_API_VERSION,
+            "forge_api": forge_wire::FORGE_API_VERSION,
             "request_id": request_id,
             "op": op.as_str(),
             "payload": payload,
@@ -155,7 +155,7 @@ impl ForgeCommandHttpClient {
             .map_err(|_| ForgeCommandFailure::capacity())?;
         let request_id = Uuid::now_v7();
         let envelope = json!({
-            "forge_api": forge_backend::FORGE_API_VERSION,
+            "forge_api": forge_wire::FORGE_API_VERSION,
             "request_id": request_id,
             "op": op.as_str(),
             "payload": payload,
@@ -362,7 +362,7 @@ fn decode_classified(
     match reply {
         CommandReply::Success(reply) => {
             if status != StatusCode::OK
-                || reply.forge_api != forge_backend::FORGE_API_VERSION
+                || reply.forge_api != forge_wire::FORGE_API_VERSION
                 || reply.request_id != request_id
                 || !reply.ok
             {
@@ -372,7 +372,7 @@ fn decode_classified(
         }
         CommandReply::Failure(reply) => {
             if status == StatusCode::OK
-                || reply.forge_api != forge_backend::FORGE_API_VERSION
+                || reply.forge_api != forge_wire::FORGE_API_VERSION
                 || reply.request_id != request_id
                 || reply.ok
             {
@@ -414,7 +414,7 @@ fn decode_reply(
     match reply {
         CommandReply::Success(reply) => {
             if status != StatusCode::OK
-                || reply.forge_api != forge_backend::FORGE_API_VERSION
+                || reply.forge_api != forge_wire::FORGE_API_VERSION
                 || reply.request_id != request_id
                 || !reply.ok
             {
@@ -424,7 +424,7 @@ fn decode_reply(
         }
         CommandReply::Failure(reply) => {
             if status == StatusCode::OK
-                || reply.forge_api != forge_backend::FORGE_API_VERSION
+                || reply.forge_api != forge_wire::FORGE_API_VERSION
                 || reply.request_id != request_id
                 || reply.ok
             {

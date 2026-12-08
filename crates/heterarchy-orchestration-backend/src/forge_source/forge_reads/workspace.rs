@@ -8,11 +8,11 @@
 //! closed. A lossy or unknown readback is a protocol error, never a
 //! best-effort projection.
 
-use forge_backend::ops::CommandOp;
-use forge_control::{MAX_WORKSPACE_CATALOG_ENTRIES, WorkspaceLocator};
 use forge_domain::{
     LocationId, LocationListLimit, LocationName, LocationRevision, WorkspaceRevision,
 };
+use forge_wire::ops::CommandOp;
+use forge_wire::{MAX_WORKSPACE_CATALOG_ENTRIES, WorkspaceLocator};
 use serde_json::{Value, json};
 use uuid::Uuid;
 

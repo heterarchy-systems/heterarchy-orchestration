@@ -17,10 +17,10 @@ use forge_domain::{LocationId, LocationRevision};
 use heterarchy_orchestration_auth::{
     McpTokenCatalog, McpTokenIssueRequest, McpTokenLabel, McpTokenService, McpTokenWorker,
 };
-use heterarchy_orchestration_backend::client::{ClientError, OrchestrationHttpClient, ServiceCode};
 use heterarchy_orchestration_backend::{
     forge_source_config, serve_with_runtime, wire::WorkspaceQueryScope,
 };
+use heterarchy_orchestration_client::{ClientError, OrchestrationHttpClient, ServiceCode};
 use heterarchy_orchestration_runtime::{OrchestrationRuntime, access::OperatorPolicy};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};

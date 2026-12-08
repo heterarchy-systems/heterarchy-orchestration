@@ -8,7 +8,7 @@ use crate::{
         LeadershipConfirmationQueryResponse, LeadershipConfirmationSnapshotWire,
         LeadershipIntentStateWire, LeadershipLifecycleTarget, LeadershipReceiptWire,
         LeadershipReconcileRequest, LeadershipReconcileResponse, LeadershipRecoveryResolutionWire,
-        LeadershipStateWire,
+        LeadershipStateWire, OperatorLeadershipMutationResponse, OperatorLeadershipScopeRequest,
     },
 };
 use axum::{
@@ -25,6 +25,7 @@ use heterarchy_orchestration_runtime::{
     OrchestrationRuntime, RuntimeError,
     leadership::{
         AdvanceCommand, FencedConfirmOutcome, LeadershipRecoveryOutcome, LeadershipViewSummary,
+        OperatorLeadershipScopeCommand,
     },
 };
 pub(super) fn routes() -> Router<BackendState> {
@@ -44,6 +45,14 @@ pub(super) fn routes() -> Router<BackendState> {
         .route(
             "/internal/v1/workspaces/{workspace_id}/leadership/confirmation/query",
             post(query),
+        )
+        .route(
+            "/internal/v1/workspaces/{workspace_id}/leadership/failover",
+            post(operator_failover),
+        )
+        .route(
+            "/internal/v1/workspaces/{workspace_id}/leadership/vacate",
+            post(operator_vacate),
         )
 }
 fn validate(path: &str, target: &LeadershipLifecycleTarget) -> Result<LeadershipScope, LaneError> {
@@ -413,4 +422,119 @@ fn readback_wire(value: &LeadershipConfirmReadback) -> LeadershipReceiptWire {
         stabilization_until_ms: value.stabilization_until_ms(),
         updated_at_ms: value.updated_at_ms(),
     }
+}
+
+fn validate_operator_scope_request(
+    path: &str,
+    body: &OperatorLeadershipScopeRequest,
+) -> Result<uuid::Uuid, LaneError> {
+    let workspace_id = crate::canonical_uuid(path)?;
+    if let Some(scope) = &body.scope {
+        validate_workspace_reference(scope, None)?;
+        if scope.workspace_id != workspace_id {
+            return Err(LaneError::InvalidIdentity);
+        }
+    }
+    if body.activity_id.is_some_and(|id| id.is_nil())
+        || body.team_id.is_some_and(|id| id.is_nil())
+        || (body.activity_id.is_some() && body.team_id.is_some())
+        || body.expected_leadership_revision < 1
+    {
+        return Err(LaneError::InvalidIdentity);
+    }
+    Ok(workspace_id)
+}
+
+async fn run_operator_leadership_transition(
+    state: BackendState,
+    workspace_id: uuid::Uuid,
+    principal: AuthenticatedPrincipal,
+    body: OperatorLeadershipScopeRequest,
+    vacate: bool,
+) -> Result<OperatorLeadershipMutationResponse, LaneError> {
+    let owner = state.clone();
+    let scope_opt = body.scope;
+    let activity_id = body.activity_id;
+    let team_id = body.team_id;
+    let expected_revision = body.expected_leadership_revision;
+    let summary = state
+        .run_owned(async move {
+            owner
+                .catalog_job(move |runtime| runtime.require_operator(principal))
+                .await?;
+            if let Some(scope) = &scope_opt {
+                owner.workspace_scope_proof(scope.clone()).await?;
+            }
+            owner
+                .runtime
+                .ensure_broker_owner()
+                .await
+                .map_err(RuntimeError::BrokerOwner)
+                .map_err(ApiError::Runtime)?;
+            if let Some(scope) = &scope_opt {
+                owner.workspace_scope_proof(scope.clone()).await?;
+            }
+            let publisher = owner.clone();
+            owner
+                .catalog_job(move |runtime| {
+                    runtime.require_operator(principal)?;
+                    let now_ms = crate::current_timestamp_millis()
+                        .map_err(|_| RuntimeError::InvalidInput)?;
+                    let cmd = OperatorLeadershipScopeCommand {
+                        workspace_id,
+                        activity_id,
+                        team_id,
+                        expected_revision,
+                        now_ms,
+                    };
+                    let outcome = if vacate {
+                        runtime.operator_vacate_leadership(principal, cmd)?
+                    } else {
+                        runtime.operator_failover_leadership(principal, cmd)?
+                    };
+                    if let Ok(revision) = u64::try_from(outcome.receipt.leadership_revision()) {
+                        publisher.publish_state_changed(
+                            crate::realtime::RealtimeEventKind::LeadershipChanged,
+                            team_id.or(activity_id).unwrap_or(workspace_id),
+                            revision,
+                            Some(workspace_id),
+                        );
+                    }
+                    Ok(outcome)
+                })
+                .await
+        })
+        .await?;
+    let projected = super::LeadershipViewResponse::from_parts(
+        summary.leadership.as_ref(),
+        &super::empty_history(),
+    );
+    Ok(OperatorLeadershipMutationResponse {
+        record: receipt_wire(&summary.receipt),
+        leadership: projected.leadership,
+    })
+}
+
+async fn operator_failover(
+    State(state): State<BackendState>,
+    Path(path): Path<String>,
+    Extension(principal): Extension<AuthenticatedPrincipal>,
+    Json(body): Json<OperatorLeadershipScopeRequest>,
+) -> Result<Json<OperatorLeadershipMutationResponse>, LaneError> {
+    let workspace_id = validate_operator_scope_request(&path, &body)?;
+    let response =
+        run_operator_leadership_transition(state, workspace_id, principal, body, false).await?;
+    Ok(Json(response))
+}
+
+async fn operator_vacate(
+    State(state): State<BackendState>,
+    Path(path): Path<String>,
+    Extension(principal): Extension<AuthenticatedPrincipal>,
+    Json(body): Json<OperatorLeadershipScopeRequest>,
+) -> Result<Json<OperatorLeadershipMutationResponse>, LaneError> {
+    let workspace_id = validate_operator_scope_request(&path, &body)?;
+    let response =
+        run_operator_leadership_transition(state, workspace_id, principal, body, true).await?;
+    Ok(Json(response))
 }

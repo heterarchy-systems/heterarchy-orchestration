@@ -155,7 +155,8 @@ pub struct TeamExpansionJoinSourceV2Wire {
     pub role: String,
 }
 
-pub(crate) const fn v2_join_created_flag_matches_membership_revision(
+#[must_use]
+pub const fn v2_join_created_flag_matches_membership_revision(
     created: bool,
     membership_revision: u64,
 ) -> bool {

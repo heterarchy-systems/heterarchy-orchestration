@@ -1,11 +1,10 @@
 //! Explicit host-selected Home source identity; never an effect-facts fallback.
-use forge_backend::ForgeHttpClient;
-use forge_control::{HomeTransferSourceService, ResolvedWorkspaceScope};
 use forge_domain::{
     HomeTransferSourceAction, HomeTransferSourceGrant, HomeTransferSourceRequest, TimestampMillis,
 };
+use forge_wire::{ForgeHttpClient, HomeTransferSourceService, ResolvedWorkspaceScope};
 
-use super::{CoordinatorAuthority, CoordinatorAuthorityError, SourceTransport};
+use super::{CoordinatorAuthority, CoordinatorAuthorityError};
 
 #[derive(Debug, Clone)]
 pub(crate) struct ConfiguredHomeTransferSource {
@@ -79,7 +78,7 @@ impl CoordinatorAuthority {
         request: &crate::wire::WorkspaceQueryScope,
     ) -> Result<(ResolvedWorkspaceScope, ConfiguredHomeTransferSource), CoordinatorAuthorityError>
     {
-        if !matches!(self.transport, SourceTransport::Http(_)) {
+        if !self.transport.is_http() {
             return Err(CoordinatorAuthorityError::Unavailable);
         }
         let scope = self.trusted_scope(request)?;

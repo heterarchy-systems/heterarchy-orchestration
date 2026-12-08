@@ -5,7 +5,7 @@ use forge_domain::{
     AgentTransportKind, AuthenticatedPrincipal, DirectTokenId, LocationId, LocationRevision,
     TimestampMillis, WorkspaceId, WorkspaceRevision,
 };
-use forge_workspace::WorkspaceLocator;
+use forge_wire::WorkspaceLocator;
 use heterarchy_orchestration_operations::{
     AgentBindingActivationRequest, AgentBindingReservationRequest,
 };

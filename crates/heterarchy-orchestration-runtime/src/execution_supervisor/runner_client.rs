@@ -26,7 +26,7 @@ use super::{
     CliExecutableResolver, CliExecutionContext, is_path_under_excluded_root,
     parse_excluded_build_root_spec, validate_attached_image_paths,
 };
-use crate::swarm_autonomous::model_catalog::{ModelCatalog, active_model_catalog};
+use crate::dag_run_autonomous::model_catalog::{ModelCatalog, active_model_catalog};
 
 /// Default loopback socket address for the `heterarchy-runner` daemon.
 pub const DEFAULT_RUNNER_ADDR: &str = "127.0.0.1:8800";
@@ -127,6 +127,16 @@ impl From<CliEngine> for RunnerProvider {
     }
 }
 
+impl From<RunnerProvider> for CliEngine {
+    fn from(provider: RunnerProvider) -> Self {
+        match provider {
+            RunnerProvider::Codex => Self::Codex,
+            RunnerProvider::Agy => Self::Agy,
+            RunnerProvider::Claude => Self::Claude,
+        }
+    }
+}
+
 /// Sandbox approval tier forwarded to `POST /v1/runs`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RunnerApprovalMode {
@@ -139,15 +149,15 @@ pub enum RunnerApprovalMode {
     FullAccess,
 }
 
-/// Non-secret Swarm/workspace environment metadata forwarded to `POST /v1/runs`.
+/// Non-secret DAG-run/workspace environment metadata forwarded to `POST /v1/runs`.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunnerEnvContext {
     #[serde(default)]
     pub workspace_id: Option<String>,
     #[serde(default)]
-    pub swarm_run_id: Option<String>,
+    pub dag_run_id: Option<String>,
     #[serde(default)]
-    pub swarm_member_id: Option<String>,
+    pub dag_member_id: Option<String>,
     #[serde(default)]
     pub orchestration_backend_addr: Option<String>,
     #[serde(default)]
@@ -159,8 +169,8 @@ impl fmt::Debug for RunnerEnvContext {
         formatter
             .debug_struct("RunnerEnvContext")
             .field("workspace_id", &self.workspace_id)
-            .field("swarm_run_id", &self.swarm_run_id)
-            .field("swarm_member_id", &self.swarm_member_id)
+            .field("dag_run_id", &self.dag_run_id)
+            .field("dag_member_id", &self.dag_member_id)
             .field(
                 "orchestration_backend_addr",
                 &self.orchestration_backend_addr,
@@ -282,8 +292,8 @@ impl CliRunRequest {
             timeout_ms: Some(snapshot.timeouts().execution_timeout_ms()),
             env_context: RunnerEnvContext {
                 workspace_id: context.workspace_id().map(|id| id.to_string()),
-                swarm_run_id: context.swarm_run_id().map(|id| id.to_string()),
-                swarm_member_id: context.swarm_member_id().map(|id| id.to_string()),
+                dag_run_id: context.dag_run_id().map(|id| id.to_string()),
+                dag_member_id: context.dag_member_id().map(|id| id.to_string()),
                 orchestration_backend_addr: context
                     .orchestration_backend_addr()
                     .map(|addr| addr.to_string()),
@@ -695,8 +705,8 @@ fn validate_run_request(request: &CliRunRequest) -> Result<Vec<String>, RunnerCl
     validate_optional_nonempty(request.binary_override.as_deref())?;
     validate_optional_nonempty(request.workspace_path.as_deref())?;
     validate_optional_nonempty(request.env_context.workspace_id.as_deref())?;
-    validate_optional_nonempty(request.env_context.swarm_run_id.as_deref())?;
-    validate_optional_nonempty(request.env_context.swarm_member_id.as_deref())?;
+    validate_optional_nonempty(request.env_context.dag_run_id.as_deref())?;
+    validate_optional_nonempty(request.env_context.dag_member_id.as_deref())?;
     validate_optional_nonempty(request.env_context.orchestration_backend_addr.as_deref())?;
     validate_optional_nonempty(request.env_context.bearer_file.as_deref())?;
     validate_attached_image_paths(&request.image_paths)

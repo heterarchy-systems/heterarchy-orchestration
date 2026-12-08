@@ -8,7 +8,6 @@ use heterarchy_orchestration_auth::{
     McpTokenCatalog, McpTokenIssueRequest, McpTokenLabel, McpTokenService, McpTokenWorker,
 };
 use heterarchy_orchestration_backend::{
-    client::OrchestrationHttpClient,
     serve_with_runtime,
     wire::{
         WorkspaceQueryScope,
@@ -17,6 +16,7 @@ use heterarchy_orchestration_backend::{
         },
     },
 };
+use heterarchy_orchestration_client::OrchestrationHttpClient;
 use heterarchy_orchestration_operations::{AgentRequestEffectScope, AgentRequestIndependence};
 use heterarchy_orchestration_runtime::{
     AgentProfileCreateCommand, OrchestrationRuntime, access::OperatorPolicy,

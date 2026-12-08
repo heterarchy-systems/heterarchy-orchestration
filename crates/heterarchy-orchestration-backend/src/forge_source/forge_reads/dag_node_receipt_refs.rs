@@ -6,8 +6,8 @@
 
 use std::collections::BTreeSet;
 
-use forge_backend::ops::{CommandOp, ScopeDto};
 use forge_domain::MAX_DAG_NODES;
+use forge_wire::ops::{CommandOp, ScopeDto};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -406,7 +406,7 @@ mod tests {
         DagNodeReceiptRefsCurrentRequest, ForgeDagNodeReceiptRefKind,
         dag_node_receipt_refs_current_from_wire,
     };
-    use forge_backend::ops::{LocatorDto, ScopeDto};
+    use forge_wire::ops::{LocatorDto, ScopeDto};
     use serde_json::{Value, json};
     use uuid::Uuid;
 

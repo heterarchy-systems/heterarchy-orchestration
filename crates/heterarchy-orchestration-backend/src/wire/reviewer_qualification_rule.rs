@@ -125,14 +125,18 @@ impl ReviewerQualificationRuleMutationRequest {
 
     /// Convert checked transport shape to the Operations policy/change type.
     /// Durable Operations construction validates every semantic bound again.
-    pub(crate) fn operations_change(
+    ///
+    /// # Errors
+    /// Returns [`OperationsError`] when any semantic bound of the qualification rule change fails.
+    pub fn operations_change(
         &self,
     ) -> Result<rule::ReviewerQualificationRuleChange, OperationsError> {
         self.change.operations_change()
     }
 
     /// Validate the exact selector values accepted by either mutation route.
-    pub(crate) fn validate_identity(&self) -> bool {
+    #[must_use]
+    pub fn validate_identity(&self) -> bool {
         valid_scope(&self.scope, self.session_id)
             && !self.rule_id.is_nil()
             && !self.request_id.is_nil()
@@ -153,7 +157,11 @@ pub enum ReviewerQualificationRuleChangeWire {
 }
 
 impl ReviewerQualificationRuleChangeWire {
-    pub(crate) fn operations_change(
+    /// Convert this transport rule change to the Operations change type.
+    ///
+    /// # Errors
+    /// Returns [`OperationsError`] when any semantic policy bound fails validation.
+    pub fn operations_change(
         &self,
     ) -> Result<rule::ReviewerQualificationRuleChange, OperationsError> {
         match self {
@@ -495,7 +503,8 @@ impl ReviewerQualificationRuleGenerationWire {
             && self.created_at_ms >= 0
     }
 
-    pub(crate) fn valid(&self) -> bool {
+    #[must_use]
+    pub fn valid(&self) -> bool {
         let expected_generation = if self.generation == 1 {
             None
         } else {
@@ -659,7 +668,8 @@ pub(crate) fn history_response(
 }
 
 /// Validate canonical transport selector fields before the source proof.
-pub(crate) fn valid_scope(scope: &WorkspaceQueryScope, session_id: Uuid) -> bool {
+#[must_use]
+pub fn valid_scope(scope: &WorkspaceQueryScope, session_id: Uuid) -> bool {
     !scope.workspace_id.is_nil()
         && !scope.location_id.is_nil()
         && scope.location_revision > 0
@@ -670,7 +680,8 @@ pub(crate) fn valid_scope(scope: &WorkspaceQueryScope, session_id: Uuid) -> bool
         && !session_id.is_nil()
 }
 
-pub(crate) const fn valid_generation(value: u64) -> bool {
+#[must_use]
+pub const fn valid_generation(value: u64) -> bool {
     value > 0 && value <= i64::MAX as u64
 }
 

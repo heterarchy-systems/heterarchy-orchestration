@@ -11,9 +11,7 @@ use axum::extract::{Path, Query, State};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use forge_domain::AuthenticatedPrincipal;
-use heterarchy_orchestration_operations::BallotChoice;
-use heterarchy_orchestration_runtime::leadership::BallotCommand;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::BackendState;
@@ -51,10 +49,6 @@ pub(crate) fn routes() -> Router<BackendState> {
         .route(
             "/internal/v1/workspaces/{workspace_id}/leadership/statements",
             post(statements::append),
-        )
-        .route(
-            "/internal/v1/workspaces/{workspace_id}/leadership/ballots",
-            post(cast_ballot),
         )
 }
 
@@ -154,43 +148,6 @@ async fn leadership_view(
     )))
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct BallotBody {
-    activity_id: String,
-    session_id: String,
-    election_id: String,
-    choice: String,
-}
-
-async fn cast_ballot(
-    State(state): State<BackendState>,
-    Path(workspace_id): Path<String>,
-    Extension(principal): Extension<AuthenticatedPrincipal>,
-    Json(body): Json<BallotBody>,
-) -> Result<Json<BallotReceiptResponse>, LaneError> {
-    let choice = match body.choice.as_str() {
-        "yes" => BallotChoice::Yes,
-        "no" => BallotChoice::No,
-        "abstain" => BallotChoice::Abstain,
-        _ => return Err(LaneError::InvalidIdentity),
-    };
-    let command = BallotCommand {
-        workspace_id: canonical_uuid(Some(workspace_id.as_str()))?,
-        activity_id: canonical_uuid(Some(body.activity_id.as_str()))?,
-        session_id: canonical_uuid(Some(body.session_id.as_str()))?,
-        election_id: canonical_uuid(Some(body.election_id.as_str()))?,
-        choice,
-        now_ms: now_millis()?,
-    };
-    let receipt = state
-        .run_session_mutation(command.session_id, principal, move |runtime| {
-            runtime.cast_leadership_ballot(command)
-        })
-        .await?;
-    Ok(Json(BallotReceiptResponse::from_summary(&receipt)))
-}
-
 fn optional_uuid(value: Option<&str>) -> Result<Option<Uuid>, LaneError> {
     match value {
         Some(value) => Ok(Some(canonical_uuid(Some(value))?)),
@@ -262,33 +219,5 @@ fn empty_history() -> heterarchy_orchestration_runtime::leadership::LeadershipRe
     heterarchy_orchestration_runtime::leadership::LeadershipReviewHistorySummary {
         entries: Vec::new(),
         next_cursor: None,
-    }
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct BallotReceiptResponse {
-    election_id: Uuid,
-    voter_participant_id: Uuid,
-    choice: &'static str,
-    ballot_revision: i64,
-    replay: bool,
-}
-
-impl BallotReceiptResponse {
-    fn from_summary(
-        summary: &heterarchy_orchestration_runtime::leadership::BallotReceiptSummary,
-    ) -> Self {
-        Self {
-            election_id: summary.election_id,
-            voter_participant_id: summary.voter_participant_id,
-            choice: match summary.choice {
-                BallotChoice::Yes => "yes",
-                BallotChoice::No => "no",
-                BallotChoice::Abstain => "abstain",
-            },
-            ballot_revision: summary.ballot_revision,
-            replay: summary.replay,
-        }
     }
 }

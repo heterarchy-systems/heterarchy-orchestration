@@ -4,14 +4,15 @@
 //! Forge's current DAG head. They carry no grant or repository-effect
 //! authority.
 
-use forge_backend::ops::CommandOp;
-use forge_control::ResolvedWorkspaceScope;
+#[cfg(test)]
+use forge_domain::RegisteredAgentInstance;
 use forge_domain::{
     ActivityId, AgentAssignmentId, AgentAssignmentRevision, AgentAssignmentState,
-    AgentAttachmentState, AgentInstanceId, AgentInstanceRevision, AgentSessionId, DagHeadRevision,
-    DagNodeId, DagNodeRevision, DagRevisionNumber, GoalId, GoalRevision, RegisteredAgentInstance,
-    TimestampMillis, WorkspaceId,
+    AgentAttachmentState, AgentInstanceId, AgentInstanceRevision, AgentSessionId,
+    AuthenticatedPrincipal, DagHeadRevision, DagNodeId, DagNodeRevision, DagRevisionNumber,
+    DirectTokenId, GoalId, GoalRevision, OAuthGrantId, TimestampMillis, WorkspaceId,
 };
+use forge_wire::{CommandOp, ResolvedWorkspaceScope};
 use heterarchy_orchestration_operations::{DagNodeAssignmentSnapshot, DagNodeEvidenceScope};
 use heterarchy_orchestration_runtime::node_team::NodeTeamSourceObservation;
 use serde_json::{Map, Value, json};
@@ -19,7 +20,7 @@ use uuid::Uuid;
 
 use super::{ForgeSourceError, ForgeSourceHttpClient, map_command_error, validated_scope};
 
-/// Exact current Forge Agent fields needed to fence an assignment offer.
+/// Exact current Forge Agent fields needed to fence an assignment offer or handoff target.
 #[must_use]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NodeAssignmentTargetAgentObservation {
@@ -28,9 +29,12 @@ pub struct NodeAssignmentTargetAgentObservation {
     agent_id: AgentInstanceId,
     attachment_state: AgentAttachmentState,
     revision: AgentInstanceRevision,
+    session_id: Option<AgentSessionId>,
+    principal: AuthenticatedPrincipal,
 }
 
 impl NodeAssignmentTargetAgentObservation {
+    #[cfg(test)]
     pub(crate) const fn from_agent(agent: &RegisteredAgentInstance) -> Self {
         Self {
             workspace_id: agent.workspace_id(),
@@ -38,6 +42,8 @@ impl NodeAssignmentTargetAgentObservation {
             agent_id: agent.id(),
             attachment_state: agent.attachment_state(),
             revision: agent.revision(),
+            session_id: agent.session_id(),
+            principal: agent.principal(),
         }
     }
 
@@ -64,6 +70,15 @@ impl NodeAssignmentTargetAgentObservation {
     #[must_use]
     pub const fn revision(self) -> AgentInstanceRevision {
         self.revision
+    }
+
+    #[must_use]
+    pub const fn session_id(self) -> Option<AgentSessionId> {
+        self.session_id
+    }
+
+    pub const fn principal(self) -> AuthenticatedPrincipal {
+        self.principal
     }
 }
 
@@ -348,6 +363,8 @@ pub fn node_assignment_target_agent_from_wire(
             "display_name",
             "attachment_state",
             "revision",
+            "session_id",
+            "principal",
         ],
     )?;
     let agent_id = AgentInstanceId::from_uuid(required_uuid(agent.get("agent_id"))?);
@@ -360,6 +377,8 @@ pub fn node_assignment_target_agent_from_wire(
         Some("detached") => AgentAttachmentState::Detached,
         _ => return Err(ForgeSourceError::Protocol),
     };
+    let session_id = decode_optional_session_id(agent.get("session_id"))?;
+    let principal = decode_agent_principal(agent.get("principal"))?;
     let _ = required_positive_revision(readback.get("activity_revision"))?;
     if agent
         .get("display_name")
@@ -394,6 +413,8 @@ pub fn node_assignment_target_agent_from_wire(
         agent_id,
         attachment_state,
         revision,
+        session_id,
+        principal,
     }))
 }
 
@@ -623,6 +644,44 @@ fn decode_assignment_state(
     }
 }
 
+fn decode_optional_session_id(
+    value: Option<&Value>,
+) -> Result<Option<AgentSessionId>, ForgeSourceError> {
+    match value.ok_or(ForgeSourceError::Protocol)? {
+        Value::Null => Ok(None),
+        other => Ok(Some(AgentSessionId::from_uuid(required_uuid(Some(other))?))),
+    }
+}
+
+fn decode_agent_principal(
+    value: Option<&Value>,
+) -> Result<AuthenticatedPrincipal, ForgeSourceError> {
+    let value = value.ok_or(ForgeSourceError::Protocol)?;
+    let kind = value
+        .get("kind")
+        .and_then(Value::as_str)
+        .ok_or(ForgeSourceError::Protocol)?;
+    match kind {
+        "trusted_stdio" => {
+            require_exact_fields(value, &["kind"])?;
+            Ok(AuthenticatedPrincipal::TrustedStdio)
+        }
+        "direct_token" => {
+            require_exact_fields(value, &["kind", "token_id"])?;
+            Ok(AuthenticatedPrincipal::DirectToken(
+                DirectTokenId::from_uuid(required_uuid(value.get("token_id"))?),
+            ))
+        }
+        "oauth_grant" => {
+            require_exact_fields(value, &["kind", "grant_id"])?;
+            Ok(AuthenticatedPrincipal::OAuthGrant(OAuthGrantId::from_uuid(
+                required_uuid(value.get("grant_id"))?,
+            )))
+        }
+        _ => Err(ForgeSourceError::Protocol),
+    }
+}
+
 fn required_uuid(value: Option<&Value>) -> Result<Uuid, ForgeSourceError> {
     let raw = value
         .and_then(Value::as_str)
@@ -656,7 +715,7 @@ fn require_exact_fields(value: &Value, fields: &[&str]) -> Result<(), ForgeSourc
 mod tests {
     use super::*;
     use forge_domain::{LocationId, LocationRevision, WorkspaceRevision};
-    use forge_workspace::WorkspaceLocator;
+    use forge_wire::WorkspaceLocator;
 
     fn workspace_scope() -> Result<ResolvedWorkspaceScope, Box<dyn std::error::Error>> {
         let workspace_id = WorkspaceId::from_uuid(Uuid::from_u128(0x301));
@@ -677,12 +736,15 @@ mod tests {
         ))
     }
 
+    #[allow(clippy::needless_pass_by_value)]
     fn target_agent_readback(
         workspace: &ResolvedWorkspaceScope,
         activity_id: Uuid,
         agent_id: Uuid,
         revision: i64,
         attachment_state: &str,
+        session_id: Option<Uuid>,
+        principal: Value,
     ) -> Value {
         json!({
             "found": true,
@@ -692,7 +754,9 @@ mod tests {
                 "activity_id": activity_id,
                 "display_name": "target",
                 "attachment_state": attachment_state,
-                "revision": revision
+                "revision": revision,
+                "session_id": session_id,
+                "principal": principal,
             },
             "activity_revision": 1,
             "activity_liveness": "live",
@@ -703,13 +767,26 @@ mod tests {
     }
 
     #[test]
-    fn target_agent_context_requires_exact_identity_revision_and_attachment()
+    #[allow(clippy::too_many_lines)]
+    fn target_agent_context_requires_exact_identity_revision_attachment_session_and_principal()
     -> Result<(), Box<dyn std::error::Error>> {
         let workspace = workspace_scope()?;
         let activity_id = Uuid::from_u128(0x305);
         let agent_id = Uuid::from_u128(0x306);
+        let session_id = Uuid::from_u128(0x308);
+        let token_id = Uuid::from_u128(0x309);
+        let grant_id = Uuid::from_u128(0x30a);
+        let direct_principal = json!({ "kind": "direct_token", "token_id": token_id });
         let observation = node_assignment_target_agent_from_wire(
-            &target_agent_readback(&workspace, activity_id, agent_id, 4, "attached"),
+            &target_agent_readback(
+                &workspace,
+                activity_id,
+                agent_id,
+                4,
+                "attached",
+                Some(session_id),
+                direct_principal.clone(),
+            ),
             &workspace,
             activity_id,
             agent_id,
@@ -723,15 +800,53 @@ mod tests {
         assert_eq!(observation.agent_id(), AgentInstanceId::from_uuid(agent_id));
         assert_eq!(observation.revision().get(), 4);
         assert!(observation.attachment_state().is_attached());
+        assert_eq!(
+            observation.session_id(),
+            Some(AgentSessionId::from_uuid(session_id))
+        );
+        assert_eq!(
+            observation.principal(),
+            AuthenticatedPrincipal::DirectToken(DirectTokenId::from_uuid(token_id))
+        );
 
         let detached = node_assignment_target_agent_from_wire(
-            &target_agent_readback(&workspace, activity_id, agent_id, 4, "detached"),
+            &target_agent_readback(
+                &workspace,
+                activity_id,
+                agent_id,
+                4,
+                "detached",
+                None,
+                json!({ "kind": "trusted_stdio" }),
+            ),
             &workspace,
             activity_id,
             agent_id,
         )?
         .ok_or("expected detached target Agent context")?;
         assert!(!detached.attachment_state().is_attached());
+        assert_eq!(detached.session_id(), None);
+        assert_eq!(detached.principal(), AuthenticatedPrincipal::TrustedStdio);
+
+        let oauth = node_assignment_target_agent_from_wire(
+            &target_agent_readback(
+                &workspace,
+                activity_id,
+                agent_id,
+                4,
+                "attached",
+                Some(session_id),
+                json!({ "kind": "oauth_grant", "grant_id": grant_id }),
+            ),
+            &workspace,
+            activity_id,
+            agent_id,
+        )?
+        .ok_or("expected oauth target Agent context")?;
+        assert_eq!(
+            oauth.principal(),
+            AuthenticatedPrincipal::OAuthGrant(OAuthGrantId::from_uuid(grant_id))
+        );
 
         let foreign = target_agent_readback(
             &workspace,
@@ -739,15 +854,81 @@ mod tests {
             Uuid::from_u128(0x307),
             4,
             "attached",
+            Some(session_id),
+            direct_principal.clone(),
         );
         assert_eq!(
             node_assignment_target_agent_from_wire(&foreign, &workspace, activity_id, agent_id),
             Err(ForgeSourceError::Protocol)
         );
-        let mut unknown = target_agent_readback(&workspace, activity_id, agent_id, 4, "attached");
-        unknown["agent"]["session_id"] = json!(Uuid::from_u128(0x308));
+        let mut unknown = target_agent_readback(
+            &workspace,
+            activity_id,
+            agent_id,
+            4,
+            "attached",
+            Some(session_id),
+            direct_principal.clone(),
+        );
+        unknown["agent"]["extra_field"] = json!("unexpected");
         assert_eq!(
             node_assignment_target_agent_from_wire(&unknown, &workspace, activity_id, agent_id),
+            Err(ForgeSourceError::Protocol)
+        );
+
+        let mut missing_principal = target_agent_readback(
+            &workspace,
+            activity_id,
+            agent_id,
+            4,
+            "attached",
+            Some(session_id),
+            direct_principal.clone(),
+        );
+        missing_principal["agent"]
+            .as_object_mut()
+            .ok_or("agent object")?
+            .remove("principal");
+        assert_eq!(
+            node_assignment_target_agent_from_wire(
+                &missing_principal,
+                &workspace,
+                activity_id,
+                agent_id
+            ),
+            Err(ForgeSourceError::Protocol)
+        );
+
+        let bad_principal = target_agent_readback(
+            &workspace,
+            activity_id,
+            agent_id,
+            4,
+            "attached",
+            Some(session_id),
+            json!({ "kind": "direct_token", "token_id": token_id, "extra": true }),
+        );
+        assert_eq!(
+            node_assignment_target_agent_from_wire(
+                &bad_principal,
+                &workspace,
+                activity_id,
+                agent_id
+            ),
+            Err(ForgeSourceError::Protocol)
+        );
+
+        let nil_session = target_agent_readback(
+            &workspace,
+            activity_id,
+            agent_id,
+            4,
+            "attached",
+            Some(Uuid::nil()),
+            direct_principal,
+        );
+        assert_eq!(
+            node_assignment_target_agent_from_wire(&nil_session, &workspace, activity_id, agent_id),
             Err(ForgeSourceError::Protocol)
         );
         Ok(())

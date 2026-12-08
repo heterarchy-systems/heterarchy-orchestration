@@ -2,14 +2,14 @@
 //! commands. Returned Operations observations are data readbacks, never Forge
 //! effect capabilities.
 
-use forge_backend::ops::{CommandOp, ScopeDto};
-use forge_backend::{ForgeHttpClientError, ForgeHttpServiceCode};
-use forge_control::ResolvedWorkspaceScope;
 use forge_domain::{
     ActivityId, AgentBindingRejectionReason, AgentDeclaredRole, AgentDisplayName, AgentInstanceId,
     AgentSessionId, AgentTransportKind, AuthenticatedPrincipal, DirectTokenId, OAuthGrantId,
     TimestampMillis, WorkspaceId, WorkspaceRootFingerprint,
 };
+use forge_wire::ResolvedWorkspaceScope;
+use forge_wire::ops::{CommandOp, ScopeDto};
+use forge_wire::{ForgeHttpClientError, ForgeHttpServiceCode};
 use heterarchy_orchestration_operations::{
     AgentBindingActivationRequest, AgentBindingReservationRequest, BindingActivationObservation,
     BindingRejectionObservation, BindingReservationObservation,

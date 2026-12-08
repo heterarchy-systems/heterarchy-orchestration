@@ -112,8 +112,8 @@ fn bearer_file_and_workspace_id_inject_into_scrubbed_environment_without_reading
 
     let context = CliExecutionContext::new()
         .with_workspace_id(workspace_id)?
-        .with_swarm_run_id(run_id)?
-        .with_swarm_member_id(member_id)?
+        .with_dag_run_id(run_id)?
+        .with_dag_member_id(member_id)?
         .with_orchestration_backend_addr(backend_addr)?
         .with_bearer_file(token_path.clone())?;
     assert_eq!(context.bearer_file(), Some(token_path.as_path()));
@@ -140,11 +140,11 @@ fn bearer_file_and_workspace_id_inject_into_scrubbed_environment_without_reading
         Some(&OsString::from(workspace_id.to_string()))
     );
     assert_eq!(
-        plan.env().get("HETERARCHY_SWARM_RUN_ID"),
+        plan.env().get("HETERARCHY_DAG_RUN_ID"),
         Some(&OsString::from(run_id.to_string()))
     );
     assert_eq!(
-        plan.env().get("HETERARCHY_SWARM_MEMBER_ID"),
+        plan.env().get("HETERARCHY_DAG_MEMBER_ID"),
         Some(&OsString::from(member_id.to_string()))
     );
     assert_eq!(

@@ -14,8 +14,8 @@ use axum::extract::{Path, State};
 use axum::http::HeaderMap;
 use axum::routing::post;
 use axum::{Extension, Router};
-use forge_control::WorkspaceLocator;
 use forge_domain::{LocationId, LocationRevision};
+use forge_wire::WorkspaceLocator;
 use heterarchy_orchestration_runtime::RuntimeError;
 use tokio::sync::OwnedSemaphorePermit;
 use uuid::Uuid;
@@ -226,8 +226,8 @@ async fn workspace_resolve(
 
 /// Validated per-read context for one confined file-family observation.
 struct FileReadContext {
-    scope: forge_backend::ops::ScopeDto,
-    activity: forge_control::FileActivityScope,
+    scope: forge_wire::ops::ScopeDto,
+    activity: forge_wire::FileActivityScope,
 }
 
 /// Run the shared authorization prologue for one file-family read: syntax
@@ -243,7 +243,7 @@ async fn file_read_context(
     activity_id: Uuid,
 ) -> Result<FileReadContext, ApiError> {
     use crate::forge_source::forge_reads::{activity_scope, scope_dto};
-    use forge_control::WorkspaceLocator;
+    use forge_wire::WorkspaceLocator;
 
     crate::app_support::validate_workspace_reference(scope, session_id)?;
     if crate::canonical_uuid(workspace_id)? != scope.workspace_id {
@@ -758,8 +758,8 @@ fn diff_evidence_wire(evidence: &ForgeDiffEvidence) -> DiffEvidenceWire {
 
 fn scope_dto_from_wire(
     scope: &crate::wire::WorkspaceQueryScope,
-) -> Result<forge_backend::ops::ScopeDto, ApiError> {
-    use forge_control::WorkspaceLocator;
+) -> Result<forge_wire::ops::ScopeDto, ApiError> {
+    use forge_wire::WorkspaceLocator;
     let locator =
         WorkspaceLocator::decode(&scope.locator).map_err(|_| ApiError::InvalidIdentity)?;
     if locator.encode() != scope.locator {
@@ -1081,7 +1081,7 @@ mod tests {
         let catalog_readback = serde_json::json!({
             "entries": [
                 {
-                    "locator": forge_control::WorkspaceLocator::new(
+                    "locator": forge_wire::WorkspaceLocator::new(
                         location_id,
                         revision,
                         std::path::Path::new("."),
@@ -1112,7 +1112,7 @@ mod tests {
         let discovery_readback = serde_json::json!({
             "entries": [
                 {
-                    "locator": forge_control::WorkspaceLocator::new(
+                    "locator": forge_wire::WorkspaceLocator::new(
                         location_id,
                         revision,
                         std::path::Path::new("alpha"),

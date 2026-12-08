@@ -1,7 +1,7 @@
 //! Authoritative `GET /v1/model-catalog` HTTP projection.
 //!
 //! Projects directly from the hot-reloadable runtime model catalog store in
-//! `heterarchy_orchestration_runtime::swarm_autonomous::model_catalog` so HTTP
+//! `heterarchy_orchestration_runtime::dag_run_autonomous::model_catalog` so HTTP
 //! consumers and runtime admission share a single un-divergent source of truth.
 
 use std::collections::BTreeMap;
@@ -11,7 +11,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use heterarchy_orchestration_runtime::swarm_autonomous::model_catalog::{
+use heterarchy_orchestration_runtime::dag_run_autonomous::model_catalog::{
     BenchmarkModelSpec, ModelCatalog, active_model_catalog, refresh_model_catalog_blocking,
 };
 use heterarchy_orchestration_sessions::CliEngine;

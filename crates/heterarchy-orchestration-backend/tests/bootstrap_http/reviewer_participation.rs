@@ -1,7 +1,6 @@
 //! Real Broker/Forge/Orchestration coverage for Agent-session-bound interest.
 
 use forge_domain::AuthenticatedPrincipal;
-use heterarchy_orchestration_backend::client::{ClientError, OrchestrationHttpClient};
 use heterarchy_orchestration_backend::wire::AgentSessionCloseRequest;
 use heterarchy_orchestration_backend::wire::WorkspaceQueryScope;
 use heterarchy_orchestration_backend::wire::reviewer_participation::{
@@ -9,6 +8,7 @@ use heterarchy_orchestration_backend::wire::reviewer_participation::{
     ReviewerParticipationRequestReadRequest, ReviewerParticipationStatementWire,
     ReviewerParticipationTargetWire,
 };
+use heterarchy_orchestration_client::{ClientError, OrchestrationHttpClient};
 use hyper::StatusCode;
 use hyper::header::HeaderValue;
 use uuid::Uuid;

@@ -104,10 +104,10 @@ impl CatalogExecution {
         Ok(receiver)
     }
 
-    /// Track a bounded `SwarmRuntimeDispatcher` supervision task in `tasks` so
+    /// Track a bounded `DagRunRuntimeDispatcher` supervision task in `tasks` so
     /// graceful shutdown (`stop_admission` + `drain`) awaits completion without
     /// holding a scarce `admitted_slots` permit needed by re-entrant worker CLI calls.
-    pub(super) fn spawn_swarm_dispatch<T, F>(
+    pub(super) fn spawn_dag_run_dispatch<T, F>(
         &self,
         operation: F,
     ) -> Result<oneshot::Receiver<Result<T, ApiError>>, ApiError>
@@ -125,7 +125,7 @@ impl CatalogExecution {
         let (sender, receiver) = oneshot::channel();
         let _tracked = self.tasks.spawn(async move {
             let result = tokio::spawn(operation).await.unwrap_or_else(|error| {
-                warn!(?error, "owned Swarm dispatch operation failed to join");
+                warn!(?error, "owned DAG-run dispatch operation failed to join");
                 Err(ApiError::Unavailable)
             });
             let _disconnected = sender.send(result);
