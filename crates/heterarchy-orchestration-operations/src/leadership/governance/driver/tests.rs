@@ -1,6 +1,6 @@
+use crate::pg_db::params;
 use crate::{ElectionState, LeadershipScope, LeadershipState, OperationsCatalog};
 use forge_domain::{ActivityId, WorkspaceId};
-use crate::pg_db::params;
 use std::path::PathBuf;
 use uuid::Uuid;
 

@@ -19,10 +19,10 @@ use super::runner_client::{
     RunnerHttpClient, RunnerLiveEvent, RunnerStreamEvent,
 };
 use super::{
-    CliExecutableResolver, CliExecutionContext, CliJsonStreamEvent, DAG_RUN_ABORT_CATALOG_POLL_INTERVAL,
-    ExecutionCancellation, ExecutionRunner, ExecutionSupervisor, ExecutionSupervisorError,
-    RemoteOutputSink, SupervisionOutcome, TerminationDisposition,
-    validate_worktree_dir_with_excluded, wall_clock_ms,
+    CliExecutableResolver, CliExecutionContext, CliJsonStreamEvent,
+    DAG_RUN_ABORT_CATALOG_POLL_INTERVAL, ExecutionCancellation, ExecutionRunner,
+    ExecutionSupervisor, ExecutionSupervisorError, RemoteOutputSink, SupervisionOutcome,
+    TerminationDisposition, validate_worktree_dir_with_excluded, wall_clock_ms,
 };
 
 const REMOTE_STREAM_EVENT_CAPACITY: usize = 64;
@@ -588,11 +588,11 @@ mod tests {
     use tokio::sync::Notify;
     use uuid::Uuid;
 
+    use crate::dag_run_autonomous::extract_clean_dag_run_turn_output;
     use crate::execution_supervisor::{
         CliExecutionContext, ExecutionCancellation, ExecutionSupervisor, LocalProcessRunner,
         LocalProcessRunnerConfig, SupervisionOutcome, TerminationDisposition,
     };
-    use crate::dag_run_autonomous::extract_clean_dag_run_turn_output;
 
     type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
 

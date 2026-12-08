@@ -10,6 +10,7 @@
 //! replays of already-derived credits are exact no-ops and conflicting rows
 //! fail closed.
 
+use crate::pg_db::{Connection, OptionalExtension, Transaction, params};
 use crate::{
     MAX_WORKSPACE_PARTICIPATIONS_PER_READ, OperationsCatalog, OperationsError,
     catalog::commit_read, effect_binding, wire,
@@ -18,7 +19,6 @@ use forge_domain::{
     ActivityId, AgentAssignmentId, AgentInstanceId, AgentSessionId, ChangeSetId, DagNodeId, DiffId,
     ExecutionId, GoalId, WorkCreditBudget, WorkspaceId,
 };
-use crate::pg_db::{Connection, OptionalExtension, Transaction, params};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 

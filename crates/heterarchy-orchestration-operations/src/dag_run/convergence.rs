@@ -81,8 +81,14 @@ impl OperationsCatalog {
     ) -> Result<DagRunRecord, DagRunError> {
         validate_workspace_id(command.workspace_id)?;
         validate_non_nil_uuid(command.dag_run_id, "dag_run_id")?;
-        validate_non_zero_digest(command.converged_tree_blake3, "dag_run converged_tree_blake3")?;
-        validate_non_zero_digest(command.converged_diff_digest, "dag_run converged_diff_digest")?;
+        validate_non_zero_digest(
+            command.converged_tree_blake3,
+            "dag_run converged_tree_blake3",
+        )?;
+        validate_non_zero_digest(
+            command.converged_diff_digest,
+            "dag_run converged_diff_digest",
+        )?;
         check_timestamp_non_negative(command.recorded_at_ms, "dag_run recorded_at_ms")?;
 
         let tx = self
@@ -218,8 +224,7 @@ impl OperationsCatalog {
             ));
         }
         if !is_readonly_coordinator_only_baseline_settlement(&tx, &run)? {
-            let _gate =
-                super::verifier_panel::verify_dag_run_convergence_gate_in_tx(&tx, &run)?;
+            let _gate = super::verifier_panel::verify_dag_run_convergence_gate_in_tx(&tx, &run)?;
         }
         tx.execute(
             QUIESCE_DAG_RUN_WAKE_QUEUED_MEMBERS_SQL,

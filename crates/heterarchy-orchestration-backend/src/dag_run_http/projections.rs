@@ -173,10 +173,7 @@ pub(super) fn resolve_dag_run_driver_projection(
         )
     });
     if driver_status != DagRunDriverStatus::Idle
-        || matches!(
-            run_state,
-            DagRunState::Aborted | DagRunState::Converging
-        )
+        || matches!(run_state, DagRunState::Aborted | DagRunState::Converging)
         || has_inflight_member
     {
         let fallback_disposition = explicit_disposition.or_else(|| {
@@ -431,16 +428,16 @@ fn replay_settled_convergence(
         Ok(run) => run,
         Err(err) => return Ok(Err(err)),
     };
-    let gate = match runtime.verify_dag_run_convergence_gate(input.workspace_id, input.dag_run_id)?
-    {
-        Ok(gate) => Some(gate),
-        Err(DagRunError::ReviewNotAccepted)
-            if is_readonly_coordinator_only_baseline_run(runtime, &settled)? =>
-        {
-            None
-        }
-        Err(err) => return Ok(Err(err)),
-    };
+    let gate =
+        match runtime.verify_dag_run_convergence_gate(input.workspace_id, input.dag_run_id)? {
+            Ok(gate) => Some(gate),
+            Err(DagRunError::ReviewNotAccepted)
+                if is_readonly_coordinator_only_baseline_run(runtime, &settled)? =>
+            {
+                None
+            }
+            Err(err) => return Ok(Err(err)),
+        };
     Ok(Ok((settled, true, gate)))
 }
 

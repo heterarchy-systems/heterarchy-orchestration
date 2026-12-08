@@ -31,10 +31,10 @@ pub use source::{
 #[cfg(test)]
 mod tests;
 
-use forge_domain::{ActivityId, AgentInstanceId, AgentSessionId, TimestampMillis, WorkspaceId};
 use crate::pg_db::{
     Connection, OptionalExtension, Transaction, TransactionBehavior, params, types::Value,
 };
+use forge_domain::{ActivityId, AgentInstanceId, AgentSessionId, TimestampMillis, WorkspaceId};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 

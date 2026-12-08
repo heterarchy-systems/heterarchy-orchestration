@@ -154,7 +154,9 @@ impl PgWorker {
             }
             Err(_) => {
                 let _ = handle.join();
-                Err(Error::Worker("worker disconnected during connect".to_owned()))
+                Err(Error::Worker(
+                    "worker disconnected during connect".to_owned(),
+                ))
             }
         }
     }

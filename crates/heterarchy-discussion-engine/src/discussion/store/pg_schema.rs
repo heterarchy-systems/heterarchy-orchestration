@@ -271,16 +271,17 @@ pub(crate) fn initialize_or_validate(
 ) -> Result<(), DiscussionStoreError> {
     let applied_at_ms = now_ms.max(0);
     conn.with_client(move |client| {
-        let mut tx = client
-            .transaction()
-            .map_err(|error| DiscussionStoreError::Postgres(redact_pg_error("schema tx", &error)))?;
+        let mut tx = client.transaction().map_err(|error| {
+            DiscussionStoreError::Postgres(redact_pg_error("schema tx", &error))
+        })?;
         tx.execute(ADVISORY_LOCK_SQL, &[&DISCUSSION_ADVISORY_LOCK_ID])
             .map_err(|error| {
                 DiscussionStoreError::Postgres(redact_pg_error("schema lock", &error))
             })?;
-        tx.batch_execute(SCHEMA_MIGRATIONS_TABLE_SQL).map_err(|error| {
-            DiscussionStoreError::Postgres(redact_pg_error("schema migrations ddl", &error))
-        })?;
+        tx.batch_execute(SCHEMA_MIGRATIONS_TABLE_SQL)
+            .map_err(|error| {
+                DiscussionStoreError::Postgres(redact_pg_error("schema migrations ddl", &error))
+            })?;
 
         let existing_version = tx
             .query_opt(SELECT_SCHEMA_VERSION_SQL, &[&SCHEMA_COMPONENT])
@@ -308,9 +309,7 @@ fn initialize_fresh_schema(
 ) -> Result<(), DiscussionStoreError> {
     let has_sessions: bool = tx
         .query_one(DISCUSSION_SESSIONS_EXISTS_SQL, &[])
-        .map_err(|error| {
-            DiscussionStoreError::Postgres(redact_pg_error("schema probe", &error))
-        })?
+        .map_err(|error| DiscussionStoreError::Postgres(redact_pg_error("schema probe", &error)))?
         .get(0);
     if has_sessions {
         return Err(DiscussionStoreError::CorruptDatabase);

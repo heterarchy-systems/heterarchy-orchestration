@@ -43,9 +43,7 @@ use uuid::Uuid;
 
 use super::error_mapping::{DagRunReply, map_dag_run_error};
 use super::forge_bridge::map_coordinator_bridge_error;
-use super::projections::{
-    project_member_wires, resolve_dag_run_driver_projection,
-};
+use super::projections::{project_member_wires, resolve_dag_run_driver_projection};
 use super::{
     DAG_RUN_ABORT_TERMINATION_WAIT, authorize_run_scope, authorize_workspace_scope,
     preflight_forge_dag_run_create, require_forge_dag_run_create_access,
@@ -141,13 +139,8 @@ pub(super) async fn launch_autonomous_dag_run(
     };
 
     let baseline_member_id = Uuid::now_v7();
-    let run = match create_or_replay_launch_run(
-        &state,
-        principal,
-        &validated,
-        baseline_member_id,
-    )
-    .await?
+    let run = match create_or_replay_launch_run(&state, principal, &validated, baseline_member_id)
+        .await?
     {
         Ok(run) => run,
         Err(rejected) => return Ok(rejected),
@@ -229,7 +222,10 @@ pub(super) async fn pause_autonomous_dag_run(
             StatusCode::CONFLICT,
             DagRunErrorResponse::permanent(
                 "INVALID_STATE_TRANSITION",
-                format!("cannot pause terminal DAG run in state {}", run.state().as_str()),
+                format!(
+                    "cannot pause terminal DAG run in state {}",
+                    run.state().as_str()
+                ),
             ),
         ));
     }
@@ -264,8 +260,10 @@ pub(super) async fn resume_autonomous_dag_run(
     {
         return Err(ApiError::Runtime(RuntimeError::InvalidInput));
     }
-    let permissions =
-        resolve_launch_permissions(request.approval_mode.as_deref(), request.permissions.as_ref())?;
+    let permissions = resolve_launch_permissions(
+        request.approval_mode.as_deref(),
+        request.permissions.as_ref(),
+    )?;
     let default_worktree = match parse_launch_worktree(&request.default_worktree_path)? {
         Ok(valid) => valid,
         Err(rejected) => return Ok(DagRunReply::DomainRejected(StatusCode::CONFLICT, rejected)),
@@ -320,7 +318,10 @@ pub(super) async fn resume_autonomous_dag_run(
             StatusCode::CONFLICT,
             DagRunErrorResponse::permanent(
                 "INVALID_STATE_TRANSITION",
-                format!("cannot resume terminal DAG run in state {}", run.state().as_str()),
+                format!(
+                    "cannot resume terminal DAG run in state {}",
+                    run.state().as_str()
+                ),
             ),
         ));
     }
@@ -490,11 +491,18 @@ async fn validate_launch_request(
         return Err(ApiError::Runtime(RuntimeError::InvalidInput));
     }
 
-    let permissions =
-        resolve_launch_permissions(request.approval_mode.as_deref(), request.permissions.as_ref())?;
+    let permissions = resolve_launch_permissions(
+        request.approval_mode.as_deref(),
+        request.permissions.as_ref(),
+    )?;
     let default_worktree = match parse_launch_worktree(&request.default_worktree_path)? {
         Ok(valid) => valid,
-        Err(rejected) => return Ok(Err(DagRunReply::DomainRejected(StatusCode::CONFLICT, rejected))),
+        Err(rejected) => {
+            return Ok(Err(DagRunReply::DomainRejected(
+                StatusCode::CONFLICT,
+                rejected,
+            )));
+        }
     };
     if permissions.allow_workspace_write() && !default_worktree.as_path().is_dir() {
         return Ok(Err(DagRunReply::DomainRejected(
@@ -565,14 +573,11 @@ async fn validate_launch_request(
     }
     let mut coordinator_effect = normalize_effect(&request.coordinator_effect)?;
 
-    let (coord_override, manual_slots) = match parse_manual_agent_slots(
-        &catalog,
-        &request.agent_slots,
-        &combined_excluded,
-    )? {
-        Ok(parsed) => parsed,
-        Err(rejected) => return Ok(Err(rejected)),
-    };
+    let (coord_override, manual_slots) =
+        match parse_manual_agent_slots(&catalog, &request.agent_slots, &combined_excluded)? {
+            Ok(parsed) => parsed,
+            Err(rejected) => return Ok(Err(rejected)),
+        };
     let mut coordinator_objective_override = None;
     if let Some(coord_slot) = coord_override {
         coordinator_provider = coord_slot.provider;
@@ -1050,7 +1055,10 @@ async fn bootstrap_launch_roster_and_events(
     coordinator_member_id: Uuid,
 ) -> Result<
     Result<
-        (Vec<DriverMemberSlot>, Vec<crate::wire::dag_run::DagRunMemberWire>),
+        (
+            Vec<DriverMemberSlot>,
+            Vec<crate::wire::dag_run::DagRunMemberWire>,
+        ),
         DagRunReply<LaunchAutonomousDagRunResponse>,
     >,
     ApiError,
@@ -1378,10 +1386,7 @@ async fn spawn_resumed_graph_driver(
     principal: AuthenticatedPrincipal,
     snapshot: &heterarchy_orchestration_operations::DagRunSnapshot,
     events: &[DagRunEventRecord],
-    preferences: &BTreeMap<
-        AgentProfileId,
-        heterarchy_orchestration_sessions::ExecutionPreference,
-    >,
+    preferences: &BTreeMap<AgentProfileId, heterarchy_orchestration_sessions::ExecutionPreference>,
     permissions: ExecutionPermissions,
     default_worktree: ForgeWorktreeRef,
     extra_excluded_models: Vec<String>,
@@ -1434,11 +1439,10 @@ async fn spawn_resumed_graph_driver(
                 && m.member_state() != DagRunMemberState::Killed
         })
         .count();
-    let is_fresh_coordinator_turn = non_coordinator_count == 0
-        && coordinator_record.is_some_and(|c| c.turns_used() == 0);
+    let is_fresh_coordinator_turn =
+        non_coordinator_count == 0 && coordinator_record.is_some_and(|c| c.turns_used() == 0);
 
-    let persisted_mode =
-        ExecutionSubstrateMode::new(run.execution_plan(), run.staffing_policy());
+    let persisted_mode = ExecutionSubstrateMode::new(run.execution_plan(), run.staffing_policy());
     let route = classify_resume_route(persisted_mode, is_fresh_coordinator_turn);
 
     // Ensure pending members that must run on resume are WakeQueued before spawning the driver.
@@ -1579,10 +1583,7 @@ fn build_driver_context_template(
 
 fn hydrate_driver_slot(
     member: &DagRunMemberRecord,
-    preferences: &BTreeMap<
-        AgentProfileId,
-        heterarchy_orchestration_sessions::ExecutionPreference,
-    >,
+    preferences: &BTreeMap<AgentProfileId, heterarchy_orchestration_sessions::ExecutionPreference>,
     events: &[DagRunEventRecord],
 ) -> Option<DriverMemberSlot> {
     let profile_id = member.identity().profile_id();
@@ -1608,10 +1609,7 @@ fn hydrate_driver_slot(
         profile_id,
         provider: pref.cli_engine(),
         model_id: pref.preferred_model().to_owned(),
-        effect: pref
-            .preferred_reasoning()
-            .unwrap_or("high")
-            .to_owned(),
+        effect: pref.preferred_reasoning().unwrap_or("high").to_owned(),
         objective,
         allow_subagents: false,
         write_files,

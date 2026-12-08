@@ -28,10 +28,9 @@ pub(super) const INSERT_DAG_RUN_EXECUTION_PLAN_SQL: &str = StaticSql::dml(
 )
 .as_str();
 
-pub(super) const INSERT_DAG_RUN_EXCLUDED_MODEL_SQL: &str = StaticSql::dml(
-    "INSERT INTO ops_dag_run_excluded_models(dag_run_id,model_id) VALUES(?1,?2)",
-)
-.as_str();
+pub(super) const INSERT_DAG_RUN_EXCLUDED_MODEL_SQL: &str =
+    StaticSql::dml("INSERT INTO ops_dag_run_excluded_models(dag_run_id,model_id) VALUES(?1,?2)")
+        .as_str();
 
 pub(super) const SELECT_DAG_RUN_EXCLUDED_MODELS_SQL: &str = StaticSql::dml(
     "SELECT model_id FROM ops_dag_run_excluded_models WHERE dag_run_id=?1 ORDER BY model_id ASC",
@@ -232,10 +231,9 @@ pub(super) const UPDATE_DAG_RUN_MEMBER_KILL_SQL: &str = StaticSql::dml(
 
 // --- DML: DAG-Run Events ---
 
-pub(super) const SELECT_NEXT_DAG_RUN_EVENT_SEQ_SQL: &str = StaticSql::dml(
-    "SELECT COALESCE(MAX(seq),0) FROM ops_dag_run_events WHERE dag_run_id=?1",
-)
-.as_str();
+pub(super) const SELECT_NEXT_DAG_RUN_EVENT_SEQ_SQL: &str =
+    StaticSql::dml("SELECT COALESCE(MAX(seq),0) FROM ops_dag_run_events WHERE dag_run_id=?1")
+        .as_str();
 
 pub(super) const INSERT_DAG_RUN_EVENT_SQL: &str = StaticSql::dml(
     "INSERT INTO ops_dag_run_events(dag_run_id,seq,event_id,workspace_id,author_kind,author_member_id,author_name,author_epoch,body,created_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",

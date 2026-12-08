@@ -12,10 +12,10 @@ mod schema;
 pub(crate) mod tests;
 pub(crate) mod workspace_hold;
 
-use forge_domain::{ActivityId, AgentInstanceId, AgentSessionId, TimestampMillis, WorkspaceId};
 use crate::pg_db::{
     Connection, OptionalExtension, Transaction, TransactionBehavior, params, types::Value,
 };
+use forge_domain::{ActivityId, AgentInstanceId, AgentSessionId, TimestampMillis, WorkspaceId};
 use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
@@ -2115,7 +2115,9 @@ struct SlotAssignmentRaw {
     recorded_at_ms: i64,
 }
 
-fn decode_slot_assignment_raw(row: &crate::pg_db::Row<'_>) -> crate::pg_db::Result<SlotAssignmentRaw> {
+fn decode_slot_assignment_raw(
+    row: &crate::pg_db::Row<'_>,
+) -> crate::pg_db::Result<SlotAssignmentRaw> {
     Ok(SlotAssignmentRaw {
         request_id: row.get(0)?,
         decision_id: row.get(1)?,
@@ -3313,7 +3315,9 @@ struct CapacityReceiptRaw {
     operation: String,
 }
 
-fn decode_capacity_receipt_raw(row: &crate::pg_db::Row<'_>) -> crate::pg_db::Result<CapacityReceiptRaw> {
+fn decode_capacity_receipt_raw(
+    row: &crate::pg_db::Row<'_>,
+) -> crate::pg_db::Result<CapacityReceiptRaw> {
     Ok(CapacityReceiptRaw {
         request_id: row.get(0)?,
         team_id: row.get(1)?,

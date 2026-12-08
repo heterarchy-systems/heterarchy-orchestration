@@ -10,8 +10,8 @@ mod schema;
 #[cfg(test)]
 mod tests;
 
-use forge_domain::{ActivityId, AgentInstanceId, AgentSessionId, TimestampMillis, WorkspaceId};
 use crate::pg_db::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use forge_domain::{ActivityId, AgentInstanceId, AgentSessionId, TimestampMillis, WorkspaceId};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 

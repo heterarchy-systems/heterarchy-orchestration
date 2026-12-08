@@ -4,12 +4,12 @@
 //! read only from current logical tables. Forge-owned planning and legacy
 //! history remain separate inputs at the MCP composition boundary.
 
+use crate::pg_db::{Connection, params};
 use crate::{OperationsCatalog, OperationsError, events, registration, wire};
 use forge_domain::{
     ActivityId, AgentDeclaredRole, AgentDisplayName, AgentEvent, AgentInstanceId,
     AgentPresenceRevision, AgentSessionId, AgentTransportKind, TimestampMillis, WorkspaceId,
 };
-use crate::pg_db::{Connection, params};
 use std::collections::HashSet;
 use uuid::Uuid;
 

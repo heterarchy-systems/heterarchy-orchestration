@@ -9,8 +9,8 @@ mod pending_registration;
 pub(crate) mod schema;
 mod store;
 
-use forge_domain::{ActivityId, AgentInstanceId, AgentSessionId, TimestampMillis, WorkspaceId};
 use crate::pg_db::{Connection, TransactionBehavior};
+use forge_domain::{ActivityId, AgentInstanceId, AgentSessionId, TimestampMillis, WorkspaceId};
 use uuid::Uuid;
 
 use super::{

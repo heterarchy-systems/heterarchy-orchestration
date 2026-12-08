@@ -16,16 +16,12 @@ use std::path::{Path, PathBuf};
 use postgres::types::ToSql;
 use rusqlite::Connection;
 
-use super::super::wire::{
-    DiscussionFrozenPromptBundle, compute_prompt_bundle_sha256, sha256_hex,
-};
+use super::super::wire::{DiscussionFrozenPromptBundle, compute_prompt_bundle_sha256, sha256_hex};
 use super::pg_db::PgConn;
 use super::pg_schema::{ADVISORY_LOCK_SQL, DISCUSSION_ADVISORY_LOCK_ID};
 use super::pg_worker::redact_pg_error;
 use super::sqlite_legacy_upgrade::upgrade_staged_sqlite_to_v8;
-use super::{
-    DB_FILENAME, DiscussionStoreError, StoredPromptBundleContent, ensure_not_symlink,
-};
+use super::{DB_FILENAME, DiscussionStoreError, StoredPromptBundleContent, ensure_not_symlink};
 
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 
@@ -462,9 +458,7 @@ fn load_and_verify_legacy_sqlite(
     Ok(snapshot)
 }
 
-fn verify_prompt_bundle_digests(
-    bundles: &[PromptBundleRow],
-) -> Result<(), DiscussionStoreError> {
+fn verify_prompt_bundle_digests(bundles: &[PromptBundleRow]) -> Result<(), DiscussionStoreError> {
     for row in bundles {
         if row.bundle_sha256.starts_with("corrupt:") {
             let expected = format!("corrupt:{}", sha256_hex(&row.bundle_json));
@@ -488,9 +482,7 @@ fn verify_prompt_bundle_digests(
                 frozen_at_ms: 0,
                 bundle_sha256: content.bundle_sha256,
             })
-            .or_else(|_| {
-                serde_json::from_str::<DiscussionFrozenPromptBundle>(&row.bundle_json)
-            })
+            .or_else(|_| serde_json::from_str::<DiscussionFrozenPromptBundle>(&row.bundle_json))
             .map_err(|_| DiscussionStoreError::InvalidPromptBundleDigest)?;
         if parsed.bundle_sha256 != row.bundle_sha256
             || compute_prompt_bundle_sha256(&parsed) != row.bundle_sha256
@@ -729,7 +721,9 @@ fn read_step_identities(
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
-fn read_step_attempts(conn: &Connection) -> Result<Vec<StepAttemptImportRow>, DiscussionStoreError> {
+fn read_step_attempts(
+    conn: &Connection,
+) -> Result<Vec<StepAttemptImportRow>, DiscussionStoreError> {
     let mut stmt = conn.prepare(
         "SELECT session_id, step_id, run_id, runner_instance_id, run_generation, state, draft_text, created_at_ms, updated_at_ms FROM discussion_step_attempts ORDER BY session_id ASC, created_at_ms ASC, run_id ASC",
     )?;
@@ -781,9 +775,9 @@ fn commit_snapshot_to_postgres(
     now_ms: i64,
 ) -> Result<(), DiscussionStoreError> {
     conn.with_client(move |client| {
-        let mut tx = client
-            .transaction()
-            .map_err(|error| DiscussionStoreError::Postgres(redact_pg_error("import tx", &error)))?;
+        let mut tx = client.transaction().map_err(|error| {
+            DiscussionStoreError::Postgres(redact_pg_error("import tx", &error))
+        })?;
         tx.execute(ADVISORY_LOCK_SQL, &[&DISCUSSION_ADVISORY_LOCK_ID])
             .map_err(|error| {
                 DiscussionStoreError::Postgres(redact_pg_error("import lock", &error))
@@ -932,9 +926,10 @@ fn insert_session_rows(
             &row.intervention_admission_closed,
             &row.round1_mode,
         ];
-        tx.execute(PG_INSERT_SESSION_SQL, &params).map_err(|error| {
-            DiscussionStoreError::Postgres(redact_pg_error("import sessions", &error))
-        })?;
+        tx.execute(PG_INSERT_SESSION_SQL, &params)
+            .map_err(|error| {
+                DiscussionStoreError::Postgres(redact_pg_error("import sessions", &error))
+            })?;
     }
     Ok(())
 }
@@ -1322,7 +1317,9 @@ ORDER BY row_seq ASC
 }
 
 #[cfg(any(test, feature = "test-support"))]
-fn pg_read_turns(client: &mut postgres::Client) -> Result<Vec<TurnImportRow>, DiscussionStoreError> {
+fn pg_read_turns(
+    client: &mut postgres::Client,
+) -> Result<Vec<TurnImportRow>, DiscussionStoreError> {
     let rows = client
         .query(
             "SELECT session_id, turn_seq, role, model, text, reasoning_summary, job_id, round_index, step_label, is_steering, events_json, created_at_ms, latency_ms, step_id FROM discussion_turns",

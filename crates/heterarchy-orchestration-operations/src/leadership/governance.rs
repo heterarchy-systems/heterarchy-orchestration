@@ -6,8 +6,8 @@
 
 #![allow(clippy::must_use_candidate)]
 
-use forge_domain::{ActivityId, AgentInstanceId, AgentSessionId, WorkspaceId};
 use crate::pg_db::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use forge_domain::{ActivityId, AgentInstanceId, AgentSessionId, WorkspaceId};
 use uuid::Uuid;
 
 use crate::{

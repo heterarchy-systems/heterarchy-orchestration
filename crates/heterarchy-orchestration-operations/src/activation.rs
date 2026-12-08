@@ -5,6 +5,7 @@
 //! metadata match the committed Orchestration membership. This module never
 //! accepts a caller-provided committed flag and never activates a Forge Agent.
 
+use crate::pg_db::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use crate::{
     OperationsCatalog, OperationsError,
     binding_observation::BindingActivationObservation,
@@ -17,7 +18,6 @@ use forge_domain::{
     AgentDeclaredRole, AgentDisplayName, AgentTransportKind, TimestampMillis, WorkspaceId,
 };
 use forge_wire::persistence::AgentBindingActivation;
-use crate::pg_db::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use uuid::Uuid;
 
 const ACTIVATIONS_SQL: &str = "CREATE TABLE ops_binding_activations (request_id BLOB PRIMARY KEY NOT NULL REFERENCES ops_logical_bindings(request_id) CHECK(length(request_id)=16 AND request_id != zeroblob(16)), membership_digest BLOB NOT NULL CHECK(length(membership_digest)=32 AND membership_digest != zeroblob(32)), display_name TEXT NOT NULL CHECK(length(CAST(display_name AS BLOB)) BETWEEN 1 AND 128), declared_role TEXT NOT NULL CHECK(length(CAST(declared_role AS BLOB)) BETWEEN 1 AND 128), transport_kind INTEGER NOT NULL CHECK(transport_kind IN(0,1,2,3)), activated_at_ms INTEGER NOT NULL CHECK(activated_at_ms>=0))";

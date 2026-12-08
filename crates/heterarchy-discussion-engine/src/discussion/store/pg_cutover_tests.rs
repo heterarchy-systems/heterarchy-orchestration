@@ -15,9 +15,7 @@ use super::{
     DB_FILENAME, DiscussionStore, DiscussionStoreError, DiscussionTestDb,
     UpsertModeratorSystemPromptRequest,
 };
-use crate::discussion::wire::{
-    DiscussionFrozenPromptBundle, sha256_hex,
-};
+use crate::discussion::wire::{DiscussionFrozenPromptBundle, sha256_hex};
 use crate::discussion_harness::load_default_preset;
 use crate::discussion_pg_params;
 
@@ -53,7 +51,11 @@ fn rejects_symlinked_data_root_and_symlinked_legacy_sqlite() -> TestResult {
 
     let schema = TestPostgresSchema::create()?;
     assert!(matches!(
-        DiscussionStore::open_with_database_url(&link_dir, schema.database_url(), 1_700_000_000_000),
+        DiscussionStore::open_with_database_url(
+            &link_dir,
+            schema.database_url(),
+            1_700_000_000_000
+        ),
         Err(DiscussionStoreError::InvalidPath)
     ));
 
@@ -61,7 +63,11 @@ fn rejects_symlinked_data_root_and_symlinked_legacy_sqlite() -> TestResult {
     fs::write(&real_file, b"")?;
     symlink(&real_file, real_dir.join(DB_FILENAME))?;
     assert!(matches!(
-        DiscussionStore::open_with_database_url(&real_dir, schema.database_url(), 1_700_000_000_000),
+        DiscussionStore::open_with_database_url(
+            &real_dir,
+            schema.database_url(),
+            1_700_000_000_000
+        ),
         Err(DiscussionStoreError::InvalidPath)
     ));
     Ok(())
@@ -88,7 +94,11 @@ fn rejects_corrupt_foreign_and_future_legacy_sqlite_databases() -> TestResult {
         let schema = TestPostgresSchema::create()?;
         assert!(
             matches!(
-                DiscussionStore::open_with_database_url(dir.path(), schema.database_url(), 1_700_000_000_000),
+                DiscussionStore::open_with_database_url(
+                    dir.path(),
+                    schema.database_url(),
+                    1_700_000_000_000
+                ),
                 Err(DiscussionStoreError::CorruptDatabase)
             ),
             "case {case} must fail with CorruptDatabase"
@@ -118,7 +128,11 @@ fn rejects_tampered_prompt_bundle_digest_during_sqlite_import_atomically() -> Te
 
     let schema = TestPostgresSchema::create()?;
     assert!(matches!(
-        DiscussionStore::open_with_database_url(dir.path(), schema.database_url(), 1_700_000_000_001),
+        DiscussionStore::open_with_database_url(
+            dir.path(),
+            schema.database_url(),
+            1_700_000_000_001
+        ),
         Err(DiscussionStoreError::InvalidPromptBundleDigest)
     ));
     let db = DiscussionTestDb::open_url(schema.database_url())?;
@@ -139,7 +153,8 @@ fn rejects_tampered_prompt_bundle_digest_during_sqlite_import_atomically() -> Te
 
 fn seed_all_ten_tables_sqlite(db_path: &Path) -> TestResult<String> {
     let harness = load_default_preset(None)?;
-    let bundle = DiscussionFrozenPromptBundle::capture_current(&harness, None, false, 1_700_000_000_000);
+    let bundle =
+        DiscussionFrozenPromptBundle::capture_current(&harness, None, false, 1_700_000_000_000);
     let bundle_content_json = serde_json::to_string(&serde_json::json!({
         "encodingVersion": bundle.encoding_version,
         "bundleVersion": bundle.bundle_version,
@@ -157,13 +172,11 @@ fn seed_all_ten_tables_sqlite(db_path: &Path) -> TestResult<String> {
         "frozenAtMs": bundle.frozen_at_ms,
     }))?;
     let models_json = r#"{"a":{"id":"gpt-6.1-sol","label":"Sol","provider":"codex","modelId":"gpt-6.1-sol","effect":"high"},"b":{"id":"gemini-4-argon","label":"Argon","provider":"agy","modelId":"gemini-4-argon","effect":"high"},"moderator":{"id":"gpt-6.2-astra","label":"Astra","provider":"codex","modelId":"gpt-6.2-astra","effect":"high"}}"#;
-    let single_step: Vec<_> = crate::discussion::prompt::build_initial_steps(
-        &harness,
-        "PG cutover parity",
-    )
-    .into_iter()
-    .take(1)
-    .collect();
+    let single_step: Vec<_> =
+        crate::discussion::prompt::build_initial_steps(&harness, "PG cutover parity")
+            .into_iter()
+            .take(1)
+            .collect();
     let steps_json = serde_json::to_string(&single_step)?;
 
     let conn = SqliteConnection::open(db_path)?;
@@ -225,11 +238,20 @@ fn atomic_one_time_import_preserves_all_ten_tables_advances_seq_and_is_idempoten
     let before_bytes = fs::read(&db_path)?;
 
     let schema = TestPostgresSchema::create()?;
-    let store =
-        DiscussionStore::open_with_database_url(dir.path(), schema.database_url(), 1_700_000_000_500)?;
-    assert_eq!(fs::read(&db_path)?, before_bytes, "SQLite backup must remain untouched");
+    let store = DiscussionStore::open_with_database_url(
+        dir.path(),
+        schema.database_url(),
+        1_700_000_000_500,
+    )?;
+    assert_eq!(
+        fs::read(&db_path)?,
+        before_bytes,
+        "SQLite backup must remain untouched"
+    );
 
-    let rec = store.get_session("sess-1")?.ok_or("missing imported session")?;
+    let rec = store
+        .get_session("sess-1")?
+        .ok_or("missing imported session")?;
     assert_eq!(rec.response.turns.len(), 1);
     assert_eq!(rec.response.plan_history.len(), 1);
     assert_eq!(
@@ -259,8 +281,11 @@ fn atomic_one_time_import_preserves_all_ten_tables_advances_seq_and_is_idempoten
     // Mutate SQLite file to garbage and reopen: must run purely on PostgreSQL without reading SQLite.
     drop(store);
     fs::write(&db_path, b"corrupted-after-import")?;
-    let mut reopened =
-        DiscussionStore::open_with_database_url(dir.path(), schema.database_url(), 1_700_000_000_600)?;
+    let mut reopened = DiscussionStore::open_with_database_url(
+        dir.path(),
+        schema.database_url(),
+        1_700_000_000_600,
+    )?;
     assert!(reopened.get_session("sess-1")?.is_some());
     reopened.upsert_moderator_prompt(
         &UpsertModeratorSystemPromptRequest {
@@ -347,16 +372,43 @@ fn dry_run_live_sqlite_copy_import_parity() -> TestResult {
 fn read_sqlite_table_counts(sqlite_path: &Path) -> TestResult<Vec<(&'static str, i64)>> {
     let conn = SqliteConnection::open(sqlite_path)?;
     let queries = [
-        ("discussion_prompt_bundles", "SELECT COUNT(*) FROM discussion_prompt_bundles"),
-        ("discussion_moderator_prompts", "SELECT COUNT(*) FROM discussion_moderator_prompts"),
-        ("discussion_sessions", "SELECT COUNT(*) FROM discussion_sessions"),
+        (
+            "discussion_prompt_bundles",
+            "SELECT COUNT(*) FROM discussion_prompt_bundles",
+        ),
+        (
+            "discussion_moderator_prompts",
+            "SELECT COUNT(*) FROM discussion_moderator_prompts",
+        ),
+        (
+            "discussion_sessions",
+            "SELECT COUNT(*) FROM discussion_sessions",
+        ),
         ("discussion_turns", "SELECT COUNT(*) FROM discussion_turns"),
-        ("discussion_epoch_completions", "SELECT COUNT(*) FROM discussion_epoch_completions"),
-        ("discussion_interventions", "SELECT COUNT(*) FROM discussion_interventions"),
-        ("discussion_plan_history", "SELECT COUNT(*) FROM discussion_plan_history"),
-        ("discussion_step_identities", "SELECT COUNT(*) FROM discussion_step_identities"),
-        ("discussion_step_attempts", "SELECT COUNT(*) FROM discussion_step_attempts"),
-        ("discussion_assistant_attempts", "SELECT COUNT(*) FROM discussion_assistant_attempts"),
+        (
+            "discussion_epoch_completions",
+            "SELECT COUNT(*) FROM discussion_epoch_completions",
+        ),
+        (
+            "discussion_interventions",
+            "SELECT COUNT(*) FROM discussion_interventions",
+        ),
+        (
+            "discussion_plan_history",
+            "SELECT COUNT(*) FROM discussion_plan_history",
+        ),
+        (
+            "discussion_step_identities",
+            "SELECT COUNT(*) FROM discussion_step_identities",
+        ),
+        (
+            "discussion_step_attempts",
+            "SELECT COUNT(*) FROM discussion_step_attempts",
+        ),
+        (
+            "discussion_assistant_attempts",
+            "SELECT COUNT(*) FROM discussion_assistant_attempts",
+        ),
     ];
     let mut out = Vec::with_capacity(queries.len());
     for (name, sql) in queries {
@@ -368,16 +420,43 @@ fn read_sqlite_table_counts(sqlite_path: &Path) -> TestResult<Vec<(&'static str,
 
 fn read_pg_table_counts(db: &DiscussionTestDb) -> TestResult<Vec<(&'static str, i64)>> {
     let queries = [
-        ("discussion_prompt_bundles", "SELECT COUNT(*) FROM discussion_prompt_bundles"),
-        ("discussion_moderator_prompts", "SELECT COUNT(*) FROM discussion_moderator_prompts"),
-        ("discussion_sessions", "SELECT COUNT(*) FROM discussion_sessions"),
+        (
+            "discussion_prompt_bundles",
+            "SELECT COUNT(*) FROM discussion_prompt_bundles",
+        ),
+        (
+            "discussion_moderator_prompts",
+            "SELECT COUNT(*) FROM discussion_moderator_prompts",
+        ),
+        (
+            "discussion_sessions",
+            "SELECT COUNT(*) FROM discussion_sessions",
+        ),
         ("discussion_turns", "SELECT COUNT(*) FROM discussion_turns"),
-        ("discussion_epoch_completions", "SELECT COUNT(*) FROM discussion_epoch_completions"),
-        ("discussion_interventions", "SELECT COUNT(*) FROM discussion_interventions"),
-        ("discussion_plan_history", "SELECT COUNT(*) FROM discussion_plan_history"),
-        ("discussion_step_identities", "SELECT COUNT(*) FROM discussion_step_identities"),
-        ("discussion_step_attempts", "SELECT COUNT(*) FROM discussion_step_attempts"),
-        ("discussion_assistant_attempts", "SELECT COUNT(*) FROM discussion_assistant_attempts"),
+        (
+            "discussion_epoch_completions",
+            "SELECT COUNT(*) FROM discussion_epoch_completions",
+        ),
+        (
+            "discussion_interventions",
+            "SELECT COUNT(*) FROM discussion_interventions",
+        ),
+        (
+            "discussion_plan_history",
+            "SELECT COUNT(*) FROM discussion_plan_history",
+        ),
+        (
+            "discussion_step_identities",
+            "SELECT COUNT(*) FROM discussion_step_identities",
+        ),
+        (
+            "discussion_step_attempts",
+            "SELECT COUNT(*) FROM discussion_step_attempts",
+        ),
+        (
+            "discussion_assistant_attempts",
+            "SELECT COUNT(*) FROM discussion_assistant_attempts",
+        ),
     ];
     let mut out = Vec::with_capacity(queries.len());
     for (name, sql) in queries {

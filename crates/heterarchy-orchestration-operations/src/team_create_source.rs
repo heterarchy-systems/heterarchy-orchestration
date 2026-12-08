@@ -6,8 +6,8 @@
 
 use std::collections::BTreeSet;
 
-use forge_domain::{TimestampMillis, WorkspaceId};
 use crate::pg_db::{Connection, OptionalExtension, Transaction, params};
+use forge_domain::{TimestampMillis, WorkspaceId};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 

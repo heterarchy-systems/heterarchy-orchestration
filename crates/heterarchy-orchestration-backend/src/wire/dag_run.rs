@@ -659,7 +659,11 @@ impl From<&DagRunVerificationPanelRecord> for DagRunVerificationPanelWire {
             workspace_id: panel.workspace_id().into_uuid(),
             required_quorum: panel.required_quorum(),
             auto_created: panel.auto_created(),
-            seats: panel.seats().iter().map(DagRunPanelSeatWire::from).collect(),
+            seats: panel
+                .seats()
+                .iter()
+                .map(DagRunPanelSeatWire::from)
+                .collect(),
             created_at_ms: panel.created_at_ms(),
             replayed: panel.replayed(),
         }
@@ -873,7 +877,9 @@ pub struct ConvergeDagRunResponse {
     pub gate: Option<DagRunConvergenceGateWire>,
 }
 
-pub(crate) fn parse_optional_staffing_policy(raw: Option<&str>) -> Result<StaffingPolicyKind, ApiError> {
+pub(crate) fn parse_optional_staffing_policy(
+    raw: Option<&str>,
+) -> Result<StaffingPolicyKind, ApiError> {
     match raw {
         None => Ok(StaffingPolicyKind::Auto),
         Some(value) => StaffingPolicyKind::from_str(value)

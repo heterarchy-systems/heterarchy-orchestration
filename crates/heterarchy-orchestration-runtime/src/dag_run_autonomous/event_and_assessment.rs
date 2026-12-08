@@ -922,7 +922,9 @@ fn is_coordinator_event(
 ) -> bool {
     event.author_member_id.is_some_and(|member_id| {
         coordinator_member_ids.contains(&member_id)
-            || event.author_display_name.eq_ignore_ascii_case("coordinator")
+            || event
+                .author_display_name
+                .eq_ignore_ascii_case("coordinator")
     })
 }
 

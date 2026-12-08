@@ -6,10 +6,10 @@
 //! exists, otherwise a transitional legacy participant subject. This lets
 //! historical participant rows merge without rewriting evidence.
 
+use crate::pg_db::{Connection, OptionalExtension, Transaction, params};
 use crate::{OperationsError, WorkCreditScoreSnapshot, WorkspaceParticipationId, wire};
 use forge_domain::WorkspaceId;
 use heterarchy_orchestration_sessions::AgentProfileId;
-use crate::pg_db::{Connection, OptionalExtension, Transaction, params};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use uuid::Uuid;
@@ -864,8 +864,8 @@ fn optional_uuid_value(value: Option<Vec<u8>>) -> Result<Option<Uuid>, Operation
 #[cfg(test)]
 mod tests {
     use super::*;
-    use forge_domain::{AgentInstanceId, AgentSessionId};
     use crate::pg_db::params;
+    use forge_domain::{AgentInstanceId, AgentSessionId};
     use std::{error::Error, fs};
 
     struct SubjectFixture {

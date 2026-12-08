@@ -1084,7 +1084,12 @@ mod tests {
         let coord = sample_slot(0x1, "coordinator", DagRunRoleKind::Coordinator, &[])?;
         let w1 = sample_slot(0x2, "worker-1", DagRunRoleKind::Worker, &["src/shared.rs"])?;
         let w2 = sample_slot(0x3, "worker-2", DagRunRoleKind::Worker, &["src/shared.rs"])?;
-        let w3 = sample_slot(0x4, "worker-3", DagRunRoleKind::Worker, &["src/isolated.rs"])?;
+        let w3 = sample_slot(
+            0x4,
+            "worker-3",
+            DagRunRoleKind::Worker,
+            &["src/isolated.rs"],
+        )?;
         let v1 = sample_slot(0x5, "verifier-1", DagRunRoleKind::Verifier, &[])?;
 
         let plan = build_dag_plan_for_members(

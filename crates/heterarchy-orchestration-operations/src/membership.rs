@@ -5,6 +5,7 @@
 //! not create or mutate a Forge `Agent` binding and it exposes no Ready or
 //! activation state.
 
+use crate::pg_db::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use crate::{
     OperationsCatalog, OperationsError,
     registration::{self, RegistrationPhase, RegistrationProgress, RegistrationRequest},
@@ -15,7 +16,6 @@ use forge_domain::{
     AgentTransportKind, AuthenticatedPrincipal, TimestampMillis, WorkspaceId,
 };
 use forge_wire::persistence::AgentBindingReservationRequest;
-use crate::pg_db::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 

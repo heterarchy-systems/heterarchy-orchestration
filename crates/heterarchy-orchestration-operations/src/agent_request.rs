@@ -5,12 +5,12 @@
 //! the read model to `FULFILLED` only after every resolved slot has a durable
 //! Ready registration in the requested Workspace/Activity.
 
+use crate::pg_db::{Connection, OptionalExtension, TransactionBehavior, params};
 use forge_domain::{ActivityId, AgentInstanceId, AgentSessionId, TimestampMillis, WorkspaceId};
 use heterarchy_orchestration_policy::{
     AgentRequestAdmissionDecision, AgentRequestAdmissionInput, MAX_AGENT_REQUEST_COUNT,
     evaluate_agent_request_admission,
 };
-use crate::pg_db::{Connection, OptionalExtension, TransactionBehavior, params};
 use uuid::Uuid;
 
 use crate::teams::ensure_verified_workspace;
@@ -399,7 +399,9 @@ fn bounded_request_limit(value: u32) -> Result<usize, OperationsError> {
     Ok(value)
 }
 
-pub(crate) fn create_schema(connection: &crate::pg_db::Transaction<'_>) -> Result<(), OperationsError> {
+pub(crate) fn create_schema(
+    connection: &crate::pg_db::Transaction<'_>,
+) -> Result<(), OperationsError> {
     connection.execute_batch(AGENT_REQUESTS_SQL)?;
     Ok(())
 }

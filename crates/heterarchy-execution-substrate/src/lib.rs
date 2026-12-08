@@ -103,7 +103,10 @@ impl ExecutionSubstrateMode {
     ///
     /// # Errors
     /// Propagates [`ContractError`] on out-of-range counts.
-    pub fn validate_roster_budget(self, requested_count: u32) -> Result<RosterBudget, ContractError> {
+    pub fn validate_roster_budget(
+        self,
+        requested_count: u32,
+    ) -> Result<RosterBudget, ContractError> {
         RosterBudget::try_new(requested_count)
     }
 

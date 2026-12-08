@@ -1311,12 +1311,7 @@ impl<R: ExecutionRunner + 'static> ExecutionSupervisor<R> {
         let Ok(catalog) = self.lock_catalog() else {
             return false;
         };
-        dag_run_context_aborted(
-            &catalog,
-            workspace_id,
-            dag_run_id,
-            context.dag_member_id(),
-        )
+        dag_run_context_aborted(&catalog, workspace_id, dag_run_id, context.dag_member_id())
     }
 
     fn try_is_dag_run_context_aborted_in_catalog(
@@ -1330,12 +1325,7 @@ impl<R: ExecutionRunner + 'static> ExecutionSupervisor<R> {
         let Ok(catalog) = self.operations.try_lock() else {
             return false;
         };
-        dag_run_context_aborted(
-            &catalog,
-            workspace_id,
-            dag_run_id,
-            context.dag_member_id(),
-        )
+        dag_run_context_aborted(&catalog, workspace_id, dag_run_id, context.dag_member_id())
     }
 
     fn wait_until_exit_or_timeout(
@@ -1393,7 +1383,8 @@ impl<R: ExecutionRunner + 'static> ExecutionSupervisor<R> {
                 && last_dag_run_state_check.elapsed() >= DAG_RUN_ABORT_CATALOG_POLL_INTERVAL
             {
                 last_dag_run_state_check = Instant::now();
-                if self.try_is_dag_run_context_aborted_in_catalog(attempt_key.workspace_id(), context)
+                if self
+                    .try_is_dag_run_context_aborted_in_catalog(attempt_key.workspace_id(), context)
                 {
                     return self.finalize_cancelled_attempt(
                         attempt_key,

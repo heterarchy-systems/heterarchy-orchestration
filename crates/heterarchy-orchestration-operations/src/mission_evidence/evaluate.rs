@@ -1,11 +1,11 @@
 use std::collections::BTreeMap;
 
+use crate::pg_db::Connection;
 use forge_domain::{
     EvaluationAdmissionTiming, EvaluationOriginalBindingStatus, EvaluationRegisteredManifest,
     EvaluationReviewCut, EvaluationReviewCutMember, EvaluationReviewOutcome, EvaluationReviewState,
     EvaluationT1Coverage, EvaluationT1CoverageCut,
 };
-use crate::pg_db::Connection;
 use uuid::Uuid;
 
 use crate::{

@@ -56,6 +56,7 @@ pub struct CliConfigUpdateRequest {
     pub excluded_build_root: Option<String>,
 }
 
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CliConfigResponse {

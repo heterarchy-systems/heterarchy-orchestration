@@ -15,7 +15,10 @@ mod worker;
 
 pub use connection::{Connection, MappedRows, Rows, Statement, Transaction, TransactionBehavior};
 pub use error::{Error, ErrorCode, OptionalExtension, PgDatabaseError};
-pub use value::{FromPgCell, Params, ParamsFromIter, PgCell, PgParam, Row, RowIndex, ToPgParam, params_from_iter, types};
+pub use value::{
+    FromPgCell, Params, ParamsFromIter, PgCell, PgParam, Row, RowIndex, ToPgParam,
+    params_from_iter, types,
+};
 
 /// Re-exported `params!` macro matching `rusqlite::params!`.
 pub use crate::pg_params as params;

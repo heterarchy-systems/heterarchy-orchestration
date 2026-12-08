@@ -26,9 +26,9 @@
 
 mod schema;
 
+use crate::pg_db::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use crate::{OperationsCatalog, OperationsError};
 use forge_domain::{AgentSessionId, AuthenticatedPrincipal, DirectTokenId, WorkspaceId};
-use crate::pg_db::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,

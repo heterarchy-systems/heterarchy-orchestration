@@ -10,8 +10,7 @@
 use std::fmt::Write as _;
 
 use crate::pg_db::translate_ddl::{
-    translate_alter_table, translate_create_table, translate_create_trigger,
-    translate_drop_trigger,
+    translate_alter_table, translate_create_table, translate_create_trigger, translate_drop_trigger,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -674,7 +673,9 @@ pub(crate) fn next_non_trivia(tokens: &[Token<'_>], start: usize) -> Option<usiz
 }
 
 pub(crate) fn prev_non_trivia(tokens: &[Token<'_>], end_exclusive: usize) -> Option<usize> {
-    (0..end_exclusive).rev().find(|&idx| !tokens[idx].is_trivia())
+    (0..end_exclusive)
+        .rev()
+        .find(|&idx| !tokens[idx].is_trivia())
 }
 
 pub(crate) fn find_matching_paren(tokens: &[Token<'_>], open_idx: usize) -> Option<usize> {

@@ -6,6 +6,7 @@
 //! election electorate state so runtime replacement cannot silently inherit
 //! work or organizational authority before later cutover phases.
 
+use crate::pg_db::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use forge_domain::{
     AgentSessionId, AgentSessionRevision, AgentSessionState, AuthenticatedPrincipal,
     RegisteredAgentSession, TimestampMillis, WorkspaceId,
@@ -13,7 +14,6 @@ use forge_domain::{
 use heterarchy_orchestration_sessions::{
     AgentProfileId, AgentProfileLogicalSessionLink, AgentProfileRevision,
 };
-use crate::pg_db::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use uuid::Uuid;
 
 use crate::{OperationsCatalog, OperationsError, WorkspaceParticipationId, wire};

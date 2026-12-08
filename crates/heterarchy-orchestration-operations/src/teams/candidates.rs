@@ -3,8 +3,8 @@
 //! This read is an observation. Atomic formation revalidates every exact
 //! Activity/Agent/Session binding before assigning roles.
 
-use forge_domain::{ActivityId, AgentInstanceId, AgentSessionId, WorkspaceId};
 use crate::pg_db::params;
+use forge_domain::{ActivityId, AgentInstanceId, AgentSessionId, WorkspaceId};
 use uuid::Uuid;
 
 use crate::{OperationsCatalog, OperationsError, WorkspaceParticipationId, wire};

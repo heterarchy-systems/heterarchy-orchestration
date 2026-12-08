@@ -79,9 +79,10 @@ impl OperationsCatalog {
             ));
         }
         if command.added_at_ms < run.created_at_ms {
-            return Err(
-                OperationsError::Bounds("dag_run member added_at_ms precedes run creation").into(),
-            );
+            return Err(OperationsError::Bounds(
+                "dag_run member added_at_ms precedes run creation",
+            )
+            .into());
         }
         if let Some(existing) = load_member_by_id(&tx, command.dag_run_id, command.member_id)? {
             ensure_member_replay_matches(&existing, command)?;
@@ -327,10 +328,7 @@ impl OperationsCatalog {
         validate_workspace_id(command.workspace_id)?;
         validate_non_nil_uuid(command.dag_run_id, "dag_run_id")?;
         validate_non_nil_uuid(command.member_id, "dag_run member_id")?;
-        validate_non_nil_uuid(
-            command.expected_snapshot_id,
-            "dag_run expected_snapshot_id",
-        )?;
+        validate_non_nil_uuid(command.expected_snapshot_id, "dag_run expected_snapshot_id")?;
         check_timestamp_non_negative(command.completed_at_ms, "dag_run completed_at_ms")?;
         if let Some(output) = &command.output {
             validate_non_zero_digest(output.tree_blake3, "dag_run output tree_blake3")?;
@@ -410,10 +408,7 @@ impl OperationsCatalog {
         validate_workspace_id(command.workspace_id)?;
         validate_non_nil_uuid(command.dag_run_id, "dag_run_id")?;
         validate_non_nil_uuid(command.member_id, "dag_run member_id")?;
-        validate_non_nil_uuid(
-            command.expected_snapshot_id,
-            "dag_run expected_snapshot_id",
-        )?;
+        validate_non_nil_uuid(command.expected_snapshot_id, "dag_run expected_snapshot_id")?;
         check_timestamp_non_negative(command.observed_at_ms, "dag_run observed_at_ms")?;
 
         let tx = self

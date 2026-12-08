@@ -6,8 +6,8 @@
 //! `requested_scope` remains bounded request intent until a source owner captures
 //! the immutable work snapshot.
 
-use forge_domain::{ActivityId, AgentInstanceId, AgentSessionId, TimestampMillis, WorkspaceId};
 use crate::pg_db::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use forge_domain::{ActivityId, AgentInstanceId, AgentSessionId, TimestampMillis, WorkspaceId};
 use uuid::Uuid;
 
 use crate::{
@@ -747,7 +747,11 @@ fn decode_request_record(
     request_id: Uuid,
 ) -> crate::pg_db::Result<TemporaryDispatchRequestRecord> {
     let decode_error = |error| {
-        crate::pg_db::Error::FromSqlConversionFailure(0, crate::pg_db::types::Type::Blob, Box::new(error))
+        crate::pg_db::Error::FromSqlConversionFailure(
+            0,
+            crate::pg_db::types::Type::Blob,
+            Box::new(error),
+        )
     };
     let workspace_id = WorkspaceId::from_uuid(Uuid::from_bytes(
         wire::id(row.get(0)?).map_err(decode_error)?,

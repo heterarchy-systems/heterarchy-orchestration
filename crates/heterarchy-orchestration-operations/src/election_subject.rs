@@ -3,6 +3,7 @@
 //! Candidate membership and the frozen voting electorate are separate: the
 //! former includes current Workspace members; the latter contains only eligible
 //! current Team members or Workspace Team leaders.
+use crate::pg_db::{Connection, OptionalExtension, Transaction, params};
 use crate::{
     OperationsCatalog, OperationsError, WorkspaceParticipationId,
     leadership::{
@@ -11,7 +12,6 @@ use crate::{
     wire,
 };
 use forge_domain::{ActivityId, WorkspaceId};
-use crate::pg_db::{Connection, OptionalExtension, Transaction, params};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use uuid::Uuid;
@@ -1325,8 +1325,8 @@ fn load_cutover(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use forge_domain::{AgentInstanceId, AgentSessionId};
     use crate::pg_db::params;
+    use forge_domain::{AgentInstanceId, AgentSessionId};
     use std::{error::Error, fs};
 
     struct SubjectFixture {

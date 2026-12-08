@@ -9,8 +9,8 @@ mod sql;
 
 use std::collections::BTreeSet;
 
-use forge_domain::WorkspaceId;
 use crate::pg_db::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use forge_domain::WorkspaceId;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 

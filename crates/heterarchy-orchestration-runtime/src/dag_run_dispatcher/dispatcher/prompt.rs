@@ -224,7 +224,13 @@ fn append_turn_event_lines(prompt: &mut String, relevant_events: &[&DagRunEventR
                 );
             }
             None => {
-                let _ = writeln!(prompt, "[#{} @{}] {}", ev.seq(), ev.author_name(), clean_body);
+                let _ = writeln!(
+                    prompt,
+                    "[#{} @{}] {}",
+                    ev.seq(),
+                    ev.author_name(),
+                    clean_body
+                );
             }
         }
     }
@@ -680,8 +686,7 @@ mod tests {
 
     impl TempCatalogDir {
         fn new() -> TestResult<Self> {
-            let path =
-                std::env::temp_dir().join(format!("dag-run-prompt-test-{}", Uuid::now_v7()));
+            let path = std::env::temp_dir().join(format!("dag-run-prompt-test-{}", Uuid::now_v7()));
             std::fs::create_dir_all(&path)?;
             Ok(Self(path))
         }

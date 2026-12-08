@@ -516,7 +516,10 @@ pub(crate) struct PgStmt<'a> {
 }
 
 impl PgStmt<'_> {
-    pub(crate) fn query(&mut self, params: impl IntoPgParams) -> Result<PgRows, DiscussionStoreError> {
+    pub(crate) fn query(
+        &mut self,
+        params: impl IntoPgParams,
+    ) -> Result<PgRows, DiscussionStoreError> {
         let rows = self.conn.query_all(&self.sql, params)?;
         Ok(PgRows { rows, index: 0 })
     }

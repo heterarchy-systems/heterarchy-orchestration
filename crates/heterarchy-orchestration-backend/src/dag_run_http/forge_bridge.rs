@@ -93,10 +93,8 @@ pub(crate) async fn dispatch_turn_with_forge_session_raw(
     principal: AuthenticatedPrincipal,
     mut dispatch_request: DagRunDispatchTurnRequest,
     session_id: Uuid,
-) -> Result<
-    Result<DagRunDispatchedTurnOutcome, DagRunReply<DispatchDagRunTurnResponse>>,
-    ApiError,
-> {
+) -> Result<Result<DagRunDispatchedTurnOutcome, DagRunReply<DispatchDagRunTurnResponse>>, ApiError>
+{
     let workspace_id = dispatch_request.workspace_id;
     let workspace_uuid = workspace_id.into_uuid();
     let dag_run_id = dispatch_request.dag_run_id;
@@ -650,7 +648,15 @@ async fn run_outbox_sync_page<T>(
     let outbox_bridge = state.autonomy_outbox.clone();
     let publisher = state.clone();
     let applied = state
-        .run_mutation(move |runtime| Ok(ingest_outbox_page(runtime, &outbox_bridge, &publisher, workspace_uuid, &page)))
+        .run_mutation(move |runtime| {
+            Ok(ingest_outbox_page(
+                runtime,
+                &outbox_bridge,
+                &publisher,
+                workspace_uuid,
+                &page,
+            ))
+        })
         .await?;
     match applied {
         Ok(summary) => Ok(Ok(summary)),
@@ -697,9 +703,9 @@ fn ingest_outbox_page(
         publisher.require_snapshot_resync();
     }
 
-    let core_applied: usize = report
-        .core_progress
-        .map_or(0, |p| usize::try_from(p.applied_count()).unwrap_or(usize::MAX));
+    let core_applied: usize = report.core_progress.map_or(0, |p| {
+        usize::try_from(p.applied_count()).unwrap_or(usize::MAX)
+    });
     let core_last_seq: u64 = report.core_progress.map_or(
         0,
         heterarchy_orchestration_operations::EffectFactConsumerProgress::last_sequence,

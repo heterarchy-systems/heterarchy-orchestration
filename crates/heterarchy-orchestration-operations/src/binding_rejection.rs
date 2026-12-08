@@ -3,6 +3,7 @@
 //! Rejection settles only the exact source reservation. It preserves the
 //! logical membership commit and never creates Ready/effect authority.
 
+use crate::pg_db::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use crate::{
     OperationsCatalog, OperationsError,
     binding_observation::BindingRejectionObservation,
@@ -14,7 +15,6 @@ use forge_domain::{
     AuthenticatedPrincipal, TimestampMillis, WorkspaceId, WorkspaceRootFingerprint,
 };
 use forge_wire::persistence::AgentBindingReservationRequest;
-use crate::pg_db::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 

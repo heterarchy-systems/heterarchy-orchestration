@@ -5,11 +5,11 @@
 //! or Forge effect authority. Existing logical Session/member rows remain the
 //! operational source of truth until later cutover phases.
 
+use crate::pg_db::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use forge_domain::{AgentSessionId, TimestampMillis, WorkspaceId};
 use heterarchy_orchestration_sessions::{
     AgentProfileId, AgentProfileLogicalSessionLink, AgentProfileRevision,
 };
-use crate::pg_db::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use uuid::Uuid;
 
 use crate::{LogicalSessionIdentityProjection, OperationsCatalog, OperationsError, wire};
@@ -680,7 +680,11 @@ fn decode_mapping_row(
     row: &crate::pg_db::Row<'_>,
 ) -> Result<WorkspaceParticipationSessionMapping, crate::pg_db::Error> {
     decode_mapping_row_inner(row).map_err(|error| {
-        crate::pg_db::Error::FromSqlConversionFailure(0, crate::pg_db::types::Type::Blob, Box::new(error))
+        crate::pg_db::Error::FromSqlConversionFailure(
+            0,
+            crate::pg_db::types::Type::Blob,
+            Box::new(error),
+        )
     })
 }
 

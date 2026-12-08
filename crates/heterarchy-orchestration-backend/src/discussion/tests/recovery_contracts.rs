@@ -52,7 +52,13 @@ fn durable_row(dir: &Path, session_id: &str) -> TestResult<Option<DurableRow>> {
     let row = db.query_row_opt(
         "SELECT status, revision, run_generation FROM discussion_sessions WHERE session_id = ?1",
         discussion_pg_params![session_id],
-        |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?)),
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        },
     )?;
     let Some((status, revision, run_generation)) = row else {
         return Ok(None);

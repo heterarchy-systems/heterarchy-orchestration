@@ -161,15 +161,14 @@ impl OperationsCatalog {
         if !(1..=MAX_DAG_RUN_EVENTS_PAGE_SIZE).contains(&limit) {
             return Err(OperationsError::Bounds("dag_run events page limit").into());
         }
-        let sql_limit =
-            i64::try_from(limit).map_err(|_| OperationsError::Bounds("dag_run events page limit"))?;
+        let sql_limit = i64::try_from(limit)
+            .map_err(|_| OperationsError::Bounds("dag_run events page limit"))?;
         let tx = self
             .connection
             .unchecked_transaction()
             .map_err(OperationsError::from)?;
         let _run = require_run_by_id(&tx, workspace_id, dag_run_id)?;
-        let mut events =
-            query_recent_dag_run_events(&tx, workspace_id, dag_run_id, sql_limit)?;
+        let mut events = query_recent_dag_run_events(&tx, workspace_id, dag_run_id, sql_limit)?;
         events.reverse();
         crate::catalog::commit_read(tx, self.destination)?;
         Ok(events)
@@ -228,7 +227,14 @@ fn resolve_event_author(
     tx: &Transaction<'_>,
     run: &DagRunRecord,
     author: DagRunEventAuthor,
-) -> Result<(Option<DagRunMemberRecord>, DagRunEventAuthorKind, Option<u64>), DagRunError> {
+) -> Result<
+    (
+        Option<DagRunMemberRecord>,
+        DagRunEventAuthorKind,
+        Option<u64>,
+    ),
+    DagRunError,
+> {
     match author {
         DagRunEventAuthor::System => Ok((None, DagRunEventAuthorKind::System, None)),
         DagRunEventAuthor::Member(member_id) => {

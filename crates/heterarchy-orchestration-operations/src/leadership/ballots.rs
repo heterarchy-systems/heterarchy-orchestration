@@ -1,7 +1,7 @@
 //! Exact readback for one frozen-subject leadership ballot.
 
-use forge_domain::WorkspaceId;
 use crate::pg_db::{OptionalExtension, params};
+use forge_domain::WorkspaceId;
 use uuid::Uuid;
 
 use crate::{

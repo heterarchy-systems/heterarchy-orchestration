@@ -4,10 +4,10 @@
 //! it must durably enter a non-replaceable preparation state in this owner.
 //! No source outcome or absence of an external effect is inferred here.
 
-use forge_domain::{TimestampMillis, WorkspaceId};
 use crate::pg_db::{
     Connection, OptionalExtension, Transaction, TransactionBehavior, params, types::Value,
 };
+use forge_domain::{TimestampMillis, WorkspaceId};
 use uuid::Uuid;
 
 use super::{

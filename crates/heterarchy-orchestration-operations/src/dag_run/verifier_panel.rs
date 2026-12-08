@@ -1156,7 +1156,9 @@ fn load_panel_seats(
         .into_iter()
         .map(|(member_bytes, kind_raw, assigned_at_ms)| {
             if assigned_at_ms < 0 {
-                return Err(OperationsError::Corrupt("dag_run panel seat assigned_at_ms"));
+                return Err(OperationsError::Corrupt(
+                    "dag_run panel seat assigned_at_ms",
+                ));
             }
             Ok(DagRunPanelSeatRecord {
                 member_id: decode_non_nil_uuid(&member_bytes, "dag_run panel seat member_id")?,

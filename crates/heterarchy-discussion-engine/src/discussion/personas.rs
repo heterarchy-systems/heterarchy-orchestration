@@ -4,10 +4,10 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use heterarchy_orchestration_runtime::execution_supervisor::RunnerProvider;
 use heterarchy_orchestration_runtime::dag_run_autonomous::model_catalog::{
     ModelCatalog, active_model_catalog, find_benchmark_model_in,
 };
+use heterarchy_orchestration_runtime::execution_supervisor::RunnerProvider;
 use heterarchy_orchestration_sessions::CliEngine;
 use serde::Deserialize;
 use uuid::Uuid;

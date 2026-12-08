@@ -7,10 +7,10 @@
 
 use std::collections::HashMap;
 
-use forge_domain::{ActivityId, AgentInstanceId, AgentSessionId, TimestampMillis, WorkspaceId};
 use crate::pg_db::{
     Connection, OptionalExtension, Transaction, TransactionBehavior, params, types::Value,
 };
+use forge_domain::{ActivityId, AgentInstanceId, AgentSessionId, TimestampMillis, WorkspaceId};
 use uuid::Uuid;
 
 use crate::{
@@ -1924,7 +1924,11 @@ fn decode_timestamp(value: i64) -> Result<TimestampMillis, OperationsError> {
 }
 
 fn to_sql_error(error: OperationsError) -> crate::pg_db::Error {
-    crate::pg_db::Error::FromSqlConversionFailure(0, crate::pg_db::types::Type::Blob, Box::new(error))
+    crate::pg_db::Error::FromSqlConversionFailure(
+        0,
+        crate::pg_db::types::Type::Blob,
+        Box::new(error),
+    )
 }
 
 fn team_exists(
@@ -2775,8 +2779,8 @@ impl TeamRow {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use forge_domain::{ActivityId, AgentInstanceId, AgentSessionId};
     use crate::pg_db::Connection;
+    use forge_domain::{ActivityId, AgentInstanceId, AgentSessionId};
     use std::error::Error;
     use std::path::PathBuf;
 

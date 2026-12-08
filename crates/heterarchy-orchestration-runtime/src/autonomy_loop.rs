@@ -816,9 +816,8 @@ mod tests {
         workspace_uuid: Uuid,
         candidate: &ReviewerCandidateIdentity,
     ) -> TestResult {
-        let conn = heterarchy_orchestration_operations::pg_db::Connection::open_postgres(
-            database_url,
-        )?;
+        let conn =
+            heterarchy_orchestration_operations::pg_db::Connection::open_postgres(database_url)?;
         conn.execute(
             "INSERT INTO ops_workspace_participations(
                 workspace_id,agent_profile_id,participation_id,created_at_ms,revision

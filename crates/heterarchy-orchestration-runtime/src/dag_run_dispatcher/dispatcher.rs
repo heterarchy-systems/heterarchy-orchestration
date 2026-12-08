@@ -612,7 +612,8 @@ impl<R: ExecutionRunner + 'static> DagRunRuntimeDispatcher<R> {
     ) -> Result<DagRunDispatchedTurnOutcome, DagRunDispatchError>
     where
         F: FnOnce(&DagRunDispatchTurnRequest, &AssignmentExecutionSnapshot) -> Fut + Send + 'static,
-        Fut: Future<Output = Result<Option<DagRunTurnOutput>, DagRunDispatchError>> + Send + 'static,
+        Fut:
+            Future<Output = Result<Option<DagRunTurnOutput>, DagRunDispatchError>> + Send + 'static,
     {
         let (inflight_guard, cancellation) = InflightMemberGuard::try_acquire(
             &self.inflight_members,
@@ -688,7 +689,8 @@ impl<R: ExecutionRunner + 'static> DagRunRuntimeDispatcher<R> {
     ) -> Result<DagRunDispatchedTurnOutcome, DagRunDispatchError>
     where
         F: FnOnce(&DagRunDispatchTurnRequest, &AssignmentExecutionSnapshot) -> Fut + Send + 'static,
-        Fut: Future<Output = Result<Option<DagRunTurnOutput>, DagRunDispatchError>> + Send + 'static,
+        Fut:
+            Future<Output = Result<Option<DagRunTurnOutput>, DagRunDispatchError>> + Send + 'static,
     {
         let needs_parent_slot = guards.needs_parent_slot;
 
@@ -951,8 +953,8 @@ impl<R: ExecutionRunner + 'static> DagRunRuntimeDispatcher<R> {
         match seal_result {
             Ok(committed_snapshot) => Ok((claimed_batch, committed_snapshot)),
             Err(seal_err) => {
-                let _ = catalog.fail_or_suspend_dag_run_member_turn(
-                    FailOrSuspendDagRunTurnCommand {
+                let _ =
+                    catalog.fail_or_suspend_dag_run_member_turn(FailOrSuspendDagRunTurnCommand {
                         workspace_id: request.workspace_id,
                         dag_run_id: request.dag_run_id,
                         member_id: request.member_id,
@@ -960,8 +962,7 @@ impl<R: ExecutionRunner + 'static> DagRunRuntimeDispatcher<R> {
                         disposition: DagRunTurnFailureDisposition::TransientRetry,
                         consume_turn: false,
                         observed_at_ms: request.dispatched_at_ms,
-                    },
-                );
+                    });
                 Err(seal_err)
             }
         }
@@ -1055,8 +1056,8 @@ impl<R: ExecutionRunner + 'static> DagRunRuntimeDispatcher<R> {
                 requeue_on_cancel,
             ),
             SupervisionOutcome::TimedOut { .. } => {
-                let member =
-                    catalog.fail_or_suspend_dag_run_member_turn(FailOrSuspendDagRunTurnCommand {
+                let member = catalog.fail_or_suspend_dag_run_member_turn(
+                    FailOrSuspendDagRunTurnCommand {
                         workspace_id: request.workspace_id,
                         dag_run_id: request.dag_run_id,
                         member_id: request.member_id,
@@ -1064,7 +1065,8 @@ impl<R: ExecutionRunner + 'static> DagRunRuntimeDispatcher<R> {
                         disposition: DagRunTurnFailureDisposition::TransientRetry,
                         consume_turn: true,
                         observed_at_ms,
-                    })?;
+                    },
+                )?;
                 Ok(DagRunTurnDisposition::TransientFailed {
                     member,
                     exit_code: None,
@@ -1085,8 +1087,8 @@ impl<R: ExecutionRunner + 'static> DagRunRuntimeDispatcher<R> {
                         DagRunTurnFailureDisposition::Stopped
                     }
                 };
-                let member =
-                    catalog.fail_or_suspend_dag_run_member_turn(FailOrSuspendDagRunTurnCommand {
+                let member = catalog.fail_or_suspend_dag_run_member_turn(
+                    FailOrSuspendDagRunTurnCommand {
                         workspace_id: request.workspace_id,
                         dag_run_id: request.dag_run_id,
                         member_id: request.member_id,
@@ -1094,7 +1096,8 @@ impl<R: ExecutionRunner + 'static> DagRunRuntimeDispatcher<R> {
                         disposition,
                         consume_turn: false,
                         observed_at_ms,
-                    })?;
+                    },
+                )?;
                 if matches!(disposition, DagRunTurnFailureDisposition::TransientRetry) {
                     Ok(DagRunTurnDisposition::TransientFailed {
                         member,
@@ -1151,8 +1154,8 @@ impl<R: ExecutionRunner + 'static> DagRunRuntimeDispatcher<R> {
                 Ok(DagRunTurnDisposition::Completed { member, exit_code })
             }
             DagRunExitClassification::QuotaExhausted => {
-                let member =
-                    catalog.fail_or_suspend_dag_run_member_turn(FailOrSuspendDagRunTurnCommand {
+                let member = catalog.fail_or_suspend_dag_run_member_turn(
+                    FailOrSuspendDagRunTurnCommand {
                         workspace_id: request.workspace_id,
                         dag_run_id: request.dag_run_id,
                         member_id: request.member_id,
@@ -1160,12 +1163,13 @@ impl<R: ExecutionRunner + 'static> DagRunRuntimeDispatcher<R> {
                         disposition: DagRunTurnFailureDisposition::QuotaExceeded,
                         consume_turn: false,
                         observed_at_ms,
-                    })?;
+                    },
+                )?;
                 Ok(DagRunTurnDisposition::SuspendedQuota { member, exit_code })
             }
             DagRunExitClassification::FatalStop => {
-                let member =
-                    catalog.fail_or_suspend_dag_run_member_turn(FailOrSuspendDagRunTurnCommand {
+                let member = catalog.fail_or_suspend_dag_run_member_turn(
+                    FailOrSuspendDagRunTurnCommand {
                         workspace_id: request.workspace_id,
                         dag_run_id: request.dag_run_id,
                         member_id: request.member_id,
@@ -1173,15 +1177,16 @@ impl<R: ExecutionRunner + 'static> DagRunRuntimeDispatcher<R> {
                         disposition: DagRunTurnFailureDisposition::Stopped,
                         consume_turn: true,
                         observed_at_ms,
-                    })?;
+                    },
+                )?;
                 Ok(DagRunTurnDisposition::Stopped {
                     member,
                     exit_code: Some(exit_code),
                 })
             }
             DagRunExitClassification::TransientCrash => {
-                let member =
-                    catalog.fail_or_suspend_dag_run_member_turn(FailOrSuspendDagRunTurnCommand {
+                let member = catalog.fail_or_suspend_dag_run_member_turn(
+                    FailOrSuspendDagRunTurnCommand {
                         workspace_id: request.workspace_id,
                         dag_run_id: request.dag_run_id,
                         member_id: request.member_id,
@@ -1189,7 +1194,8 @@ impl<R: ExecutionRunner + 'static> DagRunRuntimeDispatcher<R> {
                         disposition: DagRunTurnFailureDisposition::TransientRetry,
                         consume_turn: true,
                         observed_at_ms,
-                    })?;
+                    },
+                )?;
                 Ok(DagRunTurnDisposition::TransientFailed {
                     member,
                     exit_code: Some(exit_code),

@@ -48,11 +48,10 @@ use heterarchy_orchestration_backend::{
             AddDagRunMemberRequest, ConvergeDagRunRequest, ConvergeDagRunResponse,
             CreateDagRunRequest, CreateDagRunResponse, CreateDagRunVerificationPanelRequest,
             DagRunErrorResponse, DagRunEventsPageResponse, DagRunInspectionResponse,
-            DagRunListResponse, DagRunMemberWire, DagRunVerdictWire,
-            DagRunVerificationPanelWire, DispatchDagRunTurnRequest, DispatchDagRunTurnResponse,
-            KillDagRunMemberRequest, KillDagRunMemberResponse, PostDagRunEventRequest,
-            PostDagRunEventResponse, RecordDagRunVerdictRequest,
-            SettleDagRunRequest, SwitchDagRunMemberModelRequest,
+            DagRunListResponse, DagRunMemberWire, DagRunVerdictWire, DagRunVerificationPanelWire,
+            DispatchDagRunTurnRequest, DispatchDagRunTurnResponse, KillDagRunMemberRequest,
+            KillDagRunMemberResponse, PostDagRunEventRequest, PostDagRunEventResponse,
+            RecordDagRunVerdictRequest, SettleDagRunRequest, SwitchDagRunMemberModelRequest,
         },
     },
 };
@@ -541,9 +540,7 @@ fn non_placeholder_oid(seed: u8) -> String {
 }
 
 fn non_placeholder_digest(seed: u8) -> String {
-    format!(
-        "{seed:02x}112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
-    )
+    format!("{seed:02x}112233445566778899aabbccddeeff00112233445566778899aabbccddeeff")
 }
 
 fn author_identity_wire(seed: u128) -> ExecutionAuthorWire {
@@ -864,7 +861,10 @@ async fn e2e_1_standalone_dag_run_full_lifecycle_auth_boundary_and_quorum_settle
         &panel_path,
         &CreateDagRunVerificationPanelRequest {
             request_id: Uuid::now_v7().to_string(),
-            author_member_ids: vec![worker_a.member_id.to_string(), worker_b.member_id.to_string()],
+            author_member_ids: vec![
+                worker_a.member_id.to_string(),
+                worker_b.member_id.to_string(),
+            ],
             verifier_member_ids: vec![
                 verifier.member_id.to_string(),
                 verifier_two.member_id.to_string(),
@@ -1060,7 +1060,9 @@ async fn e2e_2_sybil_helper_lineage_spawn_depth_excluded_models_and_cascade_kill
     // Sybil verifier sharing participant_id with author -> 409 SYBIL_LINEAGE_VIOLATION on panel.
     let mut sybil_ident = author_identity_wire(5);
     sybil_ident.profile_id = allowed_profile.to_string();
-    sybil_ident.participant_id.clone_from(&worker_ident.participant_id);
+    sybil_ident
+        .participant_id
+        .clone_from(&worker_ident.participant_id);
     let sybil_verifier = add_member_over_http(
         &backend,
         workspace_id,
@@ -1297,7 +1299,10 @@ printf 'turn ok\n'
         .await?;
     assert_eq!(switched.member.member_state, "WAKE_QUEUED");
     assert_eq!(switched.member.committed_seen_seq, 0);
-    assert_eq!(switched.resolved_preference.preferred_model, "gpt-6.2-astra");
+    assert_eq!(
+        switched.resolved_preference.preferred_model,
+        "gpt-6.2-astra"
+    );
 
     // Attempt 2 drains first 32 events; Attempt 3 drains remaining 3 events -> WAITING (seen=35).
     let turn2 = client

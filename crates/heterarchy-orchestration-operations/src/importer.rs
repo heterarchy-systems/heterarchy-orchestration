@@ -1,6 +1,7 @@
 //! Bounded source-to-destination import and independent persisted read-back.
 #[cfg(test)]
 use crate::EffectFactConsumerProgress;
+use crate::pg_db::{Connection, OptionalExtension, TransactionBehavior, params};
 use crate::{
     ImportPhase, ImportProgress, OperationsCatalog, OperationsError,
     catalog::{commit, commit_read, load_progress, signed},
@@ -13,7 +14,6 @@ use forge_persistence::WorkspaceStore;
 use forge_wire::persistence::{
     AgentOperationsExportPage as Page, AgentOperationsExportRecord as Record,
 };
-use crate::pg_db::{Connection, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 

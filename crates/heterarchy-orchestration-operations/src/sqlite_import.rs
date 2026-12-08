@@ -17,15 +17,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{Connection as SqliteConnection, OpenFlags, types::ValueRef};
 use uuid::Uuid;
 
-use crate::pg_db::{self, Connection as PgConnection, OptionalExtension, PgParam, TransactionBehavior};
+use crate::pg_db::{
+    self, Connection as PgConnection, OptionalExtension, PgParam, TransactionBehavior,
+};
 use crate::{OperationsError, wire};
 
 const APPLICATION_ID: i64 = 0x484F_4F50;
 const CANONICAL_VERSION: i64 = 7;
 
 /// DDL for the one-time legacy SQLite import sentinel table.
-pub(crate) const LEGACY_SQLITE_IMPORTS_TABLE_SQL: &str =
-    "CREATE TABLE IF NOT EXISTS ops_legacy_sqlite_imports (\
+pub(crate) const LEGACY_SQLITE_IMPORTS_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS ops_legacy_sqlite_imports (\
          singleton BIGINT PRIMARY KEY CHECK (singleton = 1),\
          destination_id BYTEA NOT NULL CHECK (octet_length(destination_id) = 16),\
          imported_at_ms BIGINT NOT NULL CHECK (imported_at_ms >= 0),\
@@ -38,8 +39,7 @@ const ADVISORY_LOCK_SQL: &str =
     "SELECT pg_advisory_xact_lock(1213157200::int4, hashtext(current_schema()))";
 const CHECK_IMPORT_SENTINEL_SQL: &str =
     "SELECT singleton FROM ops_legacy_sqlite_imports WHERE singleton = 1";
-const INSERT_IMPORT_SENTINEL_SQL: &str =
-    "INSERT INTO ops_legacy_sqlite_imports(singleton, destination_id, imported_at_ms, table_count, total_rows) \
+const INSERT_IMPORT_SENTINEL_SQL: &str = "INSERT INTO ops_legacy_sqlite_imports(singleton, destination_id, imported_at_ms, table_count, total_rows) \
      VALUES ($1, $2, $3, $4, $5)";
 
 /// Summary returned when a legacy SQLite catalog is imported into PostgreSQL.
@@ -83,19 +83,21 @@ pub(crate) fn maybe_import_legacy_sqlite(
         .query_row_raw(CHECK_IMPORT_SENTINEL_SQL, [], |row| row.get(0))
         .optional()?;
     if already_imported.is_some() {
-        tx.commit().map_err(|source| OperationsError::CatalogCommitUnconfirmed {
-            destination_id: destination,
-            source,
-        })?;
+        tx.commit()
+            .map_err(|source| OperationsError::CatalogCommitUnconfirmed {
+                destination_id: destination,
+                source,
+            })?;
         return Ok(None);
     }
 
     let source_handle = open_validated_sqlite_source(legacy_sqlite_path, destination)?;
     let Some(source_handle) = source_handle else {
-        tx.commit().map_err(|source| OperationsError::CatalogCommitUnconfirmed {
-            destination_id: destination,
-            source,
-        })?;
+        tx.commit()
+            .map_err(|source| OperationsError::CatalogCommitUnconfirmed {
+                destination_id: destination,
+                source,
+            })?;
         return Ok(None);
     };
 
@@ -118,10 +120,11 @@ pub(crate) fn maybe_import_legacy_sqlite(
             i64::try_from(total_rows).map_err(|_| OperationsError::Bounds("row count"))?,
         ],
     )?;
-    tx.commit().map_err(|source| OperationsError::CatalogCommitUnconfirmed {
-        destination_id: destination,
-        source,
-    })?;
+    tx.commit()
+        .map_err(|source| OperationsError::CatalogCommitUnconfirmed {
+            destination_id: destination,
+            source,
+        })?;
     Ok(Some(LegacySqliteImportReport {
         table_count,
         total_rows,
@@ -448,10 +451,7 @@ fn topological_table_order(
         for parent in parents {
             if parent != *table
                 && canonical_set.contains(&parent)
-                && dependents
-                    .entry(parent)
-                    .or_default()
-                    .insert(table.clone())
+                && dependents.entry(parent).or_default().insert(table.clone())
                 && let Some(deg) = in_degree.get_mut(table)
             {
                 *deg += 1;
@@ -512,7 +512,11 @@ fn toggle_user_triggers(
     tables: &[String],
     enable: bool,
 ) -> Result<(), OperationsError> {
-    let verb = if enable { " ENABLE TRIGGER USER" } else { " DISABLE TRIGGER USER" };
+    let verb = if enable {
+        " ENABLE TRIGGER USER"
+    } else {
+        " DISABLE TRIGGER USER"
+    };
     for table in tables {
         ensure_safe_ident(table)?;
         let mut sql = String::from("ALTER TABLE ");
@@ -688,7 +692,8 @@ mod tests {
         sqlite_path: &Path,
         tables: &[&str],
     ) -> Result<BTreeMap<String, usize>, Box<dyn std::error::Error>> {
-        let conn = SqliteConnection::open_with_flags(sqlite_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let conn =
+            SqliteConnection::open_with_flags(sqlite_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let mut counts = BTreeMap::new();
         for table in tables {
             let sql = format!("SELECT COUNT(*) FROM {table}");
@@ -737,7 +742,10 @@ mod tests {
                 message_id,workspace_id,channel_kind,author_kind,author_display_name,\
                 origin_kind,body,sequence,submitted_at_ms\
              ) VALUES(?1,?2,0,0,'Operator',0,'migrated from sqlite',1,1234)",
-            rusqlite::params![msg_id.as_bytes().as_slice(), workspace_id.as_bytes().as_slice()],
+            rusqlite::params![
+                msg_id.as_bytes().as_slice(),
+                workspace_id.as_bytes().as_slice()
+            ],
         )?;
         drop(sqlite);
         let before_bytes = fs::read(&sqlite_path)?;
@@ -753,7 +761,10 @@ mod tests {
         assert_eq!(report.total_rows, 3);
         assert_eq!(report.per_table_rows.get("ops_catalog_identity"), Some(&1));
         assert_eq!(report.per_table_rows.get("ops_imports"), Some(&1));
-        assert_eq!(report.per_table_rows.get("ops_workspace_messages"), Some(&1));
+        assert_eq!(
+            report.per_table_rows.get("ops_workspace_messages"),
+            Some(&1)
+        );
         let page = catalog.read_workspace_messages(
             forge_domain::WorkspaceId::from_uuid(workspace_id),
             crate::MessageReadScope::Channel(crate::MessageChannel::Workspace),

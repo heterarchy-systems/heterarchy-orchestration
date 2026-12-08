@@ -6,6 +6,7 @@
 //! records its own Pending -> Reserved -> `MembershipCommitted` -> Ready state.
 //! It never creates a second JOINED event or logical member.
 
+use crate::pg_db::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use crate::{
     OperationsCatalog, OperationsError, WorkspaceParticipationSessionExpectation,
     WorkspaceParticipationSessionRebindReceipt,
@@ -22,7 +23,6 @@ use forge_wire::persistence::{
 use heterarchy_orchestration_sessions::{
     AgentProfileId, AgentProfileLogicalSessionLink, AgentProfileRevision,
 };
-use crate::pg_db::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 

@@ -37,9 +37,7 @@ pub(crate) fn schema_for_data_root(
     if let Some(existing) = guard.get(&key) {
         return Ok(Arc::clone(existing));
     }
-    let created = Arc::new(
-        TestPostgresSchema::create().map_err(DiscussionStoreError::Postgres)?,
-    );
+    let created = Arc::new(TestPostgresSchema::create().map_err(DiscussionStoreError::Postgres)?);
     guard.insert(key, Arc::clone(&created));
     Ok(created)
 }

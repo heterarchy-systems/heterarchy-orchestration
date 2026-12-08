@@ -7,10 +7,11 @@ use heterarchy_orchestration_operations::{
     DagRunConvergenceGateOutcome, DagRunError, DagRunEventRecord, DagRunEventsPage,
     DagRunMemberRecord, DagRunMemberState, DagRunRecord, DagRunSnapshot, DagRunVerdictRecord,
     DagRunVerificationPanelRecord, FailOrSuspendDagRunTurnCommand, ForgeDagRunCreatePreflight,
-    ForgeDagRunCreateSpec, KillDagRunMemberCommand, LatestExecutionSnapshot, PostDagRunEventCommand,
-    PostDagRunEventOutcome, ReadDagRunEventsQuery, RecordDagRunConvergenceCommand,
-    RecordDagRunVerdictCommand, ReplaceWorkspaceModelPolicyCommand, SettleDagRunCommand,
-    SwitchDagRunMemberProfileCommand, WorkspaceModelPolicyMutation, WorkspaceModelPolicySnapshot,
+    ForgeDagRunCreateSpec, KillDagRunMemberCommand, LatestExecutionSnapshot,
+    PostDagRunEventCommand, PostDagRunEventOutcome, ReadDagRunEventsQuery,
+    RecordDagRunConvergenceCommand, RecordDagRunVerdictCommand, ReplaceWorkspaceModelPolicyCommand,
+    SettleDagRunCommand, SwitchDagRunMemberProfileCommand, WorkspaceModelPolicyMutation,
+    WorkspaceModelPolicySnapshot,
 };
 use heterarchy_orchestration_sessions::{AgentProfileId, ExecutionPreference};
 use uuid::Uuid;
@@ -220,13 +221,12 @@ impl OrchestrationRuntime {
         dag_run_id: Uuid,
     ) -> Result<BTreeMap<Uuid, LatestExecutionSnapshot>, RuntimeError> {
         let catalog = self.catalog()?;
-        let Some(run) =
-            catalog
-                .get_dag_run(workspace_id, dag_run_id)
-                .map_err(|err| match err {
-                    DagRunError::Operations(ops) => RuntimeError::from(ops),
-                    _ => RuntimeError::InvalidInput,
-                })?
+        let Some(run) = catalog
+            .get_dag_run(workspace_id, dag_run_id)
+            .map_err(|err| match err {
+                DagRunError::Operations(ops) => RuntimeError::from(ops),
+                _ => RuntimeError::InvalidInput,
+            })?
         else {
             return Ok(BTreeMap::new());
         };
@@ -542,7 +542,10 @@ impl OrchestrationRuntime {
         &self,
         command: &RecordDagRunConvergenceCommand,
     ) -> Result<Result<DagRunRecord, DagRunError>, RuntimeError> {
-        split_dag_run_result(self.catalog()?.record_dag_run_convergence_candidate(command))
+        split_dag_run_result(
+            self.catalog()?
+                .record_dag_run_convergence_candidate(command),
+        )
     }
 
     /// Settle a `CandidateReady` DAG run after verifying the independent verifier quorum gate.

@@ -726,7 +726,10 @@ fn fixture_reopen(path: &Path) -> Result<OperationsCatalog, Box<dyn Error>> {
     })
 }
 
-fn seed_session_alias(catalog: &OperationsCatalog, session: Uuid) -> Result<(), crate::pg_db::Error> {
+fn seed_session_alias(
+    catalog: &OperationsCatalog,
+    session: Uuid,
+) -> Result<(), crate::pg_db::Error> {
     let participant = Uuid::from_u128(0xA563);
     let request = Uuid::from_u128(0xA564);
     catalog.connection.execute(

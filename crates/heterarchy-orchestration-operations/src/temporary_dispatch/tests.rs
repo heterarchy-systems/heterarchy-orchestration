@@ -11,8 +11,8 @@ use std::{
     time::Duration,
 };
 
-use forge_domain::{ActivityId, AgentInstanceId, AgentSessionId, TimestampMillis, WorkspaceId};
 use crate::pg_db::{Connection, OptionalExtension, TransactionBehavior, params};
+use forge_domain::{ActivityId, AgentInstanceId, AgentSessionId, TimestampMillis, WorkspaceId};
 use uuid::Uuid;
 
 use super::{

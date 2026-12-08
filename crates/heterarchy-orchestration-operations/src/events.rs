@@ -6,6 +6,7 @@
 //! preserves the typed snapshots and receipt revisions needed by the import
 //! and cutover journal.
 
+use crate::pg_db::{Connection, OptionalExtension, Row, Transaction, params};
 use forge_domain::{
     ActivityCoordinatorRevision, ActivityId, AgentEvent, AgentEventId, AgentEventKind,
     AgentInstanceId, AgentMembershipRevision, AgentParticipantRef, AgentPresenceRevision,
@@ -13,7 +14,6 @@ use forge_domain::{
     DagHeadRevision, DagNodeId, DagNodeRevision, DagRevisionNumber, InboxReceiptRevision,
     TimestampMillis, WorkspaceId,
 };
-use crate::pg_db::{Connection, OptionalExtension, Row, Transaction, params};
 use sha2::{Digest as Sha2Digest, Sha256};
 use uuid::Uuid;
 

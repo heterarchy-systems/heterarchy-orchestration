@@ -3,12 +3,12 @@
 //! This module owns the small native persistence boundary used by the
 //! Workbench for generic internal Workspace messages.
 
+use crate::pg_db::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use forge_domain::{
     ActivityId, AgentSessionId, DagNodeId, DagRevisionNumber, GoalId, GoalRevision,
     TimestampMillis, WorkspaceId,
 };
 use heterarchy_orchestration_sessions::AgentProfileId;
-use crate::pg_db::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use uuid::Uuid;
 
 use crate::{
@@ -1315,9 +1315,9 @@ mod tests {
     use std::error::Error;
     use std::fs;
 
+    use crate::pg_db::params;
     use forge_domain::{TimestampMillis, WorkspaceId};
     use heterarchy_orchestration_sessions::AgentProfileId;
-    use crate::pg_db::params;
 
     use super::*;
 

@@ -2,12 +2,12 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use base64::Engine as _;
+use heterarchy_orchestration_runtime::dag_run_autonomous::model_catalog::{
+    ModelCatalog, active_model_catalog,
+};
 use heterarchy_orchestration_runtime::execution_supervisor::{
     CliRunEvent, MAX_ATTACHED_IMAGES, MAX_TOTAL_IMAGE_BYTES, RunnerActionKind, RunnerLiveEvent,
     RunnerProvider, validate_attached_image_paths,
-};
-use heterarchy_orchestration_runtime::dag_run_autonomous::model_catalog::{
-    ModelCatalog, active_model_catalog,
 };
 use heterarchy_orchestration_sessions::CliEngine;
 use serde::{Deserialize, Serialize};

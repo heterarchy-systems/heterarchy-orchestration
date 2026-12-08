@@ -29,6 +29,7 @@
 //! `AgentEventId::for_handoff_completed` by hashing the derived
 //! `HandoffStarted` identity under its own domain.
 
+use crate::pg_db::{Connection, OptionalExtension, TransactionBehavior, params};
 use crate::{
     OperationsCatalog, OperationsError,
     departure_observation::{
@@ -45,7 +46,6 @@ use forge_domain::{
     TimestampMillis, WorkspaceId,
 };
 use forge_wire::persistence::AgentDepartureReconciliation;
-use crate::pg_db::{Connection, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 

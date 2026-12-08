@@ -1,8 +1,8 @@
+use crate::pg_db::{Connection, params};
 use forge_domain::{
     ActivityId, EvaluationDigest, EvaluationManifestMember, EvaluationOriginalBindingStatus,
     EvaluationSourceIdentity,
 };
-use crate::pg_db::{Connection, params};
 
 use crate::{OperationsError, WorkspaceParticipationId};
 

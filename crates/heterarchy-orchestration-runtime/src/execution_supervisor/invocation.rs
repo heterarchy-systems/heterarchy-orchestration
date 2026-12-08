@@ -209,10 +209,7 @@ impl CliExecutionContext {
     ///
     /// # Errors
     /// Rejects a nil `dag_run_id`.
-    pub fn with_dag_run_id(
-        mut self,
-        dag_run_id: Uuid,
-    ) -> Result<Self, ExecutionSupervisorError> {
+    pub fn with_dag_run_id(mut self, dag_run_id: Uuid) -> Result<Self, ExecutionSupervisorError> {
         if dag_run_id.is_nil() {
             return Err(ExecutionSupervisorError::InvalidExecutionContext(
                 "dag_run_id cannot be nil",
@@ -668,15 +665,18 @@ impl CliInvocationPlan {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CliEngineSlot {
+    binary: PathBuf,
+    enabled: bool,
+}
+
 /// Maps an [`AssignmentExecutionSnapshot`] into a scrubbed [`CliInvocationPlan`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CliExecutableResolver {
-    codex_binary: PathBuf,
-    agy_binary: PathBuf,
-    claude_binary: PathBuf,
-    codex_enabled: bool,
-    agy_enabled: bool,
-    claude_enabled: bool,
+    codex: CliEngineSlot,
+    agy: CliEngineSlot,
+    claude: CliEngineSlot,
     json_stream: bool,
     command_override: Option<CommandOverride>,
     excluded_build_root: Option<PathBuf>,
@@ -697,12 +697,18 @@ impl CliExecutableResolver {
             .and_then(|val| val.into_string().ok())
             .and_then(|raw| parse_excluded_build_root_spec(&raw).ok().flatten());
         Self {
-            codex_binary: PathBuf::from(DEFAULT_CODEX_BINARY),
-            agy_binary: PathBuf::from(DEFAULT_AGY_BINARY),
-            claude_binary: PathBuf::from(DEFAULT_CLAUDE_BINARY),
-            codex_enabled: true,
-            agy_enabled: true,
-            claude_enabled: true,
+            codex: CliEngineSlot {
+                binary: PathBuf::from(DEFAULT_CODEX_BINARY),
+                enabled: true,
+            },
+            agy: CliEngineSlot {
+                binary: PathBuf::from(DEFAULT_AGY_BINARY),
+                enabled: true,
+            },
+            claude: CliEngineSlot {
+                binary: PathBuf::from(DEFAULT_CLAUDE_BINARY),
+                enabled: true,
+            },
             json_stream: false,
             command_override: None,
             excluded_build_root,
@@ -712,42 +718,42 @@ impl CliExecutableResolver {
     /// Configure an explicit binary path or name for [`CliEngine::Codex`].
     #[must_use]
     pub fn with_codex_binary<P: Into<PathBuf>>(mut self, binary: P) -> Self {
-        self.codex_binary = binary.into();
+        self.codex.binary = binary.into();
         self
     }
 
     /// Configure an explicit binary path or name for [`CliEngine::Agy`].
     #[must_use]
     pub fn with_agy_binary<P: Into<PathBuf>>(mut self, binary: P) -> Self {
-        self.agy_binary = binary.into();
+        self.agy.binary = binary.into();
         self
     }
 
     /// Configure an explicit binary path or name for [`CliEngine::Claude`].
     #[must_use]
     pub fn with_claude_binary<P: Into<PathBuf>>(mut self, binary: P) -> Self {
-        self.claude_binary = binary.into();
+        self.claude.binary = binary.into();
         self
     }
 
     /// Enable or disable [`CliEngine::Codex`] execution.
     #[must_use]
     pub const fn with_codex_enabled(mut self, enabled: bool) -> Self {
-        self.codex_enabled = enabled;
+        self.codex.enabled = enabled;
         self
     }
 
     /// Enable or disable [`CliEngine::Agy`] execution.
     #[must_use]
     pub const fn with_agy_enabled(mut self, enabled: bool) -> Self {
-        self.agy_enabled = enabled;
+        self.agy.enabled = enabled;
         self
     }
 
     /// Enable or disable [`CliEngine::Claude`] execution.
     #[must_use]
     pub const fn with_claude_enabled(mut self, enabled: bool) -> Self {
-        self.claude_enabled = enabled;
+        self.claude.enabled = enabled;
         self
     }
 
@@ -777,41 +783,41 @@ impl CliExecutableResolver {
 
     #[must_use]
     pub fn codex_binary(&self) -> &Path {
-        &self.codex_binary
+        &self.codex.binary
     }
 
     #[must_use]
     pub fn agy_binary(&self) -> &Path {
-        &self.agy_binary
+        &self.agy.binary
     }
 
     #[must_use]
     pub fn claude_binary(&self) -> &Path {
-        &self.claude_binary
+        &self.claude.binary
     }
 
     #[must_use]
     pub const fn codex_enabled(&self) -> bool {
-        self.codex_enabled
+        self.codex.enabled
     }
 
     #[must_use]
     pub const fn agy_enabled(&self) -> bool {
-        self.agy_enabled
+        self.agy.enabled
     }
 
     #[must_use]
     pub const fn claude_enabled(&self) -> bool {
-        self.claude_enabled
+        self.claude.enabled
     }
 
     /// Returns whether `engine` is currently enabled by operator configuration.
     #[must_use]
     pub const fn is_engine_enabled(&self, engine: CliEngine) -> bool {
         match engine {
-            CliEngine::Codex => self.codex_enabled,
-            CliEngine::Agy => self.agy_enabled,
-            CliEngine::Claude => self.claude_enabled,
+            CliEngine::Codex => self.codex.enabled,
+            CliEngine::Agy => self.agy.enabled,
+            CliEngine::Claude => self.claude.enabled,
         }
     }
 
@@ -1050,7 +1056,7 @@ impl CliExecutableResolver {
                     args.push(OsString::from("--"));
                     args.push(OsString::from(prompt));
                 }
-                Ok((self.codex_binary.clone(), args))
+                Ok((self.codex.binary.clone(), args))
             }
             CliEngine::Agy => {
                 let args = self.build_agy_args(
@@ -1062,7 +1068,7 @@ impl CliExecutableResolver {
                     effective_allow_write,
                     is_full_access,
                 )?;
-                Ok((self.agy_binary.clone(), args))
+                Ok((self.agy.binary.clone(), args))
             }
             CliEngine::Claude => {
                 let args = self.build_claude_args(
@@ -1074,7 +1080,7 @@ impl CliExecutableResolver {
                     effective_allow_write,
                     is_full_access,
                 )?;
-                Ok((self.claude_binary.clone(), args))
+                Ok((self.claude.binary.clone(), args))
             }
         }
     }

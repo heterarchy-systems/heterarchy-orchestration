@@ -7,17 +7,17 @@
 
 mod departure;
 pub(crate) use departure::HandoffTargetSelector;
-mod home_transfer;
-mod membership;
 #[cfg_attr(not(test), allow(dead_code))]
 mod dag_run_bridge;
-pub(crate) use home_transfer::ConfiguredHomeTransferSource;
+mod home_transfer;
+mod membership;
 #[allow(unused_imports)]
 pub(crate) use dag_run_bridge::{
     ForgeAutonomyOutboxPageInput, ForgeDagRunCaptureInput, ForgeDagRunConvergeBridgeOutcome,
     ForgeDagRunConvergeInput, ForgeDagRunProvisionInput, ForgeDagRunPurgeInput,
     ForgeDagRunSettleBridgeOutcome, ForgeDagRunSettleInput, ForgeDagRunWorkspaceProvisioned,
 };
+pub(crate) use home_transfer::ConfiguredHomeTransferSource;
 
 #[cfg(test)]
 use forge_control::{ControlClientError, CoordinatorActorRequest, ForgeControlClient};

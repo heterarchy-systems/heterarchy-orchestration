@@ -1,6 +1,7 @@
 use super::{ensure_admission_capacity, workspace_agent_state};
 use crate::binding_observation::BindingReservationObservation;
 use crate::catalog::OperationsCatalog;
+use crate::pg_db::{Connection, TransactionBehavior, params};
 use crate::{
     OperationsError, RegistrationPhase, RegistrationRequest, native_session_participation_id,
 };
@@ -10,7 +11,6 @@ use forge_domain::{
 };
 use forge_wire::persistence::AgentBindingReservationRequest;
 use heterarchy_orchestration_sessions::AgentProfileId;
-use crate::pg_db::{Connection, TransactionBehavior, params};
 use std::error::Error;
 use std::path::PathBuf;
 use std::sync::{Arc, Barrier};

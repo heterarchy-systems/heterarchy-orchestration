@@ -3,11 +3,11 @@
 //! A binding is scoped to one immutable Forge Goal/DAG generation. Historical
 //! rows without that generation remain aggregate-only migration evidence.
 
+use crate::pg_db::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use forge_domain::{
     ActivityId, AgentInstanceId, AgentSessionId, DagNodeId, DagRevisionNumber, GoalId,
     GoalRevision, TimestampMillis, WorkspaceId,
 };
-use crate::pg_db::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use uuid::Uuid;
 
 use crate::{

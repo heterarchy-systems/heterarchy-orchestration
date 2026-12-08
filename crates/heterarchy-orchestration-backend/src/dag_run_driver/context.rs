@@ -513,7 +513,11 @@ impl DagRunDriverContext {
                     Err(_) => Err("forge dispatch transport error"),
                 }
             } else {
-                match self.state.run_dag_run_dispatch(self.principal, request).await {
+                match self
+                    .state
+                    .run_dag_run_dispatch(self.principal, request)
+                    .await
+                {
                     Ok(Ok(outcome)) => Ok(outcome),
                     Ok(Err(_dispatch_err)) => Err("standalone dispatch rejected"),
                     Err(_) => Err("standalone dispatch unavailable"),

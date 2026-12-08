@@ -1,7 +1,7 @@
 //! Bounded owner-facing read of currently active leadership reviews.
 
-use forge_domain::{ActivityId, WorkspaceId};
 use crate::pg_db::{Transaction, params};
+use forge_domain::{ActivityId, WorkspaceId};
 use uuid::Uuid;
 
 use crate::{OperationsCatalog, OperationsError};

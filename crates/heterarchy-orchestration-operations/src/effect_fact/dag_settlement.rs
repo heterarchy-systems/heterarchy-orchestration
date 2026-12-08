@@ -1,8 +1,8 @@
 //! Durable `DagSettled` effect-fact projection, atomic governance linkage, and
 //! decentralized `Team Leader` vs exclusive `Workspace Orchestrator` authority checks.
 
-use forge_domain::{ActivityId, AgentInstanceId, AgentSessionId, GoalId, WorkspaceId};
 use crate::pg_db::{Connection, OptionalExtension, Transaction, params};
+use forge_domain::{ActivityId, AgentInstanceId, AgentSessionId, GoalId, WorkspaceId};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 

@@ -194,11 +194,7 @@ impl Connection {
     }
 
     fn begin_transaction(&self, behavior: TransactionBehavior) -> Result<Transaction<'_>, Error> {
-        let handler = self
-            .busy_handler
-            .lock()
-            .ok()
-            .and_then(|guard| *guard);
+        let handler = self.busy_handler.lock().ok().and_then(|guard| *guard);
         self.worker.exec(move |state| {
             state
                 .client
@@ -510,7 +506,11 @@ impl Connection {
         first
     }
 
-    fn run_query_once(&self, sql: String, params: Vec<PgParam>) -> Result<Vec<Row<'static>>, Error> {
+    fn run_query_once(
+        &self,
+        sql: String,
+        params: Vec<PgParam>,
+    ) -> Result<Vec<Row<'static>>, Error> {
         self.worker.exec(move |state| {
             let stmt = state.prepare_cached(&sql, &params)?;
             let bound = bind_params_for_statement(stmt.params(), &params)?;

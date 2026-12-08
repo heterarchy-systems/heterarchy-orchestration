@@ -2,6 +2,7 @@ use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::pg_db::{Connection, params};
 use forge_domain::{
     ActivityCoordinatorActor, ActivityCoordinatorRevision, ActivityId, AgentBindingRejectionReason,
     AgentDeclaredRole, AgentDisplayName, AgentEventId, AgentHandoff, AgentInstanceId,
@@ -24,7 +25,6 @@ use heterarchy_orchestration_sessions::{
     AgentProfileLogicalSessionLink, AgentSessionCatalog, CreateAgentProfile,
     link_existing_logical_session,
 };
-use crate::pg_db::{Connection, params};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 

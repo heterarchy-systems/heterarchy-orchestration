@@ -210,10 +210,9 @@ pub(super) fn load_run_replay(
         return Ok(None);
     };
     if stored_digest != expected_digest {
-        return Err(OperationsError::Conflict(
-            "dag_run request_id reused with different payload",
-        )
-        .into());
+        return Err(
+            OperationsError::Conflict("dag_run request_id reused with different payload").into(),
+        );
     }
     record.replayed = true;
     Ok(Some(record))
@@ -346,8 +345,7 @@ pub(super) fn decode_member_row(raw: RawMemberRow) -> Result<DagRunMemberRecord,
     let profile_uuid = decode_non_nil_uuid(&raw.profile_id, "dag_run member profile_id")?;
     let profile_id = AgentProfileId::from_uuid(profile_uuid)
         .map_err(|_| OperationsError::Corrupt("dag_run member profile_id"))?;
-    let participant_id =
-        decode_non_nil_uuid(&raw.participant_id, "dag_run member participant_id")?;
+    let participant_id = decode_non_nil_uuid(&raw.participant_id, "dag_run member participant_id")?;
     let principal = decode_principal(
         raw.principal_kind,
         raw.principal_id.as_deref(),
@@ -359,8 +357,7 @@ pub(super) fn decode_member_row(raw: RawMemberRow) -> Result<DagRunMemberRecord,
         decode_non_negative_u64(raw.committed_seen_seq, "dag_run committed_seen_seq")?;
     let inflight_target_seq =
         decode_non_negative_u64(raw.inflight_target_seq, "dag_run inflight_target_seq")?;
-    let queued_wake_seq =
-        decode_non_negative_u64(raw.queued_wake_seq, "dag_run queued_wake_seq")?;
+    let queued_wake_seq = decode_non_negative_u64(raw.queued_wake_seq, "dag_run queued_wake_seq")?;
     let active_snapshot_id = decode_optional_non_nil_uuid(
         raw.active_snapshot_id.as_deref(),
         "dag_run active_snapshot_id",
@@ -496,10 +493,8 @@ pub(super) fn decode_event_row(raw: RawEventRow) -> Result<DagRunEventRecord, Op
     let dag_run_id = decode_non_nil_uuid(&raw.dag_run_id, "dag_run_id")?;
     let seq = decode_positive_u64(raw.seq, "dag_run event seq")?;
     let author_kind = DagRunEventAuthorKind::parse(&raw.author_kind)?;
-    let author_member_id = decode_optional_non_nil_uuid(
-        raw.author_member_id.as_deref(),
-        "dag_run author_member_id",
-    )?;
+    let author_member_id =
+        decode_optional_non_nil_uuid(raw.author_member_id.as_deref(), "dag_run author_member_id")?;
     let author_name = decode_utf8(raw.author_name_bytes, "dag_run author_name")?;
     let author_epoch = raw
         .author_epoch

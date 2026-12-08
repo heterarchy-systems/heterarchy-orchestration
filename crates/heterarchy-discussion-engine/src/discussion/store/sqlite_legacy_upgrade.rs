@@ -6,8 +6,8 @@ use std::collections::{HashMap, HashSet};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use super::super::wire::{
-    DiscussionFrozenPromptBundle, DiscussionRole, DiscussionStepWire, DiscussionTurnAttributionWire,
-    compute_prompt_bundle_sha256, sha256_hex,
+    DiscussionFrozenPromptBundle, DiscussionRole, DiscussionStepWire,
+    DiscussionTurnAttributionWire, compute_prompt_bundle_sha256, sha256_hex,
 };
 use super::{
     APPLICATION_ID, DiscussionStoreError, SCHEMA_VERSION, StepIdentity,
@@ -749,7 +749,8 @@ fn strip_v8_turn_attribution_prose_in_tx(tx: &Transaction<'_>) -> Result<(), Dis
         "SELECT turn_seq, text FROM discussion_turns WHERE session_id = ?1 ORDER BY turn_seq ASC",
     )?;
     for (session_id, raw_attrs) in attr_rows {
-        let Ok(attrs) = serde_json::from_str::<Vec<DiscussionTurnAttributionWire>>(&raw_attrs) else {
+        let Ok(attrs) = serde_json::from_str::<Vec<DiscussionTurnAttributionWire>>(&raw_attrs)
+        else {
             continue;
         };
         if !attrs.iter().any(|attr| attr.prose_text.is_some()) {
@@ -859,8 +860,11 @@ fn sync_step_identities_sqlite_in_tx(
     let mut assigned: Vec<Option<StepIdentity>> = vec![None; steps.len()];
     for (new_index, step) in steps.iter().enumerate() {
         let exact = old_ids.iter().enumerate().find_map(|(pos, (old_idx, id))| {
-            (!used_old[pos] && old_steps.get(*old_idx).is_some_and(|old| step_identity_matches(old, step)))
-                .then_some((pos, id.clone()))
+            (!used_old[pos]
+                && old_steps
+                    .get(*old_idx)
+                    .is_some_and(|old| step_identity_matches(old, step)))
+            .then_some((pos, id.clone()))
         });
         if let Some((pos, id)) = exact {
             used_old[pos] = true;

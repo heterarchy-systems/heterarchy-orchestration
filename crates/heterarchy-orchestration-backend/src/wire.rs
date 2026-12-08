@@ -36,10 +36,10 @@ pub use teams::{
 pub mod agent_request_admission;
 pub mod agent_requests;
 pub mod autonomy_loop;
+pub mod dag_run;
 pub mod forge_reads;
 pub mod profiles;
 pub mod provisioning_operations;
-pub mod dag_run;
 pub mod work_credit;
 pub mod workspace_chat;
 pub mod workspace_model_policy;

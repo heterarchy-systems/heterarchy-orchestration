@@ -1,7 +1,7 @@
 use std::error::Error;
 
-use forge_domain::{ActivityId, AgentInstanceId, AgentSessionId, TimestampMillis, WorkspaceId};
 use crate::pg_db::{Connection, params};
+use forge_domain::{ActivityId, AgentInstanceId, AgentSessionId, TimestampMillis, WorkspaceId};
 use uuid::Uuid;
 
 mod last_seat_race;

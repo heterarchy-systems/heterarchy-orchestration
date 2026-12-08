@@ -10,6 +10,7 @@ pub(crate) use dag_settlement::{
     create_schema as create_dag_settlement_schema, schema_objects as dag_settlement_schema_objects,
 };
 
+use crate::pg_db::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use crate::{OperationsError, catalog, wire, work_credit};
 use forge_domain::{
     ActivityId, AgentAssignmentId, AgentInstanceId, AgentSessionId, ChangeSetId, ChangeSetState,
@@ -19,7 +20,6 @@ use forge_domain::{
 use forge_wire::persistence::{
     AssignmentReviewedOutcome, AssignmentSubmittedSourceRef, EffectFact, EffectFactOutboxEntry,
 };
-use crate::pg_db::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 

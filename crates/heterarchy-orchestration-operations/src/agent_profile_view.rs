@@ -400,12 +400,12 @@ fn verified_runtime_observation(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pg_db::params;
     use forge_domain::{AgentSessionOpenRequestId, AuthenticatedPrincipal, OpenAgentSession};
     use heterarchy_orchestration_sessions::{
         AgentProfileCreationOrigin, AgentSessionCatalog, CreateAgentProfile,
         link_existing_logical_session, test_postgres::TestPostgresSchema,
     };
-    use crate::pg_db::params;
     use std::error::Error;
 
     struct Fixture {

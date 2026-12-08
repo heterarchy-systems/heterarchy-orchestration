@@ -45,7 +45,11 @@ pub enum Error {
     Postgres(PgDatabaseError, String),
     /// Row column decoding failure.
     #[error("column {0} conversion failed ({1:?}): {2}")]
-    FromSqlConversionFailure(usize, Type, #[source] Box<dyn std::error::Error + Send + Sync>),
+    FromSqlConversionFailure(
+        usize,
+        Type,
+        #[source] Box<dyn std::error::Error + Send + Sync>,
+    ),
     /// Parameter encoding failure.
     #[error("parameter conversion failed: {0}")]
     ToSqlConversionFailure(#[source] Box<dyn std::error::Error + Send + Sync>),
@@ -68,7 +72,13 @@ impl Error {
         };
         let detail = error.as_db_error().map_or_else(
             || redact_pg_error(operation, error),
-            |db| format!("{operation} failed ({}): {}", db.code().code(), db.message()),
+            |db| {
+                format!(
+                    "{operation} failed ({}): {}",
+                    db.code().code(),
+                    db.message()
+                )
+            },
         );
         Self::Postgres(PgDatabaseError { code, sqlstate }, detail)
     }

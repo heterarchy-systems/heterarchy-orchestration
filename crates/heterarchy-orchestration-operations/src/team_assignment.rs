@@ -6,6 +6,7 @@
 //! explicit `NULL` value so a later read can distinguish an admitted unscoped
 //! assignment from an assignment for which admission never happened.
 
+use crate::pg_db::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use crate::{
     NodeTeamBinding, NodeTeamBindingScope, OperationsCatalog, OperationsError,
     WorkspaceParticipationId, operational_actor::ResolvedOperationalActor, wire,
@@ -18,7 +19,6 @@ use forge_domain::{
 use forge_wire::persistence::{
     AgentAssignmentOfferSealAuthority, AgentAssignmentOfferSealSnapshot,
 };
-use crate::pg_db::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use uuid::Uuid;
 
 /// Maximum exact original serialized offer payload retained per affinity.
@@ -2041,8 +2041,8 @@ fn with_replayed(mut stored: StoredAffinity, replayed: bool) -> AssignmentAffini
 mod tests {
     use super::*;
     use crate::OperationalActor;
-    use forge_domain::AgentAssignmentState;
     use crate::pg_db::params;
+    use forge_domain::AgentAssignmentState;
     use std::{error::Error, fs};
 
     struct Fixture {

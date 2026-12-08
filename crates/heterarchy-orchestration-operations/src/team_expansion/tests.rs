@@ -3,6 +3,7 @@ use super::{
     TeamExpansionDecisionState, TeamExpansionRevisions, TeamExpansionScope,
     TeamExpansionSlotAssignmentCommand, TeamExpansionSlotRef, TeamMemberCapacity,
 };
+use crate::pg_db::{Connection, params};
 use crate::{
     OperationalActor, OperationsCatalog, OperationsError, TeamCreateCommand, TeamJoinCommand,
     TeamRosterMemberInput, WorkspaceParticipationId, teams::tests::create_connection,
@@ -16,7 +17,6 @@ use heterarchy_orchestration_sessions::{
     AgentProfileLogicalSessionLink, AgentSessionCatalog, CreateAgentProfile,
     link_existing_logical_session,
 };
-use crate::pg_db::{Connection, params};
 use std::{
     cell::Cell,
     error::Error,

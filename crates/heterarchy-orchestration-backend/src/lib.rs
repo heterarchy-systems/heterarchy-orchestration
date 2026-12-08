@@ -40,6 +40,8 @@ mod reviewer_participation;
 mod reviewer_qualification_rule;
 use app_support::runtime_error_response;
 pub use coordinator_authority::{CoordinatorAuthority, CoordinatorAuthorityError};
+mod dag_run_driver;
+pub mod dag_run_http;
 mod event_routes;
 mod ingress_limits;
 pub mod internal_session;
@@ -54,8 +56,6 @@ pub mod provisioning;
 pub mod realtime;
 pub mod session_process;
 mod sessions;
-mod dag_run_driver;
-pub mod dag_run_http;
 pub mod teams;
 pub mod token_cli;
 pub mod wire;
@@ -945,8 +945,10 @@ impl BackendState {
         >,
         ApiError,
     > {
-        self.run_dag_run_dispatch_with_clean_exit_hook(principal, request, |_, _| async { Ok(None) })
-            .await
+        self.run_dag_run_dispatch_with_clean_exit_hook(principal, request, |_, _| async {
+            Ok(None)
+        })
+        .await
     }
 
     /// Authorize an operator + Broker owner and supervise a `DagRunRuntimeDispatcher`
@@ -1267,7 +1269,8 @@ impl BackendState {
     }
 
     fn stop_admission(&self) {
-        self.dag_run_drivers.stop_admission(&self.dag_run_dispatcher);
+        self.dag_run_drivers
+            .stop_admission(&self.dag_run_dispatcher);
         self.catalog_execution.stop_admission();
         self.discussion_manager.stop_admission();
         self.realtime.shutdown();

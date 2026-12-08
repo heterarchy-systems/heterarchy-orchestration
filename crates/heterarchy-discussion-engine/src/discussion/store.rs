@@ -477,9 +477,7 @@ impl DiscussionStore {
         &mut self,
         new: &NewSessionRecord<'_>,
     ) -> Result<StoredDiscussionRecord, DiscussionStoreError> {
-        let tx = self
-            .conn
-            .begin_immediate()?;
+        let tx = self.conn.begin_immediate()?;
         tx.execute(
             r"
             INSERT INTO discussion_sessions (
@@ -563,9 +561,7 @@ impl DiscussionStore {
         request: Option<&ForkDiscussionRequest>,
         override_prompt_bundle: Option<super::wire::DiscussionFrozenPromptBundle>,
     ) -> Result<StoredDiscussionRecord, DiscussionStoreError> {
-        let tx = self
-            .conn
-            .begin_immediate()?;
+        let tx = self.conn.begin_immediate()?;
         let parent = load_record_in_tx(&tx, fork.parent_session_id)?
             .ok_or(DiscussionStoreError::InvalidState)?;
         if parent.response.status == DiscussionStatus::Running
@@ -955,9 +951,7 @@ impl DiscussionStore {
         if update.status == DiscussionStatus::Running {
             return Err(DiscussionStoreError::InvalidState);
         }
-        let tx = self
-            .conn
-            .begin_immediate()?;
+        let tx = self.conn.begin_immediate()?;
         let current_status: Option<String> = tx
             .query_row(
                 "SELECT status FROM discussion_sessions WHERE session_id = ?1",
@@ -994,9 +988,7 @@ impl DiscussionStore {
         active_step: Option<&DiscussionActiveStepWire>,
         now_ms: i64,
     ) -> Result<AttemptMutationOutcome, DiscussionStoreError> {
-        let tx = self
-            .conn
-            .begin_immediate()?;
+        let tx = self.conn.begin_immediate()?;
         match check_run_fence_in_tx(&tx, fence)? {
             RunFenceState::NotFound => return Ok(AttemptMutationOutcome::NotFound),
             RunFenceState::Stale => return Ok(AttemptMutationOutcome::StaleFence),
@@ -1088,9 +1080,7 @@ impl DiscussionStore {
         active_step: Option<&DiscussionActiveStepWire>,
         now_ms: i64,
     ) -> Result<AttemptMutationOutcome, DiscussionStoreError> {
-        let tx = self
-            .conn
-            .begin_immediate()?;
+        let tx = self.conn.begin_immediate()?;
         match check_run_fence_in_tx(&tx, fence)? {
             RunFenceState::NotFound => return Ok(AttemptMutationOutcome::NotFound),
             RunFenceState::Stale => return Ok(AttemptMutationOutcome::StaleFence),
@@ -1118,9 +1108,7 @@ impl DiscussionStore {
         step_id: &StepIdentity,
         now_ms: i64,
     ) -> Result<AttemptMutationOutcome, DiscussionStoreError> {
-        let tx = self
-            .conn
-            .begin_immediate()?;
+        let tx = self.conn.begin_immediate()?;
         match check_run_fence_in_tx(&tx, fence)? {
             RunFenceState::NotFound => return Ok(AttemptMutationOutcome::NotFound),
             RunFenceState::Stale => return Ok(AttemptMutationOutcome::StaleFence),
@@ -1153,9 +1141,7 @@ impl DiscussionStore {
         if adaptive_steps.is_empty() {
             return Ok(AttemptMutationOutcome::InvalidState);
         }
-        let tx = self
-            .conn
-            .begin_immediate()?;
+        let tx = self.conn.begin_immediate()?;
         match check_run_fence_in_tx(&tx, fence)? {
             RunFenceState::NotFound => return Ok(AttemptMutationOutcome::NotFound),
             RunFenceState::Stale => return Ok(AttemptMutationOutcome::StaleFence),
@@ -1213,9 +1199,7 @@ impl DiscussionStore {
         let Some(draft) = sanitize_draft(draft) else {
             return Ok(AttemptMutationOutcome::InvalidState);
         };
-        let tx = self
-            .conn
-            .begin_immediate()?;
+        let tx = self.conn.begin_immediate()?;
         match check_run_fence_in_tx(&tx, fence)? {
             RunFenceState::NotFound => return Ok(AttemptMutationOutcome::NotFound),
             RunFenceState::Stale => return Ok(AttemptMutationOutcome::StaleFence),
@@ -1264,9 +1248,7 @@ impl DiscussionStore {
         receipt: AttemptReceipt,
         now_ms: i64,
     ) -> Result<AttemptMutationOutcome, DiscussionStoreError> {
-        let tx = self
-            .conn
-            .begin_immediate()?;
+        let tx = self.conn.begin_immediate()?;
         match check_run_fence_in_tx(&tx, fence)? {
             RunFenceState::NotFound => return Ok(AttemptMutationOutcome::NotFound),
             RunFenceState::Stale => return Ok(AttemptMutationOutcome::StaleFence),
@@ -1360,9 +1342,7 @@ impl DiscussionStore {
         if receipt == AttemptReceipt::Unknown {
             return Ok(AttemptMutationOutcome::UnresolvedAttempt);
         }
-        let tx = self
-            .conn
-            .begin_immediate()?;
+        let tx = self.conn.begin_immediate()?;
         let status: Option<String> = tx
             .query_row(
                 "SELECT status FROM discussion_sessions WHERE session_id = ?1",
@@ -1411,9 +1391,7 @@ impl DiscussionStore {
         if completed.is_empty() {
             return Ok(AttemptMutationOutcome::InvalidState);
         }
-        let tx = self
-            .conn
-            .begin_immediate()?;
+        let tx = self.conn.begin_immediate()?;
         match check_run_fence_in_tx(&tx, fence)? {
             RunFenceState::NotFound => return Ok(AttemptMutationOutcome::NotFound),
             RunFenceState::Stale => return Ok(AttemptMutationOutcome::StaleFence),
@@ -1600,9 +1578,7 @@ impl DiscussionStore {
         FSteer: FnOnce(u32, usize, &str) -> DiscussionStepWire,
         FReview: FnOnce(u32, u32, usize, &str) -> Vec<DiscussionStepWire>,
     {
-        let tx = self
-            .conn
-            .begin_immediate()?;
+        let tx = self.conn.begin_immediate()?;
         match check_run_fence_in_tx(&tx, fence)? {
             RunFenceState::NotFound => return Ok(StepCommitOutcome::NotFound),
             RunFenceState::Stale => return Ok(StepCommitOutcome::StaleFence),
@@ -1804,9 +1780,7 @@ impl DiscussionStore {
         ) {
             return Err(DiscussionStoreError::InvalidState);
         }
-        let tx = self
-            .conn
-            .begin_immediate()?;
+        let tx = self.conn.begin_immediate()?;
         if check_run_fence_in_tx(&tx, fence)? != RunFenceState::Running {
             return Ok(None);
         }
@@ -1879,9 +1853,7 @@ impl DiscussionStore {
         fence: &RunFence,
         now_ms: i64,
     ) -> Result<AttemptMutationOutcome, DiscussionStoreError> {
-        let tx = self
-            .conn
-            .begin_immediate()?;
+        let tx = self.conn.begin_immediate()?;
         match check_run_fence_in_tx(&tx, fence)? {
             RunFenceState::NotFound => return Ok(AttemptMutationOutcome::NotFound),
             RunFenceState::Stale | RunFenceState::NotRunning => {
@@ -2043,9 +2015,7 @@ impl DiscussionStore {
     where
         F: FnOnce(u32, u32, usize, &str) -> Vec<DiscussionStepWire>,
     {
-        let tx = self
-            .conn
-            .begin_immediate()?;
+        let tx = self.conn.begin_immediate()?;
         #[allow(clippy::type_complexity)]
         let row: Option<(String, String, String, i64, i64, Option<String>, i64)> = tx
             .query_row(
@@ -2352,9 +2322,7 @@ impl DiscussionStore {
     where
         F: FnOnce(u32, u32, usize, &str) -> Vec<DiscussionStepWire>,
     {
-        let tx = self
-            .conn
-            .begin_immediate()?;
+        let tx = self.conn.begin_immediate()?;
         let Some(sess) = load_intervention_session_row_in_tx(&tx, session_id)? else {
             return Ok(RunActivationOutcome::NotFound);
         };
@@ -2423,9 +2391,7 @@ impl DiscussionStore {
         plan_launch: Option<&RecordDiscussionPlanLaunchWire>,
         now_ms: i64,
     ) -> Result<Option<StoredDiscussionRecord>, DiscussionStoreError> {
-        let tx = self
-            .conn
-            .begin_immediate()?;
+        let tx = self.conn.begin_immediate()?;
         let exists: Option<i64> = tx
             .query_row(
                 "SELECT 1 FROM discussion_sessions WHERE session_id = ?1",
@@ -2464,9 +2430,7 @@ impl DiscussionStore {
         resp: &DiscussionPlanHandoffResponse,
         plan_id: &str,
     ) -> Result<Option<StoredDiscussionRecord>, DiscussionStoreError> {
-        let tx = self
-            .conn
-            .begin_immediate()?;
+        let tx = self.conn.begin_immediate()?;
         let exists: Option<i64> = tx
             .query_row(
                 "SELECT 1 FROM discussion_sessions WHERE session_id = ?1",
@@ -2559,9 +2523,7 @@ impl DiscussionStore {
     where
         F: FnOnce(u32, u32, usize, &str) -> Vec<DiscussionStepWire>,
     {
-        let tx = self
-            .conn
-            .begin_immediate()?;
+        let tx = self.conn.begin_immediate()?;
         let Some(sess) = load_intervention_session_row_in_tx(&tx, session_id)? else {
             return Ok(InterventionCommitOutcome::NotFound);
         };
@@ -2713,9 +2675,7 @@ impl DiscussionStore {
     where
         F: FnOnce(u32, u32, usize, &str) -> Vec<DiscussionStepWire>,
     {
-        let tx = self
-            .conn
-            .begin_immediate()?;
+        let tx = self.conn.begin_immediate()?;
         let Some(sess) = load_extension_session_row_in_tx(&tx, params.session_id)? else {
             return Ok(ExtensionDecisionOutcome::NotFound);
         };
@@ -2805,9 +2765,7 @@ impl DiscussionStore {
         &mut self,
         session_id: &str,
     ) -> Result<bool, DiscussionStoreError> {
-        let tx = self
-            .conn
-            .begin_immediate()?;
+        let tx = self.conn.begin_immediate()?;
         let bundle_sha256: Option<String> = tx
             .query_row(
                 "SELECT prompt_bundle_sha256 FROM discussion_sessions WHERE session_id = ?1",
@@ -6305,9 +6263,7 @@ impl DiscussionStore {
         patch: &MultiPartyStatePatch,
         now_ms: i64,
     ) -> Result<StoredDiscussionRecord, DiscussionStoreError> {
-        let tx = self
-            .conn
-            .begin_immediate()?;
+        let tx = self.conn.begin_immediate()?;
         apply_multi_party_patch_in_tx(&tx, session_id, patch, now_ms, None)?;
         let record =
             load_record_in_tx(&tx, session_id)?.ok_or(DiscussionStoreError::CorruptDatabase)?;
@@ -6322,9 +6278,7 @@ impl DiscussionStore {
         patch: &MultiPartyStatePatch,
         now_ms: i64,
     ) -> Result<AttemptMutationOutcome, DiscussionStoreError> {
-        let tx = self
-            .conn
-            .begin_immediate()?;
+        let tx = self.conn.begin_immediate()?;
         match check_run_fence_in_tx(&tx, fence)? {
             RunFenceState::NotFound => return Ok(AttemptMutationOutcome::NotFound),
             RunFenceState::Stale => return Ok(AttemptMutationOutcome::StaleFence),
@@ -6344,9 +6298,7 @@ impl DiscussionStore {
         receipt: super::wire::DiscussionAssistantReceiptWire,
         now_ms: i64,
     ) -> Result<bool, DiscussionStoreError> {
-        let tx = self
-            .conn
-            .begin_immediate()?;
+        let tx = self.conn.begin_immediate()?;
         if check_run_fence_in_tx(&tx, fence)? != RunFenceState::Running {
             return Ok(false);
         }
@@ -6367,9 +6319,7 @@ impl DiscussionStore {
         mut receipt: super::wire::DiscussionAssistantReceiptWire,
         now_ms: i64,
     ) -> Result<AssistantReservationOutcome, DiscussionStoreError> {
-        let tx = self
-            .conn
-            .begin_immediate()?;
+        let tx = self.conn.begin_immediate()?;
         if check_run_fence_in_tx(&tx, fence)? != RunFenceState::Running {
             return Ok(AssistantReservationOutcome::StaleFence);
         }
@@ -6431,9 +6381,7 @@ impl DiscussionStore {
         &mut self,
         params: &AssistantSettlementParams<'_>,
     ) -> Result<AssistantSettlementOutcome, DiscussionStoreError> {
-        let tx = self
-            .conn
-            .begin_immediate()?;
+        let tx = self.conn.begin_immediate()?;
         let existing: Option<(i64, String, String, String, i64, String, i64)> = tx
             .query_row(
                 r"
@@ -6543,9 +6491,7 @@ impl DiscussionStore {
         is_repair: bool,
         now_ms: i64,
     ) -> Result<Option<DiscussionBudgetStateWire>, DiscussionStoreError> {
-        let tx = self
-            .conn
-            .begin_immediate()?;
+        let tx = self.conn.begin_immediate()?;
         if check_run_fence_in_tx(&tx, fence)? != RunFenceState::Running {
             return Ok(None);
         }
@@ -6584,9 +6530,7 @@ impl DiscussionStore {
         patch: &MultiPartyStatePatch,
         now_ms: i64,
     ) -> Result<AttemptMutationOutcome, DiscussionStoreError> {
-        let tx = self
-            .conn
-            .begin_immediate()?;
+        let tx = self.conn.begin_immediate()?;
         match check_run_fence_in_tx(&tx, fence)? {
             RunFenceState::NotFound => return Ok(AttemptMutationOutcome::NotFound),
             RunFenceState::Stale => return Ok(AttemptMutationOutcome::StaleFence),
@@ -6660,9 +6604,7 @@ impl DiscussionStore {
         baseline: &DiscussionInputBaselineWire,
         now_ms: i64,
     ) -> Result<AttemptMutationOutcome, DiscussionStoreError> {
-        let tx = self
-            .conn
-            .begin_immediate()?;
+        let tx = self.conn.begin_immediate()?;
         match check_run_fence_in_tx(&tx, fence)? {
             RunFenceState::NotFound => return Ok(AttemptMutationOutcome::NotFound),
             RunFenceState::Stale => return Ok(AttemptMutationOutcome::StaleFence),
@@ -6729,9 +6671,7 @@ impl DiscussionStore {
         close_admission: bool,
         now_ms: i64,
     ) -> Result<Option<AttemptMutationOutcome>, DiscussionStoreError> {
-        let tx = self
-            .conn
-            .begin_immediate()?;
+        let tx = self.conn.begin_immediate()?;
         match check_run_fence_in_tx(&tx, fence)? {
             RunFenceState::NotFound => return Ok(Some(AttemptMutationOutcome::NotFound)),
             RunFenceState::Stale => return Ok(Some(AttemptMutationOutcome::StaleFence)),
@@ -6771,9 +6711,7 @@ impl DiscussionStore {
         budget: &DiscussionBudgetStateWire,
         now_ms: i64,
     ) -> Result<AttemptMutationOutcome, DiscussionStoreError> {
-        let tx = self
-            .conn
-            .begin_immediate()?;
+        let tx = self.conn.begin_immediate()?;
         match check_run_fence_in_tx(&tx, fence)? {
             RunFenceState::NotFound => return Ok(AttemptMutationOutcome::NotFound),
             RunFenceState::Stale => return Ok(AttemptMutationOutcome::StaleFence),
@@ -6821,9 +6759,7 @@ impl DiscussionStore {
         message: &str,
         now_ms: i64,
     ) -> Result<Option<StoredDiscussionRecord>, DiscussionStoreError> {
-        let tx = self
-            .conn
-            .begin_immediate()?;
+        let tx = self.conn.begin_immediate()?;
         let status_raw: Option<String> = tx
             .query_row(
                 "SELECT status FROM discussion_sessions WHERE session_id = ?1",
@@ -6883,9 +6819,7 @@ impl DiscussionStore {
         state_patch: Option<&MultiPartyStatePatch>,
         now_ms: i64,
     ) -> Result<Option<StoredDiscussionRecord>, DiscussionStoreError> {
-        let tx = self
-            .conn
-            .begin_immediate()?;
+        let tx = self.conn.begin_immediate()?;
         if check_run_fence_in_tx(&tx, fence)? != RunFenceState::Running {
             return Ok(None);
         }
@@ -6968,9 +6902,7 @@ impl DiscussionStore {
         required_max: u32,
         now_ms: i64,
     ) -> Result<Option<StoredDiscussionRecord>, DiscussionStoreError> {
-        let tx = self
-            .conn
-            .begin_immediate()?;
+        let tx = self.conn.begin_immediate()?;
         let budget_json: Option<String> = tx
             .query_row(
                 "SELECT budget_json FROM discussion_sessions WHERE session_id = ?1",
@@ -7016,9 +6948,7 @@ impl DiscussionStore {
         if swaps.is_empty() && extra_call_budget.is_none() {
             return self.get_session(session_id);
         }
-        let tx = self
-            .conn
-            .begin_immediate()?;
+        let tx = self.conn.begin_immediate()?;
         let row: Option<(String, Option<String>, Option<String>, String)> = tx
             .query_row(
                 "SELECT status, spec_json, budget_json, participant_failures_json FROM discussion_sessions WHERE session_id = ?1",
@@ -7242,9 +7172,7 @@ impl DiscussionStore {
         &mut self,
         fence: &RunFence,
     ) -> Result<(), DiscussionStoreError> {
-        let tx = self
-            .conn
-            .begin_immediate()?;
+        let tx = self.conn.begin_immediate()?;
         if check_run_fence_in_tx(&tx, fence)? != RunFenceState::Running {
             return Ok(());
         }

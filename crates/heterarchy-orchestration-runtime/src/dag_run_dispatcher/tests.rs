@@ -616,12 +616,8 @@ async fn agy_verifier_dispatch_snapshot_guards_flag_like_prompt_with_double_dash
         215,
     )?;
 
-    let agy_req = sample_dispatch_request(
-        workspace_id,
-        run.dag_run_id(),
-        agy_member.member_id(),
-        220,
-    )?;
+    let agy_req =
+        sample_dispatch_request(workspace_id, run.dag_run_id(), agy_member.member_id(), 220)?;
     let (_, agy_snapshot) = dispatcher.claim_and_seal_snapshot(&agy_req)?;
     let flag_like_ctx = CliExecutionContext::new()
         .with_prompt("--dangerously-skip-permissions")?
@@ -1055,7 +1051,10 @@ async fn crash_watermark_preservation_and_attempt_boundary_quota_failover_lose_z
         updated_at_ms: 300,
     };
     let switched = dispatcher.switch_member_model_and_requeue(&switch_command)?;
-    assert_eq!(switched.member.member_state(), DagRunMemberState::WakeQueued);
+    assert_eq!(
+        switched.member.member_state(),
+        DagRunMemberState::WakeQueued
+    );
     assert_eq!(switched.member.committed_seen_seq(), 0);
     let replayed_switch = dispatcher.switch_member_model_and_requeue(&switch_command)?;
     assert_eq!(replayed_switch.member, switched.member);
@@ -1273,8 +1272,12 @@ async fn dropping_dispatch_member_turn_future_mid_supervision_reconciles_working
         "caller future must drop mid-supervision"
     );
 
-    let (mid_state, mid_seq, mid_snap) =
-        read_member_state_and_watermark(&runtime, workspace_id, run.dag_run_id(), worker.member_id())?;
+    let (mid_state, mid_seq, mid_snap) = read_member_state_and_watermark(
+        &runtime,
+        workspace_id,
+        run.dag_run_id(),
+        worker.member_id(),
+    )?;
     assert_eq!(mid_state, DagRunMemberState::Working);
     assert_eq!(mid_seq, 0);
     assert!(mid_snap.is_some());
@@ -1301,8 +1304,12 @@ async fn dropping_dispatch_member_turn_future_mid_supervision_reconciles_working
     })
     .await?;
 
-    let (final_state, final_seq, final_snap) =
-        read_member_state_and_watermark(&runtime, workspace_id, run.dag_run_id(), worker.member_id())?;
+    let (final_state, final_seq, final_snap) = read_member_state_and_watermark(
+        &runtime,
+        workspace_id,
+        run.dag_run_id(),
+        worker.member_id(),
+    )?;
     assert_eq!(final_state, DagRunMemberState::WakeQueued);
     assert_eq!(final_seq, 0);
     assert!(final_snap.is_none());
@@ -1350,8 +1357,12 @@ fn working_turn_drop_guard_reconciles_aborted_turn_without_stranding_working_sta
     );
     drop(guard);
 
-    let (state, seq, active_snap) =
-        read_member_state_and_watermark(&runtime, workspace_id, run.dag_run_id(), worker.member_id())?;
+    let (state, seq, active_snap) = read_member_state_and_watermark(
+        &runtime,
+        workspace_id,
+        run.dag_run_id(),
+        worker.member_id(),
+    )?;
     assert_eq!(state, DagRunMemberState::WakeQueued);
     assert_eq!(seq, 0);
     assert!(active_snap.is_none());
@@ -1611,13 +1622,8 @@ async fn abort_cancels_inflight_process_group_reaps_descendants_and_restores_slo
         tokio::spawn(async move { dispatcher_clone.dispatch_member_turn(req).await })
     };
 
-    let pgid = wait_for_spawned_pgid(
-        &runtime,
-        workspace_id,
-        run.dag_run_id(),
-        worker.member_id(),
-    )
-    .await?;
+    let pgid =
+        wait_for_spawned_pgid(&runtime, workspace_id, run.dag_run_id(), worker.member_id()).await?;
 
     let aborted = runtime
         .abort_dag_run(workspace_id, run.dag_run_id(), 300)?
@@ -1783,13 +1789,8 @@ async fn cancel_and_wait_out_of_band_fallback_terminates_verified_group_on_budge
         tokio::spawn(async move { dispatcher_clone.dispatch_member_turn(req).await })
     };
 
-    let pgid = wait_for_spawned_pgid(
-        &runtime,
-        workspace_id,
-        run.dag_run_id(),
-        worker.member_id(),
-    )
-    .await?;
+    let pgid =
+        wait_for_spawned_pgid(&runtime, workspace_id, run.dag_run_id(), worker.member_id()).await?;
     let _ = runtime
         .abort_dag_run(workspace_id, run.dag_run_id(), 300)?
         .map_err(|e| format!("abort_dag_run: {e}"))?;

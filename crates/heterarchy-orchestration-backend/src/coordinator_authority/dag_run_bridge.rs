@@ -682,12 +682,9 @@ fn converge_from_http(
             dag_run_id,
             conflicting_member_id,
             details,
-        } => conflict_outcome_from_parts(
-            dag_run_id,
-            expected_run_id,
-            conflicting_member_id,
-            details,
-        ),
+        } => {
+            conflict_outcome_from_parts(dag_run_id, expected_run_id, conflicting_member_id, details)
+        }
     }
 }
 

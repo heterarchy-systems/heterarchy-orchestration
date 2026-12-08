@@ -80,13 +80,13 @@ pub(crate) mod candidates;
 pub(crate) mod confirm_saga;
 pub(crate) mod governance;
 
+use crate::pg_db::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use crate::{
     OperationsCatalog, OperationsError, WorkspaceParticipationId,
     activation::RegistrationActivationReceipt, catalog, effect_binding, election_subject, wire,
     work_credit, work_credit_subject,
 };
 use forge_domain::{ActivityId, AgentAssignmentId, AgentInstanceId, WorkspaceId};
-use crate::pg_db::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 

@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
-use forge_domain::{AgentSessionId, WorkspaceId};
 use crate::pg_db::{OptionalExtension, Transaction, TransactionBehavior, params};
+use forge_domain::{AgentSessionId, WorkspaceId};
 use uuid::Uuid;
 
 use crate::{

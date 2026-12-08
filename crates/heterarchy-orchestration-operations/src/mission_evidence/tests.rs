@@ -5,6 +5,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+use crate::pg_db::params;
 use forge_domain::{
     ActivityId, AgentAssignmentId, AgentAssignmentRevision, AgentInstanceId, AgentSessionId,
     EvaluationAdmissionTiming, EvaluationCutId, EvaluationDigest, EvaluationManifestId,
@@ -16,7 +17,6 @@ use forge_domain::{
     EvaluationT1CoverageMember, ForgeBackendId, OrchestrationIssuerId, TimestampMillis,
     WorkspaceId,
 };
-use crate::pg_db::params;
 use uuid::Uuid;
 
 use crate::{

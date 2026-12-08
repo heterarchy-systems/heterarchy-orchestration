@@ -82,10 +82,7 @@ impl OperationsCatalog {
             None => None,
         };
         crate::catalog::commit_read(tx, self.destination)?;
-        Ok(ForgeDagRunCreatePreflight {
-            dag_run_id,
-            replay,
-        })
+        Ok(ForgeDagRunCreatePreflight { dag_run_id, replay })
     }
 
     /// Create or replay a Forge-baselined DAG run after accepting its source receipt.
@@ -288,12 +285,8 @@ impl OperationsCatalog {
             crate::catalog::commit_read(tx, self.destination)?;
             return Ok(None);
         };
-        run.excluded_models = load_effective_excluded_models(
-            &tx,
-            self.destination,
-            workspace_id,
-            Some(dag_run_id),
-        )?;
+        run.excluded_models =
+            load_effective_excluded_models(&tx, self.destination, workspace_id, Some(dag_run_id))?;
         let members = load_members_by_run(&tx, dag_run_id)?;
         crate::catalog::commit_read(tx, self.destination)?;
         Ok(Some(DagRunSnapshot { run, members }))

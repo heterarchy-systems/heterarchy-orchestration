@@ -194,36 +194,32 @@ impl FromPgCell for i64 {
 impl FromPgCell for i32 {
     fn from_cell(cell: &PgCell, index: usize) -> Result<Self, Error> {
         let value = i64::from_cell(cell, index)?;
-        Self::try_from(value).map_err(|error| {
-            Error::FromSqlConversionFailure(index, Type::Integer, Box::new(error))
-        })
+        Self::try_from(value)
+            .map_err(|error| Error::FromSqlConversionFailure(index, Type::Integer, Box::new(error)))
     }
 }
 
 impl FromPgCell for u32 {
     fn from_cell(cell: &PgCell, index: usize) -> Result<Self, Error> {
         let value = i64::from_cell(cell, index)?;
-        Self::try_from(value).map_err(|error| {
-            Error::FromSqlConversionFailure(index, Type::Integer, Box::new(error))
-        })
+        Self::try_from(value)
+            .map_err(|error| Error::FromSqlConversionFailure(index, Type::Integer, Box::new(error)))
     }
 }
 
 impl FromPgCell for u64 {
     fn from_cell(cell: &PgCell, index: usize) -> Result<Self, Error> {
         let value = i64::from_cell(cell, index)?;
-        Self::try_from(value).map_err(|error| {
-            Error::FromSqlConversionFailure(index, Type::Integer, Box::new(error))
-        })
+        Self::try_from(value)
+            .map_err(|error| Error::FromSqlConversionFailure(index, Type::Integer, Box::new(error)))
     }
 }
 
 impl FromPgCell for usize {
     fn from_cell(cell: &PgCell, index: usize) -> Result<Self, Error> {
         let value = i64::from_cell(cell, index)?;
-        Self::try_from(value).map_err(|error| {
-            Error::FromSqlConversionFailure(index, Type::Integer, Box::new(error))
-        })
+        Self::try_from(value)
+            .map_err(|error| Error::FromSqlConversionFailure(index, Type::Integer, Box::new(error)))
     }
 }
 
@@ -231,7 +227,8 @@ impl FromPgCell for f64 {
     fn from_cell(cell: &PgCell, index: usize) -> Result<Self, Error> {
         match cell {
             PgCell::Float(value) => Ok(*value),
-            PgCell::Int(value) => {
+            PgCell::Int(value) =>
+            {
                 #[allow(clippy::cast_precision_loss)]
                 Ok(*value as Self)
             }
@@ -604,10 +601,7 @@ where
     T: ToPgParam,
 {
     fn to_pg_params(self) -> Result<Vec<PgParam>, Error> {
-        self.0
-            .into_iter()
-            .map(|item| item.to_pg_param())
-            .collect()
+        self.0.into_iter().map(|item| item.to_pg_param()).collect()
     }
 }
 
@@ -675,7 +669,8 @@ fn bind_int(value: i64, target: Option<&PgType>) -> Result<Box<dyn ToSql + Sync>
             Ok(Box::new(narrow))
         }
         Some(&PgType::BOOL) => Ok(Box::new(value != 0)),
-        Some(&PgType::FLOAT8) => {
+        Some(&PgType::FLOAT8) =>
+        {
             #[allow(clippy::cast_precision_loss)]
             Ok(Box::new(value as f64))
         }
@@ -692,11 +687,7 @@ fn bind_bool(value: bool, target: Option<&PgType>) -> Box<dyn ToSql + Sync> {
     }
 }
 
-fn extract_pg_cell(
-    row: &postgres::Row,
-    index: usize,
-    pg_type: &PgType,
-) -> Result<PgCell, Error> {
+fn extract_pg_cell(row: &postgres::Row, index: usize, pg_type: &PgType) -> Result<PgCell, Error> {
     match *pg_type {
         PgType::INT8 => row
             .try_get::<_, Option<i64>>(index)
@@ -737,10 +728,7 @@ fn extract_pg_cell(
 struct PgNumericInt(i64);
 
 impl<'a> FromSql<'a> for PgNumericInt {
-    fn from_sql(
-        _ty: &PgType,
-        raw: &'a [u8],
-    ) -> Result<Self, Box<dyn StdError + Sync + Send>> {
+    fn from_sql(_ty: &PgType, raw: &'a [u8]) -> Result<Self, Box<dyn StdError + Sync + Send>> {
         decode_pg_numeric_i64(raw).map(Self)
     }
 
@@ -756,7 +744,9 @@ fn decode_pg_numeric_i64(raw: &[u8]) -> Result<i64, Box<dyn StdError + Sync + Se
     let sign = u16::from_be_bytes([raw[4], raw[5]]);
     let expected_len = 8 + ndigits * 2;
     if raw.len() != expected_len {
-        return Err(Box::new(SimpleDecodeError("invalid PostgreSQL NUMERIC length")));
+        return Err(Box::new(SimpleDecodeError(
+            "invalid PostgreSQL NUMERIC length",
+        )));
     }
     if sign != 0x0000 && sign != 0x4000 {
         return Err(Box::new(SimpleDecodeError("non-finite PostgreSQL NUMERIC")));
@@ -773,14 +763,17 @@ fn decode_pg_numeric_i64(raw: &[u8]) -> Result<i64, Box<dyn StdError + Sync + Se
         let power = i32::from(weight) - idx_i32;
         if power < 0 {
             if digit != 0 {
-                return Err(Box::new(SimpleDecodeError("non-integer PostgreSQL NUMERIC")));
+                return Err(Box::new(SimpleDecodeError(
+                    "non-integer PostgreSQL NUMERIC",
+                )));
             }
             continue;
         }
         let scale = 10_000_i128
-            .checked_pow(u32::try_from(power).map_err(|_| {
-                Box::new(SimpleDecodeError("NUMERIC exponent overflow"))
-            })?)
+            .checked_pow(
+                u32::try_from(power)
+                    .map_err(|_| Box::new(SimpleDecodeError("NUMERIC exponent overflow")))?,
+            )
             .ok_or_else(|| Box::new(SimpleDecodeError("NUMERIC magnitude overflow")))?;
         let term = digit
             .checked_mul(scale)
@@ -852,7 +845,10 @@ mod tests {
     fn numeric_i64_decoder_handles_zero_positive_negative_and_rejects_fractions()
     -> Result<(), Box<dyn StdError + Send + Sync>> {
         assert_eq!(decode_pg_numeric_i64(&encode_numeric(0, 0x0000, &[]))?, 0);
-        assert_eq!(decode_pg_numeric_i64(&encode_numeric(0, 0x0000, &[42]))?, 42);
+        assert_eq!(
+            decode_pg_numeric_i64(&encode_numeric(0, 0x0000, &[42]))?,
+            42
+        );
         assert_eq!(
             decode_pg_numeric_i64(&encode_numeric(1, 0x0000, &[1, 2345]))?,
             12_345

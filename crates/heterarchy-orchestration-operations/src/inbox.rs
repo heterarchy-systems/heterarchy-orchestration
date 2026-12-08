@@ -5,6 +5,7 @@
 //! so reading never changes a receipt and historical delivery provenance is not
 //! rewritten when a consumer acknowledges it.
 
+use crate::pg_db::{Connection, OptionalExtension, TransactionBehavior, params};
 use crate::{
     OperationsCatalog, OperationsError,
     presence::{ReadyLogicalBinding, resolve_ready_logical_binding},
@@ -14,7 +15,6 @@ use forge_domain::{
     ActivityId, AgentDisplayName, AgentInstanceId, AgentSessionId, AuthenticatedPrincipal,
     InboxReceiptRevision, TimestampMillis, WorkspaceId,
 };
-use crate::pg_db::{Connection, OptionalExtension, TransactionBehavior, params};
 use uuid::Uuid;
 
 const MAX_INBOX_RESULTS: u32 = 64;
@@ -381,5 +381,9 @@ fn decode_entry(
 }
 
 fn to_sql_error(error: OperationsError) -> crate::pg_db::Error {
-    crate::pg_db::Error::FromSqlConversionFailure(0, crate::pg_db::types::Type::Blob, Box::new(error))
+    crate::pg_db::Error::FromSqlConversionFailure(
+        0,
+        crate::pg_db::types::Type::Blob,
+        Box::new(error),
+    )
 }

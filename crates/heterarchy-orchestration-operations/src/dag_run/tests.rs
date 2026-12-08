@@ -9,8 +9,7 @@ use uuid::Uuid;
 use super::*;
 use crate::{
     ExecutionPlanKind, ForgeWorktreeRef, OPERATIONS_SCHEMA_VERSION, OperationsCatalog,
-    ReviewVerdictOutcome, StaffingPolicyKind,
-    pg_db::params,
+    ReviewVerdictOutcome, StaffingPolicyKind, pg_db::params,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -373,15 +372,16 @@ fn two_phase_watermark_crash_quota_and_mid_turn_event_preserve_committed_seen_se
     assert_eq!(batch2.events().len(), 3);
     assert_eq!(batch2.inflight_target_seq(), 3);
 
-    let suspended = catalog.fail_or_suspend_dag_run_member_turn(FailOrSuspendDagRunTurnCommand {
-        workspace_id,
-        dag_run_id: run.dag_run_id(),
-        member_id: worker.member_id(),
-        expected_snapshot_id: batch2.snapshot_id(),
-        disposition: DagRunTurnFailureDisposition::QuotaExceeded,
-        consume_turn: true,
-        observed_at_ms: 1_500,
-    })?;
+    let suspended =
+        catalog.fail_or_suspend_dag_run_member_turn(FailOrSuspendDagRunTurnCommand {
+            workspace_id,
+            dag_run_id: run.dag_run_id(),
+            member_id: worker.member_id(),
+            expected_snapshot_id: batch2.snapshot_id(),
+            disposition: DagRunTurnFailureDisposition::QuotaExceeded,
+            consume_turn: true,
+            observed_at_ms: 1_500,
+        })?;
     assert_eq!(suspended.committed_seen_seq(), 0);
     assert_eq!(suspended.member_state(), DagRunMemberState::SuspendedQuota);
 

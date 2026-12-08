@@ -16,6 +16,7 @@ pub mod dag_harness;
 mod dag_settlement {
     pub(crate) mod sql;
 }
+pub mod dag_run;
 mod departure;
 mod departure_observation;
 mod effect_binding;
@@ -35,7 +36,6 @@ mod operational_actor;
 pub mod reviewer_assignment;
 pub mod reviewer_participation;
 pub mod reviewer_qualification_rule;
-pub mod dag_run;
 pub mod team_expansion;
 pub use team_expansion::{
     TeamCapacityReceipt, TeamCapacitySetCommand, TeamCapacitySnapshot,
@@ -165,7 +165,6 @@ pub use broker_owner::{
     BrokerOwnerRecoveryApproval, BrokerOwnerRecoveryError,
 };
 pub use catalog::{ImportPhase, ImportProgress, OPERATIONS_SCHEMA_VERSION, OperationsCatalog};
-pub use sqlite_import::LegacySqliteImportReport;
 pub use coordination::{
     LogicalActivityJoinedEvent, LogicalActivityParticipant, LogicalActivitySnapshot,
 };
@@ -177,6 +176,24 @@ pub use dag_harness::{
     ObservedFilePreimage, PreimageFileExpectation, UntrustedAgentReport, VerifiedNodeEvidence,
     VerifiedWritePreimages, compile_dag_wave_schedule, evaluate_dag_node_verification,
     is_safe_relative_repo_path, verify_scoped_write_preimages,
+};
+pub use dag_run::{
+    AddDagRunMemberCommand, ClaimDagRunTurnCommand, CompleteDagRunTurnCommand, CreateDagRunCommand,
+    CreateDagRunVerificationPanelCommand, DEFAULT_DAG_RUN_MAX_MEMBERS, DagRunClaimedTurnBatch,
+    DagRunCommitOid, DagRunConvergenceGateOutcome, DagRunError, DagRunEventAuthor,
+    DagRunEventAuthorKind, DagRunEventRecord, DagRunEventsPage, DagRunMemberIdentity,
+    DagRunMemberRecord, DagRunMemberState, DagRunPanelSeatKind, DagRunPanelSeatRecord,
+    DagRunRecord, DagRunRoleKind, DagRunSnapshot, DagRunState, DagRunTurnFailureDisposition,
+    DagRunTurnOutput, DagRunVerdictRecord, DagRunVerificationPanelRecord, DagRunWorkspaceMode,
+    FailOrSuspendDagRunTurnCommand, ForgeDagRunCreatePreflight, ForgeDagRunCreateSpec,
+    KillDagRunMemberCommand, MAX_DAG_RUN_EVENTS_PAGE_SIZE, MAX_DAG_RUN_MEMBERS,
+    MAX_DAG_RUN_MEMBERS_PER_RUN, MAX_DAG_RUN_ROSTER_NAME_BYTES, MAX_DAG_RUN_SPAWN_DEPTH,
+    MAX_DAG_RUN_TITLE_BYTES, MAX_DAG_RUN_TOTAL_TURNS, MAX_DAG_RUN_VERDICT_RATIONALE_BYTES,
+    MAX_DAG_RUN_VERIFIER_QUORUM, MAX_SNAPSHOT_COALESCED_BYTES, MAX_SNAPSHOT_COALESCED_EVENTS,
+    PostDagRunEventCommand, PostDagRunEventOutcome, ReadDagRunEventsQuery,
+    RecordDagRunConvergenceCommand, RecordDagRunVerdictCommand, SettleDagRunCommand,
+    SwitchDagRunMemberProfileCommand, execution_snapshot_scope_for_dag_run,
+    required_verifier_quorum_for_authors,
 };
 pub use departure::{
     LogicalDepartureKind, LogicalDepartureReceipt, LogicalDetachCommand, LogicalHandoffCommand,
@@ -247,24 +264,7 @@ pub use reviewer_assignment::{
     ReviewerAssignmentError, ReviewerAssignmentRecord, ReviewerCandidateIdentity,
     WorkCorrelationKey,
 };
-pub use dag_run::{
-    AddDagRunMemberCommand, ClaimDagRunTurnCommand, CompleteDagRunTurnCommand,
-    CreateDagRunCommand, CreateDagRunVerificationPanelCommand, DEFAULT_DAG_RUN_MAX_MEMBERS,
-    DagRunClaimedTurnBatch, DagRunCommitOid, DagRunConvergenceGateOutcome, DagRunError,
-    DagRunEventAuthor, DagRunEventAuthorKind, DagRunEventRecord, DagRunEventsPage,
-    DagRunMemberIdentity, DagRunMemberRecord, DagRunMemberState, DagRunPanelSeatKind,
-    DagRunPanelSeatRecord, DagRunRecord, DagRunRoleKind, DagRunSnapshot, DagRunState,
-    DagRunTurnFailureDisposition, DagRunTurnOutput, DagRunVerdictRecord,
-    DagRunVerificationPanelRecord, DagRunWorkspaceMode, FailOrSuspendDagRunTurnCommand,
-    ForgeDagRunCreatePreflight, ForgeDagRunCreateSpec, KillDagRunMemberCommand,
-    MAX_DAG_RUN_EVENTS_PAGE_SIZE, MAX_DAG_RUN_MEMBERS, MAX_DAG_RUN_MEMBERS_PER_RUN,
-    MAX_DAG_RUN_ROSTER_NAME_BYTES, MAX_DAG_RUN_SPAWN_DEPTH, MAX_DAG_RUN_TITLE_BYTES,
-    MAX_DAG_RUN_TOTAL_TURNS, MAX_DAG_RUN_VERDICT_RATIONALE_BYTES, MAX_DAG_RUN_VERIFIER_QUORUM,
-    MAX_SNAPSHOT_COALESCED_BYTES, MAX_SNAPSHOT_COALESCED_EVENTS, PostDagRunEventCommand,
-    PostDagRunEventOutcome, ReadDagRunEventsQuery, RecordDagRunConvergenceCommand,
-    RecordDagRunVerdictCommand, SettleDagRunCommand, SwitchDagRunMemberProfileCommand,
-    execution_snapshot_scope_for_dag_run, required_verifier_quorum_for_authors,
-};
+pub use sqlite_import::LegacySqliteImportReport;
 pub use workspace_scope_registry::{
     RegisteredWorkspaceScopeRecord, ScopeRegistrationCommand, ScopeResolutionError,
     ScopeUnregisterCommand,

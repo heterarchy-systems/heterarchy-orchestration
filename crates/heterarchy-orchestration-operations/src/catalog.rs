@@ -3,6 +3,10 @@
 mod sql;
 
 use crate::operational_messages;
+use crate::pg_db::{self, Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use crate::sqlite_import::{
+    LEGACY_SQLITE_IMPORTS_TABLE_SQL, LegacySqliteImportReport, maybe_import_legacy_sqlite,
+};
 use crate::{
     OperationsError, activation, agent_request, approval, binding_rejection, cursor, departure,
     effect_binding, effect_fact, election_subject, events, inbox, leadership, members, membership,
@@ -12,12 +16,6 @@ use crate::{
 use forge_domain::WorkspaceId;
 use forge_wire::persistence::{
     AgentOperationsExportCursor as Cursor, AgentOperationsFreeze, AgentOperationsFreezeState,
-};
-use crate::pg_db::{
-    self, Connection, OptionalExtension, Transaction, TransactionBehavior, params,
-};
-use crate::sqlite_import::{
-    LEGACY_SQLITE_IMPORTS_TABLE_SQL, LegacySqliteImportReport, maybe_import_legacy_sqlite,
 };
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -213,15 +211,12 @@ impl OperationsCatalog {
     /// catalogs, mismatched destination identities, and storage failures.
     pub fn open(path: &Path, destination: Uuid) -> Result<Self, OperationsError> {
         validate_catalog_path(path, destination, false)?;
-        let parent = path
-            .parent()
-            .filter(|dir| dir.is_dir())
-            .ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    "catalog parent directory missing",
-                )
-            })?;
+        let parent = path.parent().filter(|dir| dir.is_dir()).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "catalog parent directory missing",
+            )
+        })?;
         let _ = parent;
         let schema = pg_db::registry::get_or_create_schema_for_path(path)?;
         let url = schema.database_url().to_owned();
@@ -262,8 +257,7 @@ impl OperationsCatalog {
         let url = schema.database_url().to_owned();
         let connection =
             Connection::open_postgres_with_keepalive(&url, "pg-operations-ro", Some(schema))?;
-        connection
-            .execute_batch_raw("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")?;
+        connection.execute_batch_raw("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")?;
         validate_existing_postgres_read_only(&connection, destination)?;
         Ok(Self {
             connection,
@@ -563,9 +557,11 @@ fn validate_existing_postgres_read_only(
         return Err(OperationsError::Conflict("catalog migration required"));
     }
     let version: Option<i64> = connection
-        .query_row_raw(SELECT_SCHEMA_VERSION_SQL, params![SCHEMA_COMPONENT], |row| {
-            row.get(0)
-        })
+        .query_row_raw(
+            SELECT_SCHEMA_VERSION_SQL,
+            params![SCHEMA_COMPONENT],
+            |row| row.get(0),
+        )
         .optional()?;
     match version {
         None => return Err(OperationsError::Conflict("catalog migration required")),
@@ -576,8 +572,7 @@ fn validate_existing_postgres_read_only(
         Some(_) => {}
     }
     validate_schema(connection)?;
-    let stored: Vec<u8> =
-        connection.query_row(SELECT_CATALOG_DESTINATION_SQL, [], |r| r.get(0))?;
+    let stored: Vec<u8> = connection.query_row(SELECT_CATALOG_DESTINATION_SQL, [], |r| r.get(0))?;
     if wire::id(stored)? != destination.into_bytes() {
         return Err(OperationsError::Conflict("destination identity"));
     }
@@ -651,9 +646,11 @@ fn initialize_catalog_once(
     tx.execute_batch_raw(SCHEMA_MIGRATIONS_TABLE_SQL)?;
 
     let existing_version: Option<i64> = tx
-        .query_row_raw(SELECT_SCHEMA_VERSION_SQL, params![SCHEMA_COMPONENT], |row| {
-            row.get(0)
-        })
+        .query_row_raw(
+            SELECT_SCHEMA_VERSION_SQL,
+            params![SCHEMA_COMPONENT],
+            |row| row.get(0),
+        )
         .optional()?;
     match existing_version {
         None => {
@@ -765,7 +762,9 @@ fn seal_catalog_identity(tx: &Transaction<'_>, destination: Uuid) -> Result<(), 
     tx.execute(INSERT_CATALOG_IDENTITY_SQL, params![destination.as_bytes()])?;
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0_i64, |duration| i64::try_from(duration.as_millis()).unwrap_or(i64::MAX));
+        .map_or(0_i64, |duration| {
+            i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
+        });
     tx.execute_raw(
         UPSERT_SCHEMA_VERSION_SQL,
         params![SCHEMA_COMPONENT, SCHEMA_VERSION_I32, now_ms],

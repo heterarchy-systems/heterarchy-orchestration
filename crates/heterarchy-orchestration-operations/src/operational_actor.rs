@@ -4,9 +4,9 @@
 //! construct `Participant` only after validating the issued Session principal.
 //! Every participant is revalidated against its current Workspace effect binding.
 
+use crate::pg_db::{Connection, OptionalExtension, params};
 use forge_domain::{ActivityId, AgentInstanceId, AgentSessionId, AgentTransportKind, WorkspaceId};
 use heterarchy_orchestration_sessions::AgentProfileId;
-use crate::pg_db::{Connection, OptionalExtension, params};
 use uuid::Uuid;
 
 use crate::{
