@@ -651,7 +651,7 @@ fn hard_caps_enforce_four_teams_and_twelve_logical_agents() {
     assert_eq!(MAX_WORKSPACE_TEAMS, 4);
     assert_eq!(MAX_WORKSPACE_LOGICAL_AGENTS, 12);
     assert_eq!(MAX_TEAM_LOGICAL_AGENTS, 12);
-    assert_eq!(MAX_SWARM_RUN_MEMBERS, 12);
+    assert_eq!(MAX_DAG_RUN_MEMBERS, 12);
 
     assert_eq!(check_workspace_team_cap(3), CapacityCapDecision::Allowed);
     assert_eq!(
@@ -721,13 +721,13 @@ fn excluded_models_policy_blocks_exact_alias_and_family_prefix_variants() {
     assert!(policy.is_model_excluded("gemini-4-argon-high"));
     assert!(!policy.is_model_excluded("gemini-4-carbon"));
 
-    assert_eq!(required_swarm_verifier_quorum(0), 1);
-    assert_eq!(required_swarm_verifier_quorum(1), 1);
-    assert_eq!(required_swarm_verifier_quorum(4), 1);
-    assert_eq!(required_swarm_verifier_quorum(5), 2);
-    assert_eq!(required_swarm_verifier_quorum(8), 2);
-    assert_eq!(required_swarm_verifier_quorum(9), 3);
-    assert_eq!(required_swarm_verifier_quorum(12), 3);
+    assert_eq!(required_dag_run_verifier_quorum(0), 1);
+    assert_eq!(required_dag_run_verifier_quorum(1), 1);
+    assert_eq!(required_dag_run_verifier_quorum(4), 1);
+    assert_eq!(required_dag_run_verifier_quorum(5), 2);
+    assert_eq!(required_dag_run_verifier_quorum(8), 2);
+    assert_eq!(required_dag_run_verifier_quorum(9), 3);
+    assert_eq!(required_dag_run_verifier_quorum(12), 3);
 }
 
 #[test]

@@ -15,9 +15,9 @@ pub const MAX_WORKSPACE_TEAMS: usize = 4;
 pub const MAX_WORKSPACE_LOGICAL_AGENTS: usize = 12;
 /// Hard cap on explicit per-Team logical Agent member capacity.
 pub const MAX_TEAM_LOGICAL_AGENTS: usize = 12;
-/// Hard cap on logical Agent members in a single workspace Swarm/DAG team configuration.
-pub const MAX_SWARM_RUN_MEMBERS: usize = 12;
-/// Maximum configured model exclusions per Workspace or Swarm run.
+/// Hard cap on logical Agent members in a single workspace DAG run configuration.
+pub const MAX_DAG_RUN_MEMBERS: usize = 12;
+/// Maximum configured model exclusions per Workspace or DAG run.
 pub const MAX_EXCLUDED_MODELS: usize = 64;
 /// Maximum UTF-8 byte length for one configured model identifier.
 pub const MAX_EXCLUDED_MODEL_ID_BYTES: usize = 256;
@@ -34,10 +34,10 @@ pub const TEAM_VOTER_TENURE_MS: u64 = 60 * 60 * 1_000;
 /// candidate eligibility limit.
 pub const MAX_GOVERNANCE_COHORT_ITEMS: usize = MAX_PERFORMANCE_MILESTONES;
 
-/// Compute the required Swarm Verifier quorum for `author_count` authors (`ceil(authors / 4).max(1)`),
+/// Compute the required DAG run Verifier quorum for `author_count` authors (`ceil(authors / 4).max(1)`),
 /// enforcing 1 independent Verifier per 2–4 Authors.
 #[must_use]
-pub const fn required_swarm_verifier_quorum(author_count: usize) -> usize {
+pub const fn required_dag_run_verifier_quorum(author_count: usize) -> usize {
     if author_count == 0 {
         1
     } else {
@@ -1197,7 +1197,7 @@ pub enum GovernanceMutationAction {
 }
 
 /// Workspace-level governance policy enforcing excluded models/agents across
-/// initial Team/DAG/Swarm formation, runtime auto-recruitment, and quota failover.
+/// initial Team/DAG formation, runtime auto-recruitment, and quota failover.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct OrganizationGovernancePolicy {
     #[serde(default)]

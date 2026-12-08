@@ -398,7 +398,9 @@ fn rules() -> Result<(), String> {
     verify_declared_toolchain_available(&root, &toolchain)?;
     verify_cargo_baseline(&root, &policy)?;
     verify_removed_packages_absent(&root)?;
+    verify_forbidden_forge_dependencies(&root)?;
     verify_sql_hygiene(&root)?;
+    verify_dag_run_contract_hygiene(&root)?;
     verify_workspace_members(&root, &toolchain, &policy)?;
     println!("xtask rules: PASS");
     Ok(())
@@ -711,6 +713,103 @@ fn verify_removed_packages_absent(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+const FORBIDDEN_FORGE_PROD_DEPS: &[&str] = &[
+    "forge-backend",
+    "forge-control",
+    "forge-persistence",
+    "forge-workspace",
+    "forge-execution",
+];
+
+fn verify_forbidden_forge_dependencies(root: &Path) -> Result<(), String> {
+    let root_manifest_path = root.join("Cargo.toml");
+    if root_manifest_path.is_file() {
+        let root_manifest = read_toml(&root_manifest_path)?;
+        if let Some(workspace_deps) = root_manifest
+            .get("workspace")
+            .and_then(toml::Value::as_table)
+            .and_then(|table| table.get("dependencies"))
+            .and_then(toml::Value::as_table)
+        {
+            reject_forbidden_forge_dep_table(
+                &root_manifest_path,
+                "[workspace.dependencies]",
+                workspace_deps,
+            )?;
+        }
+    }
+
+    let mut member_manifests = Vec::new();
+    let xtask_manifest = root.join("xtask/Cargo.toml");
+    if xtask_manifest.is_file() {
+        member_manifests.push(xtask_manifest);
+    }
+    let crates_dir = root.join("crates");
+    if crates_dir.is_dir() {
+        let mut crate_dirs = fs::read_dir(&crates_dir)
+            .map_err(|error| format!("failed to read {}: {error}", crates_dir.display()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("failed to iterate {}: {error}", crates_dir.display()))?;
+        crate_dirs.sort_by_key(fs::DirEntry::path);
+        for entry in crate_dirs {
+            let manifest_path = entry.path().join("Cargo.toml");
+            if manifest_path.is_file() {
+                member_manifests.push(manifest_path);
+            }
+        }
+    }
+
+    for manifest_path in member_manifests {
+        let manifest = read_toml(&manifest_path)?;
+        for section in ["dependencies", "build-dependencies"] {
+            if let Some(table) = manifest.get(section).and_then(toml::Value::as_table) {
+                reject_forbidden_forge_dep_table(&manifest_path, &format!("[{section}]"), table)?;
+            }
+        }
+        if let Some(targets) = manifest.get("target").and_then(toml::Value::as_table) {
+            for (target_cfg, target_val) in targets {
+                if let Some(target_table) = target_val.as_table() {
+                    for section in ["dependencies", "build-dependencies"] {
+                        if let Some(table) =
+                            target_table.get(section).and_then(toml::Value::as_table)
+                        {
+                            reject_forbidden_forge_dep_table(
+                                &manifest_path,
+                                &format!("[target.{target_cfg}.{section}]"),
+                                table,
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn reject_forbidden_forge_dep_table(
+    manifest_path: &Path,
+    section: &str,
+    table: &toml::value::Table,
+) -> Result<(), String> {
+    for (dep_key, dep_val) in table {
+        let pkg_name = dep_val
+            .as_table()
+            .and_then(|t| t.get("package"))
+            .and_then(toml::Value::as_str)
+            .unwrap_or(dep_key.as_str());
+        if FORBIDDEN_FORGE_PROD_DEPS.contains(&dep_key.as_str())
+            || FORBIDDEN_FORGE_PROD_DEPS.contains(&pkg_name)
+        {
+            return Err(format!(
+                "forbidden Forge production dependency `{pkg_name}` (key `{dep_key}`) in {} {section}; depend only on `forge-domain` and `forge-wire`",
+                manifest_path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 const FORBIDDEN_SQL_DIRS: &[&str] = &[
     "crates/heterarchy-orchestration-auth/sql",
     "crates/heterarchy-orchestration-sessions/sql",
@@ -830,6 +929,72 @@ fn extract_string_literal_prefix(after_quote: &str) -> &str {
         index += 1;
     }
     after_quote
+}
+
+const DAG_RUN_CONTRACT_GUARD_DIRS: &[&str] = &[
+    "crates/heterarchy-orchestration-backend/src/dag_run_http",
+    "crates/heterarchy-orchestration-backend/src/dag_run_driver",
+    "crates/heterarchy-orchestration-backend/src/execution_substrate",
+];
+
+const FORBIDDEN_DAG_RUN_HARDCODED_TOKENS: &[&str] = &[
+    "DEFAULT_BASELINE_COMMIT_HEX",
+    "DEFAULT_BASELINE_TREE_BLAKE3",
+    "const LEASE_TTL_MS",
+];
+
+fn verify_dag_run_contract_hygiene(root: &Path) -> Result<(), String> {
+    for relative in DAG_RUN_CONTRACT_GUARD_DIRS {
+        let dir = root.join(relative);
+        if dir.is_dir() {
+            verify_dag_run_contract_hygiene_dir(&dir)?;
+        }
+    }
+    Ok(())
+}
+
+fn verify_dag_run_contract_hygiene_dir(dir: &Path) -> Result<(), String> {
+    let mut entries = fs::read_dir(dir)
+        .map_err(|error| format!("failed to read {}: {error}", dir.display()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("failed to iterate {}: {error}", dir.display()))?;
+    entries.sort_by_key(fs::DirEntry::path);
+
+    for entry in entries {
+        let path = entry.path();
+        if path.is_dir() {
+            if path.file_name() == Some(OsStr::new("tests")) {
+                continue;
+            }
+            verify_dag_run_contract_hygiene_dir(&path)?;
+        } else if path.extension() == Some(OsStr::new("rs")) {
+            if path.file_name() == Some(OsStr::new("tests.rs")) {
+                continue;
+            }
+            verify_dag_run_contract_hygiene_file(&path)?;
+        }
+    }
+    Ok(())
+}
+
+fn verify_dag_run_contract_hygiene_file(path: &Path) -> Result<(), String> {
+    let source = fs::read_to_string(path)
+        .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
+    for (index, line) in source.lines().enumerate() {
+        if line.trim_start().starts_with("#[cfg(test)]") {
+            break;
+        }
+        for token in FORBIDDEN_DAG_RUN_HARDCODED_TOKENS {
+            if line.contains(token) {
+                return Err(format!(
+                    "forbidden hardcoded DAG-run policy/anchor token `{token}` outside heterarchy-contracts at {}:{}",
+                    path.display(),
+                    index + 1
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn cargo_metadata(root: &Path, policy: &ToolchainPolicy) -> Result<serde_json::Value, String> {
@@ -1380,6 +1545,98 @@ mod tests {
             .err()
             .ok_or_else(|| "legacy sql directory unexpectedly passed".to_owned())?;
         assert!(dir_err.contains("crates/heterarchy-orchestration-auth/sql"));
+        Ok(())
+    }
+
+    #[test]
+    fn dag_run_contract_hygiene_rejects_forbidden_tokens_in_guarded_dirs() -> Result<(), String> {
+        let temp = TempDir::new("dag-run-contract-hygiene")?;
+        let driver_dir = temp
+            .path()
+            .join("crates/heterarchy-orchestration-backend/src/dag_run_driver");
+        write(
+            &driver_dir.join("clean.rs"),
+            "pub fn ok() -> u64 { 90_000 }\n\n#[cfg(test)]\nmod tests {\n    const LEASE_TTL_MS: i64 = 1;\n}\n",
+        )?;
+        verify_dag_run_contract_hygiene(temp.path())?;
+
+        for (file, content, token) in [
+            (
+                "bad_commit.rs",
+                "const DEFAULT_BASELINE_COMMIT_HEX: &str = \"a\";\n",
+                "DEFAULT_BASELINE_COMMIT_HEX",
+            ),
+            (
+                "bad_tree.rs",
+                "const DEFAULT_BASELINE_TREE_BLAKE3: [u8; 32] = [0xbb; 32];\n",
+                "DEFAULT_BASELINE_TREE_BLAKE3",
+            ),
+            (
+                "bad_lease.rs",
+                "const LEASE_TTL_MS: i64 = 315_360_000_000;\n",
+                "const LEASE_TTL_MS",
+            ),
+        ] {
+            let path = driver_dir.join(file);
+            write(&path, content)?;
+            let err = verify_dag_run_contract_hygiene(temp.path())
+                .err()
+                .ok_or_else(|| format!("{token} unexpectedly passed"))?;
+            assert!(err.contains(token));
+            fs::remove_file(&path)
+                .map_err(|error| format!("failed to remove {}: {error}", path.display()))?;
+        }
+        verify_dag_run_contract_hygiene(temp.path())?;
+        Ok(())
+    }
+
+    #[test]
+    fn forbidden_forge_prod_dependencies_fail_closed_while_dev_deps_and_wire_pass()
+    -> Result<(), String> {
+        let temp = TempDir::new("forge-prod-dep-gate")?;
+        write(
+            &temp.path().join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/sample\"]\n[workspace.dependencies]\nserde = \"1.0\"\n",
+        )?;
+        let sample_manifest = temp.path().join("crates/sample/Cargo.toml");
+        write(
+            &sample_manifest,
+            "[package]\nname = \"sample\"\nversion = \"0.1.0\"\n[dependencies]\nforge-domain = { path = \"../d\" }\nforge-wire = { path = \"../w\" }\n[dev-dependencies]\nforge-backend = { path = \"../b\" }\nforge-control = { path = \"../c\" }\nforge-persistence = { path = \"../p\" }\nforge-workspace = { path = \"../ws\" }\nforge-execution = { path = \"../e\" }\n",
+        )?;
+        verify_forbidden_forge_dependencies(temp.path())?;
+
+        for forbidden in FORBIDDEN_FORGE_PROD_DEPS {
+            write(
+                &sample_manifest,
+                &format!(
+                    "[package]\nname = \"sample\"\nversion = \"0.1.0\"\n[dependencies]\n{forbidden} = {{ path = \"../x\" }}\n"
+                ),
+            )?;
+            let err = verify_forbidden_forge_dependencies(temp.path())
+                .err()
+                .ok_or_else(|| format!("{forbidden} in [dependencies] unexpectedly passed"))?;
+            assert!(err.contains(forbidden));
+        }
+
+        // Renamed dependency alias targeting a forbidden Forge crate must also fail closed.
+        write(
+            &sample_manifest,
+            "[package]\nname = \"sample\"\nversion = \"0.1.0\"\n[dependencies]\nalias_pkg = { package = \"forge-backend\", path = \"../b\" }\n",
+        )?;
+        let renamed_err = verify_forbidden_forge_dependencies(temp.path())
+            .err()
+            .ok_or_else(|| "renamed forge-backend dependency unexpectedly passed".to_owned())?;
+        assert!(renamed_err.contains("forge-backend"));
+
+        // Target-scoped production dependency must also fail closed.
+        write(
+            &sample_manifest,
+            "[package]\nname = \"sample\"\nversion = \"0.1.0\"\n[target.'cfg(unix)'.dependencies]\nforge-control = { path = \"../c\" }\n",
+        )?;
+        let target_err = verify_forbidden_forge_dependencies(temp.path())
+            .err()
+            .ok_or_else(|| "target-scoped forge-control unexpectedly passed".to_owned())?;
+        assert!(target_err.contains("forge-control"));
         Ok(())
     }
 }
