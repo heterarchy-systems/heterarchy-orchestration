@@ -15,11 +15,10 @@ use crate::OperationsError;
 use crate::pg_db::{Transaction, params};
 
 use super::super::super::types::OrganizationError;
-use super::selection::OpenSelection;
 use super::turns::{TurnRow, finish, live_phase, load_turn, release_row, require_failure_code};
 use super::types::{
     Criterion, DispatchedTurn, Judgment, StatementInvalidReason, StatementState, TurnFailure,
-    TurnRecorded, TurnState, TurnSubjectKind,
+    TurnRecorded, TurnScope, TurnState, TurnSubjectKind,
 };
 
 const MISSION_OF_TEAM_SQL: &str = crate::static_sql::StaticSql::dml(
@@ -61,19 +60,19 @@ fn still_dispatched(
 
 /// The stored turn of `kind` a handle names, while it is still DISPATCHED
 /// to the handle's run and its phase still runs; a late one is cancelled.
-fn live_dispatched(
+pub(in crate::organization::governance) fn live_dispatched(
     tx: &Transaction<'_>,
     turn: DispatchedTurn,
     kind: TurnSubjectKind,
     now_ms: i64,
-) -> Result<Option<(TurnRow, OpenSelection)>, OrganizationError> {
+) -> Result<Option<TurnRow>, OrganizationError> {
     if turn.subject_kind != kind {
         return Err(OrganizationError::InvalidInput("governance turn kind"));
     }
     let Some(row) = still_dispatched(tx, turn)? else {
         return Ok(None);
     };
-    let Some(selection) = live_phase(tx, &row, now_ms)? else {
+    if !live_phase(tx, &row, now_ms)? {
         finish(
             tx,
             row.turn_id,
@@ -84,13 +83,21 @@ fn live_dispatched(
             now_ms,
         )?;
         return Ok(None);
-    };
-    Ok(Some((row, selection)))
+    }
+    Ok(Some(row))
+}
+
+/// The selection of a successor turn.
+fn selection_of(turn: &TurnRow) -> Result<Uuid, OperationsError> {
+    match turn.scope {
+        TurnScope::Selection(selection_id) => Ok(selection_id),
+        TurnScope::Motion(_) => Err(OperationsError::Corrupt("organization governance turn")),
+    }
 }
 
 /// SHA-256, the digest of every Organization request payload, over a
 /// governance turn's prompt or raw reply.
-pub(super) fn turn_text_digest(text: &str) -> [u8; 32] {
+pub(in crate::organization::governance) fn turn_text_digest(text: &str) -> [u8; 32] {
     Sha256::digest(text.as_bytes()).into()
 }
 
@@ -175,7 +182,7 @@ fn insert_statement(
     tx.execute(
         INSERT_STATEMENT_SQL,
         params![
-            turn.selection_id.as_bytes(),
+            selection_of(turn)?.as_bytes(),
             turn.actor.participation_id.into_uuid().as_bytes(),
             turn.organization_id.into_uuid().as_bytes(),
             turn.turn_id.as_bytes(),
@@ -203,8 +210,7 @@ pub(super) fn record_statement(
     reply: &str,
     now_ms: i64,
 ) -> Result<TurnRecorded, OrganizationError> {
-    let Some((row, _)) = live_dispatched(tx, turn, TurnSubjectKind::SuccessorStatement, now_ms)?
-    else {
+    let Some(row) = live_dispatched(tx, turn, TurnSubjectKind::SuccessorStatement, now_ms)? else {
         return Ok(TurnRecorded::Dropped);
     };
     let digest = turn_text_digest(reply);
@@ -262,11 +268,10 @@ pub(super) fn record_verdict(
     reply: &str,
     now_ms: i64,
 ) -> Result<TurnRecorded, OrganizationError> {
-    let Some((row, selection)) =
-        live_dispatched(tx, turn, TurnSubjectKind::SuccessorVerdict, now_ms)?
-    else {
+    let Some(row) = live_dispatched(tx, turn, TurnSubjectKind::SuccessorVerdict, now_ms)? else {
         return Ok(TurnRecorded::Dropped);
     };
+    let selection_id = selection_of(&row)?;
     let digest = turn_text_digest(reply);
     let token = row.token.as_deref().unwrap_or_default();
     let parsed = parse_verdict_reply(reply, token);
@@ -281,7 +286,7 @@ pub(super) fn record_verdict(
             params![
                 row.subject_id.as_bytes(),
                 Criterion::from_policy(observation.criterion).as_str(),
-                selection.selection_id.as_bytes(),
+                selection_id.as_bytes(),
                 row.organization_id.into_uuid().as_bytes(),
                 row.turn_id.as_bytes(),
                 row.actor.participation_id.into_uuid().as_bytes(),

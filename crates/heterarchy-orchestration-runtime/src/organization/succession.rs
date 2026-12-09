@@ -26,7 +26,7 @@ use forge_domain::TimestampMillis;
 use heterarchy_orchestration_operations::organization::governance::{
     ClaimOutcome, DispatchedTurn, OwnerDecisionReceipt, PendingTurn, ResolveOwnerDecisionRequest,
     SelectionOutcome, SuccessorStanding, SuccessorStep, TurnDispatch, TurnFailure, TurnRecorded,
-    TurnSubjectKind, governance_prompt_digest,
+    TurnScope, TurnSubjectKind, governance_prompt_digest,
 };
 use heterarchy_orchestration_operations::organization::{
     OrganizationError, OrganizationId, OrganizationTeamStaffingRead,
@@ -258,15 +258,19 @@ fn prompt_inputs(
     if pending.subject_kind == TurnSubjectKind::SuccessorStatement {
         return Ok(Ok(PromptInputs::Statement { team, member }));
     }
+    let corrupt = || RuntimeError::from(OperationsError::Corrupt("organization governance turn"));
+    // Recall turns are prompted by the recall driver, never here.
+    let TurnScope::Selection(selection_id) = pending.scope else {
+        return Err(corrupt());
+    };
     let selection = match catalog.organization_successor_selection(
         pending.organization_id,
         pending.team_id,
-        pending.selection_id,
+        selection_id,
     ) {
         Ok(selection) => selection,
         Err(error) => return split_organization_result(Err(error)),
     };
-    let corrupt = || RuntimeError::from(OperationsError::Corrupt("organization governance turn"));
     let statement = selection
         .statements
         .into_iter()
@@ -460,6 +464,12 @@ impl OrchestrationRuntime {
                 }
                 TurnSubjectKind::SuccessorVerdict => {
                     catalog.record_successor_verdict_result(turn, &reply, clock(now))
+                }
+                TurnSubjectKind::RecallOpinion => {
+                    catalog.record_recall_opinion_result(turn, &reply, clock(now))
+                }
+                TurnSubjectKind::RecallBallot => {
+                    catalog.record_recall_ballot_result(turn, &reply, clock(now))
                 }
             },
             TurnRunResult::Failed(code) => catalog.record_governance_turn_failure(

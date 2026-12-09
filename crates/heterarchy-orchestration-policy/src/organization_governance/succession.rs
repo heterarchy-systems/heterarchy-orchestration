@@ -13,6 +13,7 @@ use super::{
 
 mod reply;
 
+pub(in crate::organization_governance) use reply::single_json_block;
 pub use reply::{
     CriterionReport, MAX_REPLY_BYTES, ReplyDefect, StatementReply, parse_statement_reply,
     parse_verdict_reply,
@@ -35,6 +36,17 @@ pub const VERIFIER_MISTAKES_BEFORE_REPLACEMENT: u64 = 2;
 
 /// Obligation `weight` is the difficulty in stars, 1..=5.
 pub const MAX_OBLIGATION_STARS: u64 = 5;
+/// JOINED members, the leader included, a Team needs to have a leader at
+/// all: the leader and two members who can vote on a recall. Below it the
+/// Orchestrator manages the Team.
+pub const MIN_MEMBERS_FOR_LEADER: u64 = 3;
+
+/// Whether a Team of `joined_members` JOINED members may have a leader.
+#[must_use]
+pub const fn team_may_have_leader(joined_members: u64) -> bool {
+    joined_members >= MIN_MEMBERS_FOR_LEADER
+}
+
 /// Length of every selection phase.
 const PHASE_MS: u64 = 15 * 60 * 1_000;
 /// A `NOT_SELECTED` round reopens at the latest this long after its close.

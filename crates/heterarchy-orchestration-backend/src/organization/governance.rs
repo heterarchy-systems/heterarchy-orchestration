@@ -18,18 +18,16 @@ use axum::{
     routing::{get, post},
 };
 use forge_domain::AuthenticatedPrincipal;
+use heterarchy_orchestration_operations::organization::OrganizationId;
 use heterarchy_orchestration_operations::organization::governance::{
-    BallotChoice, OrganizationGovernanceCommand, OrganizationGovernanceRejection,
-    OrganizationGovernanceRequest,
+    OrganizationGovernanceCommand, OrganizationGovernanceRejection, OrganizationGovernanceRequest,
 };
-use heterarchy_orchestration_operations::organization::{OrganizationError, OrganizationId};
 use uuid::Uuid;
 
-use super::mission::{participation, trusted_now};
+use super::mission::trusted_now;
 use super::{OrganizationReply, observed_at, organization_path, project, reply};
 use crate::wire::organization_governance::{
-    OrganizationBallotRecordRequest, OrganizationGovernanceResponse,
-    OrganizationMotionCloseRequest, OrganizationMotionReadResponse, OrganizationRecallOpenRequest,
+    OrganizationGovernanceResponse, OrganizationMotionReadResponse, OrganizationRecallOpenRequest,
     OrganizationTeamGovernanceResponse,
 };
 use crate::{ApiError, BackendState, canonical_uuid};
@@ -42,11 +40,6 @@ pub(super) fn routes() -> Router<BackendState> {
         .route(PREFIX, get(team_governance))
         .route(&path("/recalls/open"), post(open_recall))
         .route(&path("/motions/{motion_id}"), get(read))
-        .route(
-            &path("/motions/{motion_id}/ballots/record"),
-            post(record_ballot),
-        )
-        .route(&path("/motions/{motion_id}/close"), post(close))
         .merge(succession::routes())
 }
 
@@ -71,15 +64,10 @@ const fn code(rejection: OrganizationGovernanceRejection) -> &'static str {
         R::IdentityConflict => "IDENTITY_CONFLICT",
         R::StaleLeadershipRevision => "STALE_LEADERSHIP_REVISION",
         R::MotionAlreadyOpen => "MOTION_ALREADY_OPEN",
-        R::MotionNotOpen => "MOTION_NOT_OPEN",
         R::RecallNotApplicable => "RECALL_NOT_APPLICABLE",
         R::RecallLockedOut => "RECALL_LOCKED_OUT",
         R::ElectorateInsufficient => "ELECTORATE_INSUFFICIENT",
-        R::VoterNotInElectorate => "VOTER_NOT_IN_ELECTORATE",
-        R::VoterNotJoined => "VOTER_NOT_JOINED",
-        R::BallotAlreadyRecorded => "BALLOT_ALREADY_RECORDED",
-        R::MotionDeadlinePassed => "MOTION_DEADLINE_PASSED",
-        R::MotionDeadlineNotReached => "MOTION_DEADLINE_NOT_REACHED",
+        R::RecallReviewOpen => "RECALL_REVIEW_OPEN",
         R::SelectionNotFound => "SELECTION_NOT_FOUND",
         R::OwnerDecisionNotFound => "OWNER_DECISION_NOT_FOUND",
         R::OwnerDecisionNotOpen => "OWNER_DECISION_NOT_OPEN",
@@ -94,15 +82,10 @@ const fn message(rejection: OrganizationGovernanceRejection) -> &'static str {
         R::IdentityConflict => "The client-chosen motion id is already used.",
         R::StaleLeadershipRevision => "The Team leadership changed since the expected revision.",
         R::MotionAlreadyOpen => "The Team already has an open motion.",
-        R::MotionNotOpen => "The motion is closed.",
         R::RecallNotApplicable => "A recall needs an active Team Leader.",
         R::RecallLockedOut => "A recall that missed its quorum locks new recalls of this Team.",
         R::ElectorateInsufficient => "Fewer than two members are eligible to vote.",
-        R::VoterNotInElectorate => "The voter is not in the electorate frozen at open.",
-        R::VoterNotJoined => "The voter left the Team after the motion opened.",
-        R::BallotAlreadyRecorded => "The voter already recorded a ballot on this motion.",
-        R::MotionDeadlinePassed => "The decision window of the motion has closed.",
-        R::MotionDeadlineNotReached => "The motion can be tallied only from its deadline.",
+        R::RecallReviewOpen => "The owner is already reviewing a recall of this Team Leader.",
         R::SelectionNotFound => "The successor selection does not exist in this Team.",
         R::OwnerDecisionNotFound => "The owner decision does not exist in this Team.",
         R::OwnerDecisionNotOpen => "The owner decision was already resolved or superseded.",
@@ -128,7 +111,7 @@ impl Scope {
         })
     }
 
-    const fn request(
+    fn request(
         self,
         request_id: Uuid,
         motion_id: Uuid,
@@ -172,53 +155,10 @@ async fn open_recall(
         canonical_uuid(&body.motion_id)?,
         OrganizationGovernanceCommand::OpenRecall {
             expected_leadership_revision: body.expected_leadership_revision,
+            grounds: None,
         },
     );
     execute(state, principal, StatusCode::CREATED, request).await
-}
-
-async fn record_ballot(
-    State(state): State<BackendState>,
-    Path((organization, team, motion)): Path<(String, String, String)>,
-    Extension(principal): Extension<AuthenticatedPrincipal>,
-    Json(body): Json<OrganizationBallotRecordRequest>,
-) -> Result<GovernanceReply, ApiError> {
-    let scope = Scope::new(&organization, &team)?;
-    let motion_id = canonical_uuid(&motion)?;
-    let request_id = canonical_uuid(&body.request_id)?;
-    let voter_participation_id = participation(&body.voter_participation_id)?;
-    let Some(choice) = BallotChoice::parse(&body.choice) else {
-        return Ok(OrganizationReply::Rejected(
-            OrganizationError::InvalidInput("ballot choice"),
-        ));
-    };
-    let request = scope.request(
-        request_id,
-        motion_id,
-        OrganizationGovernanceCommand::RecordBallot {
-            voter_participation_id,
-            choice,
-        },
-    );
-    execute(state, principal, StatusCode::OK, request).await
-}
-
-async fn close(
-    State(state): State<BackendState>,
-    Path((organization, team, motion)): Path<(String, String, String)>,
-    Extension(principal): Extension<AuthenticatedPrincipal>,
-    Json(body): Json<OrganizationMotionCloseRequest>,
-) -> Result<GovernanceReply, ApiError> {
-    let scope = Scope::new(&organization, &team)?;
-    let motion_id = canonical_uuid(&motion)?;
-    let request = scope.request(
-        canonical_uuid(&body.request_id)?,
-        motion_id,
-        OrganizationGovernanceCommand::Close {
-            expected_leadership_revision: body.expected_leadership_revision,
-        },
-    );
-    execute(state, principal, StatusCode::OK, request).await
 }
 
 async fn team_governance(

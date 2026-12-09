@@ -14,7 +14,7 @@
 use heterarchy_orchestration_policy::organization_governance::MeritLeaderlessReason;
 use heterarchy_orchestration_policy::organization_governance::succession::{
     FAILED_ROUNDS_BEFORE_OWNER, SuccessorCandidate, SuccessorRanking, SuccessorWork,
-    rank_successor_candidates, statement_accepted,
+    rank_successor_candidates, statement_accepted, team_may_have_leader,
 };
 use uuid::Uuid;
 
@@ -31,7 +31,8 @@ use super::selection::{OpenSelection, open_selection};
 use super::turns::{cancel_waiting, verification_settled};
 use super::types::{
     Criterion, Judgment, MemberStanding, OwnerDecisionKind, SelectionDecision,
-    SelectionNotSelectedReason, SelectionOutcome, SelectionVoidReason, StatementState, TurnState,
+    SelectionNotSelectedReason, SelectionOutcome, SelectionVoidReason, StatementState, TurnScope,
+    TurnState,
 };
 use super::work::team_facts;
 
@@ -49,6 +50,12 @@ const STAND_SQL: &str = crate::static_sql::StaticSql::dml(
 .as_str();
 const CLOSE_SQL: &str = crate::static_sql::StaticSql::dml(
     "UPDATE ops_org_successor_selections SET state='CLOSED',closed_at_ms=MAX(opened_at_ms,?2),outcome=?3,not_selected_reason=?4,void_reason=?5,selected_participation_id=?6,leadership_revision_after=?7 WHERE selection_id=?1 AND state='OPEN'",
+)
+.as_str();
+/// The real cause beside the stored `LEADERSHIP_CHANGED` of a selection
+/// voided because its Team fell below the leader line.
+const INSERT_VOID_CAUSE_SQL: &str = crate::static_sql::StaticSql::dml(
+    "INSERT INTO ops_org_successor_selection_void_causes(selection_id,organization_id,cause) VALUES(?1,?2,?3)",
 )
 .as_str();
 const SEAT_SUCCESSOR_SQL: &str = crate::static_sql::StaticSql::dml(
@@ -226,6 +233,13 @@ fn close(
     now_ms: i64,
 ) -> Result<(), OperationsError> {
     let (not_selected, void, selected) = match closing {
+        // The deployed column has no TEAM_TOO_SMALL: it stores
+        // LEADERSHIP_CHANGED, the real cause goes beside it.
+        Closing::Voided(SelectionVoidReason::TeamTooSmall) => (
+            None,
+            Some(SelectionVoidReason::LeadershipChanged.as_str()),
+            None,
+        ),
         Closing::Voided(reason) => (None, Some(reason.as_str()), None),
         Closing::NotSelected(reason) => (Some(reason.as_str()), None, None),
         Closing::Selected(participation_id) => (None, None, Some(*participation_id)),
@@ -257,6 +271,16 @@ fn close(
         return Err(OperationsError::Corrupt(
             "organization successor selection close",
         ));
+    }
+    if let Closing::Voided(cause @ SelectionVoidReason::TeamTooSmall) = closing {
+        tx.execute(
+            INSERT_VOID_CAUSE_SQL,
+            params![
+                selection.selection_id.as_bytes(),
+                selection.organization_id.into_uuid().as_bytes(),
+                cause.as_str(),
+            ],
+        )?;
     }
     Ok(())
 }
@@ -318,7 +342,7 @@ fn apply(
                 tx,
                 selection.organization_id,
                 selection.team_id,
-                None,
+                &OwnerDecisionKind::SUCCESSOR,
                 now_ms,
             )
         }
@@ -377,17 +401,29 @@ pub(super) fn decide(
         Some(SelectionVoidReason::TeamRetired)
     } else if team.leadership_revision != selection.leadership_revision_at_open {
         Some(SelectionVoidReason::LeadershipChanged)
+    } else if !team_may_have_leader(team.joined_members) {
+        Some(SelectionVoidReason::TeamTooSmall)
     } else {
         None
     };
     let (closing, cancelled_runs) = if let Some(reason) = moot {
-        let cancelled = cancel_waiting(tx, selection.selection_id, None, now_ms)?;
+        let cancelled = cancel_waiting(
+            tx,
+            TurnScope::Selection(selection.selection_id),
+            None,
+            now_ms,
+        )?;
         let closing = Closing::Voided(reason);
         close(tx, &selection, &closing, now_ms)?;
         (closing, cancelled)
     } else if now_ms >= selection.verification_deadline_ms || verification_settled(tx, &selection)?
     {
-        let cancelled = cancel_waiting(tx, selection.selection_id, None, now_ms)?;
+        let cancelled = cancel_waiting(
+            tx,
+            TurnScope::Selection(selection.selection_id),
+            None,
+            now_ms,
+        )?;
         (decide_ranked(tx, &selection, now_ms)?, cancelled)
     } else {
         return Ok(None);

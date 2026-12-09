@@ -20,22 +20,6 @@ pub struct OrganizationRecallOpenRequest {
     pub expected_leadership_revision: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct OrganizationBallotRecordRequest {
-    pub request_id: String,
-    pub voter_participation_id: String,
-    /// `YES` | `NO` | `ABSTAIN`.
-    pub choice: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct OrganizationMotionCloseRequest {
-    pub request_id: String,
-    pub expected_leadership_revision: u64,
-}
-
 /// `POST …/governance/successor-selections/advance`. The request carries
 /// no result or act payload: the route only runs the steps that are due
 /// now. `requestId` is validated and echoed, not stored: a repeated
@@ -211,6 +195,8 @@ pub struct OrganizationSuccessorPolicyWire {
     pub high_difficulty_stars: u64,
     pub min_rate_percent: u64,
     pub max_stars: u64,
+    /// JOINED members a Team needs to have a leader (the leader included).
+    pub min_members_for_leader: u64,
 }
 
 /// Every governance POST answers with this body.

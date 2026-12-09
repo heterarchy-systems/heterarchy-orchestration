@@ -9,7 +9,7 @@ use heterarchy_orchestration_policy::organization_governance::{
     MeritCandidate, MeritCandidateResponse, MeritComparisonContext, MeritComparisonInput,
     MeritComparisonOutcome, MeritEvidenceReference, MeritHoldReason, MeritLeaderlessReason,
     MeritPerformanceObservation, OrganizationGovernanceError, RevalidatedComparison,
-    evaluate_initial_merit,
+    evaluate_initial_merit, succession::team_may_have_leader,
 };
 use heterarchy_orchestration_policy::performance::{
     MilestoneEvidence, PerformanceEvaluation, PerformanceMilestone, evaluate_performance,
@@ -597,13 +597,20 @@ pub(super) fn evaluate_disposition(
         {
             return Err(rejected(Rejection::InitialMeritNotApplicable));
         }
-        merit_outcome(
-            context,
-            &facts,
-            &performances,
-            &joined,
-            evaluate.revalidated_eligible_candidate_ids.as_deref(),
-        )?
+        if team_may_have_leader(u64::try_from(joined.len()).unwrap_or(u64::MAX)) {
+            merit_outcome(
+                context,
+                &facts,
+                &performances,
+                &joined,
+                evaluate.revalidated_eligible_candidate_ids.as_deref(),
+            )?
+        } else {
+            // Below the leader line no first leader is seated: the plan is
+            // decided without a merit outcome and the Team stays LEADERLESS
+            // (basis CREATED) under the Orchestrator.
+            Outcome::without_merit(MissionDispositionKind::Decided)
+        }
     };
     reserve_terminal_slot(outcome.kind, sequence)?;
     insert_disposition(

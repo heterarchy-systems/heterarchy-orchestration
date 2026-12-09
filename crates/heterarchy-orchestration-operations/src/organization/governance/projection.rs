@@ -8,8 +8,9 @@ use crate::{OperationsError, WorkspaceParticipationId};
 
 use super::super::mission::{decode_count, decode_participation, decode_profile, decode_uuid};
 use super::super::types::{OrganizationId, OrganizationTeamLeadership};
-use super::succession::projection::{open_owner_decision, selection_summaries};
-use super::succession::{SuccessorStanding, successor_standing};
+use super::recall::projection as recall;
+use super::succession::projection::{motion_turns, open_owner_decision, selection_summaries};
+use super::succession::{OwnerDecisionKind, successor_standing};
 use super::types::{
     BallotChoice, MAX_MOTIONS_PER_READ, MotionBallotView, MotionEligibility, MotionKind,
     MotionOutcome, MotionParticipant, MotionPerformanceSource, MotionPosition, MotionRosterEntry,
@@ -30,11 +31,11 @@ const SELECT_BALLOTS_SQL: &str = crate::static_sql::StaticSql::dml(
 )
 .as_str();
 const LIST_MOTIONS_SQL: &str = crate::static_sql::StaticSql::dml(
-    "SELECT motion_id,kind,state,outcome,void_reason,opened_at_ms,deadline_at_ms,closed_at_ms,lockout_until_ms FROM ops_org_motions WHERE organization_id=?1 AND team_id=?2 ORDER BY opened_at_ms DESC, motion_id DESC LIMIT ?3",
+    "SELECT m.motion_id,m.kind,m.state,m.outcome,COALESCE(p.void_cause,m.void_reason),m.opened_at_ms,COALESCE(p.ballots_deadline_ms,m.deadline_at_ms),m.closed_at_ms,m.lockout_until_ms FROM ops_org_motions AS m LEFT JOIN ops_org_recall_proceedings AS p ON p.motion_id=m.motion_id WHERE m.organization_id=?1 AND m.team_id=?2 ORDER BY m.opened_at_ms DESC, m.motion_id DESC LIMIT ?3",
 )
 .as_str();
 const SELECT_OPEN_MOTION_SQL: &str = crate::static_sql::StaticSql::dml(
-    "SELECT motion_id,kind,state,outcome,void_reason,opened_at_ms,deadline_at_ms,closed_at_ms,lockout_until_ms FROM ops_org_motions WHERE organization_id=?1 AND team_id=?2 AND state='OPEN'",
+    "SELECT m.motion_id,m.kind,m.state,m.outcome,COALESCE(p.void_cause,m.void_reason),m.opened_at_ms,COALESCE(p.ballots_deadline_ms,m.deadline_at_ms),m.closed_at_ms,m.lockout_until_ms FROM ops_org_motions AS m LEFT JOIN ops_org_recall_proceedings AS p ON p.motion_id=m.motion_id WHERE m.organization_id=?1 AND m.team_id=?2 AND m.state='OPEN'",
 )
 .as_str();
 const RECALL_LOCKOUT_SQL: &str = crate::static_sql::StaticSql::dml(
@@ -277,6 +278,19 @@ pub(super) fn motion_view(
     };
     let roster = load_roster(connection, motion_id)?;
     let ballots = load_ballots(connection, motion_id)?;
+    let proceedings = recall::proceedings(connection, motion_id)?;
+    let ballot_acts = recall::ballot_acts(connection, motion_id)?;
+    let invalid_count = u64::try_from(
+        ballot_acts
+            .iter()
+            .filter(|act| act.kind == super::recall::RecallActKind::Invalid)
+            .count(),
+    )
+    .map_err(|_| OperationsError::Bounds("organization recall acts"))?;
+    let void_reason = match &proceedings {
+        Some(proceedings) if proceedings.void_cause.is_some() => Some(MotionVoidReason::NotRun),
+        _ => motion.void_reason,
+    };
     Ok(Some(OrganizationMotionView {
         motion_id,
         organization_id,
@@ -294,14 +308,26 @@ pub(super) fn motion_view(
         required_quorum: motion.required_quorum,
         minimum_yes_votes: motion.minimum_yes_votes,
         opened_at_ms: motion.opened_at_ms,
-        deadline_at_ms: motion.deadline_at_ms,
+        // An agent-driven recall shows its real deadline, never the
+        // nominal one its row stores.
+        deadline_at_ms: proceedings
+            .as_ref()
+            .map_or(motion.deadline_at_ms, |proceedings| {
+                proceedings.ballots_deadline_ms
+            }),
         closed_at_ms: motion.closed_at_ms,
         outcome: motion.outcome,
-        void_reason: motion.void_reason,
+        void_reason,
         lockout_until_ms: motion.lockout_until_ms,
         tally: motion.tally,
+        opinions: recall::opinions(connection, motion_id)?,
+        exclusions: recall::exclusions(connection, motion_id)?,
+        turns: motion_turns(connection, motion_id)?,
         roster,
         ballots,
+        proceedings,
+        ballot_acts,
+        invalid_count,
     }))
 }
 
@@ -373,15 +399,17 @@ pub(super) fn team_governance(
     let (open_selection, selections) = selection_summaries(connection, organization_id, team_id)?;
     let (successor_standing, successor_waiting) =
         successor_standing(connection, organization_id, team_id, now_ms)?;
-    // Read with the standing in this snapshot: the decision is shown only
-    // while the standing is `OWNER_DECISION_OPEN`, which needs its row
-    // OPEN. An OPEN decision whose condition no longer holds is superseded
-    // on the next driver step; until then the owner does not see it.
-    let owner_decision = if successor_standing == SuccessorStanding::OwnerDecisionOpen {
-        open_owner_decision(connection, organization_id, team_id)?
-    } else {
-        None
+    // Any OPEN decision is shown; one whose condition no longer holds is
+    // superseded on the next driver step and refused to the owner until
+    // then.
+    let owner_decision = open_owner_decision(connection, organization_id, team_id)?;
+    let owner_review = match owner_decision {
+        Some(decision) if decision.kind == OwnerDecisionKind::RecallReview => {
+            recall::review(connection, decision.decision_id)?
+        }
+        _ => None,
     };
+    let pending_signals = recall::pending_signals(connection, organization_id, team_id)?;
     Ok(OrganizationTeamGovernance {
         team_id,
         leadership,
@@ -391,6 +419,8 @@ pub(super) fn team_governance(
         open_selection,
         selections,
         owner_decision,
+        owner_review,
+        pending_signals,
         successor_standing,
         successor_waiting,
     })

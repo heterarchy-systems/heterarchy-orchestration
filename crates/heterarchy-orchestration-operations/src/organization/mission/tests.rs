@@ -859,7 +859,8 @@ fn pending_verdict_reviews_without_effect_then_selects_after_the_verdict() -> Te
 
 #[test]
 fn holds_name_missing_evidence_no_response_and_an_unavailable_top_candidate() -> TestResult {
-    let mut fx = Fixture::open()?;
+    // Four members, so the Team stays at the leader line when one leaves.
+    let mut fx = Fixture::open_with(6, &[1, 2, 3, 4])?;
     fx.started(1, &[(1, 1, 1), (2, 2, 1)], &[1, 2])?;
     fx.accepted(1, 1)?;
     fx.unfulfilled(1, 2)?;

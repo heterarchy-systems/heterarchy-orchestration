@@ -49,6 +49,8 @@ pub(super) enum OrganizationOperation {
     /// Legacy receipt of the removed successor election: decodable so a
     /// reused request id answers `RequestIdReused`, never recorded again.
     OpenSuccessorElection,
+    /// Legacy receipts of the removed operator ballot and close commands:
+    /// decodable, never recorded again.
     RecordBallot,
     CloseMotion,
     ResolveOwnerDecision,

@@ -1,14 +1,16 @@
-//! Team governance: recall of an active Team Leader, and the merit-based
-//! successor selection of a recalled or vacated Team (`succession`).
+//! Team governance: recall of an active Team Leader performed by the
+//! Team's agents (`recall`), and the merit-based successor selection of a
+//! recalled or vacated Team (`succession`).
 //!
-//! A recall motion freezes its roster, eligibility, electorate, quorum and minimum
-//! yes votes at open through the pure policy functions
-//! (`team_voter_eligibility`, `n4_recall_incumbent_may_be_included`,
-//! `tally_election`, `classify_recall_disposition`); this module never
-//! re-derives their arithmetic. Ballots are immutable. A close at or after
-//! the deadline tallies the frozen electorate and applies the leadership
-//! transition in the same transaction as the motion row and the receipt, or
-//! voids a moot motion at any time.
+//! A recall motion freezes its roster, eligibility, electorate, quorum and
+//! minimum yes votes at open through the pure policy functions
+//! (`team_voter_eligibility`, `tally_election`), with the leader under
+//! recall never an elector of it; this module never re-derives their
+//! arithmetic. System
+//! signals or the owner open it; the electors' opinion and ballot turns
+//! decide it; no operator command records a ballot or a result. A legacy
+//! operator motion is closed at its deadline with its original tally
+//! (`classify_recall_disposition`).
 //!
 //! Every mutation is one immediate transaction under the schema write lock.
 //! The request receipt is looked up first, so an exact replay returns the
@@ -59,9 +61,9 @@ macro_rules! immutable_triggers {
     };
 }
 
-mod ballots;
 mod motions;
 mod projection;
+mod recall;
 pub(super) mod schema;
 mod succession;
 mod tally;
@@ -70,6 +72,8 @@ mod tests;
 mod types;
 
 use forge_domain::TimestampMillis;
+use heterarchy_orchestration_policy::organization_governance::recall::MAX_OWNER_GROUNDS_CHARS;
+use heterarchy_orchestration_policy::organization_governance::succession::bounded_text;
 use uuid::Uuid;
 
 use crate::pg_db::{Connection, Transaction, TransactionBehavior};
@@ -83,8 +87,18 @@ use super::requests::{
 use super::teams::load_team_view;
 use super::types::{OrganizationError, OrganizationId, OrganizationTeamView};
 
+/// The recall windows, turn timeouts and text bounds, for reads and the
+/// driver.
+pub use heterarchy_orchestration_policy::organization_governance::recall as recall_policy;
 /// The successor qualification thresholds, for reads that show them.
 pub use heterarchy_orchestration_policy::organization_governance::succession as successor_policy;
+pub use recall::{
+    LeaderRelease, RecallActKind, RecallBallotActView, RecallDecision, RecallExclusionReason,
+    RecallExclusionView, RecallInvalidCode, RecallOpinionView, RecallOrigin, RecallPhase,
+    RecallPlan, RecallProceedingsView, RecallReviewCause, RecallReviewView,
+    RecallSignalCloseReason, RecallSignalKind, RecallSignalState, RecallSignalStep,
+    RecallSignalView, RecallVoidCause,
+};
 pub use succession::{
     ClaimOutcome, Criterion, DispatchedTurn, DisqualifiedReason, Judgment, MAX_SELECTIONS_PER_READ,
     MemberStanding, OrganizationOwnerDecisionView, OrganizationSuccessorSelectionSummary,
@@ -95,7 +109,7 @@ pub use succession::{
     StatementUnderReview, SuccessorJudgmentView, SuccessorPlan, SuccessorSelectionMember,
     SuccessorStanding, SuccessorStatementSectionsView, SuccessorStatementView, SuccessorStep,
     SuccessorTurnView, SuccessorWaiting, SuccessorWaitingReason, TurnDispatch, TurnFailure,
-    TurnRecorded, TurnState, TurnSubjectKind, governance_prompt_digest,
+    TurnRecorded, TurnScope, TurnState, TurnSubjectKind, governance_prompt_digest,
 };
 pub use types::{
     BallotChoice, MAX_MOTIONS_PER_READ, MotionBallotView, MotionEligibility, MotionKind,
@@ -193,54 +207,40 @@ impl OperationsCatalog {
     }
 }
 
-const fn operation(command: &OrganizationGovernanceCommand) -> OrganizationOperation {
-    match command {
-        OrganizationGovernanceCommand::OpenRecall { .. } => OrganizationOperation::OpenRecall,
-        OrganizationGovernanceCommand::RecordBallot { .. } => OrganizationOperation::RecordBallot,
-        OrganizationGovernanceCommand::Close { .. } => OrganizationOperation::CloseMotion,
-    }
-}
-
 /// Shape checks before any durable read.
 fn validate(request: &OrganizationGovernanceRequest) -> Result<(), OrganizationError> {
     require_id(request.request_id, "request identity")?;
     require_id(request.team_id, "team identity")?;
     require_id(request.motion_id, "motion identity")?;
-    match request.command {
-        OrganizationGovernanceCommand::OpenRecall {
-            expected_leadership_revision,
-        }
-        | OrganizationGovernanceCommand::Close {
-            expected_leadership_revision,
-        } if expected_leadership_revision == 0 => Err(OrganizationError::InvalidInput(
+    let OrganizationGovernanceCommand::OpenRecall {
+        expected_leadership_revision,
+        grounds,
+    } = &request.command;
+    if *expected_leadership_revision == 0 {
+        return Err(OrganizationError::InvalidInput(
             "expected leadership revision",
-        )),
-        _ => Ok(()),
+        ));
     }
+    if grounds
+        .as_deref()
+        .is_some_and(|grounds| !bounded_text(grounds, MAX_OWNER_GROUNDS_CHARS))
+    {
+        return Err(OrganizationError::InvalidInput("recall grounds"));
+    }
+    Ok(())
 }
 
 /// Canonical payload digest.
 fn digest(request: &OrganizationGovernanceRequest) -> [u8; 32] {
-    let mut digest = PayloadDigest::new(operation(&request.command), request.organization_id);
+    let mut digest = PayloadDigest::new(OrganizationOperation::OpenRecall, request.organization_id);
     digest.id(request.team_id).id(request.motion_id);
-    match request.command {
-        OrganizationGovernanceCommand::OpenRecall {
-            expected_leadership_revision,
-        }
-        | OrganizationGovernanceCommand::Close {
-            expected_leadership_revision,
-        } => {
-            digest.number(expected_leadership_revision);
-        }
-        OrganizationGovernanceCommand::RecordBallot {
-            voter_participation_id,
-            choice,
-        } => {
-            digest
-                .id(voter_participation_id.into_uuid())
-                .text(choice.as_str());
-        }
-    }
+    let OrganizationGovernanceCommand::OpenRecall {
+        expected_leadership_revision,
+        grounds,
+    } = &request.command;
+    digest
+        .number(*expected_leadership_revision)
+        .text(grounds.as_deref().map_or("", str::trim));
     digest.finish()
 }
 
@@ -250,7 +250,7 @@ fn execute(
     now: impl FnOnce() -> Result<TimestampMillis, OperationsError>,
 ) -> Result<OrganizationGovernanceReceipt, OrganizationError> {
     validate(request)?;
-    let operation = operation(&request.command);
+    let operation = OrganizationOperation::OpenRecall;
     let digest = digest(request);
     let organization_id = request.organization_id;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -270,10 +270,7 @@ fn execute(
     let now_ms = now()?.get();
     let team = load_team_view(&transaction, organization_id, request.team_id)?
         .ok_or(OrganizationError::TeamNotFound)?;
-    // A retired Team can still close (void) its open motion: nothing wedges.
-    if team.team().state() != TeamState::Active
-        && !matches!(request.command, OrganizationGovernanceCommand::Close { .. })
-    {
+    if team.team().state() != TeamState::Active {
         return Err(OrganizationError::TeamNotActive);
     }
     let context = GovernanceContext {
@@ -284,18 +281,12 @@ fn execute(
         request_id: request.request_id,
         now_ms,
     };
-    let result_revision = match request.command {
-        OrganizationGovernanceCommand::OpenRecall {
-            expected_leadership_revision,
-        } => motions::open_recall(&context, expected_leadership_revision)?,
-        OrganizationGovernanceCommand::RecordBallot {
-            voter_participation_id,
-            choice,
-        } => ballots::record_ballot(&context, voter_participation_id, choice)?,
-        OrganizationGovernanceCommand::Close {
-            expected_leadership_revision,
-        } => tally::close_motion(&context, expected_leadership_revision)?,
-    };
+    let OrganizationGovernanceCommand::OpenRecall {
+        expected_leadership_revision,
+        grounds,
+    } = &request.command;
+    let result_revision =
+        motions::open_recall(&context, *expected_leadership_revision, grounds.as_deref())?;
     record_request(
         &transaction,
         request.request_id,

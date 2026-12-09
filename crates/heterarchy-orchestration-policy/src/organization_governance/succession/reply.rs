@@ -13,7 +13,8 @@ pub const MAX_REPLY_BYTES: usize = 64 * 1024;
 const CRITERION_KEYWORD: &str = "CRITERION";
 const FENCE: &str = "```";
 
-/// Why a reply is malformed: the turn ends MALFORMED and is not retried.
+/// Why a reply is malformed: the turn ends MALFORMED. A successor turn is
+/// not retried; a recall ballot turn gets its one retry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplyDefect {
     TooLong,
@@ -22,6 +23,19 @@ pub enum ReplyDefect {
     InvalidShape,
     TokenMismatch,
     NoCriterionLine,
+    /// A recall opinion that is empty, too long or carries control
+    /// characters.
+    OpinionOutOfBounds,
+    /// No `BALLOT` line carries the turn's token.
+    NoBallotLine,
+    /// More than one `BALLOT` line carries the turn's token.
+    SeveralBallotLines,
+    /// The ballot line does not read as `yes|no|abstain - <reason>`.
+    UnreadableBallot,
+    /// A `no` or `abstain` ballot without its reason.
+    ReasonMissing,
+    /// A ballot reason that is too long or carries control characters.
+    ReasonOutOfBounds,
 }
 
 impl ReplyDefect {
@@ -35,6 +49,12 @@ impl ReplyDefect {
             Self::InvalidShape => "INVALID_SHAPE",
             Self::TokenMismatch => "TOKEN_MISMATCH",
             Self::NoCriterionLine => "NO_CRITERION_LINE",
+            Self::OpinionOutOfBounds => "OPINION_OUT_OF_BOUNDS",
+            Self::NoBallotLine => "NO_BALLOT_LINE",
+            Self::SeveralBallotLines => "SEVERAL_BALLOT_LINES",
+            Self::UnreadableBallot => "UNREADABLE_BALLOT",
+            Self::ReasonMissing => "REASON_MISSING",
+            Self::ReasonOutOfBounds => "REASON_OUT_OF_BOUNDS",
         }
     }
 }
@@ -60,7 +80,7 @@ pub struct CriterionReport {
 
 /// The body of the only fenced block, when it is the only one and is
 /// unlabelled or labelled `json`.
-fn single_json_block(raw: &str) -> Option<String> {
+pub(in crate::organization_governance) fn single_json_block(raw: &str) -> Option<String> {
     let mut blocks: Vec<(bool, Vec<&str>)> = Vec::new();
     let mut open: Option<(bool, Vec<&str>)> = None;
     for line in raw.lines() {

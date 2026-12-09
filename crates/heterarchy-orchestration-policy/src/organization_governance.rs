@@ -297,42 +297,6 @@ pub const fn workspace_voter_is_eligible(role: WorkspaceVoterRole) -> bool {
     matches!(role, WorkspaceVoterRole::ActiveTeamLeader)
 }
 
-/// The two ballot stages relevant to the N=4 Team recall exception.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TeamBallotStage {
-    Recall,
-    SuccessorSelection,
-}
-
-/// Caller-observed position of a voter in this Team ballot.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TeamBallotParticipantPosition {
-    /// The current incumbent whose recall is being decided.
-    IncumbentUnderRecall,
-    /// Any other Team member, including a removed incumbent in succession.
-    Other,
-}
-
-/// Whether the narrow N=4 rule permits the recalled incumbent to be considered.
-///
-/// This is only the incumbent-inclusion exception. The roster owner still
-/// checks the exact incumbent identity, current role, ordinary eligibility,
-/// Team home membership, and transfer constraints. It never applies to a
-/// successor ballot.
-#[must_use]
-pub const fn n4_recall_incumbent_may_be_included(
-    registered_home_member_count: usize,
-    ballot_stage: TeamBallotStage,
-    participant_position: TeamBallotParticipantPosition,
-) -> bool {
-    registered_home_member_count == 4
-        && matches!(ballot_stage, TeamBallotStage::Recall)
-        && matches!(
-            participant_position,
-            TeamBallotParticipantPosition::IncumbentUnderRecall
-        )
-}
-
 /// Team or Workspace election scope selects its distinct quorum formula.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ElectionScope {
@@ -1323,6 +1287,7 @@ impl OrganizationGovernancePolicy {
     }
 }
 
+pub mod recall;
 pub mod succession;
 
 #[cfg(test)]

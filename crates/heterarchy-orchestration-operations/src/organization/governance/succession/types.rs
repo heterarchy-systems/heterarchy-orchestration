@@ -1,8 +1,12 @@
 //! Labels, read models and the driver-facing values of the successor
 //! selection.
 
+use heterarchy_orchestration_policy::organization_governance::recall::{
+    BALLOT_TURN_TIMEOUT_MS, OPINION_TURN_TIMEOUT_MS,
+};
 use heterarchy_orchestration_policy::organization_governance::succession::{
     CriterionJudgment, StatementDefect, SuccessorCriterion, SuccessorDisqualification,
+    TURN_TIMEOUT_MS,
 };
 use uuid::Uuid;
 
@@ -38,6 +42,7 @@ label_enum!(SelectionNotSelectedReason {
 label_enum!(SelectionVoidReason {
     LeadershipChanged => "LEADERSHIP_CHANGED",
     TeamRetired => "TEAM_RETIRED",
+    TeamTooSmall => "TEAM_TOO_SMALL",
 });
 
 label_enum!(DisqualifiedReason {
@@ -148,10 +153,46 @@ impl Judgment {
     }
 }
 
-label_enum!(TurnSubjectKind {
-    SuccessorStatement => "SUCCESSOR_STATEMENT",
-    SuccessorVerdict => "SUCCESSOR_VERDICT",
-});
+label_enum!(
+    /// What a governance turn acts on: the successor kinds a selection,
+    /// the recall kinds a motion.
+    TurnSubjectKind {
+        SuccessorStatement => "SUCCESSOR_STATEMENT",
+        SuccessorVerdict => "SUCCESSOR_VERDICT",
+        RecallOpinion => "RECALL_OPINION",
+        RecallBallot => "RECALL_BALLOT",
+    }
+);
+
+impl TurnSubjectKind {
+    /// The runner timeout of one turn of this kind.
+    #[must_use]
+    pub const fn timeout_ms(self) -> u64 {
+        match self {
+            Self::SuccessorStatement | Self::SuccessorVerdict => TURN_TIMEOUT_MS,
+            Self::RecallOpinion => OPINION_TURN_TIMEOUT_MS,
+            Self::RecallBallot => BALLOT_TURN_TIMEOUT_MS,
+        }
+    }
+}
+
+/// The governance subject a turn belongs to: a successor selection or a
+/// recall motion. Claim, skip, release, failure, expiry and the sweeps are
+/// shared; the phase a turn needs is read from its scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnScope {
+    Selection(Uuid),
+    Motion(Uuid),
+}
+
+impl TurnScope {
+    #[must_use]
+    pub const fn id(self) -> Uuid {
+        match self {
+            Self::Selection(id) | Self::Motion(id) => id,
+        }
+    }
+}
 
 label_enum!(TurnState {
     Pending => "PENDING",
@@ -164,10 +205,21 @@ label_enum!(TurnState {
     Cancelled => "CANCELLED",
 });
 
-label_enum!(OwnerDecisionKind {
-    SuccessorSelectionStalled => "SUCCESSOR_SELECTION_STALLED",
-    VerifierUnavailable => "VERIFIER_UNAVAILABLE",
-});
+label_enum!(
+    /// `RecallReview` asks the owner to keep or replace an ACTIVE leader a
+    /// recall signal could not be decided for by a vote.
+    OwnerDecisionKind {
+        SuccessorSelectionStalled => "SUCCESSOR_SELECTION_STALLED",
+        VerifierUnavailable => "VERIFIER_UNAVAILABLE",
+        RecallReview => "RECALL_REVIEW",
+    }
+);
+
+impl OwnerDecisionKind {
+    /// The kinds the successor selection opens and supersedes.
+    pub(in crate::organization::governance) const SUCCESSOR: [Self; 2] =
+        [Self::SuccessorSelectionStalled, Self::VerifierUnavailable];
+}
 
 label_enum!(OwnerDecisionState {
     Open => "OPEN",
@@ -178,11 +230,14 @@ label_enum!(OwnerDecisionState {
 label_enum!(
     /// `SUCCESSOR_SELECTION_STALLED` takes `RETRY` or `KEEP_ORCHESTRATOR`;
     /// `VERIFIER_UNAVAILABLE` takes `REINSTATE_VERIFIER` or
-    /// `KEEP_ORCHESTRATOR`.
+    /// `KEEP_ORCHESTRATOR`; `RECALL_REVIEW` takes `KEEP` (the leader stays)
+    /// or `REPLACE` (the leader is recalled).
     OwnerResolution {
     Retry => "RETRY",
     KeepOrchestrator => "KEEP_ORCHESTRATOR",
     ReinstateVerifier => "REINSTATE_VERIFIER",
+    Keep => "KEEP",
+    Replace => "REPLACE",
 });
 
 impl OwnerResolution {
@@ -196,7 +251,7 @@ impl OwnerResolution {
             ) | (
                 OwnerDecisionKind::VerifierUnavailable,
                 Self::ReinstateVerifier | Self::KeepOrchestrator
-            )
+            ) | (OwnerDecisionKind::RecallReview, Self::Keep | Self::Replace)
         )
     }
 }
@@ -210,6 +265,7 @@ label_enum!(@projection
     SuccessorStanding {
         NotApplicable => "NOT_APPLICABLE",
         NoQualifiedMember => "NO_QUALIFIED_MEMBER",
+        TeamTooSmall => "TEAM_TOO_SMALL",
         SelectionDue => "SELECTION_DUE",
         SelectionOpen => "SELECTION_OPEN",
         WaitingReopen => "WAITING_REOPEN",
@@ -254,10 +310,10 @@ pub struct PendingTurn {
     pub turn_id: Uuid,
     pub organization_id: OrganizationId,
     pub team_id: Uuid,
-    pub selection_id: Uuid,
+    pub scope: TurnScope,
     pub subject_kind: TurnSubjectKind,
     /// The selection for a statement turn; the statement's turn id for a
-    /// verifier turn.
+    /// verifier turn; the motion for a recall turn.
     pub subject_id: Uuid,
     pub actor: MotionParticipant,
     pub attempt: u64,
@@ -289,7 +345,7 @@ pub struct DispatchedTurn {
     pub(super) turn_id: Uuid,
     pub(super) organization_id: OrganizationId,
     pub(super) team_id: Uuid,
-    pub(super) selection_id: Uuid,
+    pub(super) scope: TurnScope,
     pub(super) subject_kind: TurnSubjectKind,
     pub(super) subject_id: Uuid,
     pub(super) actor: MotionParticipant,
@@ -316,8 +372,8 @@ impl DispatchedTurn {
     }
 
     #[must_use]
-    pub const fn selection_id(&self) -> Uuid {
-        self.selection_id
+    pub const fn scope(&self) -> TurnScope {
+        self.scope
     }
 
     #[must_use]
@@ -326,7 +382,7 @@ impl DispatchedTurn {
     }
 
     /// The selection for a statement turn; the statement's turn for a
-    /// verifier turn.
+    /// verifier turn; the motion for a recall turn.
     #[must_use]
     pub const fn subject_id(&self) -> Uuid {
         self.subject_id

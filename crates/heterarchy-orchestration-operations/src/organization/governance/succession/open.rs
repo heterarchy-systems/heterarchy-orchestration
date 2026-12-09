@@ -7,7 +7,7 @@
 //! leadership revision.
 
 use heterarchy_orchestration_policy::organization_governance::succession::{
-    REOPEN_AFTER_MS, SuccessorPhase,
+    REOPEN_AFTER_MS, SuccessorPhase, team_may_have_leader,
 };
 use uuid::Uuid;
 
@@ -27,6 +27,10 @@ use super::work::{Inputs, MemberWork, TeamFacts, inputs, members, team_facts, ve
 
 const OPEN_SELECTION_SQL: &str = crate::static_sql::StaticSql::dml(
     "SELECT selection_id FROM ops_org_successor_selections WHERE organization_id=?1 AND team_id=?2 AND state='OPEN'",
+)
+.as_str();
+const OPEN_MOTION_SQL: &str = crate::static_sql::StaticSql::dml(
+    "SELECT EXISTS(SELECT 1 FROM ops_org_motions WHERE organization_id=?1 AND team_id=?2 AND state='OPEN')",
 )
 .as_str();
 const LAST_ROUND_SQL: &str = crate::static_sql::StaticSql::dml(
@@ -224,6 +228,21 @@ pub(super) fn assess(
         .optional()?;
     if open.is_some() {
         return Ok(Assessment::Idle(SuccessorStanding::SelectionOpen));
+    }
+    // Below the leader line the Orchestrator manages the Team: nothing
+    // opens and the owner is not asked until it has grown back.
+    if !team_may_have_leader(team.joined_members) {
+        return Ok(Assessment::Idle(SuccessorStanding::TeamTooSmall));
+    }
+    // One governance subject per Team: a selection waits until the recall
+    // step has voided the motion its leaderless Team made moot.
+    let motion_open: bool = connection.query_row(
+        OPEN_MOTION_SQL,
+        params![organization.as_bytes(), team_id.as_bytes()],
+        |row| row.get(0),
+    )?;
+    if motion_open {
+        return Ok(Assessment::Idle(SuccessorStanding::SelectionDue));
     }
     let stalled = OwnerDecisionKind::SuccessorSelectionStalled;
     if owner::open_decision_id(connection, organization_id, team_id, stalled)?.is_some() {

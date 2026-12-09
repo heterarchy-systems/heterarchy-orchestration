@@ -21,7 +21,7 @@ use super::types::{
 };
 
 const LIST_SELECTIONS_SQL: &str = crate::static_sql::StaticSql::dml(
-    "SELECT selection_id,round,state,phase,outcome,not_selected_reason,void_reason,selected_participation_id,opened_at_ms,statements_deadline_ms,verification_deadline_ms,closed_at_ms FROM ops_org_successor_selections WHERE organization_id=?1 AND team_id=?2 ORDER BY opened_at_ms DESC,round DESC LIMIT ?3",
+    "SELECT s.selection_id,s.round,s.state,s.phase,s.outcome,s.not_selected_reason,COALESCE(c.cause,s.void_reason),s.selected_participation_id,s.opened_at_ms,s.statements_deadline_ms,s.verification_deadline_ms,s.closed_at_ms FROM ops_org_successor_selections AS s LEFT JOIN ops_org_successor_selection_void_causes AS c ON c.selection_id=s.selection_id WHERE s.organization_id=?1 AND s.team_id=?2 ORDER BY s.opened_at_ms DESC,s.round DESC LIMIT ?3",
 )
 .as_str();
 const SELECT_SELECTION_SQL: &str = crate::static_sql::StaticSql::dml(
@@ -29,7 +29,7 @@ const SELECT_SELECTION_SQL: &str = crate::static_sql::StaticSql::dml(
 )
 .as_str();
 const SELECT_SUMMARY_SQL: &str = crate::static_sql::StaticSql::dml(
-    "SELECT selection_id,round,state,phase,outcome,not_selected_reason,void_reason,selected_participation_id,opened_at_ms,statements_deadline_ms,verification_deadline_ms,closed_at_ms FROM ops_org_successor_selections WHERE selection_id=?1",
+    "SELECT s.selection_id,s.round,s.state,s.phase,s.outcome,s.not_selected_reason,COALESCE(c.cause,s.void_reason),s.selected_participation_id,s.opened_at_ms,s.statements_deadline_ms,s.verification_deadline_ms,s.closed_at_ms FROM ops_org_successor_selections AS s LEFT JOIN ops_org_successor_selection_void_causes AS c ON c.selection_id=s.selection_id WHERE s.selection_id=?1",
 )
 .as_str();
 const SELECT_MEMBERS_SQL: &str = crate::static_sql::StaticSql::dml(
@@ -50,6 +50,10 @@ const SELECT_JUDGMENTS_SQL: &str = crate::static_sql::StaticSql::dml(
 .as_str();
 const SELECT_TURNS_SQL: &str = crate::static_sql::StaticSql::dml(
     "SELECT turn_id,subject_kind,subject_id,actor_participation_id,actor_profile_id,attempt,state,engine,model,run_id,failure_code,created_at_ms,finished_at_ms,release_count,last_release_code,last_released_at_ms FROM ops_org_governance_turns WHERE selection_id=?1 ORDER BY created_at_ms,turn_id",
+)
+.as_str();
+const SELECT_MOTION_TURNS_SQL: &str = crate::static_sql::StaticSql::dml(
+    "SELECT turn_id,subject_kind,subject_id,actor_participation_id,actor_profile_id,attempt,state,engine,model,run_id,failure_code,created_at_ms,finished_at_ms,release_count,last_release_code,last_released_at_ms FROM ops_org_governance_turns WHERE motion_id=?1 ORDER BY created_at_ms,turn_id",
 )
 .as_str();
 const SELECT_DECISION_SQL: &str = crate::static_sql::StaticSql::dml(
@@ -222,6 +226,14 @@ fn decode_turn(row: &Row<'_>) -> Result<SuccessorTurnView, OperationsError> {
 }
 
 /// Rows of one query over the selection, decoded.
+/// Every governance turn of a recall motion, in creation order.
+pub(in crate::organization::governance) fn motion_turns(
+    connection: &Connection,
+    motion_id: Uuid,
+) -> Result<Vec<SuccessorTurnView>, OperationsError> {
+    rows(connection, SELECT_MOTION_TURNS_SQL, motion_id, decode_turn)
+}
+
 fn rows<T>(
     connection: &Connection,
     sql: &str,

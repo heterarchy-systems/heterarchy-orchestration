@@ -111,7 +111,7 @@ fn team_voter_gate_observes_exact_tenure_and_performance_boundaries() -> Result<
 }
 
 #[test]
-fn workspace_gate_and_n4_recall_exception_stay_narrow() {
+fn workspace_gate_stays_narrow() {
     assert!(workspace_voter_is_eligible(
         WorkspaceVoterRole::ActiveTeamLeader
     ));
@@ -119,27 +119,6 @@ fn workspace_gate_and_n4_recall_exception_stay_narrow() {
         WorkspaceVoterRole::HandoverOnlyLeader
     ));
     assert!(!workspace_voter_is_eligible(WorkspaceVoterRole::Other));
-
-    assert!(n4_recall_incumbent_may_be_included(
-        4,
-        TeamBallotStage::Recall,
-        TeamBallotParticipantPosition::IncumbentUnderRecall,
-    ));
-    assert!(!n4_recall_incumbent_may_be_included(
-        4,
-        TeamBallotStage::SuccessorSelection,
-        TeamBallotParticipantPosition::IncumbentUnderRecall,
-    ));
-    assert!(!n4_recall_incumbent_may_be_included(
-        3,
-        TeamBallotStage::Recall,
-        TeamBallotParticipantPosition::IncumbentUnderRecall,
-    ));
-    assert!(!n4_recall_incumbent_may_be_included(
-        4,
-        TeamBallotStage::Recall,
-        TeamBallotParticipantPosition::Other,
-    ));
 }
 
 #[test]

@@ -1,7 +1,8 @@
 //! Schema of Team governance: recall motions with the roster frozen at open
 //! and immutable ballots (the motion tables also keep the legacy closed
 //! successor elections readable), the successor selection tables
-//! (`succession::schema`), and the guards that make the RECALLED and
+//! (`succession::schema`), the agent-performed recall tables
+//! (`recall::schema`), and the guards that make the RECALLED and
 //! SUCCESSOR leadership bases writable only as the effect of a matching
 //! closed recall or selection and every leadership update the next revision
 //! of an allowed transition.
@@ -14,6 +15,7 @@ use crate::OperationsError;
 use crate::pg_db::Transaction;
 use crate::static_sql::StaticSql;
 
+use super::recall::schema as recall;
 use super::succession::schema as succession;
 
 type SchemaObject = (&'static str, &'static str, &'static str);
@@ -54,11 +56,13 @@ const TEAM_MOTIONS_INDEX_IF_NOT_EXISTS_SQL: &str = StaticSql::ddl(
 .as_str();
 
 /// A motion opens against the current leadership row: a recall names the
-/// ACTIVE leader. Successor elections were replaced by the merit-based
+/// ACTIVE leader, never includes it as an elector, and never opens beside
+/// an OPEN successor selection. Successor
+/// elections were replaced by the merit-based
 /// successor selection; a legacy closed election stays readable, and no new
 /// one can be recorded.
 const MOTIONS_INSERT_GUARD_SQL: &str = StaticSql::ddl(
-    "CREATE TRIGGER ops_org_motions_insert_guard BEFORE INSERT ON ops_org_motions WHEN NEW.state!='OPEN' OR NEW.revision!=1 OR NEW.kind!='RECALL' OR NOT EXISTS(SELECT 1 FROM ops_org_team_leadership l WHERE l.organization_id=NEW.organization_id AND l.team_id=NEW.team_id AND l.revision=NEW.leadership_revision_at_open AND l.basis=NEW.leadership_basis_at_open AND l.state='ACTIVE' AND l.leader_participation_id=NEW.incumbent_participation_id) BEGIN SELECT RAISE(ABORT,'organization motion open'); END",
+    "CREATE TRIGGER ops_org_motions_insert_guard BEFORE INSERT ON ops_org_motions WHEN NEW.state!='OPEN' OR NEW.revision!=1 OR NEW.kind!='RECALL' OR NOT EXISTS(SELECT 1 FROM ops_org_team_leadership l WHERE l.organization_id=NEW.organization_id AND l.team_id=NEW.team_id AND l.revision=NEW.leadership_revision_at_open AND l.basis=NEW.leadership_basis_at_open AND l.state='ACTIVE' AND l.leader_participation_id=NEW.incumbent_participation_id) OR NEW.incumbent_included!=0 OR EXISTS(SELECT 1 FROM ops_org_successor_selections s WHERE s.organization_id=NEW.organization_id AND s.team_id=NEW.team_id AND s.state='OPEN') BEGIN SELECT RAISE(ABORT,'organization motion open'); END",
 )
 .as_str();
 /// Motions move only OPEN to CLOSED, with every frozen column fixed and the
@@ -73,22 +77,26 @@ const MOTIONS_IMMUTABLE_DELETE_SQL: &str = StaticSql::ddl(
 .as_str();
 
 /// The roster is written with its OPEN motion, before any ballot, and never
-/// beyond the registered member count.
+/// beyond the registered member count; the incumbent under recall is on it
+/// only as `EXCLUDED_INCUMBENT`, never an elector of its own recall.
 const ELECTORATE_INSERT_GUARD_SQL: &str = StaticSql::ddl(
-    "CREATE TRIGGER ops_org_motion_electorate_insert_guard BEFORE INSERT ON ops_org_motion_electorate WHEN NOT EXISTS(SELECT 1 FROM ops_org_motions m WHERE m.motion_id=NEW.motion_id AND m.organization_id=NEW.organization_id AND m.state='OPEN' AND (SELECT COUNT(*) FROM ops_org_motion_electorate e WHERE e.motion_id=NEW.motion_id)<m.registered_member_count) OR EXISTS(SELECT 1 FROM ops_org_motion_ballots b WHERE b.motion_id=NEW.motion_id) BEGIN SELECT RAISE(ABORT,'organization motion electorate'); END",
+    "CREATE TRIGGER ops_org_motion_electorate_insert_guard BEFORE INSERT ON ops_org_motion_electorate WHEN NOT EXISTS(SELECT 1 FROM ops_org_motions m WHERE m.motion_id=NEW.motion_id AND m.organization_id=NEW.organization_id AND m.state='OPEN' AND (SELECT COUNT(*) FROM ops_org_motion_electorate e WHERE e.motion_id=NEW.motion_id)<m.registered_member_count AND (NEW.participation_id=m.incumbent_participation_id)=(NEW.position='INCUMBENT') AND (NEW.position!='INCUMBENT' OR NEW.eligibility='EXCLUDED_INCUMBENT')) OR EXISTS(SELECT 1 FROM ops_org_motion_ballots b WHERE b.motion_id=NEW.motion_id) BEGIN SELECT RAISE(ABORT,'organization motion electorate'); END",
 )
 .as_str();
-/// A ballot is the next one of an OPEN motion, from a voter of the frozen
-/// electorate, inside `[opened, deadline)`.
+/// A ballot is the next one of an OPEN motion. On an agent-driven recall it
+/// is the vote of the ballot act recorded with it (request id = turn id);
+/// on a legacy motion, from a voter of the frozen electorate inside
+/// `[opened, deadline)`.
 const BALLOTS_INSERT_GUARD_SQL: &str = StaticSql::ddl(
-    "CREATE TRIGGER ops_org_motion_ballots_insert_guard BEFORE INSERT ON ops_org_motion_ballots WHEN NOT EXISTS(SELECT 1 FROM ops_org_motions m JOIN ops_org_motion_electorate e ON e.motion_id=m.motion_id WHERE m.motion_id=NEW.motion_id AND m.state='OPEN' AND e.participation_id=NEW.voter_participation_id AND e.eligibility IN('TENURE','FINALIZED_PERFORMANCE') AND NEW.recorded_at_ms>=m.opened_at_ms AND NEW.recorded_at_ms<m.deadline_at_ms) OR NEW.sequence!=(SELECT COALESCE(MAX(b.sequence),0) FROM ops_org_motion_ballots b WHERE b.motion_id=NEW.motion_id)+1 BEGIN SELECT RAISE(ABORT,'organization motion ballot'); END",
+    "CREATE TRIGGER ops_org_motion_ballots_insert_guard BEFORE INSERT ON ops_org_motion_ballots WHEN (NOT EXISTS(SELECT 1 FROM ops_org_recall_proceedings p WHERE p.motion_id=NEW.motion_id) AND NOT EXISTS(SELECT 1 FROM ops_org_motions m JOIN ops_org_motion_electorate e ON e.motion_id=m.motion_id WHERE m.motion_id=NEW.motion_id AND m.state='OPEN' AND e.participation_id=NEW.voter_participation_id AND e.eligibility IN('TENURE','FINALIZED_PERFORMANCE') AND NEW.recorded_at_ms>=m.opened_at_ms AND NEW.recorded_at_ms<m.deadline_at_ms)) OR (EXISTS(SELECT 1 FROM ops_org_recall_proceedings p WHERE p.motion_id=NEW.motion_id) AND NOT EXISTS(SELECT 1 FROM ops_org_recall_ballot_acts a JOIN ops_org_motions m ON m.motion_id=a.motion_id WHERE a.motion_id=NEW.motion_id AND a.participation_id=NEW.voter_participation_id AND a.turn_id=NEW.request_id AND a.kind=NEW.choice AND a.recorded_at_ms=NEW.recorded_at_ms AND m.state='OPEN')) OR NEW.sequence!=(SELECT COALESCE(MAX(b.sequence),0) FROM ops_org_motion_ballots b WHERE b.motion_id=NEW.motion_id)+1 BEGIN SELECT RAISE(ABORT,'organization motion ballot'); END",
 )
 .as_str();
 
 /// RECALLED is writable only as the exact effect of a CLOSED, RECALLED
-/// recall of the same Team against the leader it removes.
+/// recall of the same Team against the leader it removes, or of the
+/// owner's REPLACE answer to a recall review of that leader and revision.
 const LEADERSHIP_RECALL_GUARD_SQL: &str = StaticSql::ddl(
-    "CREATE TRIGGER ops_org_team_leadership_recall_guard BEFORE UPDATE ON ops_org_team_leadership WHEN NEW.basis='RECALLED' AND (OLD.state!='ACTIVE' OR NEW.state!='LEADERLESS' OR NOT EXISTS(SELECT 1 FROM ops_org_motions m WHERE m.motion_id=NEW.basis_ref AND m.organization_id=NEW.organization_id AND m.team_id=NEW.team_id AND m.kind='RECALL' AND m.state='CLOSED' AND m.outcome='RECALLED' AND m.incumbent_participation_id=OLD.leader_participation_id AND m.leadership_revision_at_open=OLD.revision AND m.leadership_revision_after=NEW.revision)) BEGIN SELECT RAISE(ABORT,'recalled leadership without a matching recall'); END",
+    "CREATE TRIGGER ops_org_team_leadership_recall_guard BEFORE UPDATE ON ops_org_team_leadership WHEN NEW.basis='RECALLED' AND (OLD.state!='ACTIVE' OR NEW.state!='LEADERLESS' OR NOT (EXISTS(SELECT 1 FROM ops_org_motions m WHERE m.motion_id=NEW.basis_ref AND m.organization_id=NEW.organization_id AND m.team_id=NEW.team_id AND m.kind='RECALL' AND m.state='CLOSED' AND m.outcome='RECALLED' AND m.incumbent_participation_id=OLD.leader_participation_id AND m.leadership_revision_at_open=OLD.revision AND m.leadership_revision_after=NEW.revision) OR EXISTS(SELECT 1 FROM ops_org_owner_decisions d JOIN ops_org_recall_reviews r ON r.decision_id=d.decision_id WHERE d.decision_id=NEW.basis_ref AND d.organization_id=NEW.organization_id AND d.team_id=NEW.team_id AND d.kind='RECALL_REVIEW' AND d.state='RESOLVED' AND d.resolution='REPLACE' AND r.leader_participation_id=OLD.leader_participation_id AND r.leadership_revision=OLD.revision))) BEGIN SELECT RAISE(ABORT,'recalled leadership without a matching recall'); END",
 )
 .as_str();
 /// SUCCESSOR is writable only as the exact effect of a CLOSED, SELECTED
@@ -209,23 +217,29 @@ const MOTION_TRIGGERS: &[SchemaObject] = &[
 
 /// The parts of [`OBJECTS`], in order: every table in foreign-key order,
 /// then the indexes, then the triggers.
-const PARTS: [&[SchemaObject]; 6] = [
+const PARTS: [&[SchemaObject]; 9] = [
     MOTION_TABLES,
     succession::TABLES,
+    recall::TABLES,
     MOTION_INDEXES,
     succession::INDEXES,
+    recall::INDEXES,
     MOTION_TRIGGERS,
     succession::TRIGGERS,
+    recall::TRIGGERS,
 ];
 
 const OBJECT_COUNT: usize = MOTION_TABLES.len()
     + succession::TABLES.len()
+    + recall::TABLES.len()
     + MOTION_INDEXES.len()
     + succession::INDEXES.len()
+    + recall::INDEXES.len()
     + MOTION_TRIGGERS.len()
-    + succession::TRIGGERS.len();
+    + succession::TRIGGERS.len()
+    + recall::TRIGGERS.len();
 
-const fn concat(parts: [&[SchemaObject]; 6]) -> [SchemaObject; OBJECT_COUNT] {
+const fn concat(parts: [&[SchemaObject]; 9]) -> [SchemaObject; OBJECT_COUNT] {
     let mut objects = [("", "", ""); OBJECT_COUNT];
     let mut next = 0;
     let mut part = 0;
@@ -272,7 +286,11 @@ pub(in crate::organization) fn create_schema(
 pub(in crate::organization) fn ensure_pg_sidecar_tables(
     transaction: &Transaction<'_>,
 ) -> Result<(), OperationsError> {
-    for sql in SIDECAR_TABLES.iter().chain(succession::SIDECAR) {
+    for sql in SIDECAR_TABLES
+        .iter()
+        .chain(succession::SIDECAR)
+        .chain(recall::SIDECAR)
+    {
         transaction.execute_batch(sql)?;
     }
     Ok(())

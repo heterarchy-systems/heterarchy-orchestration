@@ -28,7 +28,7 @@ use super::*;
 use crate::WorkspaceParticipationId;
 
 /// Every member formed with the Team has tenure by then.
-pub(super) const RECALL_AT: i64 = 2 * HOUR;
+pub(in crate::organization::governance) const RECALL_AT: i64 = 2 * HOUR;
 pub(super) const MINUTE: i64 = 60_000;
 const EVIDENCE: &str = "Cites mission 2 and its first obligation.";
 
@@ -38,7 +38,7 @@ pub(super) fn clock(now_ms: i64) -> impl FnOnce() -> Result<TimestampMillis, Ope
 
 /// Mission `mission` of the Team, decided with no candidates: per member,
 /// `(stars, accepted)` obligations numbered `mission * 100 + 1..`.
-pub(super) fn work(
+pub(in crate::organization::governance) fn work(
     fx: &mut Fixture,
     mission: u128,
     members: &[(u128, &[(u64, bool)])],
@@ -66,38 +66,51 @@ pub(super) fn work(
 
 /// Five accepted obligations, two of them difficult, then `failed` failed
 /// 1-star obligations: 13 / (13 + failed).
-pub(super) fn qualified(failed: usize) -> Vec<(u64, bool)> {
+pub(in crate::organization::governance) fn qualified(failed: usize) -> Vec<(u64, bool)> {
     let mut items = vec![(5, true), (5, true), (1, true), (1, true), (1, true)];
     items.extend(std::iter::repeat_n((1, false), failed));
     items
 }
 
-/// Recall the ACTIVE leader `incumbent` with motion `motion` at `now`;
-/// every other member votes yes. Returns the close time.
-pub(super) fn recall(
+/// Recall the ACTIVE leader with an owner-requested motion `motion` at
+/// `now`: every listed voter votes yes, the others abstain. Returns the
+/// close time.
+pub(in crate::organization::governance) fn recall(
     fx: &mut Fixture,
     motion: u128,
     voters: &[u128],
     now: i64,
 ) -> Result<i64, Box<dyn Error>> {
     fx.open_recall(motion, now)?;
-    let ballots: Vec<_> = voters
-        .iter()
-        .map(|seed| (*seed, BallotChoice::Yes))
+    let ballots: Vec<_> = (1..=8)
+        .map(|seed| {
+            let choice = if voters.contains(&seed) {
+                BallotChoice::Yes
+            } else {
+                BallotChoice::Abstain
+            };
+            (seed, choice)
+        })
         .collect();
-    fx.votes(motion, &ballots, now)?;
-    let closed = fx.close(motion, now + WINDOW)?;
-    assert_eq!(closed.motion.outcome, Some(MotionOutcome::Recalled));
-    Ok(now + WINDOW)
+    fx.votes(&ballots, now)?;
+    let closed = fx.close(now + 1)?.ok_or("recall still open")?;
+    assert_eq!(closed.outcome, MotionOutcome::Recalled);
+    Ok(now + 1)
 }
 
-pub(super) fn open_due(fx: &mut Fixture, now: i64) -> Result<SuccessorStep, OrganizationError> {
+pub(in crate::organization::governance) fn open_due(
+    fx: &mut Fixture,
+    now: i64,
+) -> Result<SuccessorStep, OrganizationError> {
     let (org, team) = (fx.org(), fx.team_id());
     fx.m.catalog
         .open_due_successor_selection(org, team, clock(now))
 }
 
-pub(super) fn opened(fx: &mut Fixture, now: i64) -> Result<Uuid, Box<dyn Error>> {
+pub(in crate::organization::governance) fn opened(
+    fx: &mut Fixture,
+    now: i64,
+) -> Result<Uuid, Box<dyn Error>> {
     match open_due(fx, now)? {
         SuccessorStep::Opened { selection_id } => Ok(selection_id),
         SuccessorStep::Idle(standing) => {
@@ -234,7 +247,7 @@ pub(super) fn verdict_text(
 
 /// How a member acts in one round.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Act {
+pub(in crate::organization::governance) enum Act {
     Accepted,
     Unmet,
     Unobserved,
@@ -253,7 +266,7 @@ pub(super) fn seed_of(
 
 /// One round of the OPEN selection at `now`: every statement turn acted
 /// as listed, then every verifier turn; decided at `now + 2`.
-pub(super) fn round(
+pub(in crate::organization::governance) fn round(
     fx: &mut Fixture,
     acts: &[(u128, Act)],
     now: i64,
@@ -294,7 +307,7 @@ pub(super) fn round(
     Ok(decide(fx, now + 2)?)
 }
 
-pub(super) fn selection(
+pub(in crate::organization::governance) fn selection(
     fx: &Fixture,
     selection_id: Uuid,
 ) -> Result<OrganizationSuccessorSelectionView, OrganizationError> {
@@ -302,7 +315,7 @@ pub(super) fn selection(
         .organization_successor_selection(fx.org(), fx.team_id(), selection_id)
 }
 
-pub(super) fn member(
+pub(in crate::organization::governance) fn member(
     fx: &Fixture,
     view: &OrganizationSuccessorSelectionView,
     seed: u128,

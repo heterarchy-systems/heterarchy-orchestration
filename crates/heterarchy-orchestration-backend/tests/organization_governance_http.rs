@@ -25,9 +25,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use forge_domain::TimestampMillis;
 use harness::{TestHost, TestResult, create_test_profile, send_json_request};
-use heterarchy_orchestration_operations::organization::governance::{
-    BallotChoice, OrganizationGovernanceCommand, OrganizationGovernanceRequest,
-};
 use heterarchy_orchestration_operations::organization::mission::{
     EvaluateMissionDisposition, MissionCandidateResponse, MissionEvidenceKind,
     MissionObligationInput, MissionVerdictInput, OrganizationMissionCommand,
@@ -36,7 +33,7 @@ use heterarchy_orchestration_operations::organization::mission::{
 };
 use heterarchy_orchestration_operations::organization::{
     CreateOrganizationCommand, CreateOrganizationTeamCommand, OrganizationId,
-    OrganizationTeamMemberInput,
+    OrganizationTeamMemberInput, RemoveOrganizationTeamMemberCommand,
 };
 use heterarchy_orchestration_operations::{OperationsError, WorkspaceParticipationId};
 use heterarchy_orchestration_runtime::OrchestrationRuntime;
@@ -47,7 +44,6 @@ use uuid::Uuid;
 
 const MODEL: &str = "gemini-4-hydrogen";
 const NOOP_CLI_PY: &str = "print('noop')\n";
-const WINDOW_MS: i64 = 300_000;
 
 const MOTION_KEYS: [&str; 26] = [
     "motionId",
@@ -168,6 +164,7 @@ struct Governed {
     orchestrator_profile: AgentProfileId,
     members: Vec<WorkspaceParticipationId>,
     member_profiles: Vec<AgentProfileId>,
+    team_revision: u64,
 }
 
 /// A member's execution preference; `None` creates a profile without one.
@@ -269,6 +266,7 @@ impl Governed {
             team,
             members,
             member_profiles: profiles,
+            team_revision: formed.team.team().revision(),
         };
         governed.seat(base)?;
         Ok(governed)
@@ -414,25 +412,6 @@ impl Governed {
         Ok(())
     }
 
-    /// One governance command through the facade at an injected time.
-    fn govern(
-        &self,
-        motion_id: Uuid,
-        command: OrganizationGovernanceCommand,
-        at_ms: i64,
-    ) -> TestResult {
-        let request = OrganizationGovernanceRequest {
-            request_id: Uuid::now_v7(),
-            organization_id: self.organization,
-            team_id: self.team,
-            motion_id,
-            command,
-        };
-        self.runtime()
-            .execute_organization_governance(&request, clock(at_ms))??;
-        Ok(())
-    }
-
     fn path(&self, suffix: &str) -> String {
         format!(
             "/internal/v1/organizations/{}/teams/{}/governance{suffix}",
@@ -476,28 +455,12 @@ impl Governed {
         assert_rejected(status, &response, expected, code);
         Ok(())
     }
-
-    async fn ballot(
-        &self,
-        motion: Uuid,
-        voter: &Value,
-        choice: &str,
-    ) -> TestResult<(StatusCode, Value)> {
-        self.send(
-            "POST",
-            &self.path(&format!("/motions/{motion}/ballots/record")),
-            Some(&json!({
-                "requestId": Uuid::now_v7(),
-                "voterParticipationId": voter,
-                "choice": choice
-            })),
-        )
-        .await
-    }
 }
 
-/// Recall opened and voted 6 minutes in the past, closed over HTTP.
-async fn recall_to_recalled(governed: &Governed) -> TestResult {
+/// The Team Leader (member 0) leaves the Team a minute ago: the Team of
+/// three is LEADERLESS (VACATED) and the successor driver takes over. A
+/// recall is now performed by agents and never closed over HTTP.
+async fn leader_leaves(governed: &Governed) -> TestResult {
     let (status, team) = governed.send("GET", &governed.path(""), None).await?;
     assert_eq!(status, StatusCode::OK, "unexpected body: {team}");
     assert_keys(
@@ -535,53 +498,20 @@ async fn recall_to_recalled(governed: &Governed) -> TestResult {
         )
         .await?;
 
-    let recall = Uuid::now_v7();
-    let opened_at = now_ms()? - WINDOW_MS - 60_000;
-    governed.govern(
-        recall,
-        OrganizationGovernanceCommand::OpenRecall {
-            expected_leadership_revision: 2,
+    governed.runtime().remove_organization_team_member(
+        &RemoveOrganizationTeamMemberCommand {
+            request_id: Uuid::now_v7(),
+            organization_id: governed.organization,
+            team_id: governed.team,
+            expected_team_revision: governed.team_revision,
+            participation_id: governed.members[0],
+            observed_at: TimestampMillis::new(now_ms()? - 60_000)?,
         },
-        opened_at,
-    )?;
-    for voter in &governed.members[1..] {
-        governed.govern(
-            recall,
-            OrganizationGovernanceCommand::RecordBallot {
-                voter_participation_id: *voter,
-                choice: BallotChoice::Yes,
-            },
-            opened_at,
-        )?;
-    }
-    let close = governed.path(&format!("/motions/{recall}/close"));
-    governed
-        .refuse(
-            &close,
-            &json!({ "requestId": Uuid::now_v7(), "expectedLeadershipRevision": 1 }),
-            StatusCode::CONFLICT,
-            "STALE_LEADERSHIP_REVISION",
-        )
-        .await?;
-    let closed = governed
-        .ok(
-            &close,
-            &json!({ "requestId": Uuid::now_v7(), "expectedLeadershipRevision": 2 }),
-            StatusCode::OK,
-        )
-        .await?;
-    let motion = &closed["motion"];
-    assert_eq!(motion["kind"], json!("RECALL"));
-    assert_eq!(motion["state"], json!("CLOSED"));
-    assert_eq!(motion["outcome"], json!("RECALLED"));
-    assert_eq!(motion["incumbentIncluded"], json!(true));
-    assert_eq!(motion["leadershipRevisionAfter"], json!(3));
-    assert_eq!(
-        motion["tally"],
-        json!({ "yesCount": 3, "noCount": 0, "abstainCount": 0, "absentCount": 1 })
-    );
-    assert_eq!(closed["leadership"]["state"], json!("LEADERLESS"));
-    assert_eq!(closed["leadership"]["basis"], json!("RECALLED"));
+    )??;
+    let (status, team) = governed.send("GET", &governed.path(""), None).await?;
+    assert_eq!(status, StatusCode::OK, "unexpected body: {team}");
+    assert_eq!(team["leadership"]["state"], json!("LEADERLESS"));
+    assert_eq!(team["leadership"]["basis"], json!("VACATED"));
 
     governed
         .refuse(
@@ -601,7 +531,7 @@ async fn recall_to_recalled(governed: &Governed) -> TestResult {
 #[tokio::test]
 async fn governance_routes_walk_recall_and_read_the_successor_standing() -> TestResult {
     let governed = Governed::start(None).await?;
-    recall_to_recalled(&governed).await?;
+    leader_leaves(&governed).await?;
 
     // Member 1's only work is one 1-star obligation: nobody qualifies, so
     // the system opens no selection and asks nobody.
@@ -624,12 +554,11 @@ async fn governance_routes_walk_recall_and_read_the_successor_standing() -> Test
             "highDifficultyStars": 4,
             "minRatePercent": 30,
             "maxStars": 5,
+            "minMembersForLeader": 3,
         })
     );
     assert_eq!(team["selections"], json!([]));
-    let motions = team["motions"].as_array().ok_or("motions")?;
-    assert_eq!(motions.len(), 1);
-    assert_keys(&motions[0], &SUMMARY_KEYS);
+    assert_eq!(team["motions"], json!([]));
 
     let missing = governed.path(&format!("/successor-selections/{}", Uuid::now_v7()));
     let (status, body) = governed.send("GET", &missing, None).await?;
@@ -655,10 +584,10 @@ async fn governance_routes_walk_recall_and_read_the_successor_standing() -> Test
     governed.host.shutdown().await
 }
 
-/// A recall opened over HTTP; one motion at a time and one ballot per
-/// frozen voter.
+/// The owner asks the Team to vote over HTTP: one motion at a time; the
+/// ballot and close routes are gone.
 #[tokio::test]
-async fn recall_routes_open_one_motion_and_take_one_ballot_per_voter() -> TestResult {
+async fn recall_routes_open_one_motion_and_record_no_operator_ballot() -> TestResult {
     let governed = Governed::start(None).await?;
     let recall = |revision: u64| {
         json!({
@@ -687,32 +616,21 @@ async fn recall_routes_open_one_motion_and_take_one_ballot_per_voter() -> TestRe
         )
         .await?;
     let motion = Uuid::parse_str(opened["motion"]["motionId"].as_str().ok_or("motion")?)?;
-    let (status, body) = governed.ballot(motion, &governed.member(2), "YES").await?;
-    assert_eq!(status, StatusCode::OK, "unexpected body: {body}");
-    assert_motion(&body["motion"]);
-    let refusals = [
-        (
-            governed.member(2),
-            "NO",
-            StatusCode::CONFLICT,
-            "BALLOT_ALREADY_RECORDED",
-        ),
-        (
-            json!(governed.orchestrator.into_uuid()),
-            "YES",
-            StatusCode::CONFLICT,
-            "VOTER_NOT_IN_ELECTORATE",
-        ),
-        (
-            governed.member(3),
-            "MAYBE",
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "INVALID_INPUT",
-        ),
-    ];
-    for (voter, choice, expected, code) in refusals {
-        let (status, body) = governed.ballot(motion, &voter, choice).await?;
-        assert_rejected(status, &body, expected, code);
+    let body = json!({ "requestId": Uuid::now_v7() });
+    for suffix in [
+        format!("/motions/{motion}/ballots/record"),
+        format!("/motions/{motion}/close"),
+    ] {
+        let (status, _) = governed
+            .send("POST", &governed.path(&suffix), Some(&body))
+            .await?;
+        assert!(
+            matches!(
+                status,
+                StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+            ),
+            "{suffix}: {status}"
+        );
     }
     let (status, read) = governed
         .send("GET", &governed.path(&format!("/motions/{motion}")), None)

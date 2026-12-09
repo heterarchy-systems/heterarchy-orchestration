@@ -140,12 +140,22 @@ fn a_missing_verifier_supersedes_a_stall_and_one_decision_stays_open() -> TestRe
         crate::pg_db::params![fx.m.orchestrator().into_uuid().as_bytes()],
     )?;
     // Until the driver opens the verifier decision, the stall it replaces
-    // is no longer the owner's to answer and none is shown.
+    // is still shown (any OPEN decision is) but no longer the owner's to
+    // answer.
     let due = fx.governance(now + 1)?;
     assert_eq!(
-        (due.successor_standing, due.owner_decision),
-        (SuccessorStanding::OwnerDecisionDue, None)
+        (
+            due.successor_standing,
+            due.owner_decision.map(|decision| decision.decision_id)
+        ),
+        (SuccessorStanding::OwnerDecisionDue, Some(stall.decision_id))
     );
+    assert!(matches!(
+        resolve(&mut fx, stall.decision_id, OwnerResolution::Retry, now + 1),
+        Err(OrganizationError::Governance(
+            OrganizationGovernanceRejection::OwnerDecisionNotOpen
+        ))
+    ));
     assert_eq!(
         open_due(&mut fx, now + 1)?,
         idle(SuccessorStanding::OwnerDecisionOpen)
@@ -333,7 +343,7 @@ fn a_verifier_whose_two_picks_were_recalled_is_replaced_by_another_teams_leader(
     // the decision no longer applies.
     let other =
         fx.m.catalog
-            .create_organization_team(&team_cmd(fx.org(), 2, 8, &[7, 8])?)?
+            .create_organization_team(&team_cmd(fx.org(), 2, 8, &[7, 8, 10])?)?
             .team;
     let own = std::mem::replace(&mut fx.m.team, other);
     fx.seat(9, 7)?;

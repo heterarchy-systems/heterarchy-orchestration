@@ -14,7 +14,9 @@ use super::super::super::mission::require_id;
 use super::super::super::requests::{
     OrganizationOperation, PayloadDigest, RequestLookup, lookup_request, record_request,
 };
+use super::super::super::teams::load_team_view;
 use super::super::super::types::{OrganizationError, OrganizationId};
+use super::super::recall::review;
 use super::super::types::OrganizationGovernanceRejection as Rejection;
 use super::open::standing;
 use super::projection::owner_decision;
@@ -45,10 +47,6 @@ const SUPERSEDE_KIND_SQL: &str = crate::static_sql::StaticSql::dml(
     "UPDATE ops_org_owner_decisions SET state='SUPERSEDED',closed_at_ms=MAX(opened_at_ms,?4) WHERE organization_id=?1 AND team_id=?2 AND state='OPEN' AND kind=?3",
 )
 .as_str();
-const SUPERSEDE_ALL_SQL: &str = crate::static_sql::StaticSql::dml(
-    "UPDATE ops_org_owner_decisions SET state='SUPERSEDED',closed_at_ms=MAX(opened_at_ms,?3) WHERE organization_id=?1 AND team_id=?2 AND state='OPEN'",
-)
-.as_str();
 const KEPT_SQL: &str = crate::static_sql::StaticSql::dml(
     "SELECT opening_selection_id,inputs_member_revisions_at_close,inputs_decided_count_at_close FROM ops_org_owner_decisions WHERE organization_id=?1 AND team_id=?2 AND kind=?3 AND state='RESOLVED' AND resolution='KEEP_ORCHESTRATOR' AND leadership_revision_at_open=?4 ORDER BY sequence DESC LIMIT 1",
 )
@@ -62,7 +60,7 @@ const RESOLVE_SQL: &str = crate::static_sql::StaticSql::dml(
 )
 .as_str();
 
-pub(super) fn open_decision_id(
+pub(in crate::organization::governance) fn open_decision_id(
     connection: &Connection,
     organization_id: OrganizationId,
     team_id: Uuid,
@@ -146,7 +144,7 @@ pub(super) fn reinstated_at(
 /// decision of any kind: at most one is OPEN per Team, and a caller that
 /// must replace one supersedes it first. Its identity follows from the
 /// Team, the kind and its sequence.
-pub(super) fn open(
+pub(in crate::organization::governance) fn open(
     tx: &Transaction<'_>,
     organization_id: OrganizationId,
     team_id: Uuid,
@@ -191,17 +189,18 @@ pub(super) fn open(
     Ok(())
 }
 
-/// Supersede the OPEN decisions of the Team, of one kind or of every kind.
-pub(super) fn supersede(
+/// Supersede the OPEN decisions of the Team of the given kinds; a step
+/// only ever supersedes the kinds whose condition it owns.
+pub(in crate::organization::governance) fn supersede(
     tx: &Transaction<'_>,
     organization_id: OrganizationId,
     team_id: Uuid,
-    kind: Option<OwnerDecisionKind>,
+    kinds: &[OwnerDecisionKind],
     now_ms: i64,
 ) -> Result<(), OperationsError> {
     let organization = organization_id.into_uuid();
-    match kind {
-        Some(kind) => tx.execute(
+    for kind in kinds {
+        tx.execute(
             SUPERSEDE_KIND_SQL,
             params![
                 organization.as_bytes(),
@@ -209,12 +208,8 @@ pub(super) fn supersede(
                 kind.as_str(),
                 now_ms
             ],
-        )?,
-        None => tx.execute(
-            SUPERSEDE_ALL_SQL,
-            params![organization.as_bytes(), team_id.as_bytes(), now_ms],
-        )?,
-    };
+        )?;
+    }
     Ok(())
 }
 
@@ -254,10 +249,18 @@ fn require_resolvable(
     decision: &OrganizationOwnerDecisionView,
     now_ms: i64,
 ) -> Result<(), OrganizationError> {
-    if decision.state != OwnerDecisionState::Open
-        || standing(tx, request.organization_id, request.team_id, now_ms)?.0
-            != SuccessorStanding::OwnerDecisionOpen
-    {
+    let holds = match decision.kind {
+        OwnerDecisionKind::RecallReview => {
+            let team = load_team_view(tx, request.organization_id, request.team_id)?
+                .ok_or(OrganizationError::TeamNotFound)?;
+            review::holds(tx, &team, request.decision_id)?
+        }
+        OwnerDecisionKind::SuccessorSelectionStalled | OwnerDecisionKind::VerifierUnavailable => {
+            standing(tx, request.organization_id, request.team_id, now_ms)?.0
+                == SuccessorStanding::OwnerDecisionOpen
+        }
+    };
+    if decision.state != OwnerDecisionState::Open || !holds {
         return Err(rejected(Rejection::OwnerDecisionNotOpen));
     }
     if !request.resolution.answers(decision.kind) {
@@ -305,6 +308,16 @@ pub(super) fn resolve(
     )?;
     if changed != 1 {
         return Err(OperationsError::Corrupt("organization owner decision resolve").into());
+    }
+    if decision.kind == OwnerDecisionKind::RecallReview {
+        review::apply_resolution(
+            &tx,
+            organization_id,
+            request.team_id,
+            request.decision_id,
+            request.resolution,
+            now_ms,
+        )?;
     }
     record_request(
         &tx,

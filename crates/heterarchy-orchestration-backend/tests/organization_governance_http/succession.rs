@@ -1,5 +1,5 @@
 //! The agent-driven successor selection over HTTP: the driver (ticker or
-//! `advance`) opens a selection for a RECALLED Team, runs the statement and
+//! `advance`) opens a selection for a leaderless Team, runs the statement and
 //! verifier turns through a loopback runner stub that answers with the
 //! replies the live probe recorded (their token swapped for the turn's),
 //! and decides. Deadlines are reached through the clock parameter of the
@@ -24,9 +24,7 @@ use uuid::Uuid;
 use super::harness::TestResult;
 use heterarchy_orchestration_sessions::CliEngine;
 
-use super::{
-    AGY, GOVERNANCE_KEYS, Governed, assert_keys, assert_rejected, now_ms, recall_to_recalled,
-};
+use super::{AGY, GOVERNANCE_KEYS, Governed, assert_keys, assert_rejected, leader_leaves, now_ms};
 
 const PROBE_REPLIES: &str = include_str!(
     "../../../heterarchy-orchestration-runtime/src/organization/succession/probe_replies.json"
@@ -249,13 +247,13 @@ impl Governed {
     }
 
     /// Member 1 qualifies (six accepted, two of five stars) on the two
-    /// Missions the probe statements cite; then member 0 is recalled.
+    /// Missions the probe statements cite; then member 0 leaves.
     async fn qualified_and_recalled(&self) -> TestResult {
         let at = now_ms()? - 2 * 3_600_000;
         self.history(at, 1, M1, &[(O1, 5), (O2, 5)])?;
         let small = [(O3, 1), (Uuid::now_v7(), 1), (Uuid::now_v7(), 1)];
         self.history(at + 60_000, 1, M2, &small)?;
-        recall_to_recalled(self).await
+        leader_leaves(self).await
     }
 
     async fn advance(&self) -> TestResult<Value> {
@@ -538,7 +536,7 @@ async fn actors_that_cannot_run_are_skipped_without_a_runner_call() -> TestResul
         )
         .await?;
     assert_eq!(status, StatusCode::OK, "{body}");
-    recall_to_recalled(&governed).await?;
+    leader_leaves(&governed).await?;
     let selection = governed.settled().await?;
     assert_eq!(selection["outcome"], json!("NOT_SELECTED"), "{selection}");
     let mut skipped: Vec<_> = turns(&selection, "SUCCESSOR_STATEMENT")

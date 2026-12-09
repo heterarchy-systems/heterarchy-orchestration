@@ -8,9 +8,13 @@ use uuid::Uuid;
 use crate::{OperationsError, WorkspaceParticipationId};
 
 use super::super::types::{OrganizationId, OrganizationTeamLeadership};
+use super::recall::{
+    RecallBallotActView, RecallExclusionView, RecallOpinionView, RecallProceedingsView,
+    RecallReviewView, RecallSignalView,
+};
 use super::succession::{
     OrganizationOwnerDecisionView, OrganizationSuccessorSelectionSummary, SuccessorStanding,
-    SuccessorWaiting,
+    SuccessorTurnView, SuccessorWaiting,
 };
 
 /// Newest motion summaries returned by one Team governance read.
@@ -41,11 +45,15 @@ label_enum!(
 );
 
 label_enum!(
-    /// `NomineeLeft` only appears on legacy elections.
+    /// `NomineeLeft` only appears on legacy elections. `NotRun` (no elector
+    /// could run: participation below the quorum) is read from the recall
+    /// proceedings; the motion row stores `LEADERSHIP_CHANGED` for it, the
+    /// only value its deployed check leaves.
     MotionVoidReason {
         LeadershipChanged => "LEADERSHIP_CHANGED",
         NomineeLeft => "NOMINEE_LEFT",
         TeamRetired => "TEAM_RETIRED",
+        NotRun => "NOT_RUN",
     }
 );
 
@@ -82,23 +90,19 @@ impl MotionEligibility {
     }
 }
 
-/// The recall motion mutations.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The owner's recall request: the Team's agents then give opinions and
+/// vote; no operator command records a ballot or a result.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OrganizationGovernanceCommand {
     OpenRecall {
         expected_leadership_revision: u64,
-    },
-    RecordBallot {
-        voter_participation_id: WorkspaceParticipationId,
-        choice: BallotChoice,
-    },
-    Close {
-        expected_leadership_revision: u64,
+        /// Optional grounds the owner gives, 1..=1000 characters trimmed.
+        grounds: Option<String>,
     },
 }
 
 /// One local-operator governance mutation of one motion of one Team.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrganizationGovernanceRequest {
     pub request_id: Uuid,
     pub organization_id: OrganizationId,
@@ -181,6 +185,18 @@ pub struct OrganizationMotionView {
     pub roster: Vec<MotionRosterEntry>,
     /// Ordered by sequence.
     pub ballots: Vec<MotionBallotView>,
+    /// `None` for a legacy operator motion.
+    pub proceedings: Option<RecallProceedingsView>,
+    /// Ordered by participation identity.
+    pub opinions: Vec<RecallOpinionView>,
+    /// Ordered by participation identity.
+    pub ballot_acts: Vec<RecallBallotActView>,
+    /// Ordered by participation identity.
+    pub exclusions: Vec<RecallExclusionView>,
+    /// The recall's governance turns, in creation order.
+    pub turns: Vec<SuccessorTurnView>,
+    /// Recorded INVALID ballot acts; part of `absent_count` at close.
+    pub invalid_count: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -209,8 +225,12 @@ pub struct OrganizationTeamGovernance {
     pub open_selection: Option<OrganizationSuccessorSelectionSummary>,
     /// Newest first, at most `MAX_SELECTIONS_PER_READ`.
     pub selections: Vec<OrganizationSuccessorSelectionSummary>,
-    /// The OPEN owner decision of the Team, if any.
+    /// The OPEN owner decision of the Team, of any kind, if any.
     pub owner_decision: Option<OrganizationOwnerDecisionView>,
+    /// The cause and facts of `owner_decision` when it is a recall review.
+    pub owner_review: Option<RecallReviewView>,
+    /// Recall signals waiting for a step, oldest first.
+    pub pending_signals: Vec<RecallSignalView>,
     pub successor_standing: SuccessorStanding,
     /// What a `WAITING_REOPEN` Team waits for; `None` for any other
     /// standing.
@@ -238,24 +258,14 @@ pub enum OrganizationGovernanceRejection {
     StaleLeadershipRevision,
     #[error("the team already has an open motion")]
     MotionAlreadyOpen,
-    #[error("motion is not open")]
-    MotionNotOpen,
     #[error("recall needs an active team leader")]
     RecallNotApplicable,
     #[error("recall is locked out after a missed quorum")]
     RecallLockedOut,
     #[error("the frozen electorate has fewer than two voters")]
     ElectorateInsufficient,
-    #[error("the voter is not in the frozen electorate")]
-    VoterNotInElectorate,
-    #[error("the voter is no longer a joined team member")]
-    VoterNotJoined,
-    #[error("the voter already recorded a ballot")]
-    BallotAlreadyRecorded,
-    #[error("the decision window has closed")]
-    MotionDeadlinePassed,
-    #[error("the decision deadline has not been reached")]
-    MotionDeadlineNotReached,
+    #[error("a recall review awaits the owner")]
+    RecallReviewOpen,
     #[error("successor selection not found")]
     SelectionNotFound,
     #[error("owner decision not found")]

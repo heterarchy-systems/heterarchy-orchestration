@@ -21,7 +21,7 @@ use super::super::types::MotionParticipant;
 use super::owner::reinstated_at;
 
 const TEAM_SQL: &str = crate::static_sql::StaticSql::dml(
-    "SELECT ot.state,l.state,l.basis,l.revision,m.incumbent_participation_id,r.orchestrator_participation_id FROM ops_teams AS ot JOIN ops_org_team_leadership AS l ON l.organization_id=ot.workspace_id AND l.team_id=ot.team_id JOIN ops_org_registry AS r ON r.organization_id=l.organization_id LEFT JOIN ops_org_motions AS m ON l.basis='RECALLED' AND m.motion_id=l.basis_ref WHERE ot.workspace_id=?1 AND ot.team_id=?2",
+    "SELECT ot.state,l.state,l.basis,l.revision,COALESCE(m.incumbent_participation_id,rv.leader_participation_id),r.orchestrator_participation_id,(SELECT COUNT(*) FROM ops_team_members AS j WHERE j.workspace_id=ot.workspace_id AND j.team_id=ot.team_id AND j.state='JOINED') FROM ops_teams AS ot JOIN ops_org_team_leadership AS l ON l.organization_id=ot.workspace_id AND l.team_id=ot.team_id JOIN ops_org_registry AS r ON r.organization_id=l.organization_id LEFT JOIN ops_org_motions AS m ON l.basis='RECALLED' AND m.motion_id=l.basis_ref LEFT JOIN ops_org_recall_reviews AS rv ON l.basis='RECALLED' AND rv.decision_id=l.basis_ref WHERE ot.workspace_id=?1 AND ot.team_id=?2",
 )
 .as_str();
 const INPUTS_SQL: &str = crate::static_sql::StaticSql::dml(
@@ -40,9 +40,9 @@ const WORK_SQL: &str = crate::static_sql::StaticSql::dml(
 )
 .as_str();
 /// Selections this verifier passed, closed after `?3`, whose seated leader
-/// a recall removed.
+/// a RECALLED vote or the owner's REPLACE of a recall review removed.
 const MISTAKES_SQL: &str = crate::static_sql::StaticSql::dml(
-    "SELECT COUNT(*) FROM ops_org_successor_selections AS s WHERE s.organization_id=?1 AND s.verifier_participation_id=?2 AND s.outcome='SELECTED' AND s.closed_at_ms>?3 AND EXISTS(SELECT 1 FROM ops_org_motions AS m WHERE m.organization_id=s.organization_id AND m.team_id=s.team_id AND m.kind='RECALL' AND m.outcome='RECALLED' AND m.incumbent_participation_id=s.selected_participation_id AND m.leadership_revision_at_open=s.leadership_revision_after)",
+    "SELECT COUNT(*) FROM ops_org_successor_selections AS s WHERE s.organization_id=?1 AND s.verifier_participation_id=?2 AND s.outcome='SELECTED' AND s.closed_at_ms>?3 AND (EXISTS(SELECT 1 FROM ops_org_motions AS m WHERE m.organization_id=s.organization_id AND m.team_id=s.team_id AND m.kind='RECALL' AND m.outcome='RECALLED' AND m.incumbent_participation_id=s.selected_participation_id AND m.leadership_revision_at_open=s.leadership_revision_after) OR EXISTS(SELECT 1 FROM ops_org_recall_reviews AS rv JOIN ops_org_owner_decisions AS d ON d.decision_id=rv.decision_id WHERE d.organization_id=s.organization_id AND d.team_id=s.team_id AND d.state='RESOLVED' AND d.resolution='REPLACE' AND rv.leader_participation_id=s.selected_participation_id AND rv.leadership_revision=s.leadership_revision_after))",
 )
 .as_str();
 const OTHER_LEADERS_SQL: &str = crate::static_sql::StaticSql::dml(
@@ -75,6 +75,8 @@ pub(super) struct TeamFacts {
     /// The incumbent of the recall named by a RECALLED row.
     pub(super) excluded: Option<WorkspaceParticipationId>,
     pub(super) orchestrator: WorkspaceParticipationId,
+    /// JOINED members now.
+    pub(super) joined_members: u64,
 }
 
 pub(super) fn team_facts(
@@ -95,11 +97,13 @@ pub(super) fn team_facts(
                     count(row, 3, label),
                     row.get::<_, Option<Vec<u8>>>(4)?,
                     row.get::<_, Vec<u8>>(5)?,
+                    count(row, 6, label),
                 ))
             },
         )
         .optional()?;
-    let Some((team_state, state, basis, revision, excluded, orchestrator)) = row else {
+    let Some((team_state, state, basis, revision, excluded, orchestrator, joined_members)) = row
+    else {
         return Ok(None);
     };
     let successor_wanted =
@@ -114,6 +118,7 @@ pub(super) fn team_facts(
         leadership_revision: revision?,
         excluded: excluded.map(decode_participation).transpose()?,
         orchestrator: decode_participation(orchestrator)?,
+        joined_members: joined_members?,
     }))
 }
 

@@ -1,5 +1,6 @@
 //! The OPEN selection of a Team as the system steps see it.
 
+use heterarchy_orchestration_policy::organization_governance::succession::team_may_have_leader;
 use uuid::Uuid;
 
 use crate::OperationsError;
@@ -50,7 +51,9 @@ impl OpenSelection {
     pub(super) fn still_current(&self, connection: &Connection) -> Result<bool, OperationsError> {
         let team = team_facts(connection, self.organization_id, self.team_id)?
             .ok_or(OperationsError::Corrupt("organization successor team"))?;
-        Ok(team.active && team.leadership_revision == self.leadership_revision_at_open)
+        Ok(team.active
+            && team.leadership_revision == self.leadership_revision_at_open
+            && team_may_have_leader(team.joined_members))
     }
 }
 

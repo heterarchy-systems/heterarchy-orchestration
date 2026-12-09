@@ -23,22 +23,25 @@
 //! COMPLETED. The owner answers an owner decision through
 //! `resolve_owner_decision`, the only operator request here.
 
-mod acts;
+pub(super) mod acts;
 mod decide;
 pub(super) mod open;
-mod owner;
+pub(super) mod owner;
 pub(super) mod projection;
 pub(super) mod schema;
 mod selection;
 #[cfg(test)]
-mod tests;
-mod turns;
+pub(super) mod tests;
+pub(super) mod turns;
 mod types;
 mod work;
 
 use forge_domain::TimestampMillis;
 use uuid::Uuid;
 
+use heterarchy_orchestration_policy::organization_governance::succession::MIN_MEMBERS_FOR_LEADER;
+
+use crate::catalog::signed;
 use crate::pg_db::{Connection, Transaction, TransactionBehavior, params};
 use crate::{OperationsCatalog, OperationsError};
 
@@ -58,16 +61,17 @@ pub use types::{
     StatementUnderReview, SuccessorJudgmentView, SuccessorPlan, SuccessorSelectionMember,
     SuccessorStanding, SuccessorStatementSectionsView, SuccessorStatementView, SuccessorStep,
     SuccessorTurnView, SuccessorWaiting, SuccessorWaitingReason, TurnDispatch, TurnFailure,
-    TurnRecorded, TurnState, TurnSubjectKind,
+    TurnRecorded, TurnScope, TurnState, TurnSubjectKind,
 };
 
 pub(super) use open::standing as successor_standing;
 
 /// Teams the driver visits: an ACTIVE Team left LEADERLESS by a recall or
-/// a vacancy, and any Team, retired or not, that still has an OPEN
-/// selection or an OPEN owner decision.
+/// a vacancy, an ACTIVE led Team below the leader line, any Team with a
+/// PENDING recall signal, and any Team, retired or not, that still has an
+/// OPEN motion (legacy ones included), selection or owner decision.
 const DUE_TEAMS_SQL: &str = crate::static_sql::StaticSql::dml(
-    "SELECT l.organization_id,l.team_id FROM ops_org_team_leadership AS l JOIN ops_teams AS ot ON ot.workspace_id=l.organization_id AND ot.team_id=l.team_id WHERE ((ot.state='ACTIVE' AND l.state='LEADERLESS' AND l.basis IN('RECALLED','VACATED')) OR EXISTS(SELECT 1 FROM ops_org_successor_selections AS s WHERE s.organization_id=l.organization_id AND s.team_id=l.team_id AND s.state='OPEN') OR EXISTS(SELECT 1 FROM ops_org_owner_decisions AS d WHERE d.organization_id=l.organization_id AND d.team_id=l.team_id AND d.state='OPEN')) AND (l.organization_id>?1 OR (l.organization_id=?1 AND l.team_id>?2)) ORDER BY l.organization_id,l.team_id LIMIT ?3",
+    "SELECT l.organization_id,l.team_id FROM ops_org_team_leadership AS l JOIN ops_teams AS ot ON ot.workspace_id=l.organization_id AND ot.team_id=l.team_id WHERE ((ot.state='ACTIVE' AND l.state='LEADERLESS' AND l.basis IN('RECALLED','VACATED')) OR (ot.state='ACTIVE' AND l.state='ACTIVE' AND (SELECT COUNT(*) FROM ops_team_members AS tm WHERE tm.workspace_id=l.organization_id AND tm.team_id=l.team_id AND tm.state='JOINED')<?4) OR EXISTS(SELECT 1 FROM ops_org_recall_signals AS rs WHERE rs.organization_id=l.organization_id AND rs.team_id=l.team_id AND rs.state='PENDING') OR EXISTS(SELECT 1 FROM ops_org_motions AS m WHERE m.organization_id=l.organization_id AND m.team_id=l.team_id AND m.state='OPEN') OR EXISTS(SELECT 1 FROM ops_org_successor_selections AS s WHERE s.organization_id=l.organization_id AND s.team_id=l.team_id AND s.state='OPEN') OR EXISTS(SELECT 1 FROM ops_org_owner_decisions AS d WHERE d.organization_id=l.organization_id AND d.team_id=l.team_id AND d.state='OPEN')) AND (l.organization_id>?1 OR (l.organization_id=?1 AND l.team_id>?2)) ORDER BY l.organization_id,l.team_id LIMIT ?3",
 )
 .as_str();
 
@@ -84,7 +88,7 @@ const fn rejected(rejection: OrganizationGovernanceRejection) -> OrganizationErr
 
 /// One system step: an immediate transaction, the clock sampled once after
 /// the lock, committed on success.
-fn step<T>(
+pub(super) fn step<T>(
     connection: &mut Connection,
     organization_id: Option<OrganizationId>,
     now: impl FnOnce() -> Result<TimestampMillis, OperationsError>,
@@ -109,15 +113,33 @@ fn open_due(
     team_id: Uuid,
     now_ms: i64,
 ) -> Result<SuccessorStep, OrganizationError> {
-    load_team_view(tx, organization_id, team_id)?.ok_or(OrganizationError::TeamNotFound)?;
+    let team =
+        load_team_view(tx, organization_id, team_id)?.ok_or(OrganizationError::TeamNotFound)?;
+    super::recall::review::supersede_stale(tx, organization_id, &team, now_ms)?;
     let unavailable = OwnerDecisionKind::VerifierUnavailable;
     Ok(match open::assess(tx, organization_id, team_id, now_ms)? {
         open::Assessment::Idle(SuccessorStanding::NotApplicable) => {
-            owner::supersede(tx, organization_id, team_id, None, now_ms)?;
+            owner::supersede(
+                tx,
+                organization_id,
+                team_id,
+                &OwnerDecisionKind::SUCCESSOR,
+                now_ms,
+            )?;
             SuccessorStep::Idle(SuccessorStanding::NotApplicable)
         }
+        open::Assessment::Idle(SuccessorStanding::TeamTooSmall) => {
+            owner::supersede(
+                tx,
+                organization_id,
+                team_id,
+                &OwnerDecisionKind::SUCCESSOR,
+                now_ms,
+            )?;
+            SuccessorStep::Idle(SuccessorStanding::TeamTooSmall)
+        }
         open::Assessment::Idle(SuccessorStanding::NoQualifiedMember) => {
-            owner::supersede(tx, organization_id, team_id, Some(unavailable), now_ms)?;
+            owner::supersede(tx, organization_id, team_id, &[unavailable], now_ms)?;
             SuccessorStep::Idle(SuccessorStanding::NoQualifiedMember)
         }
         open::Assessment::Idle(standing) => SuccessorStep::Idle(standing),
@@ -131,7 +153,7 @@ fn open_due(
             // At most one owner decision is OPEN per Team: the missing
             // verifier supersedes a stalled-selection decision.
             let stalled = OwnerDecisionKind::SuccessorSelectionStalled;
-            owner::supersede(tx, organization_id, team_id, Some(stalled), now_ms)?;
+            owner::supersede(tx, organization_id, team_id, &[stalled], now_ms)?;
             owner::open(
                 tx,
                 organization_id,
@@ -144,7 +166,7 @@ fn open_due(
             SuccessorStep::Idle(SuccessorStanding::OwnerDecisionOpen)
         }
         open::Assessment::Due(due) => {
-            owner::supersede(tx, organization_id, team_id, Some(unavailable), now_ms)?;
+            owner::supersede(tx, organization_id, team_id, &[unavailable], now_ms)?;
             SuccessorStep::Opened {
                 selection_id: open::open(tx, organization_id, team_id, &due, now_ms)?,
             }
@@ -170,7 +192,12 @@ impl OperationsCatalog {
         let mut statement = self.connection.prepare(DUE_TEAMS_SQL)?;
         let rows = statement
             .query_map(
-                params![organization.as_bytes(), team.as_bytes(), i64::from(limit)],
+                params![
+                    organization.as_bytes(),
+                    team.as_bytes(),
+                    i64::from(limit),
+                    signed(MIN_MEMBERS_FOR_LEADER)?
+                ],
                 |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?)),
             )?
             .collect::<Result<Vec<_>, _>>()?;

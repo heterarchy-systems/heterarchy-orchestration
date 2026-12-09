@@ -1,22 +1,28 @@
-//! Opening a recall: applicability, the roster and eligibility frozen at
-//! open, and the electorate thresholds, all decided by the pure policy
-//! functions.
+//! Opening an agent-driven recall: applicability, the roster and
+//! eligibility frozen at open, the unresponsive rule, and the electorate
+//! thresholds, all decided by the pure policy functions.
 
+use heterarchy_orchestration_policy::organization_governance::recall::{
+    RecordedResponse, recall_deadlines, unresponsive,
+};
 use heterarchy_orchestration_policy::organization_governance::{
-    ElectionScope, ElectionTallyInput, RECALL_DECISION_WINDOW_MS, TeamBallotParticipantPosition,
-    TeamBallotStage, TeamVoterEligibility, TeamVoterEligibilityBasis,
-    n4_recall_incumbent_may_be_included, tally_election, team_voter_eligibility,
+    ElectionScope, ElectionTallyInput, TEAM_VOTER_TENURE_MS, TeamVoterEligibility,
+    TeamVoterEligibilityBasis, tally_election, team_voter_eligibility,
 };
 use heterarchy_orchestration_policy::performance::PerformanceEvaluation;
+use uuid::Uuid;
 
 use crate::catalog::signed;
-use crate::pg_db::{OptionalExtension, params};
+use crate::pg_db::{Connection, OptionalExtension, params};
 use crate::{OperationsError, TeamMemberRecord, WorkspaceParticipationId};
 
 use super::super::mission::{decode_count, decode_uuid, plan_performances};
-use super::super::types::OrganizationError;
+use super::super::types::{OrganizationError, OrganizationId};
 use super::super::{invariant, time};
 use super::projection::recall_lockout;
+use super::recall::{RecallExclusionReason, RecallInvalidCode, RecallOrigin};
+use super::succession::OwnerDecisionKind;
+use super::succession::owner::open_decision_id;
 use super::types::{
     MotionEligibility, MotionKind, MotionPerformanceSource, MotionPosition,
     OrganizationGovernanceRejection as Rejection,
@@ -39,6 +45,20 @@ const LATEST_FINAL_SNAPSHOT_SQL: &str = crate::static_sql::StaticSql::dml(
 .as_str();
 const INSERT_MOTION_SQL: &str = crate::static_sql::StaticSql::dml(
     "INSERT INTO ops_org_motions(motion_id,organization_id,team_id,kind,state,revision,open_request_id,close_request_id,leadership_revision_at_open,leadership_basis_at_open,incumbent_participation_id,nominee_participation_id,registered_member_count,incumbent_included,electorate_count,required_quorum,minimum_yes_votes,opened_at_ms,deadline_at_ms,closed_at_ms,outcome,void_reason,yes_count,no_count,abstain_count,absent_count,lockout_until_ms,leadership_revision_after) VALUES(?1,?2,?3,?4,'OPEN',1,?5,NULL,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL)",
+)
+.as_str();
+const INSERT_PROCEEDINGS_SQL: &str = crate::static_sql::StaticSql::dml(
+    "INSERT INTO ops_org_recall_proceedings(motion_id,organization_id,origin,signal_id,owner_grounds,phase,opinions_deadline_ms,ballots_deadline_ms) VALUES(?1,?2,?3,?4,?5,'OPINIONS',?6,?7)",
+)
+.as_str();
+const INSERT_EXCLUSION_SQL: &str = crate::static_sql::StaticSql::dml(
+    "INSERT INTO ops_org_recall_exclusions(motion_id,participation_id,organization_id,reason) VALUES(?1,?2,?3,?4)",
+)
+.as_str();
+/// A member's recorded responses in the Organization, newest first: ballot
+/// acts, opinions, and statements whose turn COMPLETED.
+const RESPONSES_SQL: &str = crate::static_sql::StaticSql::dml(
+    "SELECT r.recorded_at_ms,r.kind,r.invalid_code FROM (SELECT a.recorded_at_ms AS recorded_at_ms,a.kind AS kind,a.invalid_code AS invalid_code FROM ops_org_recall_ballot_acts AS a WHERE a.organization_id=?1 AND a.participation_id=?2 UNION ALL SELECT o.recorded_at_ms AS recorded_at_ms,'OPINION' AS kind,NULL AS invalid_code FROM ops_org_recall_opinions AS o WHERE o.organization_id=?1 AND o.participation_id=?2 UNION ALL SELECT st.recorded_at_ms AS recorded_at_ms,'STATEMENT' AS kind,NULL AS invalid_code FROM ops_org_successor_statements AS st JOIN ops_org_governance_turns AS g ON g.turn_id=st.turn_id WHERE st.organization_id=?1 AND st.participation_id=?2 AND g.state='COMPLETED') AS r ORDER BY r.recorded_at_ms DESC,r.kind LIMIT 16",
 )
 .as_str();
 const INSERT_ROSTER_SQL: &str = crate::static_sql::StaticSql::dml(
@@ -90,20 +110,43 @@ fn require_no_open_motion(context: &GovernanceContext<'_, '_>) -> Result<(), Org
     Ok(())
 }
 
+/// The owner asks the Team to vote: an agent-driven recall of origin
+/// `OWNER_REQUEST`, refused while a recall or a recall review is OPEN.
 pub(super) fn open_recall(
     context: &GovernanceContext<'_, '_>,
     expected_leadership_revision: u64,
+    grounds: Option<&str>,
 ) -> Result<u64, OrganizationError> {
     require_fresh(context, expected_leadership_revision)?;
     let Some(leader) = context.team.leadership().leader() else {
         return Err(rejected(Rejection::RecallNotApplicable));
     };
     require_no_open_motion(context)?;
+    if open_decision_id(
+        context.tx,
+        context.organization_id,
+        context.team_id(),
+        OwnerDecisionKind::RecallReview,
+    )?
+    .is_some()
+    {
+        return Err(rejected(Rejection::RecallReviewOpen));
+    }
     let lockout = recall_lockout(context.tx, context.organization_id, context.team_id())?;
     if lockout.is_some_and(|until| context.now_ms < until) {
         return Err(rejected(Rejection::RecallLockedOut));
     }
-    open(context, leader.participation_id)
+    let electorate = freeze_electorate(context, leader.participation_id)?;
+    if electorate.counted < 2 {
+        return Err(rejected(Rejection::ElectorateInsufficient));
+    }
+    insert_recall(
+        context,
+        &electorate,
+        leader.participation_id,
+        RecallOpening::Owner(grounds),
+    )?;
+    Ok(1)
 }
 
 /// The FINAL snapshot that decides a member's performance path, checked
@@ -157,22 +200,14 @@ fn freeze(
 ) -> Result<FrozenMember, OperationsError> {
     let participation_id = member.participation_id();
     let joined_at_ms = member.joined_at().get();
-    let (position, ballot_position) = if participation_id == incumbent {
-        (
-            MotionPosition::Incumbent,
-            TeamBallotParticipantPosition::IncumbentUnderRecall,
-        )
+    let position = if participation_id == incumbent {
+        MotionPosition::Incumbent
     } else {
-        (MotionPosition::Member, TeamBallotParticipantPosition::Other)
+        MotionPosition::Member
     };
     let source = performance_source(context, participation_id, joined_at_ms)?;
-    let excluded = position == MotionPosition::Incumbent
-        && !n4_recall_incumbent_may_be_included(
-            context.team.members().len(),
-            TeamBallotStage::Recall,
-            ballot_position,
-        );
-    let eligibility = if excluded {
+    // The leader under recall never votes on it, at any Team size.
+    let eligibility = if position == MotionPosition::Incumbent {
         MotionEligibility::ExcludedIncumbent
     } else {
         let performance = source.map_or(PerformanceEvaluation::NotEvaluable, |(_, final_)| final_);
@@ -197,52 +232,130 @@ fn freeze(
     })
 }
 
-/// Freeze the roster, refuse an electorate below two, and record the motion
-/// with the thresholds of an empty tally of its frozen electorate.
-fn open(
+/// The roster frozen at open with the UNRESPONSIVE members marked
+/// INELIGIBLE, unless counting them is what reaches two voters.
+pub(super) struct Electorate {
+    pub(super) opened_at_ms: i64,
+    roster: Vec<FrozenMember>,
+    pub(super) unresponsive: Vec<WorkspaceParticipationId>,
+    /// Voters of the frozen electorate.
+    pub(super) counted: usize,
+}
+
+impl Electorate {
+    /// When the electorate first reaches two voters by tenure alone, if a
+    /// not yet tenured member gets it later.
+    pub(super) fn reaches_two_at(&self) -> Result<Option<i64>, OperationsError> {
+        let tenure = i64::try_from(TEAM_VOTER_TENURE_MS)
+            .map_err(|_| OperationsError::Bounds("organization voter tenure"))?;
+        let mut later: Vec<i64> = self
+            .roster
+            .iter()
+            .filter(|entry| entry.eligibility == MotionEligibility::Ineligible)
+            .filter(|entry| !self.unresponsive.contains(&entry.participation_id))
+            .map(|entry| entry.joined_at_ms.saturating_add(tenure))
+            .filter(|at| *at > self.opened_at_ms)
+            .collect();
+        later.sort_unstable();
+        Ok(2_usize
+            .checked_sub(self.counted)
+            .filter(|needed| *needed > 0)
+            .and_then(|needed| later.get(needed - 1).copied()))
+    }
+}
+
+/// Freeze the roster against `incumbent` at the open time, then apply the
+/// unresponsive rule to its voters.
+pub(super) fn freeze_electorate(
     context: &GovernanceContext<'_, '_>,
     incumbent: WorkspaceParticipationId,
-) -> Result<u64, OrganizationError> {
-    let members = context.team.members();
-    let opened_at_ms = members
+) -> Result<Electorate, OperationsError> {
+    let opened_at_ms = context
+        .team
+        .members()
         .iter()
         .map(|member| member.joined_at().get())
         .fold(context.now_ms, i64::max);
-    let window = i64::try_from(RECALL_DECISION_WINDOW_MS)
-        .map_err(|_| OperationsError::Bounds("organization motion window"))?;
-    let deadline_at_ms = opened_at_ms
-        .checked_add(window)
-        .ok_or(OperationsError::Bounds("organization motion deadline"))?;
-    let roster = members
+    let mut roster = context
+        .team
+        .members()
         .iter()
         .map(|member| freeze(context, member, incumbent, opened_at_ms))
         .collect::<Result<Vec<_>, _>>()?;
-    let electorate: Vec<u128> = roster
+    let voters = roster
+        .iter()
+        .filter(|entry| entry.eligibility.votes())
+        .count();
+    let mut unresponsive = Vec::new();
+    for entry in roster.iter().filter(|entry| entry.eligibility.votes()) {
+        if member_unresponsive(context.tx, context.organization_id, entry.participation_id)? {
+            unresponsive.push(entry.participation_id);
+        }
+    }
+    // Counting the unresponsive members is what reaches two: count them.
+    if voters - unresponsive.len() < 2 {
+        unresponsive.clear();
+    }
+    for entry in &mut roster {
+        if unresponsive.contains(&entry.participation_id) {
+            entry.eligibility = MotionEligibility::Ineligible;
+        }
+    }
+    Ok(Electorate {
+        opened_at_ms,
+        roster,
+        counted: voters - unresponsive.len(),
+        unresponsive,
+    })
+}
+
+/// Why an agent-driven recall opens.
+#[derive(Clone, Copy)]
+pub(super) enum RecallOpening<'a> {
+    Signal(Uuid),
+    Owner(Option<&'a str>),
+}
+
+/// Record an agent-driven recall: the motion (nominal deadline one
+/// millisecond after its open; the real deadlines live in the
+/// proceedings), its roster, its proceedings in OPINIONS and its
+/// exclusions. The electorate must have at least two voters.
+pub(super) fn insert_recall(
+    context: &GovernanceContext<'_, '_>,
+    electorate: &Electorate,
+    incumbent: WorkspaceParticipationId,
+    opening: RecallOpening<'_>,
+) -> Result<(), OrganizationError> {
+    let opened_at_ms = electorate.opened_at_ms;
+    let roster = &electorate.roster;
+    let voters: Vec<u128> = roster
         .iter()
         .filter(|entry| entry.eligibility.votes())
         .map(|entry| entry.participation_id.into_uuid().as_u128())
         .collect();
-    if electorate.len() < 2 {
+    if voters.len() < 2 {
         return Err(rejected(Rejection::ElectorateInsufficient));
     }
-    let electorate_count = electorate.len();
+    let electorate_count = voters.len();
+    let (opinions_deadline, ballots_deadline) =
+        recall_deadlines(time(opened_at_ms)?).map_err(invariant("organization recall schedule"))?;
     let thresholds = tally_election(
         &ElectionTallyInput::new(
             ElectionScope::Team,
             time(opened_at_ms)?,
-            electorate,
+            voters,
             Vec::new(),
-            time(deadline_at_ms)?,
+            ballots_deadline,
             time(opened_at_ms)?,
         )
         .map_err(invariant("organization motion electorate"))?,
     )
     .map_err(invariant("organization motion thresholds"))?;
-    let incumbent_included = roster
-        .iter()
-        .any(|entry| entry.position == MotionPosition::Incumbent && entry.eligibility.votes());
     let leadership = context.team.leadership();
     let size = |value: usize| signed(u64::try_from(value).unwrap_or(u64::MAX));
+    let nominal_deadline = opened_at_ms
+        .checked_add(1)
+        .ok_or(OperationsError::Bounds("organization motion deadline"))?;
     context.tx.execute(
         INSERT_MOTION_SQL,
         params![
@@ -255,19 +368,47 @@ fn open(
             leadership.basis().as_str(),
             incumbent.into_uuid().as_bytes(),
             None::<[u8; 16]>,
-            size(members.len())?,
-            i64::from(incumbent_included),
+            size(roster.len())?,
+            // The incumbent is never an elector of its own recall.
+            0_i64,
             size(electorate_count)?,
             size(thresholds.required_quorum())?,
             size(thresholds.minimum_yes_votes())?,
             opened_at_ms,
-            deadline_at_ms,
+            nominal_deadline,
         ],
     )?;
-    for entry in &roster {
+    for entry in roster {
         insert_roster_entry(context, entry)?;
     }
-    Ok(1)
+    let (origin, signal_id, grounds) = match opening {
+        RecallOpening::Signal(signal_id) => (RecallOrigin::Signal, Some(signal_id), None),
+        RecallOpening::Owner(grounds) => (RecallOrigin::OwnerRequest, None, grounds.map(str::trim)),
+    };
+    context.tx.execute(
+        INSERT_PROCEEDINGS_SQL,
+        params![
+            context.motion_id.as_bytes(),
+            context.organization_id.into_uuid().as_bytes(),
+            origin.as_str(),
+            signal_id.map(Uuid::into_bytes),
+            grounds,
+            signed(opinions_deadline)?,
+            signed(ballots_deadline)?,
+        ],
+    )?;
+    for participation_id in &electorate.unresponsive {
+        context.tx.execute(
+            INSERT_EXCLUSION_SQL,
+            params![
+                context.motion_id.as_bytes(),
+                participation_id.into_uuid().as_bytes(),
+                context.organization_id.into_uuid().as_bytes(),
+                RecallExclusionReason::Unresponsive.as_str(),
+            ],
+        )?;
+    }
+    Ok(())
 }
 
 fn insert_roster_entry(
@@ -297,4 +438,34 @@ fn insert_roster_entry(
         ],
     )?;
     Ok(())
+}
+
+/// The unresponsive rule over the member's recorded responses in the
+/// Organization.
+fn member_unresponsive(
+    connection: &Connection,
+    organization_id: OrganizationId,
+    participation_id: WorkspaceParticipationId,
+) -> Result<bool, OperationsError> {
+    let mut statement = connection.prepare(RESPONSES_SQL)?;
+    let rows = statement
+        .query_map(
+            params![
+                organization_id.into_uuid().as_bytes(),
+                participation_id.into_uuid().as_bytes()
+            ],
+            |row| Ok((row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?)),
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+    let responses = rows
+        .into_iter()
+        .map(|(kind, code)| match (kind.as_str(), code) {
+            ("INVALID", Some(code)) => Ok(RecordedResponse::InvalidBallot {
+                strike: RecallInvalidCode::decode(&code)?.strikes(),
+            }),
+            ("INVALID", None) => Err(OperationsError::Corrupt("organization recall ballot act")),
+            _ => Ok(RecordedResponse::Answered),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(unresponsive(responses))
 }

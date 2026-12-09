@@ -144,6 +144,7 @@ pub(super) fn team_governance_response(
                 high_difficulty_stars: successor_policy::HIGH_DIFFICULTY_STARS,
                 min_rate_percent: successor_policy::MIN_RATE_PERCENT,
                 max_stars: successor_policy::MAX_OBLIGATION_STARS,
+                min_members_for_leader: successor_policy::MIN_MEMBERS_FOR_LEADER,
             },
         },
         motions: governance.motions.iter().map(summary_wire).collect(),
