@@ -136,6 +136,9 @@ impl ScopedMutationAuthority {
 pub struct DagRunHostOptions {
     worker_bearer_file: Option<std::path::PathBuf>,
     process_runner_config: LocalProcessRunnerConfig,
+    /// The host runs no Organization governance ticker; its steps run only
+    /// through `advance`. For hosts whose callers drive every step.
+    without_org_governance_ticker: bool,
 }
 
 impl std::fmt::Debug for DagRunHostOptions {
@@ -147,6 +150,10 @@ impl std::fmt::Debug for DagRunHostOptions {
                 &self.worker_bearer_file.as_ref().map(|_| "[REDACTED_PATH]"),
             )
             .field("process_runner_config", &self.process_runner_config)
+            .field(
+                "without_org_governance_ticker",
+                &self.without_org_governance_ticker,
+            )
             .finish()
     }
 }
@@ -177,6 +184,15 @@ impl DagRunHostOptions {
     #[must_use]
     pub fn with_process_runner_config(mut self, config: LocalProcessRunnerConfig) -> Self {
         self.process_runner_config = config;
+        self
+    }
+
+    /// Run no Organization governance ticker: every governance step then
+    /// runs only through `advance`, so a caller observes each step it
+    /// drives.
+    #[must_use]
+    pub const fn without_org_governance_ticker(mut self) -> Self {
+        self.without_org_governance_ticker = true;
         self
     }
 }
@@ -1494,6 +1510,7 @@ pub async fn serve_with_runtime_and_dag_run_options(
     };
     let listener = TcpListener::bind(listen).await?;
     let address = listener.local_addr()?;
+    let org_governance_ticker_enabled = !dag_run_options.without_org_governance_ticker;
     let mut process_runner_config = dag_run_options.process_runner_config;
     if process_runner_config.snapshot_output_dir().is_none() {
         process_runner_config = process_runner_config
@@ -1532,10 +1549,12 @@ pub async fn serve_with_runtime_and_dag_run_options(
     let leadership_ticker =
         spawn_leadership_ticker(state.clone(), leadership_ticker_cancel.clone());
     let org_governance_ticker_cancel = cancellation.child_token();
-    let org_governance_ticker = org_governance_driver::spawn_org_governance_ticker(
-        state.clone(),
-        org_governance_ticker_cancel.clone(),
-    );
+    let org_governance_ticker = org_governance_ticker_enabled.then(|| {
+        org_governance_driver::spawn_org_governance_ticker(
+            state.clone(),
+            org_governance_ticker_cancel.clone(),
+        )
+    });
 
     let shutdown_state = state.clone();
     let shutdown_auth = authorizer.clone();
@@ -1553,7 +1572,9 @@ pub async fn serve_with_runtime_and_dag_run_options(
     leadership_ticker_cancel.cancel();
     let _ = leadership_ticker.await;
     org_governance_ticker_cancel.cancel();
-    let _ = org_governance_ticker.await;
+    if let Some(ticker) = org_governance_ticker {
+        let _ = ticker.await;
+    }
     state.org_governance.drain().await;
     catalog_poller_cancel.cancel();
     if let Some(poller) = catalog_poller {

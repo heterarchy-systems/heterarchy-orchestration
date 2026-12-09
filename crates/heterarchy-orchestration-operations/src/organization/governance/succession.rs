@@ -175,12 +175,12 @@ fn open_due(
 }
 
 impl OperationsCatalog {
-    /// One page of the Teams the successor driver visits, in
+    /// One page of the Teams the governance driver visits, in
     /// `(organization, team)` order after `after`, at most `limit`.
     ///
     /// # Errors
     /// Corrupt rows and storage failures.
-    pub fn successor_driver_teams(
+    pub fn governance_driver_teams(
         &self,
         after: Option<(OrganizationId, Uuid)>,
         limit: u32,

@@ -1,6 +1,9 @@
-//! The Organization successor-selection driver: a 5 s ticker gated on the
-//! Broker owner, and the operator `advance` route, both doing the Team's
-//! due steps through the Runtime. Every step runs inside the driver's task
+//! The Organization governance driver: a 5 s ticker gated on the Broker
+//! owner, and the operator `advance` route, both running the global recall
+//! signal scan and then each due Team's steps through the Runtime, in the
+//! contract's order: release a leader below the leader line, the signal
+//! step, the recall (close, then plan its opinion and ballot turns), then
+//! the successor selection. Every step runs inside the driver's task
 //! tracker (a disconnected `advance` client cannot orphan a claimed turn)
 //! and every catalog job of the driver waits for admission, bounded by the
 //! driver's stop token, so a dispatched turn is never dropped because the
@@ -13,8 +16,10 @@
 //! The first owned tick sweeps every DISPATCHED turn to LOST before anything
 //! is launched; each owned tick then marks LOST the turns past their
 //! timeout and grace. Runs of LOST and cancelled turns get a best-effort
-//! runner cancel. Each tick visits every due Team, starting one Team later
-//! than the previous tick, and claims at most one turn per Team. At
+//! runner cancel. Each tick scans for recall signals once, then visits
+//! every due Team, starting one Team later than the previous tick, and
+//! claims at most one turn per Team, first attempts before retries. A
+//! step with nothing due logs nothing. At
 //! shutdown the stop token fires before catalog admission stops: a turn
 //! still running is abandoned with a best-effort cancel and stays
 //! DISPATCHED until the next owner's boot sweep marks it LOST.
@@ -23,14 +28,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use forge_domain::TimestampMillis;
-use heterarchy_orchestration_operations::organization::governance::{
-    DispatchedTurn, PendingTurn, SelectionOutcome,
-};
+use heterarchy_orchestration_operations::organization::governance::{DispatchedTurn, PendingTurn};
 use heterarchy_orchestration_operations::organization::{OrganizationError, OrganizationId};
 use heterarchy_orchestration_runtime::RuntimeError;
 use heterarchy_orchestration_runtime::organization::succession::{
-    GovernanceTurnLaunch, PreparedGovernanceTurn, SuccessorDriverStep, TurnRunResult,
-    cancel_governance_run, run_governance_turn,
+    GovernanceDecided, GovernanceDriverStep, GovernanceOpened, GovernanceTurnLaunch,
+    PreparedGovernanceTurn, TurnRunResult, cancel_governance_run, run_governance_turn,
 };
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -41,7 +44,8 @@ use crate::{ApiError, BackendState, current_timestamp_millis};
 
 /// Due Teams read per page.
 const TEAMS_PER_PAGE: u32 = 256;
-/// Due steps one `advance` runs at most: open, plan and launch, decide.
+/// Due steps one `advance` runs at most: release, open, plan and launch or
+/// decide.
 const ADVANCE_STEPS: usize = 4;
 
 /// Tracked governance tasks, the stop token, the boot-sweep latch and the
@@ -82,10 +86,11 @@ impl OrgGovernanceDriver {
 /// What the due steps of one Team did.
 #[derive(Debug, Default)]
 pub(crate) struct Advanced {
-    pub(crate) opened: Option<Uuid>,
+    pub(crate) leader_released: bool,
+    pub(crate) opened: Option<GovernanceOpened>,
     pub(crate) launched: Vec<Uuid>,
     pub(crate) skipped: Vec<Uuid>,
-    pub(crate) decided: Option<SelectionOutcome>,
+    pub(crate) decided: Option<GovernanceDecided>,
 }
 
 /// The wall clock, read inside a catalog job once it is admitted: a wait
@@ -97,8 +102,9 @@ fn job_now() -> Result<TimestampMillis, RuntimeError> {
         .ok_or_else(|| RuntimeError::Io(std::io::Error::other("system clock is unavailable")))
 }
 
-/// Run a Team's due steps inside the driver's task tracker and wait for
-/// them; the steps finish even if the caller goes away.
+/// Run the signal scan and then a Team's due steps inside the driver's
+/// task tracker and wait for them; the steps finish even if the caller
+/// goes away.
 pub(crate) async fn advance_tracked(
     state: &BackendState,
     organization_id: OrganizationId,
@@ -109,15 +115,31 @@ pub(crate) async fn advance_tracked(
         .org_governance
         .tasks
         .spawn(async move {
+            if let Err(error) = scan(&owned).await? {
+                return Ok(Err(error));
+            }
             advance_team(&owned, organization_id, team_id, ADVANCE_STEPS, usize::MAX).await
         })
         .await
         .map_err(|_| ApiError::Unavailable)?
 }
 
+/// The global recall signal scan, before any Team step.
+async fn scan(state: &BackendState) -> Result<Result<u64, OrganizationError>, ApiError> {
+    let recorded = state
+        .run_driver_catalog(&state.org_governance.stop, |runtime| {
+            runtime.scan_recall_signals(job_now()?)
+        })
+        .await?;
+    if let Ok(recorded @ 1..) = recorded {
+        debug!(recorded, "recall signals recorded");
+    }
+    Ok(recorded)
+}
+
 /// Run up to `max_steps` due steps of a Team, claiming at most
-/// `max_claims` turns; stops after a launch, a decision or an idle step.
-/// No step takes or alters an act.
+/// `max_claims` turns; goes on after a release or an opening, stops after
+/// a launch, a decision or an idle step. No step takes or alters an act.
 async fn advance_team(
     state: &BackendState,
     organization_id: OrganizationId,
@@ -130,7 +152,7 @@ async fn advance_team(
     for _ in 0..max_steps {
         let stepped = match state
             .run_driver_catalog(&driver.stop, move |runtime| {
-                runtime.successor_driver_step(organization_id, team_id, job_now()?)
+                runtime.governance_driver_step(organization_id, team_id, job_now()?)
             })
             .await?
         {
@@ -139,16 +161,17 @@ async fn advance_team(
         };
         cancel_runs(state, stepped.cancelled_runs.iter().copied()).await;
         match stepped.step {
-            SuccessorDriverStep::Opened { selection_id } => advanced.opened = Some(selection_id),
-            SuccessorDriverStep::Launch(turns) => {
+            GovernanceDriverStep::LeaderReleased => advanced.leader_released = true,
+            GovernanceDriverStep::Opened(opened) => advanced.opened = Some(opened),
+            GovernanceDriverStep::Launch(turns) => {
                 launch(state, turns, max_claims, &mut advanced).await?;
                 break;
             }
-            SuccessorDriverStep::Decided(outcome) => {
-                advanced.decided = Some(outcome);
+            GovernanceDriverStep::Decided(decided) => {
+                advanced.decided = Some(decided);
                 break;
             }
-            SuccessorDriverStep::Idle(_) => break,
+            GovernanceDriverStep::Idle => break,
         }
     }
     Ok(Ok(advanced))
@@ -299,7 +322,7 @@ async fn due_teams(state: &BackendState) -> Result<Vec<(OrganizationId, Uuid)>, 
     loop {
         let page = state
             .run_driver_catalog(stop, move |runtime| {
-                runtime.successor_driver_teams(after, TEAMS_PER_PAGE)
+                runtime.governance_driver_teams(after, TEAMS_PER_PAGE)
             })
             .await?;
         let full = page.len() == usize::try_from(TEAMS_PER_PAGE).unwrap_or(usize::MAX);
@@ -316,6 +339,11 @@ async fn tick(state: &BackendState, stop: &CancellationToken) {
         return;
     }
     lose(state, false).await;
+    match scan(state).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => debug!(%error, "recall signal scan rejected"),
+        Err(error) => debug!(?error, "recall signal scan failed"),
+    }
     let Ok(mut teams) = due_teams(state).await else {
         return;
     };
@@ -331,15 +359,25 @@ async fn tick(state: &BackendState, stop: &CancellationToken) {
         if stop.is_cancelled() {
             break;
         }
+        // One step per Team per tick, so a Team whose step keeps failing
+        // logs at most one warning per tick.
         match advance_team(state, organization_id, team_id, 1, 1).await {
             Ok(Ok(_)) => {}
-            Ok(Err(error)) => debug!(%team_id, %error, "successor step rejected"),
-            Err(error) => debug!(%team_id, ?error, "successor step failed"),
+            Ok(Err(error)) => debug!(%team_id, %error, "governance step rejected"),
+            Err(error) if stop.is_cancelled() => {
+                debug!(%team_id, ?error, "governance step stopped");
+            }
+            Err(error) => warn!(
+                organization_id = %organization_id.into_uuid(),
+                %team_id,
+                ?error,
+                "governance step failed"
+            ),
         }
     }
 }
 
-/// The 5 s successor-selection ticker. Like the leadership ticker, its
+/// The 5 s governance ticker. Like the leadership ticker, its
 /// first Broker owner check, and so the boot sweep, runs one period after
 /// boot rather than at once.
 pub(crate) fn spawn_org_governance_ticker(

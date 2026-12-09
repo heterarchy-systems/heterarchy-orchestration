@@ -30,7 +30,7 @@ const PROCEEDINGS_SQL: &str = crate::static_sql::StaticSql::dml(
 )
 .as_str();
 const OPINIONS_SQL: &str = crate::static_sql::StaticSql::dml(
-    "SELECT o.participation_id,p.agent_profile_id,o.turn_id,o.opinion,o.recorded_at_ms FROM ops_org_proceeding_opinions AS o JOIN ops_workspace_participations AS p ON p.workspace_id=o.organization_id AND p.participation_id=o.participation_id WHERE o.subject_id=?1 ORDER BY o.participation_id",
+    "SELECT o.participation_id,p.agent_profile_id,o.turn_id,o.opinion,o.recorded_at_ms FROM ops_org_proceeding_opinions AS o JOIN ops_workspace_participations AS p ON p.workspace_id=o.organization_id AND p.participation_id=o.participation_id WHERE o.subject_id=?1 ORDER BY o.recorded_at_ms,o.participation_id",
 )
 .as_str();
 const BALLOT_ACTS_SQL: &str = crate::static_sql::StaticSql::dml(

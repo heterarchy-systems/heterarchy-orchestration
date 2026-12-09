@@ -187,7 +187,7 @@ pub struct OrganizationMotionView {
     pub ballots: Vec<MotionBallotView>,
     /// `None` for a legacy operator motion.
     pub proceedings: Option<RecallProceedingsView>,
-    /// Ordered by participation identity.
+    /// In recording order.
     pub opinions: Vec<RecallOpinionView>,
     /// Ordered by participation identity.
     pub ballot_acts: Vec<RecallBallotActView>,

@@ -1,4 +1,4 @@
-//! The two governance-turn prompts, as pure functions of the Team record
+//! The two successor governance-turn prompts, as pure functions of the Team record
 //! and the turn token. Both ask for Korean text, forbid every tool and
 //! demand only the strict reply the store parses. Operator- and
 //! agent-written text (mission purposes, the candidate's statement) is
@@ -65,7 +65,7 @@ pub struct PromptStatement {
 
 /// `text` as a JSON string whose `<`, `>` and the line and paragraph
 /// separators U+2028 / U+2029 are escaped.
-fn data(text: &str) -> String {
+pub(super) fn data(text: &str) -> String {
     serde_json::Value::String(text.to_owned())
         .to_string()
         .replace('<', "\\u003c")
@@ -116,7 +116,7 @@ fn team_line(team: &PromptTeam) -> String {
     )
 }
 
-const NO_TOOLS: &str =
+pub(super) const NO_TOOLS: &str =
     "Do not use any tool, file, command or web search. Decide from the record in this prompt only.";
 
 /// The prompt of a statement turn addressed to `member_name`.

@@ -1,26 +1,37 @@
 //! Organization governance read models to wire shapes. Pure mapping: every
-//! value comes from the one Operations read of the request.
+//! value comes from the one Operations read of the request, and the names
+//! of the Agent Profiles a recall record names, resolved by the route. A
+//! recall signal's stored facts that do not parse as their closed type
+//! fail the read; they are never passed through.
+
+use std::collections::HashMap;
 
 use heterarchy_orchestration_operations::WorkspaceParticipationId;
 use heterarchy_orchestration_operations::organization::governance::{
     MotionBallotView, MotionParticipant, MotionRosterEntry, OrganizationGovernanceReceipt,
     OrganizationMotionSummary, OrganizationMotionView, OrganizationOwnerDecisionView,
     OrganizationSuccessorSelectionSummary, OrganizationSuccessorSelectionView,
-    OrganizationTeamGovernance, SuccessorSelectionMember, SuccessorStatementView,
+    OrganizationTeamGovernance, RecallBallotActView, RecallOpinionView, RecallProceedingsView,
+    RecallReviewView, RecallSignalView, SuccessorSelectionMember, SuccessorStatementView,
     SuccessorTurnView, successor_policy,
 };
+use heterarchy_orchestration_runtime::RuntimeError;
+use uuid::Uuid;
 
 use super::super::projection::leadership_wire;
 use crate::wire::organization_governance::{
-    OrganizationGovernanceActorWire, OrganizationGovernanceResponse,
-    OrganizationGovernanceTurnWire, OrganizationMotionBallotWire,
+    OrganizationGovernanceActorWire, OrganizationGovernanceNamedActorWire,
+    OrganizationGovernanceResponse, OrganizationGovernanceTurnWire, OrganizationMotionBallotWire,
     OrganizationMotionRosterEntryWire, OrganizationMotionSummaryWire, OrganizationMotionTallyWire,
-    OrganizationMotionWire, OrganizationOwnerDecisionWire, OrganizationSuccessorJudgmentWire,
-    OrganizationSuccessorPolicyWire, OrganizationSuccessorSelectionMemberWire,
-    OrganizationSuccessorSelectionSummaryWire, OrganizationSuccessorSelectionWire,
-    OrganizationSuccessorStatementSectionsWire, OrganizationSuccessorStatementWire,
-    OrganizationSuccessorWaitingWire, OrganizationTeamGovernanceResponse,
-    OrganizationTeamGovernanceWire,
+    OrganizationMotionWire, OrganizationOwnerDecisionWire, OrganizationRecallBallotActWire,
+    OrganizationRecallExclusionWire, OrganizationRecallOpinionWire,
+    OrganizationRecallProceedingsWire, OrganizationRecallReviewWire,
+    OrganizationRecallSignalFactsWire, OrganizationRecallSignalWire,
+    OrganizationSuccessorJudgmentWire, OrganizationSuccessorPolicyWire,
+    OrganizationSuccessorSelectionMemberWire, OrganizationSuccessorSelectionSummaryWire,
+    OrganizationSuccessorSelectionWire, OrganizationSuccessorStatementSectionsWire,
+    OrganizationSuccessorStatementWire, OrganizationSuccessorWaitingWire,
+    OrganizationTeamGovernanceResponse, OrganizationTeamGovernanceWire,
 };
 
 fn label(value: &'static str) -> String {
@@ -51,8 +62,110 @@ fn ballot_wire(ballot: &MotionBallotView) -> OrganizationMotionBallotWire {
     }
 }
 
-pub(super) fn motion_wire(motion: &OrganizationMotionView) -> OrganizationMotionWire {
-    OrganizationMotionWire {
+/// Display names by Agent Profile id.
+pub(super) type ProfileNames = HashMap<Uuid, String>;
+
+/// The Agent Profiles a motion's recall records name.
+pub(super) fn named_profiles(motion: &OrganizationMotionView) -> Vec<Uuid> {
+    let opinions = motion.opinions.iter().map(|opinion| opinion.author);
+    let acts = motion.ballot_acts.iter().map(|act| act.voter);
+    let exclusions = motion.exclusions.iter().map(|exclusion| exclusion.member);
+    opinions
+        .chain(acts)
+        .chain(exclusions)
+        .map(|participant| participant.profile_id.into_uuid())
+        .collect()
+}
+
+fn named_wire(
+    participant: MotionParticipant,
+    names: &ProfileNames,
+) -> OrganizationGovernanceNamedActorWire {
+    let profile_id = participant.profile_id.into_uuid();
+    OrganizationGovernanceNamedActorWire {
+        participation_id: participant.participation_id.into_uuid(),
+        profile_id,
+        display_name: names.get(&profile_id).cloned(),
+    }
+}
+
+fn signal_wire(signal: &RecallSignalView) -> Result<OrganizationRecallSignalWire, RuntimeError> {
+    let facts = signal.facts().map_err(RuntimeError::from)?;
+    Ok(OrganizationRecallSignalWire {
+        signal_id: signal.signal_id,
+        kind: label(signal.kind.as_str()),
+        grounds_key: signal.grounds_key,
+        leader_participation_id: signal.leader_participation_id.into_uuid(),
+        leadership_revision: signal.leadership_revision,
+        facts: OrganizationRecallSignalFactsWire {
+            mission_id: facts.mission_id,
+            disposition_id: facts.disposition_id,
+            plan_id: facts.plan_id,
+            plan_revision: facts.plan_revision,
+            accepted_stars: facts.accepted_stars,
+            total_stars: facts.total_stars,
+            obligations: facts.obligations,
+            plan_started_at_ms: facts.plan_started_at_ms,
+            decided_at_ms: facts.decided_at_ms,
+        },
+        detected_at_ms: signal.detected_at_ms,
+        state: label(signal.state.as_str()),
+        motion_id: signal.motion_id,
+        decision_id: signal.decision_id,
+        close_reason: signal.close_reason.map(|reason| label(reason.as_str())),
+        retry_after_ms: signal.retry_after_ms,
+        closed_at_ms: signal.closed_at_ms,
+    })
+}
+
+fn proceedings_wire(
+    proceedings: &RecallProceedingsView,
+) -> Result<OrganizationRecallProceedingsWire, RuntimeError> {
+    Ok(OrganizationRecallProceedingsWire {
+        origin: label(proceedings.origin.as_str()),
+        signal: proceedings.signal.as_ref().map(signal_wire).transpose()?,
+        owner_grounds: proceedings.owner_grounds.clone(),
+        phase: label(proceedings.phase.as_str()),
+        opinions_deadline_ms: proceedings.opinions_deadline_ms,
+        ballots_deadline_ms: proceedings.ballots_deadline_ms,
+        ballots_started_at_ms: proceedings.ballots_started_at_ms,
+        void_cause: proceedings.void_cause.map(|cause| label(cause.as_str())),
+    })
+}
+
+fn opinion_wire(
+    opinion: &RecallOpinionView,
+    names: &ProfileNames,
+) -> OrganizationRecallOpinionWire {
+    OrganizationRecallOpinionWire {
+        author: named_wire(opinion.author, names),
+        turn_id: opinion.turn_id,
+        opinion: opinion.opinion.clone(),
+        recorded_at_ms: opinion.recorded_at_ms,
+    }
+}
+
+fn ballot_act_wire(
+    act: &RecallBallotActView,
+    names: &ProfileNames,
+) -> OrganizationRecallBallotActWire {
+    OrganizationRecallBallotActWire {
+        voter: named_wire(act.voter, names),
+        turn_id: act.turn_id,
+        kind: label(act.kind.as_str()),
+        reason: act.reason.clone(),
+        invalid_code: act.invalid_code.map(|code| label(code.as_str())),
+        recorded_at_ms: act.recorded_at_ms,
+    }
+}
+
+/// The motion with its recall proceedings; `names` are the display names
+/// of `named_profiles(motion)`.
+pub(super) fn motion_wire(
+    motion: &OrganizationMotionView,
+    names: &ProfileNames,
+) -> Result<OrganizationMotionWire, RuntimeError> {
+    Ok(OrganizationMotionWire {
         motion_id: motion.motion_id,
         organization_id: motion.organization_id.into_uuid(),
         team_id: motion.team_id,
@@ -90,7 +203,32 @@ pub(super) fn motion_wire(motion: &OrganizationMotionView) -> OrganizationMotion
         }),
         roster: motion.roster.iter().map(roster_wire).collect(),
         ballots: motion.ballots.iter().map(ballot_wire).collect(),
-    }
+        proceedings: motion
+            .proceedings
+            .as_ref()
+            .map(proceedings_wire)
+            .transpose()?,
+        opinions: motion
+            .opinions
+            .iter()
+            .map(|opinion| opinion_wire(opinion, names))
+            .collect(),
+        ballot_acts: motion
+            .ballot_acts
+            .iter()
+            .map(|act| ballot_act_wire(act, names))
+            .collect(),
+        exclusions: motion
+            .exclusions
+            .iter()
+            .map(|exclusion| OrganizationRecallExclusionWire {
+                member: named_wire(exclusion.member, names),
+                reason: label(exclusion.reason.as_str()),
+            })
+            .collect(),
+        turns: motion.turns.iter().map(turn_wire).collect(),
+        invalid_count: motion.invalid_count,
+    })
 }
 
 fn summary_wire(summary: &OrganizationMotionSummary) -> OrganizationMotionSummaryWire {
@@ -109,18 +247,31 @@ fn summary_wire(summary: &OrganizationMotionSummary) -> OrganizationMotionSummar
 
 pub(super) fn governance_response(
     receipt: &OrganizationGovernanceReceipt,
-) -> OrganizationGovernanceResponse {
-    OrganizationGovernanceResponse {
-        motion: motion_wire(&receipt.motion),
+    names: &ProfileNames,
+) -> Result<OrganizationGovernanceResponse, RuntimeError> {
+    Ok(OrganizationGovernanceResponse {
+        motion: motion_wire(&receipt.motion, names)?,
         leadership: leadership_wire(&receipt.leadership),
         replayed: receipt.replayed,
-    }
+    })
+}
+
+fn review_wire(review: &RecallReviewView) -> Result<OrganizationRecallReviewWire, RuntimeError> {
+    Ok(OrganizationRecallReviewWire {
+        decision_id: review.decision_id,
+        cause: label(review.cause.as_str()),
+        leader_participation_id: review.leader_participation_id.into_uuid(),
+        leadership_revision: review.leadership_revision,
+        signal: signal_wire(&review.signal)?,
+        prior_motion_id: review.prior_motion_id,
+        prior_decision_id: review.prior_decision_id,
+    })
 }
 
 pub(super) fn team_governance_response(
     governance: &OrganizationTeamGovernance,
-) -> OrganizationTeamGovernanceResponse {
-    OrganizationTeamGovernanceResponse {
+) -> Result<OrganizationTeamGovernanceResponse, RuntimeError> {
+    Ok(OrganizationTeamGovernanceResponse {
         team_id: governance.team_id,
         leadership: leadership_wire(&governance.leadership),
         governance: OrganizationTeamGovernanceWire {
@@ -146,6 +297,16 @@ pub(super) fn team_governance_response(
                 max_stars: successor_policy::MAX_OBLIGATION_STARS,
                 min_members_for_leader: successor_policy::MIN_MEMBERS_FOR_LEADER,
             },
+            owner_review: governance
+                .owner_review
+                .as_ref()
+                .map(review_wire)
+                .transpose()?,
+            pending_signals: governance
+                .pending_signals
+                .iter()
+                .map(signal_wire)
+                .collect::<Result<_, _>>()?,
         },
         motions: governance.motions.iter().map(summary_wire).collect(),
         selections: governance
@@ -153,7 +314,7 @@ pub(super) fn team_governance_response(
             .iter()
             .map(selection_summary_wire)
             .collect(),
-    }
+    })
 }
 
 fn actor_wire(actor: MotionParticipant) -> OrganizationGovernanceActorWire {

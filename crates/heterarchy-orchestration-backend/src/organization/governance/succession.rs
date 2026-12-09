@@ -1,8 +1,8 @@
 //! Successor selection routes of one Organization Team. Selections are
-//! opened, run and decided by the system: `advance` only runs the steps
-//! that are due now (it carries no result and cannot create or alter an
-//! act); the owner answers an OPEN owner decision; the read shows one
-//! selection with its members, statements, judgments and governance turns.
+//! opened, run and decided by the system (see `advance`); the owner
+//! answers an OPEN owner decision, a recall review included; the read
+//! shows one selection with its members, statements, judgments and
+//! governance turns.
 
 use axum::{
     Json, Router,
@@ -17,22 +17,16 @@ use heterarchy_orchestration_operations::organization::governance::{
 };
 
 use super::super::mission::trusted_now;
-use super::super::{OrganizationReply, observed_at, project, reply};
+use super::super::{OrganizationReply, project, reply};
 use super::{PREFIX, Scope, projection};
-use crate::org_governance_driver::advance_tracked;
 use crate::wire::organization_governance::{
     OrganizationOwnerDecisionResolveRequest, OrganizationOwnerDecisionResolveResponse,
-    OrganizationSuccessorAdvanceRequest, OrganizationSuccessorAdvanceResponse,
-    OrganizationSuccessorAdvanceWire, OrganizationSuccessorSelectionReadResponse,
+    OrganizationSuccessorSelectionReadResponse,
 };
 use crate::{ApiError, BackendState, canonical_uuid};
 
 pub(super) fn routes() -> Router<BackendState> {
     Router::new()
-        .route(
-            &format!("{PREFIX}/successor-selections/advance"),
-            post(advance),
-        )
         .route(
             &format!("{PREFIX}/successor-selections/{{selection_id}}"),
             get(read),
@@ -41,44 +35,6 @@ pub(super) fn routes() -> Router<BackendState> {
             &format!("{PREFIX}/owner-decisions/{{decision_id}}/resolve"),
             post(resolve),
         )
-}
-
-async fn advance(
-    State(state): State<BackendState>,
-    Path((organization, team)): Path<(String, String)>,
-    Extension(principal): Extension<AuthenticatedPrincipal>,
-    Json(body): Json<OrganizationSuccessorAdvanceRequest>,
-) -> Result<OrganizationReply<OrganizationSuccessorAdvanceResponse>, ApiError> {
-    let scope = Scope::new(&organization, &team)?;
-    let request_id = canonical_uuid(&body.request_id)?;
-    state.run_operator_mutation(principal, |_| Ok(())).await?;
-    let advanced = match advance_tracked(&state, scope.organization, scope.team).await? {
-        Ok(advanced) => advanced,
-        Err(error) => return Ok(OrganizationReply::Rejected(error)),
-    };
-    let now = observed_at()?;
-    let outcome = state
-        .run_catalog(move |runtime| {
-            project(
-                runtime.organization_team_governance(scope.organization, scope.team, now),
-                |governance| {
-                    Ok(OrganizationSuccessorAdvanceResponse {
-                        advance: OrganizationSuccessorAdvanceWire {
-                            request_id,
-                            opened_selection_id: advanced.opened,
-                            launched_turn_ids: advanced.launched,
-                            skipped_turn_ids: advanced.skipped,
-                            decided_outcome: advanced
-                                .decided
-                                .map(|outcome| outcome.as_str().to_owned()),
-                        },
-                        governance: projection::team_governance_response(&governance),
-                    })
-                },
-            )
-        })
-        .await?;
-    Ok(reply(StatusCode::OK, outcome))
 }
 
 async fn resolve(

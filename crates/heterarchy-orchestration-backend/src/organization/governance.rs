@@ -1,12 +1,18 @@
-//! Organization Team governance internal HTTP routes: recall motions and
-//! the read of the system-run successor selection (`succession`).
+//! Organization Team governance internal HTTP routes: the owner's recall
+//! request, the reads of a Team's governance and of one motion with its
+//! agents' proceedings, `advance`, and the system-run successor selection
+//! (`succession`).
 //!
-//! Local operator only. Each POST maps one body onto one Operations command
-//! executed in a single transaction with the trusted server clock; the body
-//! of every POST is the motion, the Team leadership read in the same
-//! transaction, and the replay flag. Malformed identities fail with
-//! `INVALID_IDENTITY`, unknown enum labels with `INVALID_INPUT`, both before
-//! any catalog work.
+//! Local operator only. `recalls/open` maps one body onto one Operations
+//! command executed in a single transaction with the trusted server clock;
+//! its body is the motion, the Team leadership read in the same
+//! transaction, and the replay flag. Every read response is assembled from
+//! one Operations read. `advance` only runs the Team's due driver steps
+//! (release, signals, recall, selection) after the global signal scan; it
+//! carries no result and cannot create or alter an act. Turn claims, turn
+//! records and the signal scan are never exposed. Malformed identities
+//! fail with `INVALID_IDENTITY`, unknown enum labels with `INVALID_INPUT`,
+//! both before any catalog work.
 
 mod projection;
 mod succession;
@@ -21,13 +27,23 @@ use forge_domain::AuthenticatedPrincipal;
 use heterarchy_orchestration_operations::organization::OrganizationId;
 use heterarchy_orchestration_operations::organization::governance::{
     OrganizationGovernanceCommand, OrganizationGovernanceRejection, OrganizationGovernanceRequest,
+    OrganizationMotionView,
 };
+use heterarchy_orchestration_runtime::organization::succession::{
+    GovernanceDecided, GovernanceOpened,
+};
+use heterarchy_orchestration_runtime::{OrchestrationRuntime, RuntimeError};
 use uuid::Uuid;
 
 use super::mission::trusted_now;
 use super::{OrganizationReply, observed_at, organization_path, project, reply};
+use crate::org_governance_driver::advance_tracked;
+use crate::teams::scoped::resolve_profile_names;
 use crate::wire::organization_governance::{
-    OrganizationGovernanceResponse, OrganizationMotionReadResponse, OrganizationRecallOpenRequest,
+    OrganizationGovernanceAdvanceRequest, OrganizationGovernanceAdvanceResponse,
+    OrganizationGovernanceAdvanceWire, OrganizationGovernanceDecidedWire,
+    OrganizationGovernanceOpenedWire, OrganizationGovernanceResponse,
+    OrganizationMotionReadResponse, OrganizationRecallOpenRequest,
     OrganizationTeamGovernanceResponse,
 };
 use crate::{ApiError, BackendState, canonical_uuid};
@@ -39,6 +55,7 @@ pub(super) fn routes() -> Router<BackendState> {
     Router::new()
         .route(PREFIX, get(team_governance))
         .route(&path("/recalls/open"), post(open_recall))
+        .route(&path("/advance"), post(advance))
         .route(&path("/motions/{motion_id}"), get(read))
         .merge(succession::routes())
 }
@@ -127,6 +144,14 @@ impl Scope {
     }
 }
 
+/// The display names of the Agent Profiles a motion's recall records name.
+fn motion_names(
+    runtime: &OrchestrationRuntime,
+    motion: &OrganizationMotionView,
+) -> Result<projection::ProfileNames, RuntimeError> {
+    resolve_profile_names(runtime, projection::named_profiles(motion))
+}
+
 async fn execute(
     state: BackendState,
     principal: AuthenticatedPrincipal,
@@ -137,7 +162,10 @@ async fn execute(
         .run_operator_mutation(principal, move |runtime| {
             project(
                 runtime.execute_organization_governance(&request, trusted_now),
-                |receipt| Ok(projection::governance_response(&receipt)),
+                |receipt| {
+                    let names = motion_names(runtime, &receipt.motion)?;
+                    projection::governance_response(&receipt, &names)
+                },
             )
         })
         .await?;
@@ -155,7 +183,7 @@ async fn open_recall(
         canonical_uuid(&body.motion_id)?,
         OrganizationGovernanceCommand::OpenRecall {
             expected_leadership_revision: body.expected_leadership_revision,
-            grounds: None,
+            grounds: body.grounds,
         },
     );
     execute(state, principal, StatusCode::CREATED, request).await
@@ -173,7 +201,7 @@ async fn team_governance(
             runtime.require_operator(principal)?;
             project(
                 runtime.organization_team_governance(scope.organization, scope.team, now),
-                |governance| Ok(projection::team_governance_response(&governance)),
+                |governance| projection::team_governance_response(&governance),
             )
         })
         .await?;
@@ -193,8 +221,74 @@ async fn read(
             project(
                 runtime.organization_motion(scope.organization, scope.team, motion_id),
                 |motion| {
+                    let names = motion_names(runtime, &motion)?;
                     Ok(OrganizationMotionReadResponse {
-                        motion: projection::motion_wire(&motion),
+                        motion: projection::motion_wire(&motion, &names)?,
+                    })
+                },
+            )
+        })
+        .await?;
+    Ok(reply(StatusCode::OK, outcome))
+}
+
+fn opened_wire(opened: GovernanceOpened) -> OrganizationGovernanceOpenedWire {
+    let (kind, id) = match opened {
+        GovernanceOpened::Recall { motion_id } => ("RECALL", motion_id),
+        GovernanceOpened::SuccessorSelection { selection_id } => {
+            ("SUCCESSOR_SELECTION", selection_id)
+        }
+        GovernanceOpened::OwnerDecision { decision_id } => ("OWNER_DECISION", decision_id),
+    };
+    OrganizationGovernanceOpenedWire {
+        kind: kind.to_owned(),
+        id,
+    }
+}
+
+fn decided_wire(decided: GovernanceDecided) -> OrganizationGovernanceDecidedWire {
+    let (kind, outcome) = match decided {
+        GovernanceDecided::Recall(outcome) => ("RECALL", outcome.as_str()),
+        GovernanceDecided::SuccessorSelection(outcome) => ("SUCCESSOR_SELECTION", outcome.as_str()),
+    };
+    OrganizationGovernanceDecidedWire {
+        kind: kind.to_owned(),
+        outcome: outcome.to_owned(),
+    }
+}
+
+/// Run the Team's due governance steps now: the global signal scan, then
+/// the Team's steps in the contract's order. The response carries what
+/// they did and the Team governance read after them.
+async fn advance(
+    State(state): State<BackendState>,
+    Path((organization, team)): Path<(String, String)>,
+    Extension(principal): Extension<AuthenticatedPrincipal>,
+    Json(body): Json<OrganizationGovernanceAdvanceRequest>,
+) -> Result<OrganizationReply<OrganizationGovernanceAdvanceResponse>, ApiError> {
+    let scope = Scope::new(&organization, &team)?;
+    let request_id = canonical_uuid(&body.request_id)?;
+    state.run_operator_mutation(principal, |_| Ok(())).await?;
+    let advanced = match advance_tracked(&state, scope.organization, scope.team).await? {
+        Ok(advanced) => advanced,
+        Err(error) => return Ok(OrganizationReply::Rejected(error)),
+    };
+    let now = observed_at()?;
+    let outcome = state
+        .run_catalog(move |runtime| {
+            project(
+                runtime.organization_team_governance(scope.organization, scope.team, now),
+                |governance| {
+                    Ok(OrganizationGovernanceAdvanceResponse {
+                        advance: OrganizationGovernanceAdvanceWire {
+                            request_id,
+                            leader_released: advanced.leader_released,
+                            opened: advanced.opened.map(opened_wire),
+                            launched_turn_ids: advanced.launched,
+                            skipped_turn_ids: advanced.skipped,
+                            decided: advanced.decided.map(decided_wire),
+                        },
+                        governance: projection::team_governance_response(&governance)?,
                     })
                 },
             )

@@ -93,9 +93,9 @@ pub use heterarchy_orchestration_policy::organization_governance::recall as reca
 /// The successor qualification thresholds, for reads that show them.
 pub use heterarchy_orchestration_policy::organization_governance::succession as successor_policy;
 pub use recall::{
-    LeaderRelease, RecallActKind, RecallBallotActView, RecallDecision, RecallExclusionReason,
-    RecallExclusionView, RecallInvalidCode, RecallOpinionView, RecallOrigin, RecallPhase,
-    RecallPlan, RecallProceedingsView, RecallReviewCause, RecallReviewView,
+    LeaderRelease, PoorMissionResultFacts, RecallActKind, RecallBallotActView, RecallDecision,
+    RecallExclusionReason, RecallExclusionView, RecallInvalidCode, RecallOpinionView, RecallOrigin,
+    RecallPhase, RecallPlan, RecallProceedingsView, RecallReviewCause, RecallReviewView,
     RecallSignalCloseReason, RecallSignalKind, RecallSignalState, RecallSignalStep,
     RecallSignalView, RecallVoidCause,
 };

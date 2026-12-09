@@ -14,7 +14,7 @@ use heterarchy_orchestration_operations::organization::mission::{
     EvaluateMissionDisposition, MissionObligationInput, MissionVerdictInput,
     OrganizationMissionCommand, PublishMissionPlan, RecordMissionSubmission, RecordMissionVerdict,
 };
-use heterarchy_orchestration_runtime::organization::succession::SuccessorDriverStep;
+use heterarchy_orchestration_runtime::organization::succession::GovernanceDriverStep;
 use hyper::StatusCode;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -24,7 +24,7 @@ use uuid::Uuid;
 use super::harness::TestResult;
 use heterarchy_orchestration_sessions::CliEngine;
 
-use super::{AGY, GOVERNANCE_KEYS, Governed, assert_keys, assert_rejected, leader_leaves, now_ms};
+use super::{AGY, Governed, assert_keys, assert_rejected, leader_leaves, now_ms};
 
 const PROBE_REPLIES: &str = include_str!(
     "../../../heterarchy-orchestration-runtime/src/organization/succession/probe_replies.json"
@@ -88,7 +88,7 @@ impl StubRunner {
     }
 }
 
-async fn read_body(socket: &mut TcpStream) -> std::io::Result<(String, Value)> {
+pub(super) async fn read_body(socket: &mut TcpStream) -> std::io::Result<(String, Value)> {
     let mut buf = Vec::new();
     let mut chunk = vec![0_u8; 16_384];
     loop {
@@ -114,7 +114,7 @@ async fn read_body(socket: &mut TcpStream) -> std::io::Result<(String, Value)> {
 }
 
 /// The text between `open` and `close` after the first `open`.
-fn between<'a>(text: &'a str, open: &str, close: char) -> &'a str {
+pub(super) fn between<'a>(text: &'a str, open: &str, close: char) -> &'a str {
     text.split_once(open)
         .and_then(|(_, rest)| rest.split(close).next())
         .unwrap_or_default()
@@ -183,7 +183,7 @@ fn completed(request: &Value, (probe_token, reply): &(Value, Value), token: &str
 
 impl Governed {
     /// One DECIDED Mission at `at` whose obligations `member` delivered.
-    fn history(
+    pub(super) fn history(
         &self,
         at: i64,
         member: usize,
@@ -246,34 +246,19 @@ impl Governed {
         Ok(())
     }
 
-    /// Member 1 qualifies (six accepted, two of five stars) on the two
-    /// Missions the probe statements cite; then member 0 leaves.
+    /// Member 1 qualifies; then member 0 leaves.
     async fn qualified_and_recalled(&self) -> TestResult {
-        let at = now_ms()? - 2 * 3_600_000;
-        self.history(at, 1, M1, &[(O1, 5), (O2, 5)])?;
-        let small = [(O3, 1), (Uuid::now_v7(), 1), (Uuid::now_v7(), 1)];
-        self.history(at + 60_000, 1, M2, &small)?;
+        self.qualified()?;
         leader_leaves(self).await
     }
 
-    async fn advance(&self) -> TestResult<Value> {
-        let path = self.path("/successor-selections/advance");
-        let body = json!({ "requestId": Uuid::now_v7() });
-        let (status, advanced) = self.send("POST", &path, Some(&body)).await?;
-        assert_eq!(status, StatusCode::OK, "{advanced}");
-        assert_keys(&advanced, &["advance", "governance"]);
-        assert_keys(
-            &advanced["advance"],
-            &[
-                "requestId",
-                "openedSelectionId",
-                "launchedTurnIds",
-                "skippedTurnIds",
-                "decidedOutcome",
-            ],
-        );
-        assert_keys(&advanced["governance"]["governance"], &GOVERNANCE_KEYS);
-        Ok(advanced)
+    /// Member 1 qualifies (six accepted, two of five stars) on the two
+    /// Missions the probe statements cite, two hours ago.
+    pub(super) fn qualified(&self) -> TestResult {
+        let at = now_ms()? - 2 * 3_600_000;
+        self.history(at, 1, M1, &[(O1, 5), (O2, 5)])?;
+        let small = [(O3, 1), (Uuid::now_v7(), 1), (Uuid::now_v7(), 1)];
+        self.history(at + 60_000, 1, M2, &small)
     }
 
     /// Advance until the first selection is CLOSED; returns its full read.
@@ -394,15 +379,12 @@ async fn a_verifier_run_that_fails_twice_is_not_tried_a_third_time() -> TestResu
     let deadline = selection["verificationDeadlineMs"]
         .as_i64()
         .ok_or("deadline")?;
-    let step = governed.runtime().successor_driver_step(
+    let step = governed.runtime().governance_driver_step(
         governed.organization,
         governed.team,
         TimestampMillis::new(deadline)?,
     )??;
-    assert!(
-        matches!(step.step, SuccessorDriverStep::Idle(_)),
-        "{step:?}"
-    );
+    assert!(matches!(step.step, GovernanceDriverStep::Idle), "{step:?}");
     assert_eq!(stub.seen("verdict"), 2);
     let (status, team) = governed.send("GET", &governed.path(""), None).await?;
     assert_eq!(status, StatusCode::OK, "{team}");

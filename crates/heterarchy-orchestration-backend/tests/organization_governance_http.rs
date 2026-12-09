@@ -1,15 +1,13 @@
 //! Organization governance HTTP contract: the wire shape of every governance
-//! route and the main failure codes, walking recall -> RECALLED, and the
+//! route and the main failure codes, the owner's recall request, and the
 //! successor standing the system-run selection reads. No route opens, runs
-//! or decides a successor selection by itself: `advance` only runs the due
-//! steps (see `succession`).
+//! or decides a recall or a successor selection by itself: `advance` only
+//! runs the due steps (see `recall` and `succession`). The host runs no
+//! governance ticker, so every step is one a test drives.
 //!
-//! The decision window is 5 minutes of the trusted server clock, and the
-//! routes take no clock override. The test reaches deadlines through the
-//! existing clock parameter of the Runtime facade instead: the Organization,
-//! its Team, the merit seat and one closed Mission are recorded hours in the
-//! past, and the recall is opened and voted 6 minutes in the past so that the
-//! HTTP close finds its deadline passed.
+//! The routes take no clock override. The Organization, its Team, the merit
+//! seat and one closed Mission are recorded hours in the past through the
+//! clock parameter of the Runtime facade.
 
 #[path = "organization_http/harness.rs"]
 #[expect(
@@ -17,6 +15,8 @@
     reason = "shared harness; this file does not need the worktree"
 )]
 mod harness;
+#[path = "organization_governance_http/recall.rs"]
+mod recall;
 #[path = "organization_governance_http/succession.rs"]
 mod succession;
 
@@ -45,7 +45,7 @@ use uuid::Uuid;
 const MODEL: &str = "gemini-4-hydrogen";
 const NOOP_CLI_PY: &str = "print('noop')\n";
 
-const MOTION_KEYS: [&str; 26] = [
+const MOTION_KEYS: [&str; 32] = [
     "motionId",
     "organizationId",
     "teamId",
@@ -72,6 +72,12 @@ const MOTION_KEYS: [&str; 26] = [
     "tally",
     "roster",
     "ballots",
+    "proceedings",
+    "opinions",
+    "ballotActs",
+    "exclusions",
+    "turns",
+    "invalidCount",
 ];
 const ROSTER_KEYS: [&str; 9] = [
     "participationId",
@@ -102,7 +108,7 @@ const SUMMARY_KEYS: [&str; 9] = [
     "closedAtMs",
     "lockoutUntilMs",
 ];
-const GOVERNANCE_KEYS: [&str; 7] = [
+const GOVERNANCE_KEYS: [&str; 9] = [
     "openMotion",
     "recallLockedUntilMs",
     "openSelection",
@@ -110,6 +116,8 @@ const GOVERNANCE_KEYS: [&str; 7] = [
     "successorStanding",
     "successorWaiting",
     "successorPolicy",
+    "ownerReview",
+    "pendingSignals",
 ];
 const LEADERSHIP_KEYS: [&str; 6] = [
     "state",
@@ -206,7 +214,8 @@ impl Governed {
         preferences: [Preference; 4],
     ) -> TestResult<Self> {
         let host =
-            TestHost::start_with_runner("organization-governance", NOOP_CLI_PY, runner).await?;
+            TestHost::start_with_runner("organization-governance", NOOP_CLI_PY, runner, false)
+                .await?;
         let base = now_ms()? - 3 * 3_600_000;
         let organization = OrganizationId::from_uuid(Uuid::now_v7())?;
         let orchestrator_profile = governed_profile(&host.runtime, "orchestrator", AGY)?;
@@ -433,6 +442,34 @@ impl Governed {
         send_json_request(self.host.address, method, path, &self.host.bearer, body).await
     }
 
+    /// `POST …/advance`: run the due steps now; checks the response shape.
+    async fn advance(&self) -> TestResult<Value> {
+        let path = self.path("/advance");
+        let body = json!({ "requestId": Uuid::now_v7() });
+        let (status, advanced) = self.send("POST", &path, Some(&body)).await?;
+        assert_eq!(status, StatusCode::OK, "{advanced}");
+        assert_keys(&advanced, &["advance", "governance"]);
+        assert_keys(
+            &advanced["advance"],
+            &[
+                "requestId",
+                "leaderReleased",
+                "opened",
+                "launchedTurnIds",
+                "skippedTurnIds",
+                "decided",
+            ],
+        );
+        assert_eq!(advanced["advance"]["requestId"], body["requestId"]);
+        for (key, keys) in [("opened", ["kind", "id"]), ("decided", ["kind", "outcome"])] {
+            if !advanced["advance"][key].is_null() {
+                assert_keys(&advanced["advance"][key], &keys);
+            }
+        }
+        assert_keys(&advanced["governance"]["governance"], &GOVERNANCE_KEYS);
+        Ok(advanced)
+    }
+
     /// POST that must succeed with the governance response shape.
     async fn ok(&self, path: &str, body: &Value, expected: StatusCode) -> TestResult<Value> {
         let (status, response) = self.send("POST", path, Some(body)).await?;
@@ -491,7 +528,8 @@ async fn leader_leaves(governed: &Governed) -> TestResult {
             &json!({
                 "requestId": Uuid::now_v7(),
                 "motionId": Uuid::now_v7(),
-                "expectedLeadershipRevision": 0
+                "expectedLeadershipRevision": 0,
+                "grounds": null
             }),
             StatusCode::UNPROCESSABLE_ENTITY,
             "INVALID_INPUT",
@@ -519,7 +557,8 @@ async fn leader_leaves(governed: &Governed) -> TestResult {
             &json!({
                 "requestId": Uuid::now_v7(),
                 "motionId": Uuid::now_v7(),
-                "expectedLeadershipRevision": 3
+                "expectedLeadershipRevision": 3,
+                "grounds": null
             }),
             StatusCode::CONFLICT,
             "RECALL_NOT_APPLICABLE",
@@ -563,12 +602,14 @@ async fn governance_routes_walk_recall_and_read_the_successor_standing() -> Test
     let missing = governed.path(&format!("/successor-selections/{}", Uuid::now_v7()));
     let (status, body) = governed.send("GET", &missing, None).await?;
     assert_rejected(status, &body, StatusCode::NOT_FOUND, "SELECTION_NOT_FOUND");
-    // The operator routes that opened, stated, judged or decided are gone.
+    // The operator routes that opened, stated, judged or decided are gone,
+    // and so is the successor-only advance (`advance` replaced it).
     let body = json!({ "requestId": Uuid::now_v7() });
     for suffix in [
         "/successor-selections/open".to_owned(),
         format!("/successor-selections/{}/decide", Uuid::now_v7()),
         "/successor-elections/open".to_owned(),
+        "/successor-selections/advance".to_owned(),
     ] {
         let (status, _) = governed
             .send("POST", &governed.path(&suffix), Some(&body))
@@ -584,6 +625,74 @@ async fn governance_routes_walk_recall_and_read_the_successor_standing() -> Test
     governed.host.shutdown().await
 }
 
+/// The only leadership change the system makes by itself: a led Team of
+/// three that loses a member has its leader released by the next
+/// `advance`, which then runs the rest of the step and opens nothing.
+#[tokio::test]
+async fn advance_releases_the_leader_of_a_team_that_falls_below_three() -> TestResult {
+    let governed = Governed::start(None).await?;
+    let remove = |index: usize, expected_team_revision: u64| -> TestResult<u64> {
+        let receipt = governed.runtime().remove_organization_team_member(
+            &RemoveOrganizationTeamMemberCommand {
+                request_id: Uuid::now_v7(),
+                organization_id: governed.organization,
+                team_id: governed.team,
+                expected_team_revision,
+                participation_id: governed.members[index],
+                observed_at: TimestampMillis::new(now_ms()? - 60_000)?,
+            },
+        )??;
+        Ok(receipt.team.team().revision())
+    };
+    let leader = governed.member(0);
+    let revision = remove(3, governed.team_revision)?;
+    let kept = governed.advance().await?;
+    assert_eq!(kept["advance"]["leaderReleased"], json!(false), "{kept}");
+    assert_eq!(kept["governance"]["leadership"]["state"], json!("ACTIVE"));
+    assert_eq!(
+        kept["governance"]["leadership"]["leaderParticipationId"],
+        leader
+    );
+
+    remove(2, revision)?;
+    let released = governed.advance().await?;
+    let advance = &released["advance"];
+    assert_eq!(advance["leaderReleased"], json!(true), "{released}");
+    // The step went on past the release in the same call and found
+    // nothing to open, launch or decide for a Team of two.
+    assert_eq!(advance["opened"], Value::Null);
+    assert_eq!(advance["launchedTurnIds"], json!([]));
+    assert_eq!(advance["skippedTurnIds"], json!([]));
+    assert_eq!(advance["decided"], Value::Null);
+    let team = &released["governance"];
+    assert_keys(&team["leadership"], &LEADERSHIP_KEYS);
+    assert_eq!(team["leadership"]["state"], json!("LEADERLESS"));
+    assert_eq!(team["leadership"]["basis"], json!("VACATED"));
+    assert_eq!(team["leadership"]["leaderParticipationId"], Value::Null);
+    assert_eq!(
+        team["governance"]["successorStanding"],
+        json!("TEAM_TOO_SMALL")
+    );
+    assert_eq!(team["governance"]["openSelection"], Value::Null);
+    assert_eq!(team["governance"]["ownerDecision"], Value::Null);
+    assert_eq!(team["selections"], json!([]));
+
+    let again = governed.advance().await?;
+    assert_eq!(
+        again["advance"],
+        json!({
+            "requestId": again["advance"]["requestId"],
+            "leaderReleased": false,
+            "opened": null,
+            "launchedTurnIds": [],
+            "skippedTurnIds": [],
+            "decided": null,
+        })
+    );
+    assert_eq!(again["governance"]["leadership"], team["leadership"]);
+    governed.host.shutdown().await
+}
+
 /// The owner asks the Team to vote over HTTP: one motion at a time; the
 /// ballot and close routes are gone.
 #[tokio::test]
@@ -593,9 +702,23 @@ async fn recall_routes_open_one_motion_and_record_no_operator_ballot() -> TestRe
         json!({
             "requestId": Uuid::now_v7(),
             "motionId": Uuid::now_v7(),
-            "expectedLeadershipRevision": revision
+            "expectedLeadershipRevision": revision,
+            "grounds": null
         })
     };
+    // The `grounds` key is required, even as `null`.
+    let (status, _) = governed
+        .send(
+            "POST",
+            &governed.path("/recalls/open"),
+            Some(&json!({
+                "requestId": Uuid::now_v7(),
+                "motionId": Uuid::now_v7(),
+                "expectedLeadershipRevision": 2
+            })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     let opened = governed
         .ok(
             &governed.path("/recalls/open"),

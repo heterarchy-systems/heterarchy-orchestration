@@ -403,10 +403,14 @@ pub(super) fn team_governance(
     // superseded on the next driver step and refused to the owner until
     // then.
     let owner_decision = open_owner_decision(connection, organization_id, team_id)?;
+    // A RECALL_REVIEW decision and its review row are written together;
+    // one without the other is a corrupt store, never an absent review.
     let owner_review = match owner_decision {
-        Some(decision) if decision.kind == OwnerDecisionKind::RecallReview => {
-            recall::review(connection, decision.decision_id)?
-        }
+        Some(decision) if decision.kind == OwnerDecisionKind::RecallReview => Some(
+            recall::review(connection, decision.decision_id)?.ok_or(OperationsError::Corrupt(
+                "organization recall review: OPEN RECALL_REVIEW decision without its review",
+            ))?,
+        ),
         _ => None,
     };
     let pending_signals = recall::pending_signals(connection, organization_id, team_id)?;

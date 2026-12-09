@@ -1,8 +1,10 @@
-//! The successor-selection driver's runtime half: one durable step of a
-//! Team, and the governance-turn executor around the Operations store.
+//! The governance driver's runtime half: the recall signal scan, one
+//! durable step of a Team (the small-team release, the recall signal step,
+//! the recall proceedings, then the successor selection), and the
+//! governance-turn executor around the Operations store.
 //!
-//! A turn runs in three parts so that the runner call, which may last
-//! `TURN_TIMEOUT_MS`, holds nothing: `prepare_governance_turn` resolves the
+//! A turn runs in three parts so that the runner call, which may last its
+//! kind's timeout (`TurnSubjectKind::timeout_ms`), holds nothing: `prepare_governance_turn` resolves the
 //! actor's Profile and `ExecutionPreference`, applies the gates (Profile
 //! lifecycle, retired or excluded model, engine/model compatibility,
 //! provider enabled) and either skips the PENDING turn or claims it and
@@ -15,6 +17,7 @@
 //! its turn instead of using an attempt.
 
 mod prompts;
+mod recall_prompts;
 mod runner;
 #[cfg(test)]
 mod tests;
@@ -24,9 +27,9 @@ use std::path::Path;
 
 use forge_domain::TimestampMillis;
 use heterarchy_orchestration_operations::organization::governance::{
-    ClaimOutcome, DispatchedTurn, OwnerDecisionReceipt, PendingTurn, ResolveOwnerDecisionRequest,
-    SelectionOutcome, SuccessorStanding, SuccessorStep, TurnDispatch, TurnFailure, TurnRecorded,
-    TurnScope, TurnSubjectKind, governance_prompt_digest,
+    ClaimOutcome, DispatchedTurn, MotionOutcome, OwnerDecisionReceipt, PendingTurn, RecallOrigin,
+    RecallSignalStep, ResolveOwnerDecisionRequest, SelectionOutcome, SuccessorStep, TurnDispatch,
+    TurnFailure, TurnRecorded, TurnScope, TurnSubjectKind, governance_prompt_digest,
 };
 use heterarchy_orchestration_operations::organization::{
     OrganizationError, OrganizationId, OrganizationTeamStaffingRead,
@@ -34,7 +37,7 @@ use heterarchy_orchestration_operations::organization::{
 use heterarchy_orchestration_operations::{OperationsCatalog, OperationsError};
 use heterarchy_orchestration_policy::organization_governance::is_model_excluded_in_set;
 use heterarchy_orchestration_policy::organization_governance::succession::{
-    MAX_OBLIGATION_STARS, MAX_TURNS_IN_FLIGHT, TURN_TIMEOUT_MS,
+    MAX_OBLIGATION_STARS, MAX_TURNS_IN_FLIGHT,
 };
 use heterarchy_orchestration_sessions::{
     AgentProfile, AgentProfileCatalog, AgentProfileLifecycleState, CliEngine, is_retired_model_id,
@@ -55,30 +58,57 @@ pub use prompts::{
     PROMPT_MISSIONS, PromptMission, PromptObligation, PromptStatement, PromptTeam,
     TOKEN_PLACEHOLDER, statement_prompt, verifier_prompt,
 };
+pub use recall_prompts::{
+    PromptGrounds, PromptOpinion, PromptRecall, ballot_prompt, opinion_prompt,
+};
 pub use runner::{
     TurnRunResult, cancel_governance_run, governance_run_id, run_governance_turn, turn_run_result,
 };
 
 /// One driver step of a Team, with the runs of the DISPATCHED turns it
-/// cancelled (statements phase ended, selection decided), for a
-/// best-effort runner cancel.
+/// cancelled (a phase ended, a recall or selection closed, a leader
+/// released), for a best-effort runner cancel.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SuccessorDriverStepped {
-    pub step: SuccessorDriverStep,
+pub struct GovernanceDriverStepped {
+    pub step: GovernanceDriverStep,
     pub cancelled_runs: Vec<Uuid>,
 }
 
 /// What one driver step did for one Team.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SuccessorDriverStep {
-    /// A selection was opened.
-    Opened { selection_id: Uuid },
-    /// These PENDING turns wait for a launch.
+pub enum GovernanceDriverStep {
+    /// The Team fell below the leader line and its leader was released.
+    LeaderReleased,
+    /// A recall, a successor selection or an owner decision was opened.
+    Opened(GovernanceOpened),
+    /// These PENDING turns wait for a launch, first attempts first.
     Launch(Vec<PendingTurn>),
-    /// The OPEN selection was decided.
-    Decided(SelectionOutcome),
+    /// The OPEN recall or selection was decided.
+    Decided(GovernanceDecided),
     /// Nothing was due.
-    Idle(SuccessorStanding),
+    Idle,
+}
+
+/// What a driver step opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GovernanceOpened {
+    Recall {
+        motion_id: Uuid,
+    },
+    SuccessorSelection {
+        selection_id: Uuid,
+    },
+    /// A recall review for the owner.
+    OwnerDecision {
+        decision_id: Uuid,
+    },
+}
+
+/// What a driver step decided.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GovernanceDecided {
+    Recall(MotionOutcome),
+    SuccessorSelection(SelectionOutcome),
 }
 
 /// A claimed turn and the runner request that runs it.
@@ -180,6 +210,15 @@ enum PromptInputs {
         team: PromptTeam,
         statement: PromptStatement,
     },
+    Opinion {
+        recall: PromptRecall,
+        member: String,
+    },
+    Ballot {
+        recall: PromptRecall,
+        member: String,
+        opinions: Vec<PromptOpinion>,
+    },
 }
 
 impl PromptInputs {
@@ -187,6 +226,12 @@ impl PromptInputs {
         match self {
             Self::Statement { team, member } => statement_prompt(team, member, token),
             Self::Verdict { team, statement } => verifier_prompt(team, statement, token),
+            Self::Opinion { recall, member } => opinion_prompt(recall, member, token),
+            Self::Ballot {
+                recall,
+                member,
+                opinions,
+            } => ballot_prompt(recall, member, opinions, token),
         }
     }
 }
@@ -203,17 +248,28 @@ fn profile_name(profiles: &AgentProfileCatalog, profile_id: Uuid) -> Result<Stri
         ))
 }
 
+/// The Team's name and purpose.
+fn team_identity(
+    catalog: &OperationsCatalog,
+    organization_id: OrganizationId,
+    team_id: Uuid,
+) -> Result<(String, String), OrganizationError> {
+    let OrganizationTeamStaffingRead::Ready(snapshot) =
+        catalog.organization_team_staffing_snapshot(organization_id, team_id)?
+    else {
+        return Err(OrganizationError::TeamNotFound);
+    };
+    let team = snapshot.team.team();
+    Ok((team.name().to_owned(), team.purpose().to_owned()))
+}
+
 /// The Team's name, purpose and newest missions with their obligations.
 fn prompt_team(
     catalog: &OperationsCatalog,
     organization_id: OrganizationId,
     team_id: Uuid,
 ) -> Result<PromptTeam, OrganizationError> {
-    let OrganizationTeamStaffingRead::Ready(snapshot) =
-        catalog.organization_team_staffing_snapshot(organization_id, team_id)?
-    else {
-        return Err(OrganizationError::TeamNotFound);
-    };
+    let (name, purpose) = team_identity(catalog, organization_id, team_id)?;
     let listed = catalog.organization_team_missions(organization_id, team_id)?;
     let mut missions = Vec::new();
     for summary in listed.missions.iter().take(PROMPT_MISSIONS) {
@@ -239,8 +295,8 @@ fn prompt_team(
         });
     }
     Ok(PromptTeam {
-        name: snapshot.team.team().name().to_owned(),
-        purpose: snapshot.team.team().purpose().to_owned(),
+        name,
+        purpose,
         missions,
     })
 }
@@ -258,8 +314,8 @@ fn prompt_inputs(
     if pending.subject_kind == TurnSubjectKind::SuccessorStatement {
         return Ok(Ok(PromptInputs::Statement { team, member }));
     }
-    let corrupt = || RuntimeError::from(OperationsError::Corrupt("organization governance turn"));
-    // Recall turns are prompted by the recall driver, never here.
+    let corrupt = corrupt_turn;
+    // Recall turns are prompted by `recall_prompt_inputs`, never here.
     let TurnScope::Selection(selection_id) = pending.scope else {
         return Err(corrupt());
     };
@@ -290,9 +346,81 @@ fn prompt_inputs(
     }))
 }
 
+fn corrupt_turn() -> RuntimeError {
+    RuntimeError::from(OperationsError::Corrupt("organization governance turn"))
+}
+
+/// The prompt inputs of a recall turn: the recall's grounds, its leader,
+/// and for a ballot every recorded opinion with its author's name. Never
+/// another agent's ballot.
+fn recall_prompt_inputs(
+    catalog: &OperationsCatalog,
+    profiles: &AgentProfileCatalog,
+    pending: &PendingTurn,
+    member: String,
+) -> Result<Result<PromptInputs, OrganizationError>, RuntimeError> {
+    let TurnScope::Motion(motion_id) = pending.scope else {
+        return Err(corrupt_turn());
+    };
+    let (organization_id, team_id) = (pending.organization_id, pending.team_id);
+    let read = team_identity(catalog, organization_id, team_id).and_then(|identity| {
+        Ok((
+            identity,
+            catalog.organization_motion(organization_id, team_id, motion_id)?,
+        ))
+    });
+    let ((team_name, team_purpose), motion) = match read {
+        Ok(read) => read,
+        Err(error) => return split_organization_result(Err(error)),
+    };
+    let proceedings = motion.proceedings.ok_or_else(corrupt_turn)?;
+    let incumbent = motion.incumbent.ok_or_else(corrupt_turn)?;
+    let grounds = match proceedings.origin {
+        RecallOrigin::Signal => {
+            let facts = proceedings.signal.ok_or_else(corrupt_turn)?.facts()?;
+            PromptGrounds::PoorMission {
+                mission_id: facts.mission_id,
+                accepted_stars: facts.accepted_stars,
+                total_stars: facts.total_stars,
+                obligations: facts.obligations,
+            }
+        }
+        RecallOrigin::OwnerRequest => PromptGrounds::Owner {
+            grounds: proceedings.owner_grounds,
+        },
+    };
+    let recall = PromptRecall {
+        team_name,
+        team_purpose,
+        leader_name: profile_name(profiles, incumbent.profile_id.into_uuid())?,
+        grounds,
+    };
+    Ok(Ok(match pending.subject_kind {
+        TurnSubjectKind::RecallOpinion => PromptInputs::Opinion { recall, member },
+        TurnSubjectKind::RecallBallot => PromptInputs::Ballot {
+            recall,
+            member,
+            opinions: motion
+                .opinions
+                .into_iter()
+                .map(|opinion| {
+                    Ok(PromptOpinion {
+                        author_name: profile_name(profiles, opinion.author.profile_id.into_uuid())?,
+                        opinion: opinion.opinion,
+                    })
+                })
+                .collect::<Result<_, RuntimeError>>()?,
+        },
+        TurnSubjectKind::SuccessorStatement | TurnSubjectKind::SuccessorVerdict => {
+            return Err(corrupt_turn());
+        }
+    }))
+}
+
 fn run_request(
     seat: &Seat,
     resolver: &CliExecutableResolver,
+    kind: TurnSubjectKind,
     run_id: Uuid,
     prompt: String,
 ) -> CliRunRequest {
@@ -308,67 +436,112 @@ fn run_request(
         enable_web_search: false,
         prompt,
         image_paths: Vec::new(),
-        timeout_ms: Some(TURN_TIMEOUT_MS),
+        timeout_ms: Some(kind.timeout_ms()),
         env_context: RunnerEnvContext::default(),
     }
 }
 
 impl OrchestrationRuntime {
-    /// One page of the Teams the successor driver visits, after `after`.
+    /// One page of the Teams the governance driver visits, after `after`.
     ///
     /// # Errors
     /// Infrastructure failures.
-    pub fn successor_driver_teams(
+    pub fn governance_driver_teams(
         &self,
         after: Option<(OrganizationId, Uuid)>,
         limit: u32,
     ) -> Result<Vec<(OrganizationId, Uuid)>, RuntimeError> {
-        Ok(self.catalog()?.successor_driver_teams(after, limit)?)
+        Ok(self.catalog()?.governance_driver_teams(after, limit)?)
     }
 
-    /// One driver step of a Team: open a due selection; otherwise plan the
-    /// turns of the OPEN selection and return the PENDING ones; otherwise
-    /// decide it when due. No step creates or alters an act.
+    /// The global recall signal scan: one per driver tick and per
+    /// `advance`, before any Team step; returns how many signals it
+    /// recorded.
     ///
     /// # Errors
     /// Infrastructure failures; domain rejections are the inner error.
-    pub fn successor_driver_step(
+    pub fn scan_recall_signals(&self, now: TimestampMillis) -> OrganizationOutcome<u64> {
+        split_organization_result(self.catalog()?.scan_recall_signals(clock(now)))
+    }
+
+    /// One driver step of a Team, in the contract's order: release a
+    /// leader whose Team fell below the leader line; open a recall for, or
+    /// escalate, a due signal; close the OPEN recall when due; plan its
+    /// turns and return the PENDING ones; then the successor selection:
+    /// open one when due, plan its turns, decide it when due. Each part is
+    /// its own transaction; no step creates or alters an act.
+    ///
+    /// # Errors
+    /// Infrastructure failures; domain rejections are the inner error.
+    pub fn governance_driver_step(
         &self,
         organization_id: OrganizationId,
         team_id: Uuid,
         now: TimestampMillis,
-    ) -> OrganizationOutcome<SuccessorDriverStepped> {
+    ) -> OrganizationOutcome<GovernanceDriverStepped> {
         let mut catalog = self.catalog()?;
+        let (organization, team) = (organization_id, team_id);
         let step = (|| {
-            let stepped = |step, cancelled_runs| SuccessorDriverStepped {
+            let stepped = |step, cancelled_runs| GovernanceDriverStepped {
                 step,
                 cancelled_runs,
             };
-            let standing =
-                match catalog.open_due_successor_selection(organization_id, team_id, clock(now))? {
-                    SuccessorStep::Opened { selection_id } => {
-                        let step = SuccessorDriverStep::Opened { selection_id };
-                        return Ok(stepped(step, Vec::new()));
-                    }
-                    SuccessorStep::Idle(standing) => standing,
-                };
-            let plan = catalog.plan_successor_turns(organization_id, team_id, clock(now))?;
+            if let Some(released) =
+                catalog.release_undersized_team_leader(organization, team, clock(now))?
+            {
+                let step = GovernanceDriverStep::LeaderReleased;
+                return Ok(stepped(step, released.cancelled_runs));
+            }
+            let opened = match catalog.recall_signal_step(organization, team, clock(now))? {
+                RecallSignalStep::Opened { motion_id } => {
+                    Some(GovernanceOpened::Recall { motion_id })
+                }
+                RecallSignalStep::Escalated { decision_id } => {
+                    Some(GovernanceOpened::OwnerDecision { decision_id })
+                }
+                RecallSignalStep::Idle | RecallSignalStep::Waiting { .. } => None,
+            };
+            if let Some(opened) = opened {
+                return Ok(stepped(GovernanceDriverStep::Opened(opened), Vec::new()));
+            }
+            if let Some(decision) = catalog.close_due_recall(organization, team, clock(now))? {
+                let step =
+                    GovernanceDriverStep::Decided(GovernanceDecided::Recall(decision.outcome));
+                return Ok(stepped(step, decision.cancelled_runs));
+            }
+            let plan = catalog.plan_recall_turns(organization, team, clock(now))?;
             let mut cancelled_runs = plan.cancelled_runs;
             if !plan.pending.is_empty() {
-                let step = SuccessorDriverStep::Launch(plan.pending);
-                return Ok(stepped(step, cancelled_runs));
+                return Ok(stepped(
+                    GovernanceDriverStep::Launch(plan.pending),
+                    cancelled_runs,
+                ));
             }
-            let decided =
-                catalog.decide_due_successor_selection(organization_id, team_id, clock(now))?;
+            if let SuccessorStep::Opened { selection_id } =
+                catalog.open_due_successor_selection(organization, team, clock(now))?
+            {
+                let opened = GovernanceOpened::SuccessorSelection { selection_id };
+                return Ok(stepped(
+                    GovernanceDriverStep::Opened(opened),
+                    cancelled_runs,
+                ));
+            }
+            let plan = catalog.plan_successor_turns(organization, team, clock(now))?;
+            cancelled_runs.extend(plan.cancelled_runs);
+            if !plan.pending.is_empty() {
+                return Ok(stepped(
+                    GovernanceDriverStep::Launch(plan.pending),
+                    cancelled_runs,
+                ));
+            }
+            let decided = catalog.decide_due_successor_selection(organization, team, clock(now))?;
             Ok(match decided {
                 Some(decision) => {
                     cancelled_runs.extend(decision.cancelled_runs);
-                    stepped(
-                        SuccessorDriverStep::Decided(decision.outcome),
-                        cancelled_runs,
-                    )
+                    let decided = GovernanceDecided::SuccessorSelection(decision.outcome);
+                    stepped(GovernanceDriverStep::Decided(decided), cancelled_runs)
                 }
-                None => stepped(SuccessorDriverStep::Idle(standing), cancelled_runs),
+                None => stepped(GovernanceDriverStep::Idle, cancelled_runs),
             })
         })();
         split_organization_result(step)
@@ -409,7 +582,15 @@ impl OrchestrationRuntime {
                 );
             }
         };
-        let inputs = match prompt_inputs(&catalog, &profiles, pending, seat.name.clone())? {
+        let inputs = match pending.scope {
+            TurnScope::Selection(_) => {
+                prompt_inputs(&catalog, &profiles, pending, seat.name.clone())
+            }
+            TurnScope::Motion(_) => {
+                recall_prompt_inputs(&catalog, &profiles, pending, seat.name.clone())
+            }
+        };
+        let inputs = match inputs? {
             Ok(inputs) => inputs,
             Err(error) => return Ok(Err(error)),
         };
@@ -423,7 +604,13 @@ impl OrchestrationRuntime {
         };
         match catalog.claim_governance_turn(pending.turn_id, &dispatch, clock(now)) {
             Ok(ClaimOutcome::Claimed(turn)) => {
-                let request = run_request(&seat, &resolver, run_id, inputs.render(turn.token()));
+                let request = run_request(
+                    &seat,
+                    &resolver,
+                    pending.subject_kind,
+                    run_id,
+                    inputs.render(turn.token()),
+                );
                 Ok(Ok(GovernanceTurnLaunch::Launch(Box::new(
                     PreparedGovernanceTurn {
                         turn: *turn,

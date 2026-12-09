@@ -218,15 +218,17 @@ pub(crate) struct TestHost {
 
 impl TestHost {
     pub(crate) async fn start(label: &str, mock_cli_py: &str) -> TestResult<Self> {
-        Self::start_with_runner(label, mock_cli_py, None).await
+        Self::start_with_runner(label, mock_cli_py, None, true).await
     }
 
     /// `runner_addr` routes runner-client calls (governance turns) to a
-    /// loopback stub.
+    /// loopback stub. Without `governance_ticker` every governance step is
+    /// one the test drives through `advance`.
     pub(crate) async fn start_with_runner(
         label: &str,
         mock_cli_py: &str,
         runner_addr: Option<SocketAddr>,
+        governance_ticker: bool,
     ) -> TestResult<Self> {
         let scratch = NonSsdTempDir::create(label)?;
         let worktree = scratch.path().join("worktree");
@@ -274,9 +276,12 @@ impl TestHost {
             ))
             .with_json_stream(true)
             .with_runner_addr(runner_addr);
-        let dag_run_options = DagRunHostOptions::default()
+        let mut dag_run_options = DagRunHostOptions::default()
             .with_worker_bearer_file(worker_bearer_path)
             .with_process_runner_config(runner_cfg);
+        if !governance_ticker {
+            dag_run_options = dag_run_options.without_org_governance_ticker();
+        }
 
         let listener = StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let address = listener.local_addr()?;

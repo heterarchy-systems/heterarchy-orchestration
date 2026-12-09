@@ -1,6 +1,7 @@
 //! Labels, read models and driver-facing values of the agent-performed
 //! recall.
 
+use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::{OperationsError, WorkspaceParticipationId};
@@ -86,6 +87,22 @@ label_enum!(RecallReviewCause {
     TeamTooSmall => "TEAM_TOO_SMALL",
 });
 
+/// The facts of a `POOR_MISSION_RESULT` signal, as the scan recorded them:
+/// the decided Mission, its plan revision and its difficulty stars.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PoorMissionResultFacts {
+    pub mission_id: Uuid,
+    pub disposition_id: Uuid,
+    pub plan_id: Uuid,
+    pub plan_revision: u64,
+    pub accepted_stars: u64,
+    pub total_stars: u64,
+    pub obligations: u64,
+    pub plan_started_at_ms: i64,
+    pub decided_at_ms: i64,
+}
+
 /// One recall signal with its facts as recorded (canonical JSON).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecallSignalView {
@@ -104,6 +121,19 @@ pub struct RecallSignalView {
     pub close_reason: Option<RecallSignalCloseReason>,
     pub retry_after_ms: Option<i64>,
     pub closed_at_ms: Option<i64>,
+}
+
+impl RecallSignalView {
+    /// The recorded facts as their closed type.
+    ///
+    /// # Errors
+    /// `Corrupt` when the stored text is not exactly that type.
+    pub fn facts(&self) -> Result<PoorMissionResultFacts, OperationsError> {
+        match self.kind {
+            RecallSignalKind::PoorMissionResult => serde_json::from_str(&self.facts_json)
+                .map_err(|_| OperationsError::Corrupt("organization recall signal facts")),
+        }
+    }
 }
 
 /// How an agent-driven recall runs: its origin and grounds, phase and real

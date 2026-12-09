@@ -7,8 +7,6 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use heterarchy_orchestration_policy::organization_governance::succession::TURN_TIMEOUT_MS;
-
 use crate::execution_supervisor::{
     CliRunExecutionStatus, CliRunRequest, CliRunResponse, RunnerClientError, RunnerHttpClient,
 };
@@ -51,6 +49,10 @@ const CLI_BUSY: &str = "CLI_BUSY";
 const RUNNER_DISCONNECTED: &str = "RUNNER_DISCONNECTED";
 /// The runner call outlived the turn timeout.
 const RUNNER_TIMEOUT: &str = "RUNNER_TIMEOUT";
+/// The client bound of a cancel, and of a request that names no timeout:
+/// the longest turn timeout.
+const CANCEL_TIMEOUT_MS: u64 =
+    heterarchy_orchestration_policy::organization_governance::succession::TURN_TIMEOUT_MS;
 
 /// A runner error code, when it is one the store can record.
 fn runner_code(code: Option<&str>) -> Option<&str> {
@@ -109,18 +111,22 @@ pub fn governance_run_id(run_id: uuid::Uuid) -> String {
     format!("org-gov-{}", run_id.simple())
 }
 
-fn client(runner_addr: Option<SocketAddr>) -> Option<RunnerHttpClient> {
+/// A runner client whose call outlives a run by nothing: `timeout_ms` is
+/// the turn kind's runner timeout.
+fn client(runner_addr: Option<SocketAddr>, timeout_ms: u64) -> Option<RunnerHttpClient> {
     RunnerHttpClient::new(runner_addr?)
-        .and_then(|client| client.with_run_timeout(Duration::from_millis(TURN_TIMEOUT_MS)))
+        .and_then(|client| client.with_run_timeout(Duration::from_millis(timeout_ms)))
         .ok()
 }
 
-/// Run one prepared turn on the runner at `runner_addr`.
+/// Run one prepared turn on the runner at `runner_addr`, bounded by the
+/// request's timeout.
 pub async fn run_governance_turn(
     runner_addr: Option<SocketAddr>,
     request: &CliRunRequest,
 ) -> TurnRunResult {
-    let Some(client) = client(runner_addr) else {
+    let timeout_ms = request.timeout_ms.unwrap_or(CANCEL_TIMEOUT_MS);
+    let Some(client) = client(runner_addr, timeout_ms) else {
         return not_started("RUNNER_UNAVAILABLE");
     };
     turn_run_result(client.execute_run(request).await)
@@ -128,7 +134,7 @@ pub async fn run_governance_turn(
 
 /// Best-effort cancel of a governance run that is no longer awaited.
 pub async fn cancel_governance_run(runner_addr: Option<SocketAddr>, run_id: uuid::Uuid) {
-    if let Some(client) = client(runner_addr) {
+    if let Some(client) = client(runner_addr, CANCEL_TIMEOUT_MS) {
         let _ = client.cancel_run(&governance_run_id(run_id)).await;
     }
 }

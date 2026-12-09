@@ -29,9 +29,9 @@ use super::succession::{DispatchedTurn, TurnRecorded, step};
 
 pub(super) use proceedings::recall_phase_live;
 pub use types::{
-    LeaderRelease, RecallActKind, RecallBallotActView, RecallDecision, RecallExclusionReason,
-    RecallExclusionView, RecallInvalidCode, RecallOpinionView, RecallOrigin, RecallPhase,
-    RecallPlan, RecallProceedingsView, RecallReviewCause, RecallReviewView,
+    LeaderRelease, PoorMissionResultFacts, RecallActKind, RecallBallotActView, RecallDecision,
+    RecallExclusionReason, RecallExclusionView, RecallInvalidCode, RecallOpinionView, RecallOrigin,
+    RecallPhase, RecallPlan, RecallProceedingsView, RecallReviewCause, RecallReviewView,
     RecallSignalCloseReason, RecallSignalKind, RecallSignalState, RecallSignalStep,
     RecallSignalView, RecallVoidCause,
 };

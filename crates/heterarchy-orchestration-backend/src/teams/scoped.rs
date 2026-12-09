@@ -267,9 +267,21 @@ pub(crate) fn resolve_member_profile_names(
     runtime: &OrchestrationRuntime,
     members: &[TeamMemberRecord],
 ) -> Result<HashMap<Uuid, String>, RuntimeError> {
+    resolve_profile_names(
+        runtime,
+        members.iter().filter_map(TeamMemberRecord::profile_id),
+    )
+}
+
+/// Display names of Agent Profiles by id; a profile that does not resolve
+/// has no entry.
+pub(crate) fn resolve_profile_names(
+    runtime: &OrchestrationRuntime,
+    profile_ids: impl IntoIterator<Item = Uuid>,
+) -> Result<HashMap<Uuid, String>, RuntimeError> {
     let mut names = HashMap::new();
     let mut resolved = HashSet::new();
-    for profile_id in members.iter().filter_map(TeamMemberRecord::profile_id) {
+    for profile_id in profile_ids {
         if !resolved.insert(profile_id) {
             continue;
         }
