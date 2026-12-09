@@ -3,6 +3,7 @@
 
 use std::collections::BTreeSet;
 
+use heterarchy_orchestration_policy::organization_governance::succession::MAX_OBLIGATION_STARS;
 use uuid::Uuid;
 
 use crate::catalog::signed;
@@ -14,9 +15,9 @@ use super::super::types::{
     OrganizationTeamLeadershipState,
 };
 use super::types::{
-    MAX_ACCEPTANCE_CRITERIA_BYTES, MAX_OBLIGATION_WEIGHT, MAX_PLAN_CANDIDATES, MAX_PLAN_HORIZON_MS,
-    MAX_PLAN_OBLIGATIONS, MissionCloseReason, MissionPlanState, MissionState,
-    OrganizationMissionRejection as Rejection, PublishMissionPlan,
+    MAX_ACCEPTANCE_CRITERIA_BYTES, MAX_PLAN_CANDIDATES, MAX_PLAN_HORIZON_MS, MAX_PLAN_OBLIGATIONS,
+    MissionCloseReason, MissionPlanState, MissionState, OrganizationMissionRejection as Rejection,
+    PublishMissionPlan,
 };
 use super::{
     MissionContext, decode_count, decode_participation, decode_uuid, rejected, require_id,
@@ -376,7 +377,7 @@ pub(super) fn validate_publish(publish: &PublishMissionPlan) -> Result<(), Organ
     let mut assignees = BTreeSet::new();
     for obligation in &publish.obligations {
         require_id(obligation.obligation_id, "obligation identity")?;
-        if !(1..=MAX_OBLIGATION_WEIGHT).contains(&obligation.weight) {
+        if !(1..=MAX_OBLIGATION_STARS).contains(&obligation.weight) {
             return Err(OrganizationError::InvalidInput("obligation weight"));
         }
         validate_text(

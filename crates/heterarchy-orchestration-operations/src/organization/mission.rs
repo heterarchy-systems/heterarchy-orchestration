@@ -41,18 +41,18 @@ use super::types::{OrganizationError, OrganizationId, OrganizationTeamView};
 pub use types::{
     EffectiveCandidateResponse, EvaluateMissionDisposition, MAX_ACCEPTANCE_CRITERIA_BYTES,
     MAX_DISPOSITIONS_PER_PLAN, MAX_EVIDENCE_PER_CANDIDATE_KIND, MAX_MISSION_TEXT_BYTES,
-    MAX_MISSIONS_PER_READ, MAX_OBLIGATION_WEIGHT, MAX_PLAN_CANDIDATES, MAX_PLAN_HORIZON_MS,
-    MAX_PLAN_OBLIGATIONS, MAX_RESPONSES_PER_CANDIDATE, MAX_SUBMISSIONS_PER_OBLIGATION,
-    MAX_VERDICTS_PER_OBLIGATION, MissionCandidateResponse, MissionCandidateView,
-    MissionCloseReason, MissionDispositionKind, MissionDispositionMember, MissionDispositionView,
-    MissionEvidenceKind, MissionEvidenceView, MissionHoldReason, MissionLeaderlessReason,
-    MissionMemberPerformance, MissionMeritOutcome, MissionObligationInput, MissionObligationView,
-    MissionPerformance, MissionPerformanceState, MissionPlanState, MissionPlanView, MissionState,
-    MissionSubmissionView, MissionVerdict, MissionVerdictInput, MissionVerdictView,
-    ObligationStatus, OrganizationMissionCommand, OrganizationMissionReceipt,
-    OrganizationMissionRejection, OrganizationMissionRequest, OrganizationMissionSummary,
-    OrganizationMissionView, OrganizationTeamMissions, PublishMissionPlan,
-    RecordMissionCandidateEvidence, RecordMissionSubmission, RecordMissionVerdict, ReplanMission,
+    MAX_MISSIONS_PER_READ, MAX_PLAN_CANDIDATES, MAX_PLAN_HORIZON_MS, MAX_PLAN_OBLIGATIONS,
+    MAX_RESPONSES_PER_CANDIDATE, MAX_SUBMISSIONS_PER_OBLIGATION, MAX_VERDICTS_PER_OBLIGATION,
+    MissionCandidateResponse, MissionCandidateView, MissionCloseReason, MissionDispositionKind,
+    MissionDispositionMember, MissionDispositionView, MissionEvidenceKind, MissionEvidenceView,
+    MissionHoldReason, MissionLeaderlessReason, MissionMemberPerformance, MissionMeritOutcome,
+    MissionObligationInput, MissionObligationView, MissionPerformance, MissionPerformanceState,
+    MissionPlanState, MissionPlanView, MissionState, MissionSubmissionView, MissionVerdict,
+    MissionVerdictInput, MissionVerdictView, ObligationStatus, OrganizationMissionCommand,
+    OrganizationMissionReceipt, OrganizationMissionRejection, OrganizationMissionRequest,
+    OrganizationMissionSummary, OrganizationMissionView, OrganizationTeamMissions,
+    PublishMissionPlan, RecordMissionCandidateEvidence, RecordMissionSubmission,
+    RecordMissionVerdict, ReplanMission,
 };
 
 /// State shared by every fresh Mission mutation after the receipt lookup.
@@ -75,6 +75,13 @@ impl MissionContext<'_, '_> {
 const fn rejected(rejection: OrganizationMissionRejection) -> OrganizationError {
     OrganizationError::Mission(rejection)
 }
+
+/// A verifier is the Organization's Orchestrator or a JOINED member of any
+/// of its Teams.
+pub(super) const VERIFIER_ELIGIBLE_SQL: &str = crate::static_sql::StaticSql::dml(
+    "SELECT EXISTS(SELECT 1 FROM ops_org_registry WHERE organization_id=?1 AND orchestrator_participation_id=?2) OR EXISTS(SELECT 1 FROM ops_team_members WHERE workspace_id=?1 AND participation_id=?2 AND state='JOINED')",
+)
+.as_str();
 
 pub(super) fn decode_uuid(raw: Vec<u8>) -> Result<Uuid, OperationsError> {
     Ok(Uuid::from_bytes(crate::wire::id(raw)?))
@@ -206,7 +213,7 @@ const fn operation(command: &OrganizationMissionCommand) -> OrganizationOperatio
 /// Bounded non-blank UTF-8 text without control characters other than tab
 /// and newline: they are not storable (NUL) or inflate up to sixfold when
 /// JSON-escaped.
-fn validate_text(
+pub(super) fn validate_text(
     value: &str,
     max_bytes: usize,
     label: &'static str,

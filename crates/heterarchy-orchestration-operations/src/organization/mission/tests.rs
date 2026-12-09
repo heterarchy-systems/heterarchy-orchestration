@@ -621,6 +621,12 @@ fn publish_checks_candidates_roster_and_initial_leadership_and_versions_by_revis
         fx.publish(1, distant),
         Err(OrganizationError::InvalidInput("plan checkpoint horizon"))
     ));
+    // Weight is the difficulty in stars: 1..=5.
+    let too_hard = fx.plan(1, 0, &[(1, 1, 6)], &[])?;
+    assert!(matches!(
+        fx.publish(1, too_hard),
+        Err(OrganizationError::InvalidInput("obligation weight"))
+    ));
 
     // Revisions are immutable; obligation ids may repeat across revisions.
     let first = fx.plan(1, 0, &[(1, 1, 1)], &[1])?;

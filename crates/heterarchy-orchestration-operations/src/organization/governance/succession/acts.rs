@@ -1,0 +1,337 @@
+//! Recording a DISPATCHED turn's result in one transaction: the store
+//! checks the raw reply against the turn's own token, parses it through
+//! the pure policy parsers, runs the mechanical check, writes the act and
+//! finishes the turn. A result that arrives after its phase is dropped and
+//! its turn cancelled; the executor never supplies parsed fields.
+
+use heterarchy_orchestration_policy::organization_governance::succession::{
+    CitableRecords, MAX_STATEMENT_CITATIONS, StatementCheck, StatementReply, check_statement,
+    judge_criteria, parse_statement_reply, parse_verdict_reply,
+};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use crate::OperationsError;
+use crate::pg_db::{Transaction, params};
+
+use super::super::super::types::OrganizationError;
+use super::selection::OpenSelection;
+use super::turns::{TurnRow, finish, live_phase, load_turn, require_failure_code};
+use super::types::{
+    Criterion, DispatchedTurn, Judgment, StatementInvalidReason, StatementState, TurnFailure,
+    TurnRecorded, TurnState, TurnSubjectKind,
+};
+
+const MISSION_OF_TEAM_SQL: &str = crate::static_sql::StaticSql::dml(
+    "SELECT CASE WHEN EXISTS(SELECT 1 FROM ops_org_missions WHERE mission_id=?3 AND organization_id=?1 AND team_id=?2) THEN 1 ELSE 0 END",
+)
+.as_str();
+const OBLIGATION_OF_TEAM_SQL: &str = crate::static_sql::StaticSql::dml(
+    "SELECT CASE WHEN EXISTS(SELECT 1 FROM ops_org_mission_obligations AS o JOIN ops_org_mission_plans AS p ON p.plan_id=o.plan_id WHERE o.obligation_id=?3 AND p.organization_id=?1 AND p.team_id=?2) THEN 1 ELSE 0 END",
+)
+.as_str();
+const INSERT_STATEMENT_SQL: &str = crate::static_sql::StaticSql::dml(
+    "INSERT INTO ops_org_successor_statements(selection_id,participation_id,organization_id,turn_id,state,invalid_reason,decline_reason,goal,plan,risks,handover,citations,recorded_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+)
+.as_str();
+const INSERT_JUDGMENT_SQL: &str = crate::static_sql::StaticSql::dml(
+    "INSERT INTO ops_org_successor_judgments(statement_turn_id,criterion,selection_id,organization_id,verdict_turn_id,verifier_participation_id,judgment,evidence,recorded_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+)
+.as_str();
+
+/// The stored turn a handle names, while it is still DISPATCHED to the
+/// handle's run with the handle's token.
+fn still_dispatched(
+    tx: &Transaction<'_>,
+    turn: DispatchedTurn,
+) -> Result<Option<TurnRow>, OperationsError> {
+    let DispatchedTurn {
+        turn_id,
+        run_id,
+        token,
+        ..
+    } = turn;
+    let row =
+        load_turn(tx, turn_id)?.ok_or(OperationsError::Corrupt("organization governance turn"))?;
+    Ok((row.state == TurnState::Dispatched
+        && row.run_id == Some(run_id)
+        && row.token.as_deref() == Some(token.as_str()))
+    .then_some(row))
+}
+
+/// The stored turn of `kind` a handle names, while it is still DISPATCHED
+/// to the handle's run and its phase still runs; a late one is cancelled.
+fn live_dispatched(
+    tx: &Transaction<'_>,
+    turn: DispatchedTurn,
+    kind: TurnSubjectKind,
+    now_ms: i64,
+) -> Result<Option<(TurnRow, OpenSelection)>, OrganizationError> {
+    if turn.subject_kind != kind {
+        return Err(OrganizationError::InvalidInput("governance turn kind"));
+    }
+    let Some(row) = still_dispatched(tx, turn)? else {
+        return Ok(None);
+    };
+    let Some(selection) = live_phase(tx, &row, now_ms)? else {
+        finish(
+            tx,
+            row.turn_id,
+            TurnState::Dispatched,
+            TurnState::Cancelled,
+            None,
+            None,
+            now_ms,
+        )?;
+        return Ok(None);
+    };
+    Ok(Some((row, selection)))
+}
+
+fn reply_digest(reply: &str) -> [u8; 32] {
+    Sha256::digest(reply.as_bytes()).into()
+}
+
+/// The cited ids of this Team's missions and obligations.
+fn citable(
+    tx: &Transaction<'_>,
+    turn: &TurnRow,
+    citations: &[u128],
+) -> Result<(Vec<u128>, Vec<u128>), OperationsError> {
+    let mut missions = Vec::new();
+    let mut obligations = Vec::new();
+    if citations.len() > MAX_STATEMENT_CITATIONS {
+        return Ok((missions, obligations));
+    }
+    let organization = turn.organization_id.into_uuid();
+    for citation in citations {
+        let cited = Uuid::from_u128(*citation);
+        let ids = params![
+            organization.as_bytes(),
+            turn.team_id.as_bytes(),
+            cited.as_bytes()
+        ];
+        if tx.query_row(MISSION_OF_TEAM_SQL, ids, |row| row.get::<_, i64>(0))? == 1 {
+            missions.push(*citation);
+        }
+        if tx.query_row(OBLIGATION_OF_TEAM_SQL, ids, |row| row.get::<_, i64>(0))? == 1 {
+            obligations.push(*citation);
+        }
+    }
+    Ok((missions, obligations))
+}
+
+/// The statement row of one result.
+struct StatementAct<'a> {
+    state: StatementState,
+    invalid_reason: Option<StatementInvalidReason>,
+    reply: Option<&'a StatementReply>,
+}
+
+impl StatementAct<'_> {
+    const fn invalid(reason: StatementInvalidReason) -> Self {
+        Self {
+            state: StatementState::Invalid,
+            invalid_reason: Some(reason),
+            reply: None,
+        }
+    }
+}
+
+fn insert_statement(
+    tx: &Transaction<'_>,
+    turn: &TurnRow,
+    act: &StatementAct<'_>,
+    now_ms: i64,
+) -> Result<(), OperationsError> {
+    let valid = act.state == StatementState::Valid;
+    let sections = act
+        .reply
+        .and_then(|reply| reply.sections.as_ref())
+        .filter(|_| valid);
+    let [goal, plan, risks, handover] = sections.map_or([None; 4], |sections| {
+        [
+            Some(sections.goal.trim()),
+            Some(sections.plan.trim()),
+            Some(sections.risks.trim()),
+            Some(sections.handover.trim()),
+        ]
+    });
+    let decline_reason = act
+        .reply
+        .filter(|_| act.state == StatementState::Declined)
+        .and_then(|reply| reply.decline_reason.as_deref())
+        .map(str::trim);
+    let citations = act.reply.filter(|_| valid).map(|reply| {
+        reply
+            .citations
+            .iter()
+            .map(|id| Uuid::from_u128(*id).to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    });
+    tx.execute(
+        INSERT_STATEMENT_SQL,
+        params![
+            turn.selection_id.as_bytes(),
+            turn.actor.participation_id.into_uuid().as_bytes(),
+            turn.organization_id.into_uuid().as_bytes(),
+            turn.turn_id.as_bytes(),
+            act.state.as_str(),
+            act.invalid_reason.map(StatementInvalidReason::as_str),
+            decline_reason,
+            goal,
+            plan,
+            risks,
+            handover,
+            citations,
+            now_ms,
+        ],
+    )?;
+    Ok(())
+}
+
+/// Record a statement turn's raw reply as its act, in one transaction
+/// with the turn's terminal state: COMPLETED with the checked statement,
+/// or MALFORMED with an INVALID statement when the reply does not parse or
+/// does not carry the turn's token.
+pub(super) fn record_statement(
+    tx: &Transaction<'_>,
+    turn: DispatchedTurn,
+    reply: &str,
+    now_ms: i64,
+) -> Result<TurnRecorded, OrganizationError> {
+    let Some((row, _)) = live_dispatched(tx, turn, TurnSubjectKind::SuccessorStatement, now_ms)?
+    else {
+        return Ok(TurnRecorded::Dropped);
+    };
+    let digest = reply_digest(reply);
+    let token = row.token.as_deref().unwrap_or_default();
+    let (state, code) = match parse_statement_reply(reply, token) {
+        Err(defect) => {
+            let act = StatementAct::invalid(StatementInvalidReason::MalformedReply);
+            insert_statement(tx, &row, &act, now_ms)?;
+            (TurnState::Malformed, Some(defect.code()))
+        }
+        Ok(parsed) => {
+            let (missions, obligations) = citable(tx, &row, &parsed.citations)?;
+            let citable = CitableRecords {
+                missions: &missions,
+                obligations: &obligations,
+            };
+            let act = match check_statement(&parsed, citable) {
+                StatementCheck::Valid => StatementAct {
+                    state: StatementState::Valid,
+                    invalid_reason: None,
+                    reply: Some(&parsed),
+                },
+                StatementCheck::Declined => StatementAct {
+                    state: StatementState::Declined,
+                    invalid_reason: None,
+                    reply: Some(&parsed),
+                },
+                StatementCheck::Invalid(defect) => {
+                    StatementAct::invalid(StatementInvalidReason::from_policy(defect))
+                }
+            };
+            insert_statement(tx, &row, &act, now_ms)?;
+            (TurnState::Completed, None)
+        }
+    };
+    finish(
+        tx,
+        row.turn_id,
+        TurnState::Dispatched,
+        state,
+        Some(&digest),
+        code,
+        now_ms,
+    )?;
+    Ok(TurnRecorded::Recorded)
+}
+
+/// Record a verifier turn's raw reply as four judgments, in one
+/// transaction with the turn's terminal state. Lines carrying another
+/// token are inert; the turn is MALFORMED, every criterion UNOBSERVED,
+/// only when no line carries the turn's token.
+pub(super) fn record_verdict(
+    tx: &Transaction<'_>,
+    turn: DispatchedTurn,
+    reply: &str,
+    now_ms: i64,
+) -> Result<TurnRecorded, OrganizationError> {
+    let Some((row, selection)) =
+        live_dispatched(tx, turn, TurnSubjectKind::SuccessorVerdict, now_ms)?
+    else {
+        return Ok(TurnRecorded::Dropped);
+    };
+    let digest = reply_digest(reply);
+    let token = row.token.as_deref().unwrap_or_default();
+    let parsed = parse_verdict_reply(reply, token);
+    let reports = parsed.as_deref().unwrap_or_default();
+    let (state, code) = match &parsed {
+        Ok(_) => (TurnState::Completed, None),
+        Err(defect) => (TurnState::Malformed, Some(defect.code())),
+    };
+    for observation in judge_criteria(reports) {
+        tx.execute(
+            INSERT_JUDGMENT_SQL,
+            params![
+                row.subject_id.as_bytes(),
+                Criterion::from_policy(observation.criterion).as_str(),
+                selection.selection_id.as_bytes(),
+                row.organization_id.into_uuid().as_bytes(),
+                row.turn_id.as_bytes(),
+                row.actor.participation_id.into_uuid().as_bytes(),
+                Judgment::from_policy(observation.judgment).as_str(),
+                observation.evidence,
+                now_ms,
+            ],
+        )?;
+    }
+    finish(
+        tx,
+        row.turn_id,
+        TurnState::Dispatched,
+        state,
+        Some(&digest),
+        code,
+        now_ms,
+    )?;
+    Ok(TurnRecorded::Recorded)
+}
+
+/// A failed runner call of a DISPATCHED turn. A dispatched turn cannot be
+/// skipped.
+pub(super) fn record_failure(
+    tx: &Transaction<'_>,
+    turn: DispatchedTurn,
+    failure: &TurnFailure,
+    now_ms: i64,
+) -> Result<TurnRecorded, OrganizationError> {
+    let code = match failure {
+        TurnFailure::Failed { code } => code,
+        TurnFailure::Skipped { code } => {
+            require_failure_code(code)?;
+            return Err(OrganizationError::InvalidInput(
+                "a dispatched governance turn cannot be skipped",
+            ));
+        }
+    };
+    require_failure_code(code)?;
+    match still_dispatched(tx, turn)? {
+        Some(row) => {
+            finish(
+                tx,
+                row.turn_id,
+                TurnState::Dispatched,
+                TurnState::Failed,
+                None,
+                Some(code),
+                now_ms,
+            )?;
+            Ok(TurnRecorded::Recorded)
+        }
+        None => Ok(TurnRecorded::Dropped),
+    }
+}

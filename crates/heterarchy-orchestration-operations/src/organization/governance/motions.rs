@@ -1,6 +1,6 @@
-//! Opening a recall or a successor election: applicability, the roster and
-//! eligibility frozen at open, and the electorate thresholds, all decided by
-//! the pure policy functions.
+//! Opening a recall: applicability, the roster and eligibility frozen at
+//! open, and the electorate thresholds, all decided by the pure policy
+//! functions.
 
 use heterarchy_orchestration_policy::organization_governance::{
     ElectionScope, ElectionTallyInput, RECALL_DECISION_WINDOW_MS, TeamBallotParticipantPosition,
@@ -14,9 +14,7 @@ use crate::pg_db::{OptionalExtension, params};
 use crate::{OperationsError, TeamMemberRecord, WorkspaceParticipationId};
 
 use super::super::mission::{decode_count, decode_uuid, plan_performances};
-use super::super::types::{
-    OrganizationError, OrganizationTeamLeadershipBasis, OrganizationTeamLeadershipState,
-};
+use super::super::types::OrganizationError;
 use super::super::{invariant, time};
 use super::projection::recall_lockout;
 use super::types::{
@@ -57,8 +55,8 @@ struct FrozenMember {
     performance: Option<MotionPerformanceSource>,
 }
 
-/// The common gates of both opens, in contract order after the kind's
-/// applicability: a fresh motion identity and a current leadership view.
+/// The first gates of a recall: a fresh motion identity and a current
+/// leadership view.
 fn require_fresh(
     context: &GovernanceContext<'_, '_>,
     expected_leadership_revision: u64,
@@ -105,34 +103,7 @@ pub(super) fn open_recall(
     if lockout.is_some_and(|until| context.now_ms < until) {
         return Err(rejected(Rejection::RecallLockedOut));
     }
-    open(context, MotionKind::Recall, leader.participation_id)
-}
-
-pub(super) fn open_election(
-    context: &GovernanceContext<'_, '_>,
-    expected_leadership_revision: u64,
-    nominee: WorkspaceParticipationId,
-) -> Result<u64, OrganizationError> {
-    require_fresh(context, expected_leadership_revision)?;
-    let leadership = context.team.leadership();
-    if leadership.state() != OrganizationTeamLeadershipState::Leaderless
-        || !matches!(
-            leadership.basis(),
-            OrganizationTeamLeadershipBasis::Recalled | OrganizationTeamLeadershipBasis::Vacated
-        )
-    {
-        return Err(rejected(Rejection::ElectionNotApplicable));
-    }
-    require_no_open_motion(context)?;
-    if !context
-        .team
-        .members()
-        .iter()
-        .any(|member| member.participation_id() == nominee)
-    {
-        return Err(rejected(Rejection::NomineeNotJoined));
-    }
-    open(context, MotionKind::SuccessorElection, nominee)
+    open(context, leader.participation_id)
 }
 
 /// The FINAL snapshot that decides a member's performance path, checked
@@ -181,36 +152,24 @@ fn performance_source(
 fn freeze(
     context: &GovernanceContext<'_, '_>,
     member: &TeamMemberRecord,
-    kind: MotionKind,
-    subject: WorkspaceParticipationId,
+    incumbent: WorkspaceParticipationId,
     opened_at_ms: i64,
 ) -> Result<FrozenMember, OperationsError> {
     let participation_id = member.participation_id();
     let joined_at_ms = member.joined_at().get();
-    let position = match kind {
-        _ if participation_id != subject => MotionPosition::Member,
-        MotionKind::Recall => MotionPosition::Incumbent,
-        MotionKind::SuccessorElection => MotionPosition::Nominee,
-    };
-    let (stage, ballot_position) = match (kind, position) {
-        (MotionKind::Recall, MotionPosition::Incumbent) => (
-            TeamBallotStage::Recall,
+    let (position, ballot_position) = if participation_id == incumbent {
+        (
+            MotionPosition::Incumbent,
             TeamBallotParticipantPosition::IncumbentUnderRecall,
-        ),
-        (MotionKind::Recall, _) => (
-            TeamBallotStage::Recall,
-            TeamBallotParticipantPosition::Other,
-        ),
-        (MotionKind::SuccessorElection, _) => (
-            TeamBallotStage::SuccessorSelection,
-            TeamBallotParticipantPosition::Other,
-        ),
+        )
+    } else {
+        (MotionPosition::Member, TeamBallotParticipantPosition::Other)
     };
     let source = performance_source(context, participation_id, joined_at_ms)?;
     let excluded = position == MotionPosition::Incumbent
         && !n4_recall_incumbent_may_be_included(
             context.team.members().len(),
-            stage,
+            TeamBallotStage::Recall,
             ballot_position,
         );
     let eligibility = if excluded {
@@ -242,8 +201,7 @@ fn freeze(
 /// with the thresholds of an empty tally of its frozen electorate.
 fn open(
     context: &GovernanceContext<'_, '_>,
-    kind: MotionKind,
-    subject: WorkspaceParticipationId,
+    incumbent: WorkspaceParticipationId,
 ) -> Result<u64, OrganizationError> {
     let members = context.team.members();
     let opened_at_ms = members
@@ -257,7 +215,7 @@ fn open(
         .ok_or(OperationsError::Bounds("organization motion deadline"))?;
     let roster = members
         .iter()
-        .map(|member| freeze(context, member, kind, subject, opened_at_ms))
+        .map(|member| freeze(context, member, incumbent, opened_at_ms))
         .collect::<Result<Vec<_>, _>>()?;
     let electorate: Vec<u128> = roster
         .iter()
@@ -284,10 +242,6 @@ fn open(
         .iter()
         .any(|entry| entry.position == MotionPosition::Incumbent && entry.eligibility.votes());
     let leadership = context.team.leadership();
-    let (incumbent, nominee) = match kind {
-        MotionKind::Recall => (Some(subject), None),
-        MotionKind::SuccessorElection => (None, Some(subject)),
-    };
     let size = |value: usize| signed(u64::try_from(value).unwrap_or(u64::MAX));
     context.tx.execute(
         INSERT_MOTION_SQL,
@@ -295,12 +249,12 @@ fn open(
             context.motion_id.as_bytes(),
             context.organization_id.into_uuid().as_bytes(),
             context.team_id().as_bytes(),
-            kind.as_str(),
+            MotionKind::Recall.as_str(),
             context.request_id.as_bytes(),
             signed(leadership.revision())?,
             leadership.basis().as_str(),
-            incumbent.map(|id| id.into_uuid().into_bytes()),
-            nominee.map(|id| id.into_uuid().into_bytes()),
+            incumbent.into_uuid().as_bytes(),
+            None::<[u8; 16]>,
             size(members.len())?,
             i64::from(incumbent_included),
             size(electorate_count)?,

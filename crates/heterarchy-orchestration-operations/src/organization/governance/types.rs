@@ -1,5 +1,6 @@
-//! Typed commands, read models and rejections of Team recall and successor
-//! election motions.
+//! Typed commands, read models and rejections of Team recall motions and of
+//! the merit-based successor selection. The election labels remain only to
+//! read the legacy closed successor elections.
 
 use heterarchy_orchestration_sessions::AgentProfileId;
 use uuid::Uuid;
@@ -7,38 +8,54 @@ use uuid::Uuid;
 use crate::{OperationsError, WorkspaceParticipationId};
 
 use super::super::types::{OrganizationId, OrganizationTeamLeadership};
+use super::succession::{
+    OrganizationOwnerDecisionView, OrganizationSuccessorSelectionSummary, SuccessorStanding,
+};
 
 /// Newest motion summaries returned by one Team governance read.
 pub const MAX_MOTIONS_PER_READ: usize = 32;
 
-label_enum!(MotionKind {
-    Recall => "RECALL",
-    SuccessorElection => "SUCCESSOR_ELECTION",
-});
+label_enum!(
+    /// `SuccessorElection` is a legacy, read-only kind.
+    MotionKind {
+        Recall => "RECALL",
+        SuccessorElection => "SUCCESSOR_ELECTION",
+    }
+);
 
 label_enum!(MotionState { Open => "OPEN", Closed => "CLOSED" });
 
-label_enum!(MotionOutcome {
-    Recalled => "RECALLED",
-    Retained => "RETAINED",
-    Invalidated => "INVALIDATED",
-    Elected => "ELECTED",
-    NotElected => "NOT_ELECTED",
-    NoQuorum => "NO_QUORUM",
-    Voided => "VOIDED",
-});
+label_enum!(
+    /// `Elected`, `NotElected` and `NoQuorum` only appear on legacy
+    /// elections.
+    MotionOutcome {
+        Recalled => "RECALLED",
+        Retained => "RETAINED",
+        Invalidated => "INVALIDATED",
+        Elected => "ELECTED",
+        NotElected => "NOT_ELECTED",
+        NoQuorum => "NO_QUORUM",
+        Voided => "VOIDED",
+    }
+);
 
-label_enum!(MotionVoidReason {
-    LeadershipChanged => "LEADERSHIP_CHANGED",
-    NomineeLeft => "NOMINEE_LEFT",
-    TeamRetired => "TEAM_RETIRED",
-});
+label_enum!(
+    /// `NomineeLeft` only appears on legacy elections.
+    MotionVoidReason {
+        LeadershipChanged => "LEADERSHIP_CHANGED",
+        NomineeLeft => "NOMINEE_LEFT",
+        TeamRetired => "TEAM_RETIRED",
+    }
+);
 
-label_enum!(MotionPosition {
-    Incumbent => "INCUMBENT",
-    Nominee => "NOMINEE",
-    Member => "MEMBER",
-});
+label_enum!(
+    /// `Nominee` only appears on legacy elections.
+    MotionPosition {
+        Incumbent => "INCUMBENT",
+        Nominee => "NOMINEE",
+        Member => "MEMBER",
+    }
+);
 
 label_enum!(
     /// Frozen at open: `Tenure` and `FinalizedPerformance` are the electorate.
@@ -64,16 +81,11 @@ impl MotionEligibility {
     }
 }
 
-/// The four governance mutations of this slice.
+/// The recall motion mutations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OrganizationGovernanceCommand {
     OpenRecall {
         expected_leadership_revision: u64,
-    },
-    /// PROVISIONAL single-nominee confirmation.
-    OpenSuccessorElection {
-        expected_leadership_revision: u64,
-        nominee_participation_id: WorkspaceParticipationId,
     },
     RecordBallot {
         voter_participation_id: WorkspaceParticipationId,
@@ -193,6 +205,12 @@ pub struct OrganizationTeamGovernance {
     pub open_motion: Option<OrganizationMotionSummary>,
     pub recall_locked_until_ms: Option<i64>,
     pub motions: Vec<OrganizationMotionSummary>,
+    pub open_selection: Option<OrganizationSuccessorSelectionSummary>,
+    /// Newest first, at most `MAX_SELECTIONS_PER_READ`.
+    pub selections: Vec<OrganizationSuccessorSelectionSummary>,
+    /// The OPEN owner decision of the Team, if any.
+    pub owner_decision: Option<OrganizationOwnerDecisionView>,
+    pub successor_standing: SuccessorStanding,
 }
 
 /// Result of a governance mutation or its exact replay. The motion and the
@@ -220,14 +238,10 @@ pub enum OrganizationGovernanceRejection {
     MotionNotOpen,
     #[error("recall needs an active team leader")]
     RecallNotApplicable,
-    #[error("a successor election needs a recalled or vacated leaderless team")]
-    ElectionNotApplicable,
     #[error("recall is locked out after a missed quorum")]
     RecallLockedOut,
     #[error("the frozen electorate has fewer than two voters")]
     ElectorateInsufficient,
-    #[error("the nominee is not a joined team member")]
-    NomineeNotJoined,
     #[error("the voter is not in the frozen electorate")]
     VoterNotInElectorate,
     #[error("the voter is no longer a joined team member")]
@@ -238,4 +252,12 @@ pub enum OrganizationGovernanceRejection {
     MotionDeadlinePassed,
     #[error("the decision deadline has not been reached")]
     MotionDeadlineNotReached,
+    #[error("successor selection not found")]
+    SelectionNotFound,
+    #[error("owner decision not found")]
+    OwnerDecisionNotFound,
+    #[error("owner decision is not open")]
+    OwnerDecisionNotOpen,
+    #[error("this owner decision kind is not resolved by the owner")]
+    OwnerDecisionNotResolvable,
 }

@@ -3,8 +3,8 @@
 //! with a revision CAS in the same transaction as the motion row.
 
 use heterarchy_orchestration_policy::organization_governance::{
-    EffectiveElectionBallot, ElectionScope, ElectionTally, ElectionTallyInput, ElectionTallyStatus,
-    ElectionVote, RecallGovernanceDisposition, classify_recall_disposition, tally_election,
+    EffectiveElectionBallot, ElectionScope, ElectionTally, ElectionTallyInput, ElectionVote,
+    RecallGovernanceDisposition, classify_recall_disposition, tally_election,
 };
 
 use crate::catalog::signed;
@@ -13,10 +13,9 @@ use crate::{OperationsError, TeamState, WorkspaceParticipationId};
 
 use super::super::types::OrganizationError;
 use super::super::{invariant, time};
-use super::ballots::still_joined;
 use super::projection::{MotionRow, load_ballots, load_motion, load_roster};
 use super::types::{
-    BallotChoice, MotionKind, MotionOutcome, MotionPosition, MotionState, MotionVoidReason,
+    BallotChoice, MotionKind, MotionOutcome, MotionState, MotionVoidReason,
     OrganizationGovernanceRejection as Rejection,
 };
 use super::{GovernanceContext, rejected};
@@ -29,10 +28,6 @@ const RECALL_LEADER_SQL: &str = crate::static_sql::StaticSql::dml(
     "UPDATE ops_org_team_leadership SET state='LEADERLESS',leader_participation_id=NULL,revision=revision+1,basis='RECALLED',basis_ref=?3,updated_at_ms=?4 WHERE organization_id=?1 AND team_id=?2 AND state='ACTIVE' AND leader_participation_id=?5 AND revision=?6",
 )
 .as_str();
-const SEAT_SUCCESSOR_SQL: &str = crate::static_sql::StaticSql::dml(
-    "UPDATE ops_org_team_leadership SET state='ACTIVE',leader_participation_id=?5,revision=revision+1,basis='SUCCESSOR',basis_ref=?3,updated_at_ms=?4 WHERE organization_id=?1 AND team_id=?2 AND state='LEADERLESS' AND basis IN('RECALLED','VACATED') AND revision=?6",
-)
-.as_str();
 
 /// The closing write of one motion.
 struct Closing {
@@ -40,7 +35,7 @@ struct Closing {
     void_reason: Option<MotionVoidReason>,
     tally: Option<ElectionTally>,
     lockout_until_ms: Option<i64>,
-    /// The leader the motion removes (recall) or seats (election).
+    /// The leader a RECALLED recall removes.
     transition: Option<WorkspaceParticipationId>,
 }
 
@@ -74,7 +69,7 @@ pub(super) fn close_motion(
     if expected_leadership_revision != leadership.revision() {
         return Err(rejected(Rejection::StaleLeadershipRevision));
     }
-    let closing = match moot(context, &motion)? {
+    let closing = match moot(context, &motion) {
         Some(reason) => Closing::voided(reason),
         None if context.now_ms < motion.deadline_at_ms => {
             return Err(rejected(Rejection::MotionDeadlineNotReached));
@@ -96,12 +91,8 @@ pub(super) fn close_motion(
         .transpose()?;
     write_close(context, &closing, closed_at_ms, after)?;
     if let Some(participation_id) = closing.transition {
-        let sql = match motion.kind {
-            MotionKind::Recall => RECALL_LEADER_SQL,
-            MotionKind::SuccessorElection => SEAT_SUCCESSOR_SQL,
-        };
         let changed = context.tx.execute(
-            sql,
+            RECALL_LEADER_SQL,
             params![
                 context.organization_id.into_uuid().as_bytes(),
                 context.team_id().as_bytes(),
@@ -118,32 +109,15 @@ pub(super) fn close_motion(
     Ok(2)
 }
 
-/// Contract order: a retired Team, then leadership changed since open,
-/// then (election) a nominee who is no longer the JOINED member frozen at
-/// open.
-fn moot(
-    context: &GovernanceContext<'_, '_>,
-    motion: &MotionRow,
-) -> Result<Option<MotionVoidReason>, OperationsError> {
-    if context.team.team().state() != TeamState::Active {
-        return Ok(Some(MotionVoidReason::TeamRetired));
+/// Contract order: a retired Team, then leadership changed since open.
+const fn moot(context: &GovernanceContext<'_, '_>, motion: &MotionRow) -> Option<MotionVoidReason> {
+    if !matches!(context.team.team().state(), TeamState::Active) {
+        return Some(MotionVoidReason::TeamRetired);
     }
     if context.team.leadership().revision() != motion.leadership_revision_at_open {
-        return Ok(Some(MotionVoidReason::LeadershipChanged));
+        return Some(MotionVoidReason::LeadershipChanged);
     }
-    if let Some(nominee) = motion.nominee {
-        let frozen = load_roster(context.tx, context.motion_id)?
-            .into_iter()
-            .find(|entry| entry.position == MotionPosition::Nominee)
-            .filter(|entry| entry.participation_id == nominee)
-            .ok_or(OperationsError::Corrupt(
-                "organization motion nominee outside its roster",
-            ))?;
-        if !still_joined(context.team, nominee, frozen.joined_at_ms) {
-            return Ok(Some(MotionVoidReason::NomineeLeft));
-        }
-    }
-    Ok(None)
+    None
 }
 
 const fn vote(choice: BallotChoice) -> ElectionVote {
@@ -155,11 +129,17 @@ const fn vote(choice: BallotChoice) -> ElectionVote {
 }
 
 /// Tally the frozen electorate at the close observation and map the policy
-/// result onto the motion outcome.
+/// result onto the recall outcome. Successor elections are no longer opened;
+/// a legacy election can only be voided as moot.
 fn decide(
     context: &GovernanceContext<'_, '_>,
     motion: &MotionRow,
 ) -> Result<Closing, OperationsError> {
+    if motion.kind != MotionKind::Recall {
+        return Err(OperationsError::Corrupt(
+            "legacy organization election left open",
+        ));
+    }
     let electorate = load_roster(context.tx, context.motion_id)?
         .into_iter()
         .filter(|entry| entry.eligibility.votes())
@@ -189,36 +169,24 @@ fn decide(
         .map_err(invariant("organization motion tally input"))?,
     )
     .map_err(invariant("organization motion tally"))?;
-    let unexpected = || OperationsError::Corrupt("organization motion tally status");
-    let (outcome, lockout_until_ms, transition) = match motion.kind {
-        MotionKind::Recall => match classify_recall_disposition(tally, deadline)
-            .map_err(invariant("organization motion recall disposition"))?
-        {
-            RecallGovernanceDisposition::Approved => {
-                (MotionOutcome::Recalled, None, motion.incumbent)
-            }
-            RecallGovernanceDisposition::Rejected => (MotionOutcome::Retained, None, None),
-            RecallGovernanceDisposition::Invalidated { lockout_until_ms } => (
-                MotionOutcome::Invalidated,
-                Some(
-                    i64::try_from(lockout_until_ms)
-                        .map_err(|_| OperationsError::Bounds("organization recall lockout"))?,
-                ),
-                None,
+    let (outcome, lockout_until_ms, transition) = match classify_recall_disposition(tally, deadline)
+        .map_err(invariant("organization motion recall disposition"))?
+    {
+        RecallGovernanceDisposition::Approved => (MotionOutcome::Recalled, None, motion.incumbent),
+        RecallGovernanceDisposition::Rejected => (MotionOutcome::Retained, None, None),
+        RecallGovernanceDisposition::Invalidated { lockout_until_ms } => (
+            MotionOutcome::Invalidated,
+            Some(
+                i64::try_from(lockout_until_ms)
+                    .map_err(|_| OperationsError::Bounds("organization recall lockout"))?,
             ),
-            RecallGovernanceDisposition::Open
-            | RecallGovernanceDisposition::InsufficientElectorate => return Err(unexpected()),
-        },
-        MotionKind::SuccessorElection => match tally.status() {
-            ElectionTallyStatus::Passed => (MotionOutcome::Elected, None, motion.nominee),
-            ElectionTallyStatus::Rejected => (MotionOutcome::NotElected, None, None),
-            ElectionTallyStatus::NoQuorum => (MotionOutcome::NoQuorum, None, None),
-            ElectionTallyStatus::Open | ElectionTallyStatus::InsufficientElectorate => {
-                return Err(unexpected());
-            }
-        },
+            None,
+        ),
+        RecallGovernanceDisposition::Open | RecallGovernanceDisposition::InsufficientElectorate => {
+            return Err(OperationsError::Corrupt("organization motion tally status"));
+        }
     };
-    if matches!(outcome, MotionOutcome::Recalled | MotionOutcome::Elected) && transition.is_none() {
+    if outcome == MotionOutcome::Recalled && transition.is_none() {
         return Err(OperationsError::Corrupt("organization motion subject"));
     }
     Ok(Closing {

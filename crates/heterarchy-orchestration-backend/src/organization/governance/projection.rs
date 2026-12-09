@@ -1,16 +1,25 @@
 //! Organization governance read models to wire shapes. Pure mapping: every
 //! value comes from the one Operations read of the request.
 
+use heterarchy_orchestration_operations::WorkspaceParticipationId;
 use heterarchy_orchestration_operations::organization::governance::{
-    MotionBallotView, MotionRosterEntry, OrganizationGovernanceReceipt, OrganizationMotionSummary,
-    OrganizationMotionView, OrganizationTeamGovernance,
+    MotionBallotView, MotionParticipant, MotionRosterEntry, OrganizationGovernanceReceipt,
+    OrganizationMotionSummary, OrganizationMotionView, OrganizationOwnerDecisionView,
+    OrganizationSuccessorSelectionSummary, OrganizationSuccessorSelectionView,
+    OrganizationTeamGovernance, SuccessorSelectionMember, SuccessorStatementView,
+    SuccessorTurnView,
 };
 
 use super::super::projection::leadership_wire;
 use crate::wire::organization_governance::{
-    OrganizationGovernanceResponse, OrganizationMotionBallotWire,
+    OrganizationGovernanceActorWire, OrganizationGovernanceResponse,
+    OrganizationGovernanceTurnWire, OrganizationMotionBallotWire,
     OrganizationMotionRosterEntryWire, OrganizationMotionSummaryWire, OrganizationMotionTallyWire,
-    OrganizationMotionWire, OrganizationTeamGovernanceResponse, OrganizationTeamGovernanceWire,
+    OrganizationMotionWire, OrganizationOwnerDecisionWire, OrganizationSuccessorJudgmentWire,
+    OrganizationSuccessorSelectionMemberWire, OrganizationSuccessorSelectionSummaryWire,
+    OrganizationSuccessorSelectionWire, OrganizationSuccessorStatementSectionsWire,
+    OrganizationSuccessorStatementWire, OrganizationTeamGovernanceResponse,
+    OrganizationTeamGovernanceWire,
 };
 
 fn label(value: &'static str) -> String {
@@ -116,7 +125,166 @@ pub(super) fn team_governance_response(
         governance: OrganizationTeamGovernanceWire {
             open_motion: governance.open_motion.as_ref().map(summary_wire),
             recall_locked_until_ms: governance.recall_locked_until_ms,
+            open_selection: governance
+                .open_selection
+                .as_ref()
+                .map(selection_summary_wire),
+            owner_decision: governance.owner_decision.as_ref().map(owner_decision_wire),
+            successor_standing: label(governance.successor_standing.as_str()),
         },
         motions: governance.motions.iter().map(summary_wire).collect(),
+        selections: governance
+            .selections
+            .iter()
+            .map(selection_summary_wire)
+            .collect(),
+    }
+}
+
+fn actor_wire(actor: MotionParticipant) -> OrganizationGovernanceActorWire {
+    OrganizationGovernanceActorWire {
+        participation_id: actor.participation_id.into_uuid(),
+        profile_id: actor.profile_id.into_uuid(),
+    }
+}
+
+fn owner_decision_wire(decision: &OrganizationOwnerDecisionView) -> OrganizationOwnerDecisionWire {
+    OrganizationOwnerDecisionWire {
+        decision_id: decision.decision_id,
+        kind: label(decision.kind.as_str()),
+        state: label(decision.state.as_str()),
+        leadership_revision_at_open: decision.leadership_revision_at_open,
+        opening_selection_id: decision.opening_selection_id,
+        opened_at_ms: decision.opened_at_ms,
+        resolution: decision
+            .resolution
+            .map(|resolution| label(resolution.as_str())),
+        closed_at_ms: decision.closed_at_ms,
+    }
+}
+
+fn selection_member_wire(
+    member: &SuccessorSelectionMember,
+) -> OrganizationSuccessorSelectionMemberWire {
+    OrganizationSuccessorSelectionMemberWire {
+        participation_id: member.member.participation_id.into_uuid(),
+        profile_id: member.member.profile_id.into_uuid(),
+        joined_at_ms: member.joined_at_ms,
+        accepted_count: member.accepted_count,
+        high_difficulty_accepted_count: member.high_difficulty_accepted_count,
+        accepted_weight: member.accepted_weight,
+        assigned_weight: member.assigned_weight,
+        disqualified_reason: member
+            .disqualified_reason
+            .map(|reason| label(reason.as_str())),
+        standing: member.standing.map(|standing| label(standing.as_str())),
+        tied: member.tied,
+        selected: member.selected,
+    }
+}
+
+fn statement_wire(statement: &SuccessorStatementView) -> OrganizationSuccessorStatementWire {
+    OrganizationSuccessorStatementWire {
+        turn_id: statement.turn_id,
+        candidate: actor_wire(statement.candidate),
+        state: label(statement.state.as_str()),
+        invalid_reason: statement
+            .invalid_reason
+            .map(|reason| label(reason.as_str())),
+        decline_reason: statement.decline_reason.clone(),
+        sections: statement.sections.as_ref().map(|sections| {
+            OrganizationSuccessorStatementSectionsWire {
+                goal: sections.goal.clone(),
+                plan: sections.plan.clone(),
+                risks: sections.risks.clone(),
+                handover: sections.handover.clone(),
+                citations: sections.citations.clone(),
+            }
+        }),
+        recorded_at_ms: statement.recorded_at_ms,
+        judgments: statement
+            .judgments
+            .iter()
+            .map(|judgment| OrganizationSuccessorJudgmentWire {
+                criterion: label(judgment.criterion.as_str()),
+                judgment: label(judgment.judgment.as_str()),
+                evidence: judgment.evidence.clone(),
+            })
+            .collect(),
+    }
+}
+
+fn turn_wire(turn: &SuccessorTurnView) -> OrganizationGovernanceTurnWire {
+    OrganizationGovernanceTurnWire {
+        turn_id: turn.turn_id,
+        subject_kind: label(turn.subject_kind.as_str()),
+        subject_id: turn.subject_id,
+        actor: actor_wire(turn.actor),
+        attempt: turn.attempt,
+        state: label(turn.state.as_str()),
+        engine: turn.engine.clone(),
+        model: turn.model.clone(),
+        run_id: turn.run_id,
+        failure_code: turn.failure_code.clone(),
+        created_at_ms: turn.created_at_ms,
+        finished_at_ms: turn.finished_at_ms,
+    }
+}
+
+pub(super) fn selection_wire(
+    selection: &OrganizationSuccessorSelectionView,
+) -> OrganizationSuccessorSelectionWire {
+    OrganizationSuccessorSelectionWire {
+        selection_id: selection.selection_id,
+        organization_id: selection.organization_id.into_uuid(),
+        team_id: selection.team_id,
+        round: selection.round,
+        state: label(selection.state.as_str()),
+        phase: label(selection.phase.as_str()),
+        leadership_revision_at_open: selection.leadership_revision_at_open,
+        leadership_revision_after: selection.leadership_revision_after,
+        excluded: selection.excluded.map(actor_wire),
+        verifier: actor_wire(selection.verifier),
+        opened_at_ms: selection.opened_at_ms,
+        statements_deadline_ms: selection.statements_deadline_ms,
+        verification_deadline_ms: selection.verification_deadline_ms,
+        verification_started_at_ms: selection.verification_started_at_ms,
+        closed_at_ms: selection.closed_at_ms,
+        outcome: selection.outcome.map(|outcome| label(outcome.as_str())),
+        not_selected_reason: selection
+            .not_selected_reason
+            .map(|reason| label(reason.as_str())),
+        void_reason: selection.void_reason.map(|reason| label(reason.as_str())),
+        selected: selection.selected.map(actor_wire),
+        members: selection
+            .members
+            .iter()
+            .map(selection_member_wire)
+            .collect(),
+        statements: selection.statements.iter().map(statement_wire).collect(),
+        turns: selection.turns.iter().map(turn_wire).collect(),
+    }
+}
+
+fn selection_summary_wire(
+    summary: &OrganizationSuccessorSelectionSummary,
+) -> OrganizationSuccessorSelectionSummaryWire {
+    OrganizationSuccessorSelectionSummaryWire {
+        selection_id: summary.selection_id,
+        round: summary.round,
+        state: label(summary.state.as_str()),
+        phase: label(summary.phase.as_str()),
+        outcome: summary.outcome.map(|outcome| label(outcome.as_str())),
+        not_selected_reason: summary
+            .not_selected_reason
+            .map(|reason| label(reason.as_str())),
+        void_reason: summary.void_reason.map(|reason| label(reason.as_str())),
+        selected_participation_id: summary
+            .selected_participation_id
+            .map(WorkspaceParticipationId::into_uuid),
+        opened_at_ms: summary.opened_at_ms,
+        statements_deadline_ms: summary.statements_deadline_ms,
+        verification_deadline_ms: summary.verification_deadline_ms,
+        closed_at_ms: summary.closed_at_ms,
     }
 }

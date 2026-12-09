@@ -135,6 +135,7 @@ pub enum OrganizationGovernanceError {
     CandidateContextMismatch,
     RevalidationContextMismatch,
     RevalidatedCandidateSetMismatch,
+    InvalidDifficulty,
 }
 
 impl fmt::Display for OrganizationGovernanceError {
@@ -178,6 +179,7 @@ impl fmt::Display for OrganizationGovernanceError {
             Self::RevalidatedCandidateSetMismatch => {
                 "revalidated candidates do not match the exact non-declined candidate set"
             }
+            Self::InvalidDifficulty => "obligation difficulty is outside 1..=5 stars",
         })
     }
 }
@@ -1162,9 +1164,17 @@ fn merit_hold(context: MeritComparisonContext, reason: MeritHoldReason) -> Merit
 }
 
 fn compare_performance(left: PerformanceTotals, right: PerformanceTotals) -> std::cmp::Ordering {
-    // Products of two u64 weights fit exactly in u128.
-    let left_cross = u128::from(left.accepted_weight()) * u128::from(right.obligation_weight());
-    let right_cross = u128::from(right.accepted_weight()) * u128::from(left.obligation_weight());
+    compare_rates(
+        (left.accepted_weight(), left.obligation_weight()),
+        (right.accepted_weight(), right.obligation_weight()),
+    )
+}
+
+/// Compare two `(accepted, obligation)` rates exactly; products of two u64
+/// weights fit in u128.
+fn compare_rates(left: (u64, u64), right: (u64, u64)) -> std::cmp::Ordering {
+    let left_cross = u128::from(left.0) * u128::from(right.1);
+    let right_cross = u128::from(right.0) * u128::from(left.1);
     left_cross.cmp(&right_cross)
 }
 
@@ -1312,6 +1322,8 @@ impl OrganizationGovernancePolicy {
         }
     }
 }
+
+pub mod succession;
 
 #[cfg(test)]
 mod tests;

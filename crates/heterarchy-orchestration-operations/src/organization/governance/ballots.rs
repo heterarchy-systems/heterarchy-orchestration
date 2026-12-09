@@ -32,7 +32,7 @@ const INSERT_BALLOT_SQL: &str = crate::static_sql::StaticSql::dml(
 /// Whether `participation_id` is still the JOINED membership that started
 /// at `joined_at_ms`; a member who left, even one who rejoined since, is
 /// not.
-pub(super) fn still_joined(
+fn still_joined(
     team: &OrganizationTeamView,
     participation_id: WorkspaceParticipationId,
     joined_at_ms: i64,

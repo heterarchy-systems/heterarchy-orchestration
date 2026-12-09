@@ -1,7 +1,7 @@
-//! Team governance: recall of an active Team Leader and the PROVISIONAL
-//! single-nominee successor election of a recalled or vacated Team.
+//! Team governance: recall of an active Team Leader, and the merit-based
+//! successor selection of a recalled or vacated Team (`succession`).
 //!
-//! A motion freezes its roster, eligibility, electorate, quorum and minimum
+//! A recall motion freezes its roster, eligibility, electorate, quorum and minimum
 //! yes votes at open through the pure policy functions
 //! (`team_voter_eligibility`, `n4_recall_incumbent_may_be_included`,
 //! `tally_election`, `classify_recall_disposition`); this module never
@@ -15,10 +15,55 @@
 //! current state without re-running any time or state gate; the clock is
 //! sampled once, after the lock.
 
+/// Canonical and sidecar DDL of one table.
+macro_rules! governance_table {
+    ($canonical:ident, $sidecar:ident, $body:literal) => {
+        const $canonical: &str = StaticSql::ddl(concat!("CREATE TABLE ", $body)).as_str();
+        const $sidecar: &str =
+            StaticSql::ddl(concat!("CREATE TABLE IF NOT EXISTS ", $body)).as_str();
+    };
+}
+
+/// Canonical and sidecar DDL of one index.
+macro_rules! governance_index {
+    ($canonical:ident, $sidecar:ident, $kind:literal, $body:literal) => {
+        const $canonical: &str = StaticSql::ddl(concat!("CREATE ", $kind, " ", $body)).as_str();
+        const $sidecar: &str =
+            StaticSql::ddl(concat!("CREATE ", $kind, " IF NOT EXISTS ", $body)).as_str();
+    };
+}
+
+/// Append-only rows: one immutable-update and one immutable-delete trigger.
+macro_rules! immutable_triggers {
+    ($update:ident, $delete:ident, $table:literal) => {
+        const $update: &str = StaticSql::ddl(concat!(
+            "CREATE TRIGGER ",
+            $table,
+            "_immutable_update BEFORE UPDATE ON ",
+            $table,
+            " BEGIN SELECT RAISE(ABORT,'immutable ",
+            $table,
+            "'); END"
+        ))
+        .as_str();
+        const $delete: &str = StaticSql::ddl(concat!(
+            "CREATE TRIGGER ",
+            $table,
+            "_immutable_delete BEFORE DELETE ON ",
+            $table,
+            " BEGIN SELECT RAISE(ABORT,'immutable ",
+            $table,
+            "'); END"
+        ))
+        .as_str();
+    };
+}
+
 mod ballots;
 mod motions;
 mod projection;
 pub(super) mod schema;
+mod succession;
 mod tally;
 #[cfg(test)]
 mod tests;
@@ -38,6 +83,17 @@ use super::requests::{
 use super::teams::load_team_view;
 use super::types::{OrganizationError, OrganizationId, OrganizationTeamView};
 
+pub use succession::{
+    ClaimOutcome, Criterion, DispatchedTurn, DisqualifiedReason, Judgment, MAX_SELECTIONS_PER_READ,
+    MemberStanding, OrganizationOwnerDecisionView, OrganizationSuccessorSelectionSummary,
+    OrganizationSuccessorSelectionView, OwnerDecisionKind, OwnerDecisionReceipt,
+    OwnerDecisionState, OwnerResolution, PendingTurn, ResolveOwnerDecisionRequest,
+    SelectionNotSelectedReason, SelectionOutcome, SelectionPhase, SelectionState,
+    SelectionVoidReason, StatementInvalidReason, StatementState, StatementUnderReview,
+    SuccessorJudgmentView, SuccessorSelectionMember, SuccessorStanding,
+    SuccessorStatementSectionsView, SuccessorStatementView, SuccessorStep, SuccessorTurnView,
+    TurnDispatch, TurnFailure, TurnRecorded, TurnState, TurnSubjectKind,
+};
 pub use types::{
     BallotChoice, MAX_MOTIONS_PER_READ, MotionBallotView, MotionEligibility, MotionKind,
     MotionOutcome, MotionParticipant, MotionPerformanceSource, MotionPosition, MotionRosterEntry,
@@ -137,9 +193,6 @@ impl OperationsCatalog {
 const fn operation(command: &OrganizationGovernanceCommand) -> OrganizationOperation {
     match command {
         OrganizationGovernanceCommand::OpenRecall { .. } => OrganizationOperation::OpenRecall,
-        OrganizationGovernanceCommand::OpenSuccessorElection { .. } => {
-            OrganizationOperation::OpenSuccessorElection
-        }
         OrganizationGovernanceCommand::RecordBallot { .. } => OrganizationOperation::RecordBallot,
         OrganizationGovernanceCommand::Close { .. } => OrganizationOperation::CloseMotion,
     }
@@ -153,10 +206,6 @@ fn validate(request: &OrganizationGovernanceRequest) -> Result<(), OrganizationE
     match request.command {
         OrganizationGovernanceCommand::OpenRecall {
             expected_leadership_revision,
-        }
-        | OrganizationGovernanceCommand::OpenSuccessorElection {
-            expected_leadership_revision,
-            ..
         }
         | OrganizationGovernanceCommand::Close {
             expected_leadership_revision,
@@ -179,14 +228,6 @@ fn digest(request: &OrganizationGovernanceRequest) -> [u8; 32] {
             expected_leadership_revision,
         } => {
             digest.number(expected_leadership_revision);
-        }
-        OrganizationGovernanceCommand::OpenSuccessorElection {
-            expected_leadership_revision,
-            nominee_participation_id,
-        } => {
-            digest
-                .number(expected_leadership_revision)
-                .id(nominee_participation_id.into_uuid());
         }
         OrganizationGovernanceCommand::RecordBallot {
             voter_participation_id,
@@ -244,14 +285,6 @@ fn execute(
         OrganizationGovernanceCommand::OpenRecall {
             expected_leadership_revision,
         } => motions::open_recall(&context, expected_leadership_revision)?,
-        OrganizationGovernanceCommand::OpenSuccessorElection {
-            expected_leadership_revision,
-            nominee_participation_id,
-        } => motions::open_election(
-            &context,
-            expected_leadership_revision,
-            nominee_participation_id,
-        )?,
         OrganizationGovernanceCommand::RecordBallot {
             voter_participation_id,
             choice,

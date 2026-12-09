@@ -8,6 +8,8 @@ use crate::{OperationsError, WorkspaceParticipationId};
 
 use super::super::mission::{decode_count, decode_participation, decode_profile, decode_uuid};
 use super::super::types::{OrganizationId, OrganizationTeamLeadership};
+use super::succession::projection::{open_owner_decision, selection_summaries};
+use super::succession::{SuccessorStanding, successor_standing};
 use super::types::{
     BallotChoice, MAX_MOTIONS_PER_READ, MotionBallotView, MotionEligibility, MotionKind,
     MotionOutcome, MotionParticipant, MotionPerformanceSource, MotionPosition, MotionRosterEntry,
@@ -64,11 +66,15 @@ pub(super) struct MotionRow {
     pub(super) lockout_until_ms: Option<i64>,
 }
 
-fn count(row: &Row<'_>, index: usize, label: &'static str) -> Result<u64, OperationsError> {
+pub(super) fn count(
+    row: &Row<'_>,
+    index: usize,
+    label: &'static str,
+) -> Result<u64, OperationsError> {
     decode_count(row.get(index)?, label)
 }
 
-fn optional_count(
+pub(super) fn optional_count(
     row: &Row<'_>,
     index: usize,
     label: &'static str,
@@ -78,13 +84,13 @@ fn optional_count(
         .transpose()
 }
 
-fn optional_participation(
+pub(super) fn optional_participation(
     raw: Option<Vec<u8>>,
 ) -> Result<Option<WorkspaceParticipationId>, OperationsError> {
     raw.map(decode_participation).transpose()
 }
 
-fn flag(value: i64, label: &'static str) -> Result<bool, OperationsError> {
+pub(super) fn flag(value: i64, label: &'static str) -> Result<bool, OperationsError> {
     match value {
         0 => Ok(false),
         1 => Ok(true),
@@ -364,11 +370,24 @@ pub(super) fn team_governance(
     drop(statement);
     let recall_locked_until_ms =
         recall_lockout(connection, organization_id, team_id)?.filter(|until| *until > now_ms);
+    let (open_selection, selections) = selection_summaries(connection, organization_id, team_id)?;
+    let successor_standing = successor_standing(connection, organization_id, team_id, now_ms)?;
+    // An OPEN decision whose condition no longer holds is superseded on the
+    // next driver step; until then the owner does not see it.
+    let owner_decision = if successor_standing == SuccessorStanding::OwnerDecisionOpen {
+        open_owner_decision(connection, organization_id, team_id)?
+    } else {
+        None
+    };
     Ok(OrganizationTeamGovernance {
         team_id,
         leadership,
         open_motion,
         recall_locked_until_ms,
         motions,
+        open_selection,
+        selections,
+        owner_decision,
+        successor_standing,
     })
 }

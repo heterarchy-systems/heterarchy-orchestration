@@ -16,6 +16,7 @@ heterarchy-contracts = { path = "../heterarchy-contracts" }
 heterarchy-orchestration-sessions = { path = "../heterarchy-orchestration-sessions" }
 heterarchy-orchestration-policy = { path = "../heterarchy-orchestration-policy" }
 blake3.workspace = true
+getrandom.workspace = true
 postgres.workspace = true
 rusqlite.workspace = true
 serde.workspace = true

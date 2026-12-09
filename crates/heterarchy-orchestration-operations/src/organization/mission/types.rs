@@ -13,8 +13,6 @@ use super::super::types::{OrganizationId, OrganizationTeamLeadership};
 pub const MAX_MISSION_TEXT_BYTES: usize = 1_024;
 /// Maximum bytes of one obligation's acceptance criteria.
 pub const MAX_ACCEPTANCE_CRITERIA_BYTES: usize = 2_048;
-/// Engineering bound on one obligation weight; not a weight scale.
-pub const MAX_OBLIGATION_WEIGHT: u64 = 1_000_000;
 /// Obligations of one plan version.
 pub const MAX_PLAN_OBLIGATIONS: usize = 32;
 /// Leader candidates of one plan version.

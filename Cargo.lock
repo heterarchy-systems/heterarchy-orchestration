@@ -831,6 +831,7 @@ dependencies = [
  "forge-persistence",
  "forge-wire",
  "forge-workspace",
+ "getrandom 0.4.3",
  "heterarchy-contracts",
  "heterarchy-orchestration-policy",
  "heterarchy-orchestration-sessions",
@@ -859,6 +860,7 @@ version = "0.1.0"
 dependencies = [
  "proptest",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

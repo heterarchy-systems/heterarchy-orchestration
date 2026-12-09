@@ -1,8 +1,10 @@
-//! Schema of Team governance motions: one motion table for recalls and
-//! successor elections, the roster frozen at open, immutable ballots, and
-//! the guards that make the RECALLED and SUCCESSOR leadership bases
-//! writable only as the effect of a matching closed motion and every
-//! leadership update the next revision of an allowed transition.
+//! Schema of Team governance: recall motions with the roster frozen at open
+//! and immutable ballots (the motion tables also keep the legacy closed
+//! successor elections readable), the successor selection tables
+//! (`succession::schema`), and the guards that make the RECALLED and
+//! SUCCESSOR leadership bases writable only as the effect of a matching
+//! closed recall or selection and every leadership update the next revision
+//! of an allowed transition.
 //!
 //! Tables are canonical and also created `IF NOT EXISTS` for existing
 //! version-7 catalogs; triggers are brought to their current body through
@@ -12,13 +14,9 @@ use crate::OperationsError;
 use crate::pg_db::Transaction;
 use crate::static_sql::StaticSql;
 
-macro_rules! governance_table {
-    ($canonical:ident, $sidecar:ident, $body:literal) => {
-        const $canonical: &str = StaticSql::ddl(concat!("CREATE TABLE ", $body)).as_str();
-        const $sidecar: &str =
-            StaticSql::ddl(concat!("CREATE TABLE IF NOT EXISTS ", $body)).as_str();
-    };
-}
+use super::succession::schema as succession;
+
+type SchemaObject = (&'static str, &'static str, &'static str);
 
 governance_table!(
     MOTIONS_SQL,
@@ -56,10 +54,11 @@ const TEAM_MOTIONS_INDEX_IF_NOT_EXISTS_SQL: &str = StaticSql::ddl(
 .as_str();
 
 /// A motion opens against the current leadership row: a recall names the
-/// ACTIVE leader, an election a JOINED nominee of a LEADERLESS Team whose
-/// leader was recalled or vacated.
+/// ACTIVE leader. Successor elections were replaced by the merit-based
+/// successor selection; a legacy closed election stays readable, and no new
+/// one can be recorded.
 const MOTIONS_INSERT_GUARD_SQL: &str = StaticSql::ddl(
-    "CREATE TRIGGER ops_org_motions_insert_guard BEFORE INSERT ON ops_org_motions WHEN NEW.state!='OPEN' OR NEW.revision!=1 OR NOT EXISTS(SELECT 1 FROM ops_org_team_leadership l WHERE l.organization_id=NEW.organization_id AND l.team_id=NEW.team_id AND l.revision=NEW.leadership_revision_at_open AND l.basis=NEW.leadership_basis_at_open AND ((NEW.kind='RECALL' AND l.state='ACTIVE' AND l.leader_participation_id=NEW.incumbent_participation_id) OR (NEW.kind='SUCCESSOR_ELECTION' AND l.state='LEADERLESS' AND l.basis IN('RECALLED','VACATED') AND EXISTS(SELECT 1 FROM ops_team_members m WHERE m.workspace_id=NEW.organization_id AND m.team_id=NEW.team_id AND m.participation_id=NEW.nominee_participation_id AND m.state='JOINED')))) BEGIN SELECT RAISE(ABORT,'organization motion open'); END",
+    "CREATE TRIGGER ops_org_motions_insert_guard BEFORE INSERT ON ops_org_motions WHEN NEW.state!='OPEN' OR NEW.revision!=1 OR NEW.kind!='RECALL' OR NOT EXISTS(SELECT 1 FROM ops_org_team_leadership l WHERE l.organization_id=NEW.organization_id AND l.team_id=NEW.team_id AND l.revision=NEW.leadership_revision_at_open AND l.basis=NEW.leadership_basis_at_open AND l.state='ACTIVE' AND l.leader_participation_id=NEW.incumbent_participation_id) BEGIN SELECT RAISE(ABORT,'organization motion open'); END",
 )
 .as_str();
 /// Motions move only OPEN to CLOSED, with every frozen column fixed and the
@@ -92,13 +91,16 @@ const LEADERSHIP_RECALL_GUARD_SQL: &str = StaticSql::ddl(
     "CREATE TRIGGER ops_org_team_leadership_recall_guard BEFORE UPDATE ON ops_org_team_leadership WHEN NEW.basis='RECALLED' AND (OLD.state!='ACTIVE' OR NEW.state!='LEADERLESS' OR NOT EXISTS(SELECT 1 FROM ops_org_motions m WHERE m.motion_id=NEW.basis_ref AND m.organization_id=NEW.organization_id AND m.team_id=NEW.team_id AND m.kind='RECALL' AND m.state='CLOSED' AND m.outcome='RECALLED' AND m.incumbent_participation_id=OLD.leader_participation_id AND m.leadership_revision_at_open=OLD.revision AND m.leadership_revision_after=NEW.revision)) BEGIN SELECT RAISE(ABORT,'recalled leadership without a matching recall'); END",
 )
 .as_str();
-/// SUCCESSOR is writable only as the exact effect of a CLOSED, ELECTED
-/// election on a recalled or vacated LEADERLESS row, for a nominee who is a
-/// JOINED member of that Team.
+/// SUCCESSOR is writable only as the exact effect of a CLOSED, SELECTED
+/// successor selection on a recalled or vacated LEADERLESS row, for the
+/// selected participation, a JOINED member of that Team. A legacy SUCCESSOR
+/// row keeps every later transition: this guard only judges writes of the
+/// SUCCESSOR basis.
 const LEADERSHIP_SUCCESSOR_GUARD_SQL: &str = StaticSql::ddl(
-    "CREATE TRIGGER ops_org_team_leadership_successor_guard BEFORE UPDATE ON ops_org_team_leadership WHEN NEW.basis='SUCCESSOR' AND (OLD.state!='LEADERLESS' OR OLD.basis NOT IN('RECALLED','VACATED') OR NEW.state!='ACTIVE' OR NOT EXISTS(SELECT 1 FROM ops_org_motions m WHERE m.motion_id=NEW.basis_ref AND m.organization_id=NEW.organization_id AND m.team_id=NEW.team_id AND m.kind='SUCCESSOR_ELECTION' AND m.state='CLOSED' AND m.outcome='ELECTED' AND m.nominee_participation_id=NEW.leader_participation_id AND m.leadership_revision_at_open=OLD.revision AND m.leadership_revision_after=NEW.revision) OR NOT EXISTS(SELECT 1 FROM ops_team_members t WHERE t.workspace_id=NEW.organization_id AND t.team_id=NEW.team_id AND t.participation_id=NEW.leader_participation_id AND t.state='JOINED')) BEGIN SELECT RAISE(ABORT,'successor leadership without a matching election'); END",
+    "CREATE TRIGGER ops_org_team_leadership_successor_guard BEFORE UPDATE ON ops_org_team_leadership WHEN NEW.basis='SUCCESSOR' AND (OLD.state!='LEADERLESS' OR OLD.basis NOT IN('RECALLED','VACATED') OR NEW.state!='ACTIVE' OR NOT EXISTS(SELECT 1 FROM ops_org_successor_selections s WHERE s.selection_id=NEW.basis_ref AND s.organization_id=NEW.organization_id AND s.team_id=NEW.team_id AND s.state='CLOSED' AND s.outcome='SELECTED' AND s.selected_participation_id=NEW.leader_participation_id AND s.leadership_revision_at_open=OLD.revision AND s.leadership_revision_after=NEW.revision) OR NOT EXISTS(SELECT 1 FROM ops_team_members t WHERE t.workspace_id=NEW.organization_id AND t.team_id=NEW.team_id AND t.participation_id=NEW.leader_participation_id AND t.state='JOINED')) BEGIN SELECT RAISE(ABORT,'successor leadership without a matching selection'); END",
 )
 .as_str();
+
 /// Every leadership update is the next revision; CREATED is never written
 /// again, and VACATED only removes an ACTIVE leader. With the merit, recall
 /// and successor guards, every basis an update writes is accounted for.
@@ -111,32 +113,6 @@ const LEADERSHIP_MOTION_INSERT_GUARD_SQL: &str = StaticSql::ddl(
 )
 .as_str();
 
-/// Append-only rows: one immutable-update and one immutable-delete trigger.
-macro_rules! immutable_triggers {
-    ($update:ident, $delete:ident, $table:literal) => {
-        const $update: &str = StaticSql::ddl(concat!(
-            "CREATE TRIGGER ",
-            $table,
-            "_immutable_update BEFORE UPDATE ON ",
-            $table,
-            " BEGIN SELECT RAISE(ABORT,'immutable ",
-            $table,
-            "'); END"
-        ))
-        .as_str();
-        const $delete: &str = StaticSql::ddl(concat!(
-            "CREATE TRIGGER ",
-            $table,
-            "_immutable_delete BEFORE DELETE ON ",
-            $table,
-            " BEGIN SELECT RAISE(ABORT,'immutable ",
-            $table,
-            "'); END"
-        ))
-        .as_str();
-    };
-}
-
 immutable_triggers!(
     ELECTORATE_IMMUTABLE_UPDATE_SQL,
     ELECTORATE_IMMUTABLE_DELETE_SQL,
@@ -148,18 +124,22 @@ immutable_triggers!(
     "ops_org_motion_ballots"
 );
 
-/// Canonical governance tables in foreign-key order, then the indexes and the
-/// triggers. They follow the Mission tables they reference.
-const OBJECTS: &[(&str, &str, &str)] = &[
+const MOTION_TABLES: &[SchemaObject] = &[
     ("table", "ops_org_motions", MOTIONS_SQL),
     ("table", "ops_org_motion_electorate", ELECTORATE_SQL),
     ("table", "ops_org_motion_ballots", BALLOTS_SQL),
+];
+
+const MOTION_INDEXES: &[SchemaObject] = &[
     (
         "index",
         "ops_org_motions_open_team_idx",
         OPEN_MOTION_INDEX_SQL,
     ),
     ("index", "ops_org_motions_team_idx", TEAM_MOTIONS_INDEX_SQL),
+];
+
+const MOTION_TRIGGERS: &[SchemaObject] = &[
     (
         "trigger",
         "ops_org_motions_insert_guard",
@@ -227,7 +207,45 @@ const OBJECTS: &[(&str, &str, &str)] = &[
     ),
 ];
 
-/// Tables and the indexes in the same order, for existing catalogs.
+/// The parts of [`OBJECTS`], in order: every table in foreign-key order,
+/// then the indexes, then the triggers.
+const PARTS: [&[SchemaObject]; 6] = [
+    MOTION_TABLES,
+    succession::TABLES,
+    MOTION_INDEXES,
+    succession::INDEXES,
+    MOTION_TRIGGERS,
+    succession::TRIGGERS,
+];
+
+const OBJECT_COUNT: usize = MOTION_TABLES.len()
+    + succession::TABLES.len()
+    + MOTION_INDEXES.len()
+    + succession::INDEXES.len()
+    + MOTION_TRIGGERS.len()
+    + succession::TRIGGERS.len();
+
+const fn concat(parts: [&[SchemaObject]; 6]) -> [SchemaObject; OBJECT_COUNT] {
+    let mut objects = [("", "", ""); OBJECT_COUNT];
+    let mut next = 0;
+    let mut part = 0;
+    while part < parts.len() {
+        let mut item = 0;
+        while item < parts[part].len() {
+            objects[next] = parts[part][item];
+            next += 1;
+            item += 1;
+        }
+        part += 1;
+    }
+    objects
+}
+
+/// Canonical governance objects. They follow the Mission tables they
+/// reference.
+const OBJECTS: [SchemaObject; OBJECT_COUNT] = concat(PARTS);
+
+/// Motion tables and indexes, for existing catalogs.
 const SIDECAR_TABLES: &[&str] = &[
     MOTIONS_IF_NOT_EXISTS_SQL,
     ELECTORATE_IF_NOT_EXISTS_SQL,
@@ -236,15 +254,14 @@ const SIDECAR_TABLES: &[&str] = &[
     TEAM_MOTIONS_INDEX_IF_NOT_EXISTS_SQL,
 ];
 
-pub(in crate::organization) const fn schema_objects()
--> &'static [(&'static str, &'static str, &'static str)] {
-    OBJECTS
+pub(in crate::organization) const fn schema_objects() -> &'static [SchemaObject] {
+    &OBJECTS
 }
 
 pub(in crate::organization) fn create_schema(
     transaction: &Transaction<'_>,
 ) -> Result<(), OperationsError> {
-    for &(_, _, sql) in OBJECTS {
+    for &(_, _, sql) in &OBJECTS {
         transaction.execute_batch(sql)?;
     }
     Ok(())
@@ -255,7 +272,7 @@ pub(in crate::organization) fn create_schema(
 pub(in crate::organization) fn ensure_pg_sidecar_tables(
     transaction: &Transaction<'_>,
 ) -> Result<(), OperationsError> {
-    for sql in SIDECAR_TABLES {
+    for sql in SIDECAR_TABLES.iter().chain(succession::SIDECAR) {
         transaction.execute_batch(sql)?;
     }
     Ok(())

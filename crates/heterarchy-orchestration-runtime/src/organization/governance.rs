@@ -1,14 +1,14 @@
 //! Transport-neutral Organization Team governance (recall and the
-//! PROVISIONAL successor election): a thin facade over the Operations owner,
-//! which decides every gate, the clock sample and the single transaction of
-//! each command.
+//! merit-based successor selection): a thin facade over the Operations
+//! owner, which decides every gate, the clock sample and the single
+//! transaction of each command.
 
 use forge_domain::TimestampMillis;
 use heterarchy_orchestration_operations::OperationsError;
 use heterarchy_orchestration_operations::organization::OrganizationId;
 use heterarchy_orchestration_operations::organization::governance::{
     OrganizationGovernanceReceipt, OrganizationGovernanceRequest, OrganizationMotionView,
-    OrganizationTeamGovernance,
+    OrganizationSuccessorSelectionView, OrganizationTeamGovernance,
 };
 use uuid::Uuid;
 
@@ -67,6 +67,24 @@ impl OrchestrationRuntime {
             organization_id,
             team_id,
             motion_id,
+        ))
+    }
+
+    /// One successor selection of one Organization Team.
+    ///
+    /// # Errors
+    /// Infrastructure failures; an unknown Organization, Team or selection
+    /// is the inner error.
+    pub fn organization_successor_selection(
+        &self,
+        organization_id: OrganizationId,
+        team_id: Uuid,
+        selection_id: Uuid,
+    ) -> OrganizationOutcome<OrganizationSuccessorSelectionView> {
+        split_organization_result(self.catalog()?.organization_successor_selection(
+            organization_id,
+            team_id,
+            selection_id,
         ))
     }
 }

@@ -1,5 +1,5 @@
-//! Organization Team governance internal HTTP routes (organization slice 3):
-//! recall and the PROVISIONAL single-nominee successor election.
+//! Organization Team governance internal HTTP routes: recall motions and
+//! the read of the system-run successor selection (`succession`).
 //!
 //! Local operator only. Each POST maps one body onto one Operations command
 //! executed in a single transaction with the trusted server clock; the body
@@ -9,6 +9,7 @@
 //! any catalog work.
 
 mod projection;
+mod succession;
 
 use axum::{
     Json, Router,
@@ -29,7 +30,7 @@ use super::{OrganizationReply, observed_at, organization_path, project, reply};
 use crate::wire::organization_governance::{
     OrganizationBallotRecordRequest, OrganizationGovernanceResponse,
     OrganizationMotionCloseRequest, OrganizationMotionReadResponse, OrganizationRecallOpenRequest,
-    OrganizationSuccessorElectionOpenRequest, OrganizationTeamGovernanceResponse,
+    OrganizationTeamGovernanceResponse,
 };
 use crate::{ApiError, BackendState, canonical_uuid};
 
@@ -40,13 +41,13 @@ pub(super) fn routes() -> Router<BackendState> {
     Router::new()
         .route(PREFIX, get(team_governance))
         .route(&path("/recalls/open"), post(open_recall))
-        .route(&path("/successor-elections/open"), post(open_election))
         .route(&path("/motions/{motion_id}"), get(read))
         .route(
             &path("/motions/{motion_id}/ballots/record"),
             post(record_ballot),
         )
         .route(&path("/motions/{motion_id}/close"), post(close))
+        .merge(succession::routes())
 }
 
 /// Status, code and message of one governance rejection.
@@ -55,7 +56,9 @@ pub(super) const fn error_parts(
 ) -> (StatusCode, &'static str, &'static str) {
     use OrganizationGovernanceRejection as R;
     let status = match rejection {
-        R::MotionNotFound => StatusCode::NOT_FOUND,
+        R::MotionNotFound | R::SelectionNotFound | R::OwnerDecisionNotFound => {
+            StatusCode::NOT_FOUND
+        }
         _ => StatusCode::CONFLICT,
     };
     (status, code(rejection), message(rejection))
@@ -70,15 +73,17 @@ const fn code(rejection: OrganizationGovernanceRejection) -> &'static str {
         R::MotionAlreadyOpen => "MOTION_ALREADY_OPEN",
         R::MotionNotOpen => "MOTION_NOT_OPEN",
         R::RecallNotApplicable => "RECALL_NOT_APPLICABLE",
-        R::ElectionNotApplicable => "ELECTION_NOT_APPLICABLE",
         R::RecallLockedOut => "RECALL_LOCKED_OUT",
         R::ElectorateInsufficient => "ELECTORATE_INSUFFICIENT",
-        R::NomineeNotJoined => "NOMINEE_NOT_JOINED",
         R::VoterNotInElectorate => "VOTER_NOT_IN_ELECTORATE",
         R::VoterNotJoined => "VOTER_NOT_JOINED",
         R::BallotAlreadyRecorded => "BALLOT_ALREADY_RECORDED",
         R::MotionDeadlinePassed => "MOTION_DEADLINE_PASSED",
         R::MotionDeadlineNotReached => "MOTION_DEADLINE_NOT_REACHED",
+        R::SelectionNotFound => "SELECTION_NOT_FOUND",
+        R::OwnerDecisionNotFound => "OWNER_DECISION_NOT_FOUND",
+        R::OwnerDecisionNotOpen => "OWNER_DECISION_NOT_OPEN",
+        R::OwnerDecisionNotResolvable => "OWNER_DECISION_NOT_RESOLVABLE",
     }
 }
 
@@ -91,17 +96,19 @@ const fn message(rejection: OrganizationGovernanceRejection) -> &'static str {
         R::MotionAlreadyOpen => "The Team already has an open motion.",
         R::MotionNotOpen => "The motion is closed.",
         R::RecallNotApplicable => "A recall needs an active Team Leader.",
-        R::ElectionNotApplicable => {
-            "A successor election needs a leaderless Team whose leader was recalled or vacated; a Team that never had a leader uses the initial merit selection."
-        }
         R::RecallLockedOut => "A recall that missed its quorum locks new recalls of this Team.",
         R::ElectorateInsufficient => "Fewer than two members are eligible to vote.",
-        R::NomineeNotJoined => "The nominee is not a joined Team member.",
         R::VoterNotInElectorate => "The voter is not in the electorate frozen at open.",
         R::VoterNotJoined => "The voter left the Team after the motion opened.",
         R::BallotAlreadyRecorded => "The voter already recorded a ballot on this motion.",
         R::MotionDeadlinePassed => "The decision window of the motion has closed.",
         R::MotionDeadlineNotReached => "The motion can be tallied only from its deadline.",
+        R::SelectionNotFound => "The successor selection does not exist in this Team.",
+        R::OwnerDecisionNotFound => "The owner decision does not exist in this Team.",
+        R::OwnerDecisionNotOpen => "The owner decision was already resolved or superseded.",
+        R::OwnerDecisionNotResolvable => {
+            "This owner decision closes on its own once a verifier is available."
+        }
     }
 }
 
@@ -165,23 +172,6 @@ async fn open_recall(
         canonical_uuid(&body.motion_id)?,
         OrganizationGovernanceCommand::OpenRecall {
             expected_leadership_revision: body.expected_leadership_revision,
-        },
-    );
-    execute(state, principal, StatusCode::CREATED, request).await
-}
-
-async fn open_election(
-    State(state): State<BackendState>,
-    Path((organization, team)): Path<(String, String)>,
-    Extension(principal): Extension<AuthenticatedPrincipal>,
-    Json(body): Json<OrganizationSuccessorElectionOpenRequest>,
-) -> Result<GovernanceReply, ApiError> {
-    let request = Scope::new(&organization, &team)?.request(
-        canonical_uuid(&body.request_id)?,
-        canonical_uuid(&body.motion_id)?,
-        OrganizationGovernanceCommand::OpenSuccessorElection {
-            expected_leadership_revision: body.expected_leadership_revision,
-            nominee_participation_id: participation(&body.nominee_participation_id)?,
         },
     );
     execute(state, principal, StatusCode::CREATED, request).await

@@ -1,14 +1,14 @@
-//! Organization governance HTTP contract (organization slice 3): the wire
-//! shape of every governance route and the main failure codes, walking
-//! recall -> RECALLED -> successor election -> ELECTED.
+//! Organization governance HTTP contract: the wire shape of every governance
+//! route and the main failure codes, walking recall -> RECALLED, and the
+//! successor standing the system-run selection reads. No route opens, runs
+//! or decides a successor selection.
 //!
 //! The decision window is 5 minutes of the trusted server clock, and the
 //! routes take no clock override. The test reaches deadlines through the
 //! existing clock parameter of the Runtime facade instead: the Organization,
-//! its Team and the merit seat are recorded hours in the past, the recall is
-//! opened and voted 6 minutes in the past so that the HTTP close finds its
-//! deadline passed, and the election opened over HTTP is tallied through the
-//! facade at its deadline after the HTTP close was refused before it.
+//! its Team, the merit seat and one closed Mission are recorded hours in the
+//! past, and the recall is opened and voted 6 minutes in the past so that the
+//! HTTP close finds its deadline passed.
 
 #[path = "organization_http/harness.rs"]
 #[expect(
@@ -22,7 +22,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use forge_domain::TimestampMillis;
 use harness::{TestHost, TestResult, create_test_profile, send_json_request};
 use heterarchy_orchestration_operations::organization::governance::{
-    BallotChoice, MotionOutcome, OrganizationGovernanceCommand, OrganizationGovernanceRequest,
+    BallotChoice, OrganizationGovernanceCommand, OrganizationGovernanceRequest,
 };
 use heterarchy_orchestration_operations::organization::mission::{
     EvaluateMissionDisposition, MissionCandidateResponse, MissionEvidenceKind,
@@ -101,6 +101,13 @@ const SUMMARY_KEYS: [&str; 9] = [
     "deadlineAtMs",
     "closedAtMs",
     "lockoutUntilMs",
+];
+const GOVERNANCE_KEYS: [&str; 5] = [
+    "openMotion",
+    "recallLockedUntilMs",
+    "openSelection",
+    "ownerDecision",
+    "successorStanding",
 ];
 const LEADERSHIP_KEYS: [&str; 6] = [
     "state",
@@ -247,11 +254,16 @@ impl Governed {
             .execute_organization_mission(&request, clock(at_ms))??)
     }
 
-    /// Seat member 0 as the first leader at `base + 30 s`.
-    fn seat(&self, base: i64) -> TestResult {
+    /// Create, publish, start and deliver one accepted obligation of
+    /// `assignee` at `base`; `candidate` also makes it the merit candidate.
+    fn deliver(
+        &self,
+        base: i64,
+        assignee: WorkspaceParticipationId,
+        candidate: bool,
+    ) -> TestResult<(Uuid, OrganizationMissionReceipt)> {
         let mission = Uuid::now_v7();
         let (obligation, submission) = (Uuid::now_v7(), Uuid::now_v7());
-        let leader = self.members[0];
         let purpose = "Deliver the first capability".to_owned();
         self.mission(
             mission,
@@ -263,10 +275,10 @@ impl Governed {
             expected_plan_revision: 0,
             t1_submission_cutoff_ms: base + 20_000,
             t2_checkpoint_ms: base + 30_000,
-            candidate_participation_ids: vec![leader],
+            candidate_participation_ids: if candidate { vec![assignee] } else { vec![] },
             obligations: vec![MissionObligationInput {
                 obligation_id: obligation,
-                assignee_participation_id: leader,
+                assignee_participation_id: assignee,
                 weight: 1,
                 acceptance_criteria: "The capability is verified".to_owned(),
             }],
@@ -297,11 +309,39 @@ impl Governed {
             verifier_participation_id: self.orchestrator,
             rationale: "Meets the criteria".to_owned(),
         };
-        self.mission(
+        let delivered = self.mission(
             mission,
             OrganizationMissionCommand::RecordVerdict(verdict),
             base + 1_000,
         )?;
+        Ok((mission, delivered))
+    }
+
+    fn evaluate(
+        &self,
+        mission: Uuid,
+        ready: OrganizationMissionReceipt,
+        leadership_revision: u64,
+        at_ms: i64,
+    ) -> TestResult<OrganizationMissionReceipt> {
+        let evaluate = EvaluateMissionDisposition {
+            disposition_id: Uuid::now_v7(),
+            expected_fact_revision: ready.mission.plan.ok_or("plan")?.fact_revision,
+            expected_leadership_revision: leadership_revision,
+            revalidated_eligible_candidate_ids: None,
+        };
+        self.mission(
+            mission,
+            OrganizationMissionCommand::EvaluateDisposition(evaluate),
+            at_ms,
+        )
+    }
+
+    /// Seat member 0 as the first leader at `base + 30 s`, then close one
+    /// Mission that member 1 fulfilled (cumulative 1/1).
+    fn seat(&self, base: i64) -> TestResult {
+        let leader = self.members[0];
+        let (mission, _) = self.deliver(base, leader, true)?;
         for kind in [
             MissionEvidenceKind::SubstantiveWork,
             MissionEvidenceKind::Qualification,
@@ -325,18 +365,10 @@ impl Governed {
             response: MissionCandidateResponse::Accepted,
         };
         let ready = self.mission(mission, respond, base + 1_000)?;
-        let evaluate = EvaluateMissionDisposition {
-            disposition_id: Uuid::now_v7(),
-            expected_fact_revision: ready.mission.plan.ok_or("plan")?.fact_revision,
-            expected_leadership_revision: 1,
-            revalidated_eligible_candidate_ids: None,
-        };
-        let seated = self.mission(
-            mission,
-            OrganizationMissionCommand::EvaluateDisposition(evaluate),
-            base + 30_000,
-        )?;
+        let seated = self.evaluate(mission, ready, 1, base + 30_000)?;
         assert_eq!(seated.leadership.revision(), 2);
+        let (work, delivered) = self.deliver(base + 60_000, self.members[1], false)?;
+        self.evaluate(work, delivered, 2, base + 90_000)?;
         Ok(())
     }
 
@@ -346,7 +378,7 @@ impl Governed {
         motion_id: Uuid,
         command: OrganizationGovernanceCommand,
         at_ms: i64,
-    ) -> TestResult<MotionOutcome> {
+    ) -> TestResult {
         let request = OrganizationGovernanceRequest {
             request_id: Uuid::now_v7(),
             organization_id: self.organization,
@@ -354,10 +386,9 @@ impl Governed {
             motion_id,
             command,
         };
-        let receipt = self
-            .runtime()
+        self.runtime()
             .execute_organization_governance(&request, clock(at_ms))??;
-        Ok(receipt.motion.outcome.unwrap_or(MotionOutcome::Voided))
+        Ok(())
     }
 
     fn path(&self, suffix: &str) -> String {
@@ -427,25 +458,28 @@ impl Governed {
 async fn recall_to_recalled(governed: &Governed) -> TestResult {
     let (status, team) = governed.send("GET", &governed.path(""), None).await?;
     assert_eq!(status, StatusCode::OK, "unexpected body: {team}");
-    assert_keys(&team, &["teamId", "leadership", "governance", "motions"]);
-    assert_keys(&team["governance"], &["openMotion", "recallLockedUntilMs"]);
+    assert_keys(
+        &team,
+        &[
+            "teamId",
+            "leadership",
+            "governance",
+            "motions",
+            "selections",
+        ],
+    );
+    assert_keys(&team["governance"], &GOVERNANCE_KEYS);
     assert_eq!(team["leadership"]["basis"], json!("MERIT_SELECTED"));
     assert_eq!(team["governance"]["openMotion"], Value::Null);
+    assert_eq!(team["governance"]["openSelection"], Value::Null);
+    assert_eq!(team["governance"]["ownerDecision"], Value::Null);
+    assert_eq!(
+        team["governance"]["successorStanding"],
+        json!("NOT_APPLICABLE")
+    );
     assert_eq!(team["motions"], json!([]));
+    assert_eq!(team["selections"], json!([]));
 
-    governed
-        .refuse(
-            &governed.path("/successor-elections/open"),
-            &json!({
-                "requestId": Uuid::now_v7(),
-                "motionId": Uuid::now_v7(),
-                "expectedLeadershipRevision": 2,
-                "nomineeParticipationId": governed.member(1)
-            }),
-            StatusCode::CONFLICT,
-            "ELECTION_NOT_APPLICABLE",
-        )
-        .await?;
     governed
         .refuse(
             &governed.path("/recalls/open"),
@@ -522,111 +556,116 @@ async fn recall_to_recalled(governed: &Governed) -> TestResult {
     Ok(())
 }
 
-/// Election opened and voted over HTTP; tallied at its deadline.
-async fn election_to_elected(governed: &Governed) -> TestResult<Uuid> {
-    let election = Uuid::now_v7();
+#[tokio::test]
+async fn governance_routes_walk_recall_and_read_the_successor_standing() -> TestResult {
+    let governed = Governed::start().await?;
+    recall_to_recalled(&governed).await?;
+
+    // Member 1's only work is one 1-star obligation: nobody qualifies, so
+    // the system opens no selection and asks nobody.
+    let (status, team) = governed.send("GET", &governed.path(""), None).await?;
+    assert_eq!(status, StatusCode::OK, "unexpected body: {team}");
+    assert_keys(&team["governance"], &GOVERNANCE_KEYS);
+    assert_eq!(team["leadership"]["state"], json!("LEADERLESS"));
+    assert_eq!(
+        team["governance"]["successorStanding"],
+        json!("NO_QUALIFIED_MEMBER")
+    );
+    assert_eq!(team["governance"]["openSelection"], Value::Null);
+    assert_eq!(team["governance"]["ownerDecision"], Value::Null);
+    assert_eq!(team["selections"], json!([]));
+    let motions = team["motions"].as_array().ok_or("motions")?;
+    assert_eq!(motions.len(), 1);
+    assert_keys(&motions[0], &SUMMARY_KEYS);
+
+    let missing = governed.path(&format!("/successor-selections/{}", Uuid::now_v7()));
+    let (status, body) = governed.send("GET", &missing, None).await?;
+    assert_rejected(status, &body, StatusCode::NOT_FOUND, "SELECTION_NOT_FOUND");
+    // The operator routes that opened, stated, judged or decided are gone.
+    let body = json!({ "requestId": Uuid::now_v7() });
+    for suffix in [
+        "/successor-selections/open".to_owned(),
+        format!("/successor-selections/{}/decide", Uuid::now_v7()),
+        "/successor-elections/open".to_owned(),
+    ] {
+        let (status, _) = governed
+            .send("POST", &governed.path(&suffix), Some(&body))
+            .await?;
+        assert!(
+            matches!(
+                status,
+                StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+            ),
+            "{suffix}: {status}"
+        );
+    }
+    governed.host.shutdown().await
+}
+
+/// A recall opened over HTTP; one motion at a time and one ballot per
+/// frozen voter.
+#[tokio::test]
+async fn recall_routes_open_one_motion_and_take_one_ballot_per_voter() -> TestResult {
+    let governed = Governed::start().await?;
+    let recall = |revision: u64| {
+        json!({
+            "requestId": Uuid::now_v7(),
+            "motionId": Uuid::now_v7(),
+            "expectedLeadershipRevision": revision
+        })
+    };
     let opened = governed
         .ok(
-            &governed.path("/successor-elections/open"),
-            &json!({
-                "requestId": Uuid::now_v7(),
-                "motionId": election,
-                "expectedLeadershipRevision": 3,
-                "nomineeParticipationId": governed.member(1)
-            }),
+            &governed.path("/recalls/open"),
+            &recall(2),
             StatusCode::CREATED,
         )
         .await?;
-    let motion = &opened["motion"];
-    assert_eq!(motion["kind"], json!("SUCCESSOR_ELECTION"));
-    assert_eq!(motion["state"], json!("OPEN"));
-    assert_eq!(motion["tally"], Value::Null);
-    assert_eq!(motion["electorateCount"], json!(4));
-    assert_eq!(motion["nomineeParticipationId"], governed.member(1));
-    let deadline = motion["deadlineAtMs"].as_i64().ok_or("deadline")?;
-
-    for index in 0..3 {
-        let (status, body) = governed
-            .ballot(election, &governed.member(index), "YES")
-            .await?;
-        assert_eq!(status, StatusCode::OK, "unexpected body: {body}");
-        assert_motion(&body["motion"]);
-    }
-    let (status, body) = governed.ballot(election, &governed.member(0), "NO").await?;
-    assert_rejected(
-        status,
-        &body,
-        StatusCode::CONFLICT,
-        "BALLOT_ALREADY_RECORDED",
-    );
-    let (status, body) = governed
-        .ballot(election, &json!(governed.orchestrator.into_uuid()), "YES")
-        .await?;
-    assert_rejected(
-        status,
-        &body,
-        StatusCode::CONFLICT,
-        "VOTER_NOT_IN_ELECTORATE",
-    );
-    let (status, body) = governed
-        .ballot(election, &governed.member(3), "MAYBE")
-        .await?;
-    assert_rejected(
-        status,
-        &body,
-        StatusCode::UNPROCESSABLE_ENTITY,
-        "INVALID_INPUT",
+    assert_eq!(
+        opened["motion"]["incumbentParticipationId"],
+        governed.member(0)
     );
     governed
         .refuse(
             &governed.path("/recalls/open"),
-            &json!({
-                "requestId": Uuid::now_v7(),
-                "motionId": Uuid::now_v7(),
-                "expectedLeadershipRevision": 3
-            }),
+            &recall(2),
             StatusCode::CONFLICT,
-            "RECALL_NOT_APPLICABLE",
+            "MOTION_ALREADY_OPEN",
         )
         .await?;
-    let close = governed.path(&format!("/motions/{election}/close"));
-    governed
-        .refuse(
-            &close,
-            &json!({ "requestId": Uuid::now_v7(), "expectedLeadershipRevision": 3 }),
+    let motion = Uuid::parse_str(opened["motion"]["motionId"].as_str().ok_or("motion")?)?;
+    let (status, body) = governed.ballot(motion, &governed.member(2), "YES").await?;
+    assert_eq!(status, StatusCode::OK, "unexpected body: {body}");
+    assert_motion(&body["motion"]);
+    let refusals = [
+        (
+            governed.member(2),
+            "NO",
             StatusCode::CONFLICT,
-            "MOTION_DEADLINE_NOT_REACHED",
-        )
-        .await?;
-
-    let outcome = governed.govern(
-        election,
-        OrganizationGovernanceCommand::Close {
-            expected_leadership_revision: 3,
-        },
-        deadline,
-    )?;
-    assert_eq!(outcome, MotionOutcome::Elected);
-    Ok(election)
-}
-
-#[tokio::test]
-async fn governance_routes_walk_recall_and_successor_election() -> TestResult {
-    let governed = Governed::start().await?;
-    recall_to_recalled(&governed).await?;
-    let election = election_to_elected(&governed).await?;
-
+            "BALLOT_ALREADY_RECORDED",
+        ),
+        (
+            json!(governed.orchestrator.into_uuid()),
+            "YES",
+            StatusCode::CONFLICT,
+            "VOTER_NOT_IN_ELECTORATE",
+        ),
+        (
+            governed.member(3),
+            "MAYBE",
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "INVALID_INPUT",
+        ),
+    ];
+    for (voter, choice, expected, code) in refusals {
+        let (status, body) = governed.ballot(motion, &voter, choice).await?;
+        assert_rejected(status, &body, expected, code);
+    }
     let (status, read) = governed
-        .send("GET", &governed.path(&format!("/motions/{election}")), None)
+        .send("GET", &governed.path(&format!("/motions/{motion}")), None)
         .await?;
     assert_eq!(status, StatusCode::OK, "unexpected body: {read}");
-    assert_keys(&read, &["motion"]);
     assert_motion(&read["motion"]);
-    assert_eq!(read["motion"]["outcome"], json!("ELECTED"));
-    assert_eq!(
-        read["motion"]["tally"],
-        json!({ "yesCount": 3, "noCount": 0, "abstainCount": 0, "absentCount": 1 })
-    );
     let (status, body) = governed
         .send(
             "GET",
@@ -635,51 +674,6 @@ async fn governance_routes_walk_recall_and_successor_election() -> TestResult {
         )
         .await?;
     assert_rejected(status, &body, StatusCode::NOT_FOUND, "MOTION_NOT_FOUND");
-
-    let (status, team) = governed.send("GET", &governed.path(""), None).await?;
-    assert_eq!(status, StatusCode::OK, "unexpected body: {team}");
-    assert_eq!(team["leadership"]["state"], json!("ACTIVE"));
-    assert_eq!(team["leadership"]["basis"], json!("SUCCESSOR"));
-    assert_eq!(
-        team["leadership"]["leaderParticipationId"],
-        governed.member(1)
-    );
-    let motions = team["motions"].as_array().ok_or("motions")?;
-    assert_eq!(motions.len(), 2);
-    for summary in motions {
-        assert_keys(summary, &SUMMARY_KEYS);
-    }
-    assert_eq!(motions[0]["kind"], json!("SUCCESSOR_ELECTION"));
-    assert_eq!(motions[1]["outcome"], json!("RECALLED"));
-
-    // The successor can be recalled; one motion at a time.
-    let opened = governed
-        .ok(
-            &governed.path("/recalls/open"),
-            &json!({
-                "requestId": Uuid::now_v7(),
-                "motionId": Uuid::now_v7(),
-                "expectedLeadershipRevision": 4
-            }),
-            StatusCode::CREATED,
-        )
-        .await?;
-    assert_eq!(
-        opened["motion"]["incumbentParticipationId"],
-        governed.member(1)
-    );
-    governed
-        .refuse(
-            &governed.path("/recalls/open"),
-            &json!({
-                "requestId": Uuid::now_v7(),
-                "motionId": Uuid::now_v7(),
-                "expectedLeadershipRevision": 4
-            }),
-            StatusCode::CONFLICT,
-            "MOTION_ALREADY_OPEN",
-        )
-        .await?;
     let (status, team) = governed.send("GET", &governed.path(""), None).await?;
     assert_eq!(status, StatusCode::OK);
     assert_keys(&team["governance"]["openMotion"], &SUMMARY_KEYS);

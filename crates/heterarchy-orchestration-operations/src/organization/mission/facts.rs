@@ -18,7 +18,8 @@ use super::types::{
     RecordMissionSubmission, RecordMissionVerdict,
 };
 use super::{
-    MissionContext, decode_count, decode_participation, decode_profile, decode_uuid, rejected,
+    MissionContext, VERIFIER_ELIGIBLE_SQL, decode_count, decode_participation, decode_profile,
+    decode_uuid, rejected,
 };
 
 const SELECT_OBLIGATIONS_SQL: &str = crate::static_sql::StaticSql::dml(
@@ -72,10 +73,6 @@ const COUNT_SUBMISSIONS_SQL: &str = crate::static_sql::StaticSql::dml(
 .as_str();
 const VERDICT_SEQUENCE_SQL: &str = crate::static_sql::StaticSql::dml(
     "SELECT COALESCE(MAX(sequence),0),COUNT(*) FROM ops_org_mission_verdicts WHERE plan_id=?1 AND obligation_id=?2",
-)
-.as_str();
-const VERIFIER_ELIGIBLE_SQL: &str = crate::static_sql::StaticSql::dml(
-    "SELECT EXISTS(SELECT 1 FROM ops_org_registry WHERE organization_id=?1 AND orchestrator_participation_id=?2) OR EXISTS(SELECT 1 FROM ops_team_members WHERE workspace_id=?1 AND participation_id=?2 AND state='JOINED')",
 )
 .as_str();
 const SELECT_CITED_SUBMISSION_SQL: &str = crate::static_sql::StaticSql::dml(

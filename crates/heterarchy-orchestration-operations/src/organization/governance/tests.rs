@@ -1,6 +1,6 @@
-//! Contract tests of organization slice 3: recall and the PROVISIONAL
-//! successor election, with an injected clock. Leaders are seated through
-//! the slice-2 merit loop, never by a direct write.
+//! Contract tests of the recall motion, with an injected clock. Leaders are
+//! seated through the slice-2 merit loop, never by a direct write. The
+//! fixture is shared with the successor selection tests.
 
 use std::error::Error;
 
@@ -10,8 +10,7 @@ use uuid::Uuid;
 use super::super::OrganizationTeamStaffingRead;
 use super::super::mission::tests::{Fixture as MissionFixture, T2, mission_id as mission};
 use super::super::mission::{
-    MissionCandidateResponse, MissionDispositionKind, OrganizationMissionCommand,
-    OrganizationMissionRejection, ReplanMission,
+    MissionCandidateResponse, MissionDispositionKind, OrganizationMissionCommand, ReplanMission,
 };
 use super::super::tests::{TestResult, at, profile, retire_cmd};
 use super::super::types::{
@@ -26,15 +25,15 @@ use crate::{OperationsError, WorkspaceParticipationId};
 type Outcome = Result<OrganizationGovernanceReceipt, OrganizationError>;
 
 const JOINED_AT: i64 = 2_000;
-const HOUR: i64 = 3_600_000;
-const WINDOW: i64 = 300_000;
+pub(super) const HOUR: i64 = 3_600_000;
+pub(super) const WINDOW: i64 = 300_000;
 const LOCKOUT: i64 = 1_800_000;
 /// Members formed with the Team have exactly 60 minutes of tenure.
-const TENURED: i64 = JOINED_AT + HOUR;
+pub(super) const TENURED: i64 = JOINED_AT + HOUR;
 
-use BallotChoice::{Abstain, No, Yes};
+use BallotChoice::{No, Yes};
 
-fn motion_id(seed: u128) -> Uuid {
+pub(super) fn motion_id(seed: u128) -> Uuid {
     Uuid::from_u128(0x5000_0000 + seed)
 }
 
@@ -80,28 +79,28 @@ fn counts(motion: &OrganizationMotionView) -> Option<(u64, u64, u64, u64)> {
     })
 }
 
-struct Fixture {
-    m: MissionFixture,
+pub(super) struct Fixture {
+    pub(super) m: MissionFixture,
 }
 
 impl Fixture {
     /// Team 1 (cap 8) of the given member seeds, formed at `JOINED_AT`.
-    fn open(members: &[u128]) -> Result<Self, Box<dyn Error>> {
+    pub(super) fn open(members: &[u128]) -> Result<Self, Box<dyn Error>> {
         Ok(Self {
             m: MissionFixture::open_with(8, members)?,
         })
     }
 
-    fn org(&self) -> OrganizationId {
+    pub(super) fn org(&self) -> OrganizationId {
         self.m.organization.organization_id()
     }
 
-    fn team_id(&self) -> Uuid {
+    pub(super) fn team_id(&self) -> Uuid {
         self.m.team.team().team_id()
     }
 
     /// Participation of a member seed, whether or not it is joined now.
-    fn pid(&self, seed: u128) -> Result<WorkspaceParticipationId, Box<dyn Error>> {
+    pub(super) fn pid(&self, seed: u128) -> Result<WorkspaceParticipationId, Box<dyn Error>> {
         let raw: Vec<u8> = self.m.catalog.connection.query_row(
             "SELECT participation_id FROM ops_workspace_participations WHERE workspace_id=?1 AND agent_profile_id=?2",
             params![
@@ -148,7 +147,7 @@ impl Fixture {
         self.send(&request, now_ms)
     }
 
-    fn leadership(&self) -> Result<OrganizationTeamLeadership, OrganizationError> {
+    pub(super) fn leadership(&self) -> Result<OrganizationTeamLeadership, OrganizationError> {
         Ok(self
             .m
             .catalog
@@ -156,29 +155,12 @@ impl Fixture {
             .leadership)
     }
 
-    fn open_recall(&mut self, motion: u128, now_ms: i64) -> Outcome {
+    pub(super) fn open_recall(&mut self, motion: u128, now_ms: i64) -> Outcome {
         let expected_leadership_revision = self.leadership()?.revision();
         self.run(
             motion,
             OrganizationGovernanceCommand::OpenRecall {
                 expected_leadership_revision,
-            },
-            now_ms,
-        )
-    }
-
-    fn open_election(
-        &mut self,
-        motion: u128,
-        nominee_participation_id: WorkspaceParticipationId,
-        now_ms: i64,
-    ) -> Outcome {
-        let expected_leadership_revision = self.leadership()?.revision();
-        self.run(
-            motion,
-            OrganizationGovernanceCommand::OpenSuccessorElection {
-                expected_leadership_revision,
-                nominee_participation_id,
             },
             now_ms,
         )
@@ -202,7 +184,12 @@ impl Fixture {
     }
 
     /// One ballot per `(member seed, choice)`, all at `now_ms`.
-    fn votes(&mut self, motion: u128, ballots: &[(u128, BallotChoice)], now_ms: i64) -> TestResult {
+    pub(super) fn votes(
+        &mut self,
+        motion: u128,
+        ballots: &[(u128, BallotChoice)],
+        now_ms: i64,
+    ) -> TestResult {
         for (seed, choice) in ballots {
             let voter = self.pid(*seed)?;
             self.ballot(motion, voter, *choice, now_ms)?;
@@ -210,7 +197,7 @@ impl Fixture {
         Ok(())
     }
 
-    fn close(&mut self, motion: u128, now_ms: i64) -> Outcome {
+    pub(super) fn close(&mut self, motion: u128, now_ms: i64) -> Outcome {
         let expected_leadership_revision = self.leadership()?.revision();
         self.run(
             motion,
@@ -221,13 +208,16 @@ impl Fixture {
         )
     }
 
-    fn motion(&self, motion: u128) -> Result<OrganizationMotionView, OrganizationError> {
+    pub(super) fn motion(&self, motion: u128) -> Result<OrganizationMotionView, OrganizationError> {
         self.m
             .catalog
             .organization_motion(self.org(), self.team_id(), motion_id(motion))
     }
 
-    fn governance(&self, now_ms: i64) -> Result<OrganizationTeamGovernance, Box<dyn Error>> {
+    pub(super) fn governance(
+        &self,
+        now_ms: i64,
+    ) -> Result<OrganizationTeamGovernance, Box<dyn Error>> {
         Ok(self
             .m
             .catalog
@@ -235,7 +225,7 @@ impl Fixture {
     }
 
     /// Seat `leader` through the slice-2 merit loop with Mission `mission`.
-    fn seat(&mut self, mission: u128, leader: u128) -> TestResult {
+    pub(super) fn seat(&mut self, mission: u128, leader: u128) -> TestResult {
         let obligation = mission * 10;
         self.m
             .started(mission, &[(obligation, leader, 1)], &[leader])?;
@@ -262,7 +252,7 @@ impl Fixture {
         Ok(snapshot.team.team().revision())
     }
 
-    fn remove(&mut self, seed: u128, now_ms: i64) -> TestResult {
+    pub(super) fn remove(&mut self, seed: u128, now_ms: i64) -> TestResult {
         self.m.next_request += 1;
         let command = RemoveOrganizationTeamMemberCommand {
             request_id: Uuid::from_u128(self.m.next_request),
@@ -276,7 +266,7 @@ impl Fixture {
         Ok(())
     }
 
-    fn add(&mut self, seed: u128, now_ms: i64) -> TestResult {
+    pub(super) fn add(&mut self, seed: u128, now_ms: i64) -> TestResult {
         self.m.next_request += 1;
         let command = AddOrganizationTeamMemberCommand {
             request_id: Uuid::from_u128(self.m.next_request),
@@ -293,7 +283,7 @@ impl Fixture {
         Ok(())
     }
 
-    fn retire(&mut self) -> TestResult {
+    pub(super) fn retire(&mut self) -> TestResult {
         let read = self
             .m
             .catalog
@@ -309,7 +299,7 @@ impl Fixture {
 
     /// The database error a direct write raises; a write that succeeds is a
     /// test failure.
-    fn refused(
+    pub(super) fn refused(
         &self,
         sql: &str,
         params: &[&dyn crate::pg_db::ToPgParam],
@@ -391,7 +381,7 @@ fn recall_electorate_follows_the_n4_rule_and_the_frozen_roster() -> TestResult {
 }
 
 /// Missions 1-4 leave: member 5 FINAL only in a HOLD, member 4 FINAL only
-/// in a `PENDING_REVIEW`, members 2 (31/100), 3 (30/100), 6 and 7 (1/1) FINAL
+/// in a `PENDING_REVIEW`, members 2 (4/13), 3 (3/10), 6 and 7 (1/1) FINAL
 /// in a DECIDED disposition; member 6 then leaves and rejoins.
 fn performance_history(fx: &mut Fixture) -> TestResult {
     fx.m.started(1, &[(11, 1, 1), (12, 5, 1)], &[1])?;
@@ -417,10 +407,12 @@ fn performance_history(fx: &mut Fixture) -> TestResult {
     fx.m.started(
         3,
         &[
-            (31, 2, 31),
-            (32, 2, 69),
-            (33, 3, 30),
-            (34, 3, 70),
+            (31, 2, 4),
+            (32, 2, 5),
+            (37, 2, 4),
+            (33, 3, 3),
+            (34, 3, 5),
+            (38, 3, 2),
             (35, 6, 1),
             (36, 7, 1),
         ],
@@ -429,7 +421,7 @@ fn performance_history(fx: &mut Fixture) -> TestResult {
     for obligation in [31, 33, 35, 36] {
         fx.m.accepted(3, obligation)?;
     }
-    for obligation in [32, 34] {
+    for obligation in [32, 37, 34, 38] {
         fx.m.unfulfilled(3, obligation)?;
     }
     fx.m.evaluate(3, None)?;
@@ -450,8 +442,8 @@ fn eligibility_uses_tenure_or_the_latest_final_decided_snapshot_of_the_membershi
     let opened = fx.open_recall(1, 50_000)?;
     let motion = &opened.motion;
     let expect = [
-        (2, MotionEligibility::FinalizedPerformance, Some((31, 100))),
-        (3, MotionEligibility::Ineligible, Some((30, 100))),
+        (2, MotionEligibility::FinalizedPerformance, Some((4, 13))),
+        (3, MotionEligibility::Ineligible, Some((3, 10))),
         (4, MotionEligibility::Ineligible, None),
         (5, MotionEligibility::Ineligible, None),
         (6, MotionEligibility::Ineligible, None),
@@ -546,8 +538,13 @@ fn ballots_close_at_the_deadline_and_the_tally_waits_for_it() -> TestResult {
     let mut fx = Fixture::open(&[1, 2, 3, 4, 5])?;
     fx.seat(1, 1)?;
     fx.open_recall(1, TENURED)?;
-    fx.votes(1, &[(2, Yes), (3, Yes), (4, Yes), (5, Yes)], TENURED)?;
+    fx.votes(1, &[(2, Yes), (3, Yes), (4, Yes)], TENURED)?;
     let deadline = TENURED + WINDOW;
+    let late = fx.pid(5)?;
+    assert_eq!(
+        rejection(&fx.ballot(1, late, Yes, deadline)),
+        Some(OrganizationGovernanceRejection::MotionDeadlinePassed)
+    );
     assert_eq!(
         rejection(&fx.close(1, deadline - 1)),
         Some(OrganizationGovernanceRejection::MotionDeadlineNotReached)
@@ -555,15 +552,6 @@ fn ballots_close_at_the_deadline_and_the_tally_waits_for_it() -> TestResult {
     assert_eq!(
         fx.close(1, deadline)?.motion.outcome,
         Some(MotionOutcome::Recalled)
-    );
-
-    let nominee = fx.pid(2)?;
-    fx.open_election(2, nominee, deadline)?;
-    fx.votes(2, &[(1, Yes), (2, Yes), (3, Yes), (4, Abstain)], deadline)?;
-    let late = fx.pid(5)?;
-    assert_eq!(
-        rejection(&fx.ballot(2, late, Yes, deadline + WINDOW)),
-        Some(OrganizationGovernanceRejection::MotionDeadlinePassed)
     );
     Ok(())
 }
@@ -679,21 +667,11 @@ fn recall_close_commits_motion_leadership_and_receipt_together() -> TestResult {
 #[test]
 fn motions_open_only_where_they_apply_and_one_at_a_time() -> TestResult {
     let mut fx = Fixture::open(&[1, 2, 3, 4])?;
-    let nominee = fx.pid(2)?;
     assert_eq!(
         rejection(&fx.open_recall(1, TENURED)),
         Some(OrganizationGovernanceRejection::RecallNotApplicable)
     );
-    // LEADERLESS/CREATED belongs to the initial merit selection.
-    assert_eq!(
-        rejection(&fx.open_election(1, nominee, TENURED)),
-        Some(OrganizationGovernanceRejection::ElectionNotApplicable)
-    );
     fx.seat(1, 1)?;
-    assert_eq!(
-        rejection(&fx.open_election(1, nominee, TENURED)),
-        Some(OrganizationGovernanceRejection::ElectionNotApplicable)
-    );
     assert_eq!(
         rejection(&fx.run(
             1,
@@ -717,77 +695,6 @@ fn motions_open_only_where_they_apply_and_one_at_a_time() -> TestResult {
 }
 
 #[test]
-fn successor_election_confirms_one_nominee_and_ends_initial_merit() -> TestResult {
-    let mut fx = Fixture::open(&[1, 2, 3, 4])?;
-    fx.seat(1, 1)?;
-    fx.open_recall(1, TENURED)?;
-    fx.votes(1, &[(2, Yes), (3, Yes), (4, Yes)], TENURED)?;
-    let mut now = TENURED + WINDOW;
-    fx.close(1, now)?;
-    // A recalled Team uses the election, never the initial merit selection.
-    fx.m.create(5)?;
-    let with_candidates = fx.m.plan(5, 0, &[(51, 2, 1)], &[2])?;
-    let refused = fx.m.publish(5, with_candidates.clone());
-    assert!(matches!(
-        refused,
-        Err(OrganizationError::Mission(
-            OrganizationMissionRejection::InitialMeritNotApplicable
-        ))
-    ));
-
-    let nominee = fx.pid(2)?;
-    let opened = fx.open_election(2, nominee, now)?;
-    // Every joined member votes, the recalled incumbent and the nominee too.
-    assert_eq!(thresholds(&opened.motion), (4, 4, 3, 3, false));
-    fx.votes(2, &[(1, Yes), (2, Yes), (3, No), (4, No)], now)?;
-    now += WINDOW;
-    let tied = fx.close(2, now)?;
-    assert_eq!(tied.motion.outcome, Some(MotionOutcome::NotElected));
-    assert_eq!(
-        tied.leadership.basis(),
-        OrganizationTeamLeadershipBasis::Recalled
-    );
-
-    fx.open_election(3, nominee, now)?;
-    now += WINDOW;
-    let no_quorum = fx.close(3, now)?;
-    assert_eq!(no_quorum.motion.outcome, Some(MotionOutcome::NoQuorum));
-    assert_eq!(no_quorum.motion.lockout_until_ms, None);
-    assert_eq!(fx.governance(now)?.recall_locked_until_ms, None);
-
-    fx.open_election(4, nominee, now)?;
-    fx.votes(4, &[(1, Yes), (2, Yes), (3, Yes)], now)?;
-    now += WINDOW;
-    let elected = fx.close(4, now)?;
-    assert_eq!(elected.motion.outcome, Some(MotionOutcome::Elected));
-    let leadership = elected.leadership;
-    assert_eq!(
-        (
-            leadership.state(),
-            leadership.basis(),
-            leadership.revision()
-        ),
-        (
-            OrganizationTeamLeadershipState::Active,
-            OrganizationTeamLeadershipBasis::Successor,
-            4
-        )
-    );
-    assert_eq!(
-        leadership.leader().map(|leader| leader.participation_id),
-        Some(nominee)
-    );
-    let refused = fx.m.publish(5, with_candidates);
-    assert!(matches!(
-        refused,
-        Err(OrganizationError::Mission(
-            OrganizationMissionRejection::InitialMeritNotApplicable
-        ))
-    ));
-    Ok(())
-}
-
-#[test]
 fn moot_motions_void_early_and_nothing_wedges_the_team() -> TestResult {
     let mut fx = Fixture::open(&[1, 2, 3, 4, 5])?;
     fx.seat(1, 1)?;
@@ -805,28 +712,17 @@ fn moot_motions_void_early_and_nothing_wedges_the_team() -> TestResult {
         OrganizationTeamLeadershipBasis::Vacated
     );
 
-    let nominee = fx.pid(2)?;
-    fx.open_election(2, nominee, TENURED + 2)?;
-    fx.remove(2, TENURED + 3)?;
-    let left = fx.close(2, TENURED + 4)?;
-    assert_eq!(left.motion.void_reason, Some(MotionVoidReason::NomineeLeft));
-
-    let nominee = fx.pid(3)?;
-    let opened = fx.open_election(3, nominee, TENURED + 4)?;
-    assert_eq!(thresholds(&opened.motion), (3, 3, 2, 2, false));
-    fx.votes(3, &[(3, Yes), (4, Yes), (5, Yes)], TENURED + 4)?;
-    let elected = fx.close(3, TENURED + 4 + WINDOW)?;
-    assert_eq!(elected.motion.outcome, Some(MotionOutcome::Elected));
-
-    // Retirement vacates the successor and voids the open recall.
-    fx.open_recall(4, TENURED + 4 + WINDOW)?;
+    // Retirement vacates the leader and voids the open recall.
+    let mut fx = Fixture::open(&[1, 2, 3, 4, 5])?;
+    fx.seat(1, 1)?;
+    fx.open_recall(2, TENURED)?;
     fx.retire()?;
     let voter = fx.pid(4)?;
     assert!(matches!(
-        fx.ballot(4, voter, Yes, TENURED + 5 + WINDOW),
+        fx.ballot(2, voter, Yes, TENURED + 1),
         Err(OrganizationError::TeamNotActive)
     ));
-    let retired = fx.close(4, TENURED + 5 + WINDOW)?;
+    let retired = fx.close(2, TENURED + 1)?;
     assert_eq!(
         retired.motion.void_reason,
         Some(MotionVoidReason::TeamRetired)
@@ -835,7 +731,7 @@ fn moot_motions_void_early_and_nothing_wedges_the_team() -> TestResult {
         retired.leadership.basis(),
         OrganizationTeamLeadershipBasis::Vacated
     );
-    assert_eq!(fx.governance(TENURED + 5 + WINDOW)?.open_motion, None);
+    assert_eq!(fx.governance(TENURED + 1)?.open_motion, None);
     Ok(())
 }
 
@@ -906,9 +802,8 @@ fn guards_keep_leadership_bases_ballots_rosters_and_closed_motions_honest() -> T
     let org = fx.org().into_uuid();
     let team = fx.team_id();
     let motion = motion_id(1);
-    let member = fx.pid(2)?;
 
-    // RECALLED needs a RECALLED recall; SUCCESSOR an ELECTED election.
+    // RECALLED needs a RECALLED recall.
     let recalled = fx.refused(
         "UPDATE ops_org_team_leadership SET state='LEADERLESS',leader_participation_id=NULL,revision=revision+1,basis='RECALLED',basis_ref=?3 WHERE organization_id=?1 AND team_id=?2",
         params![org.as_bytes(), team.as_bytes(), motion.as_bytes()],
@@ -916,19 +811,6 @@ fn guards_keep_leadership_bases_ballots_rosters_and_closed_motions_honest() -> T
     assert!(
         recalled.contains("recalled leadership without a matching recall"),
         "{recalled}"
-    );
-    let successor = fx.refused(
-        "UPDATE ops_org_team_leadership SET leader_participation_id=?3,revision=revision+1,basis='SUCCESSOR',basis_ref=?4 WHERE organization_id=?1 AND team_id=?2",
-        params![
-            org.as_bytes(),
-            team.as_bytes(),
-            member.into_uuid().as_bytes(),
-            Uuid::from_u128(0x77).as_bytes()
-        ],
-    )?;
-    assert!(
-        successor.contains("successor leadership without a matching election"),
-        "{successor}"
     );
     // Every update is the next revision: not even a removal may rewind it
     // so that an old motion's revisions match again. CREATED (initial merit)
@@ -995,7 +877,7 @@ fn guards_keep_leadership_bases_ballots_rosters_and_closed_motions_honest() -> T
 }
 
 #[test]
-fn the_orchestrator_neither_votes_nor_stands() -> TestResult {
+fn the_orchestrator_does_not_vote() -> TestResult {
     let mut fx = Fixture::open(&[1, 2, 3, 4])?;
     fx.seat(1, 1)?;
     fx.open_recall(1, TENURED)?;
@@ -1003,12 +885,6 @@ fn the_orchestrator_neither_votes_nor_stands() -> TestResult {
     assert_eq!(
         rejection(&fx.ballot(1, orchestrator, Yes, TENURED)),
         Some(OrganizationGovernanceRejection::VoterNotInElectorate)
-    );
-    fx.remove(1, TENURED + 1)?;
-    fx.close(1, TENURED + 2)?;
-    assert_eq!(
-        rejection(&fx.open_election(2, orchestrator, TENURED + 2)),
-        Some(OrganizationGovernanceRejection::NomineeNotJoined)
     );
     Ok(())
 }

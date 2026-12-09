@@ -46,9 +46,12 @@ pub(super) enum OrganizationOperation {
     EvaluateDisposition,
     Replan,
     OpenRecall,
+    /// Legacy receipt of the removed successor election: decodable so a
+    /// reused request id answers `RequestIdReused`, never recorded again.
     OpenSuccessorElection,
     RecordBallot,
     CloseMotion,
+    ResolveOwnerDecision,
 }
 
 impl OrganizationOperation {
@@ -73,6 +76,7 @@ impl OrganizationOperation {
             Self::OpenSuccessorElection => "OPEN_SUCCESSOR_ELECTION",
             Self::RecordBallot => "RECORD_BALLOT",
             Self::CloseMotion => "CLOSE_MOTION",
+            Self::ResolveOwnerDecision => "RESOLVE_OWNER_DECISION",
         }
     }
 
@@ -100,6 +104,7 @@ impl OrganizationOperation {
             "OPEN_SUCCESSOR_ELECTION" => Ok(Self::OpenSuccessorElection),
             "RECORD_BALLOT" => Ok(Self::RecordBallot),
             "CLOSE_MOTION" => Ok(Self::CloseMotion),
+            "RESOLVE_OWNER_DECISION" => Ok(Self::ResolveOwnerDecision),
             _ => Err(OperationsError::Corrupt("organization request operation")),
         }
     }
