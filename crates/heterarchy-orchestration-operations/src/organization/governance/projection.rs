@@ -31,11 +31,11 @@ const SELECT_BALLOTS_SQL: &str = crate::static_sql::StaticSql::dml(
 )
 .as_str();
 const LIST_MOTIONS_SQL: &str = crate::static_sql::StaticSql::dml(
-    "SELECT m.motion_id,m.kind,m.state,m.outcome,COALESCE(p.void_cause,m.void_reason),m.opened_at_ms,COALESCE(p.ballots_deadline_ms,m.deadline_at_ms),m.closed_at_ms,m.lockout_until_ms FROM ops_org_motions AS m LEFT JOIN ops_org_recall_proceedings AS p ON p.motion_id=m.motion_id WHERE m.organization_id=?1 AND m.team_id=?2 ORDER BY m.opened_at_ms DESC, m.motion_id DESC LIMIT ?3",
+    "SELECT m.motion_id,m.kind,m.state,m.outcome,COALESCE(p.void_cause,m.void_reason),m.opened_at_ms,COALESCE(p.ballots_deadline_ms,m.deadline_at_ms),m.closed_at_ms,m.lockout_until_ms FROM ops_org_motions AS m LEFT JOIN ops_org_proceedings AS p ON p.motion_id=m.motion_id WHERE m.organization_id=?1 AND m.team_id=?2 ORDER BY m.opened_at_ms DESC, m.motion_id DESC LIMIT ?3",
 )
 .as_str();
 const SELECT_OPEN_MOTION_SQL: &str = crate::static_sql::StaticSql::dml(
-    "SELECT m.motion_id,m.kind,m.state,m.outcome,COALESCE(p.void_cause,m.void_reason),m.opened_at_ms,COALESCE(p.ballots_deadline_ms,m.deadline_at_ms),m.closed_at_ms,m.lockout_until_ms FROM ops_org_motions AS m LEFT JOIN ops_org_recall_proceedings AS p ON p.motion_id=m.motion_id WHERE m.organization_id=?1 AND m.team_id=?2 AND m.state='OPEN'",
+    "SELECT m.motion_id,m.kind,m.state,m.outcome,COALESCE(p.void_cause,m.void_reason),m.opened_at_ms,COALESCE(p.ballots_deadline_ms,m.deadline_at_ms),m.closed_at_ms,m.lockout_until_ms FROM ops_org_motions AS m LEFT JOIN ops_org_proceedings AS p ON p.motion_id=m.motion_id WHERE m.organization_id=?1 AND m.team_id=?2 AND m.state='OPEN'",
 )
 .as_str();
 const RECALL_LOCKOUT_SQL: &str = crate::static_sql::StaticSql::dml(

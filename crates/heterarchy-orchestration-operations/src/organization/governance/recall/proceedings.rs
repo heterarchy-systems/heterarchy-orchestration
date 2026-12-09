@@ -36,23 +36,23 @@ use super::types::{
 const LABEL: &str = "organization recall";
 
 const OPEN_RECALL_SQL: &str = crate::static_sql::StaticSql::dml(
-    "SELECT m.motion_id,p.phase,p.opinions_deadline_ms,p.ballots_deadline_ms,p.signal_id FROM ops_org_motions AS m LEFT JOIN ops_org_recall_proceedings AS p ON p.motion_id=m.motion_id WHERE m.organization_id=?1 AND m.team_id=?2 AND m.state='OPEN'",
+    "SELECT m.motion_id,p.phase,p.opinions_deadline_ms,p.ballots_deadline_ms,p.signal_id FROM ops_org_motions AS m LEFT JOIN ops_org_proceedings AS p ON p.motion_id=m.motion_id WHERE m.organization_id=?1 AND m.team_id=?2 AND m.state='OPEN'",
 )
 .as_str();
 const LIVE_SQL: &str = crate::static_sql::StaticSql::dml(
-    "SELECT p.phase,p.opinions_deadline_ms,p.ballots_deadline_ms FROM ops_org_motions AS m JOIN ops_org_recall_proceedings AS p ON p.motion_id=m.motion_id WHERE m.motion_id=?1 AND m.state='OPEN'",
+    "SELECT p.phase,p.opinions_deadline_ms,p.ballots_deadline_ms FROM ops_org_motions AS m JOIN ops_org_proceedings AS p ON p.motion_id=m.motion_id WHERE m.motion_id=?1 AND m.state='OPEN'",
 )
 .as_str();
 /// Counted electors and excluded members, still the same JOINED members,
 /// without an opinion, with their latest opinion turn.
 const OPINION_NEEDS_SQL: &str = crate::static_sql::StaticSql::dml(
-    "SELECT e.participation_id,p.agent_profile_id,(SELECT g.attempt FROM ops_org_governance_turns AS g WHERE g.subject_kind='RECALL_OPINION' AND g.subject_id=e.motion_id AND g.actor_participation_id=e.participation_id ORDER BY g.attempt DESC LIMIT 1),(SELECT g.state FROM ops_org_governance_turns AS g WHERE g.subject_kind='RECALL_OPINION' AND g.subject_id=e.motion_id AND g.actor_participation_id=e.participation_id ORDER BY g.attempt DESC LIMIT 1) FROM ops_org_motion_electorate AS e JOIN ops_org_motions AS m ON m.motion_id=e.motion_id JOIN ops_team_members AS t ON t.workspace_id=m.organization_id AND t.team_id=m.team_id AND t.participation_id=e.participation_id AND t.state='JOINED' AND t.joined_at_ms=e.joined_at_ms JOIN ops_workspace_participations AS p ON p.workspace_id=e.organization_id AND p.participation_id=e.participation_id WHERE e.motion_id=?1 AND (e.eligibility IN('TENURE','FINALIZED_PERFORMANCE') OR EXISTS(SELECT 1 FROM ops_org_recall_exclusions AS x WHERE x.motion_id=e.motion_id AND x.participation_id=e.participation_id)) AND NOT EXISTS(SELECT 1 FROM ops_org_recall_opinions AS o WHERE o.motion_id=e.motion_id AND o.participation_id=e.participation_id) ORDER BY e.participation_id",
+    "SELECT e.participation_id,p.agent_profile_id,(SELECT g.attempt FROM ops_org_governance_turns AS g WHERE g.subject_kind='RECALL_OPINION' AND g.subject_id=e.motion_id AND g.actor_participation_id=e.participation_id ORDER BY g.attempt DESC LIMIT 1),(SELECT g.state FROM ops_org_governance_turns AS g WHERE g.subject_kind='RECALL_OPINION' AND g.subject_id=e.motion_id AND g.actor_participation_id=e.participation_id ORDER BY g.attempt DESC LIMIT 1) FROM ops_org_motion_electorate AS e JOIN ops_org_motions AS m ON m.motion_id=e.motion_id JOIN ops_team_members AS t ON t.workspace_id=m.organization_id AND t.team_id=m.team_id AND t.participation_id=e.participation_id AND t.state='JOINED' AND t.joined_at_ms=e.joined_at_ms JOIN ops_workspace_participations AS p ON p.workspace_id=e.organization_id AND p.participation_id=e.participation_id WHERE e.motion_id=?1 AND (e.eligibility IN('TENURE','FINALIZED_PERFORMANCE') OR EXISTS(SELECT 1 FROM ops_org_proceeding_exclusions AS x WHERE x.subject_id=e.motion_id AND x.participation_id=e.participation_id)) AND NOT EXISTS(SELECT 1 FROM ops_org_proceeding_opinions AS o WHERE o.subject_id=e.motion_id AND o.participation_id=e.participation_id) ORDER BY e.participation_id",
 )
 .as_str();
 /// Counted electors, still the same JOINED members, without a ballot act,
 /// with their latest ballot turn.
 const BALLOT_NEEDS_SQL: &str = crate::static_sql::StaticSql::dml(
-    "SELECT e.participation_id,p.agent_profile_id,(SELECT g.attempt FROM ops_org_governance_turns AS g WHERE g.subject_kind='RECALL_BALLOT' AND g.subject_id=e.motion_id AND g.actor_participation_id=e.participation_id ORDER BY g.attempt DESC LIMIT 1),(SELECT g.state FROM ops_org_governance_turns AS g WHERE g.subject_kind='RECALL_BALLOT' AND g.subject_id=e.motion_id AND g.actor_participation_id=e.participation_id ORDER BY g.attempt DESC LIMIT 1) FROM ops_org_motion_electorate AS e JOIN ops_org_motions AS m ON m.motion_id=e.motion_id JOIN ops_team_members AS t ON t.workspace_id=m.organization_id AND t.team_id=m.team_id AND t.participation_id=e.participation_id AND t.state='JOINED' AND t.joined_at_ms=e.joined_at_ms JOIN ops_workspace_participations AS p ON p.workspace_id=e.organization_id AND p.participation_id=e.participation_id WHERE e.motion_id=?1 AND e.eligibility IN('TENURE','FINALIZED_PERFORMANCE') AND NOT EXISTS(SELECT 1 FROM ops_org_recall_ballot_acts AS a WHERE a.motion_id=e.motion_id AND a.participation_id=e.participation_id) ORDER BY e.participation_id",
+    "SELECT e.participation_id,p.agent_profile_id,(SELECT g.attempt FROM ops_org_governance_turns AS g WHERE g.subject_kind='RECALL_BALLOT' AND g.subject_id=e.motion_id AND g.actor_participation_id=e.participation_id ORDER BY g.attempt DESC LIMIT 1),(SELECT g.state FROM ops_org_governance_turns AS g WHERE g.subject_kind='RECALL_BALLOT' AND g.subject_id=e.motion_id AND g.actor_participation_id=e.participation_id ORDER BY g.attempt DESC LIMIT 1) FROM ops_org_motion_electorate AS e JOIN ops_org_motions AS m ON m.motion_id=e.motion_id JOIN ops_team_members AS t ON t.workspace_id=m.organization_id AND t.team_id=m.team_id AND t.participation_id=e.participation_id AND t.state='JOINED' AND t.joined_at_ms=e.joined_at_ms JOIN ops_workspace_participations AS p ON p.workspace_id=e.organization_id AND p.participation_id=e.participation_id WHERE e.motion_id=?1 AND e.eligibility IN('TENURE','FINALIZED_PERFORMANCE') AND NOT EXISTS(SELECT 1 FROM ops_org_proceeding_ballot_acts AS a WHERE a.subject_id=e.motion_id AND a.participation_id=e.participation_id) ORDER BY e.participation_id",
 )
 .as_str();
 /// First attempts are claimed before retries.
@@ -61,15 +61,15 @@ const PENDING_TURNS_SQL: &str = crate::static_sql::StaticSql::dml(
 )
 .as_str();
 const START_BALLOTS_SQL: &str = crate::static_sql::StaticSql::dml(
-    "UPDATE ops_org_recall_proceedings SET phase='BALLOTS',ballots_started_at_ms=?2 WHERE motion_id=?1 AND phase='OPINIONS'",
+    "UPDATE ops_org_proceedings SET phase='BALLOTS',ballots_started_at_ms=?2 WHERE motion_id=?1 AND phase='OPINIONS'",
 )
 .as_str();
 const INSERT_OPINION_SQL: &str = crate::static_sql::StaticSql::dml(
-    "INSERT INTO ops_org_recall_opinions(motion_id,participation_id,organization_id,turn_id,opinion,recorded_at_ms) VALUES(?1,?2,?3,?4,?5,?6)",
+    "INSERT INTO ops_org_proceeding_opinions(subject_id,participation_id,organization_id,turn_id,opinion,recorded_at_ms) VALUES(?1,?2,?3,?4,?5,?6)",
 )
 .as_str();
 const INSERT_ACT_SQL: &str = crate::static_sql::StaticSql::dml(
-    "INSERT INTO ops_org_recall_ballot_acts(motion_id,participation_id,organization_id,turn_id,kind,reason,invalid_code,recorded_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+    "INSERT INTO ops_org_proceeding_ballot_acts(subject_id,participation_id,organization_id,turn_id,kind,reason,invalid_code,recorded_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
 )
 .as_str();
 const INSERT_BALLOT_SQL: &str = crate::static_sql::StaticSql::dml(
@@ -79,7 +79,7 @@ const INSERT_BALLOT_SQL: &str = crate::static_sql::StaticSql::dml(
 /// Counted electors without a ballot act, and whether they are still the
 /// same JOINED member.
 const ELECTORS_WITHOUT_ACT_SQL: &str = crate::static_sql::StaticSql::dml(
-    "SELECT e.participation_id,CASE WHEN t.state='JOINED' AND t.joined_at_ms=e.joined_at_ms THEN 1 ELSE 0 END FROM ops_org_motion_electorate AS e JOIN ops_org_motions AS m ON m.motion_id=e.motion_id LEFT JOIN ops_team_members AS t ON t.workspace_id=m.organization_id AND t.team_id=m.team_id AND t.participation_id=e.participation_id WHERE e.motion_id=?1 AND e.eligibility IN('TENURE','FINALIZED_PERFORMANCE') AND NOT EXISTS(SELECT 1 FROM ops_org_recall_ballot_acts AS a WHERE a.motion_id=e.motion_id AND a.participation_id=e.participation_id) ORDER BY e.participation_id",
+    "SELECT e.participation_id,CASE WHEN t.state='JOINED' AND t.joined_at_ms=e.joined_at_ms THEN 1 ELSE 0 END FROM ops_org_motion_electorate AS e JOIN ops_org_motions AS m ON m.motion_id=e.motion_id LEFT JOIN ops_team_members AS t ON t.workspace_id=m.organization_id AND t.team_id=m.team_id AND t.participation_id=e.participation_id WHERE e.motion_id=?1 AND e.eligibility IN('TENURE','FINALIZED_PERFORMANCE') AND NOT EXISTS(SELECT 1 FROM ops_org_proceeding_ballot_acts AS a WHERE a.subject_id=e.motion_id AND a.participation_id=e.participation_id) ORDER BY e.participation_id",
 )
 .as_str();
 const BALLOT_TURNS_OF_SQL: &str = crate::static_sql::StaticSql::dml(
@@ -87,11 +87,11 @@ const BALLOT_TURNS_OF_SQL: &str = crate::static_sql::StaticSql::dml(
 )
 .as_str();
 const ACT_COUNTS_SQL: &str = crate::static_sql::StaticSql::dml(
-    "SELECT kind,COUNT(*) FROM ops_org_recall_ballot_acts WHERE motion_id=?1 GROUP BY kind",
+    "SELECT kind,COUNT(*) FROM ops_org_proceeding_ballot_acts WHERE subject_id=?1 GROUP BY kind",
 )
 .as_str();
 const SET_NOT_RUN_SQL: &str = crate::static_sql::StaticSql::dml(
-    "UPDATE ops_org_recall_proceedings SET void_cause='NOT_RUN' WHERE motion_id=?1 AND void_cause IS NULL",
+    "UPDATE ops_org_proceedings SET void_cause='NOT_RUN' WHERE motion_id=?1 AND void_cause IS NULL",
 )
 .as_str();
 

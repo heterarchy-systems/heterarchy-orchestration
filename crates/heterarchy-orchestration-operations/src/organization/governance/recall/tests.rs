@@ -462,7 +462,7 @@ fn a_team_too_small_to_vote_goes_to_the_owner() -> TestResult {
     Ok(())
 }
 
-const ACT: &str = "INSERT INTO ops_org_recall_ballot_acts(motion_id,participation_id,organization_id,turn_id,kind,reason,invalid_code,recorded_at_ms) VALUES(?1,?2,?3,?4,'YES',NULL,NULL,?5)";
+const ACT: &str = "INSERT INTO ops_org_proceeding_ballot_acts(subject_id,participation_id,organization_id,turn_id,kind,reason,invalid_code,recorded_at_ms) VALUES(?1,?2,?3,?4,'YES',NULL,NULL,?5)";
 
 #[test]
 fn acts_need_their_own_dispatched_turn_once_before_the_deadline() -> TestResult {
@@ -493,7 +493,10 @@ fn acts_need_their_own_dispatched_turn_once_before_the_deadline() -> TestResult 
             TENURED
         ],
     )?;
-    assert!(error.contains("organization recall ballot act"), "{error}");
+    assert!(
+        error.contains("organization proceeding ballot act"),
+        "{error}"
+    );
     // Another member's dispatched turn carries none either.
     fx.claim_turn(turn_4, TENURED)?;
     let error = fx.refused(
@@ -506,7 +509,10 @@ fn acts_need_their_own_dispatched_turn_once_before_the_deadline() -> TestResult 
             TENURED
         ],
     )?;
-    assert!(error.contains("organization recall ballot act"), "{error}");
+    assert!(
+        error.contains("organization proceeding ballot act"),
+        "{error}"
+    );
     // Nor the right turn at the real deadline.
     let error = fx.refused(
         ACT,
@@ -518,7 +524,10 @@ fn acts_need_their_own_dispatched_turn_once_before_the_deadline() -> TestResult 
             TENURED + BALLOTS_WINDOW
         ],
     )?;
-    assert!(error.contains("organization recall ballot act"), "{error}");
+    assert!(
+        error.contains("organization proceeding ballot act"),
+        "{error}"
+    );
     // A second act of the same voter.
     let voted = fx
         .motion(1)?
@@ -746,7 +755,7 @@ fn invalid_needs_a_turn_that_really_ran_or_was_skipped_and_an_elector_still_join
     fx.remove(6, TENURED + 3)?;
     // A swept turn never ran: not even a direct write records INVALID.
     let error = fx.refused(
-        "INSERT INTO ops_org_recall_ballot_acts(motion_id,participation_id,organization_id,turn_id,kind,reason,invalid_code,recorded_at_ms) VALUES(?1,?2,?3,NULL,'INVALID',NULL,'NO_REPLY',?4)",
+        "INSERT INTO ops_org_proceeding_ballot_acts(subject_id,participation_id,organization_id,turn_id,kind,reason,invalid_code,recorded_at_ms) VALUES(?1,?2,?3,NULL,'INVALID',NULL,'NO_REPLY',?4)",
         params![
             motion_id(1).as_bytes(),
             fx.pid(4)?.into_uuid().as_bytes(),
@@ -754,7 +763,10 @@ fn invalid_needs_a_turn_that_really_ran_or_was_skipped_and_an_elector_still_join
             TENURED + 4
         ],
     )?;
-    assert!(error.contains("organization recall ballot act"), "{error}");
+    assert!(
+        error.contains("organization proceeding ballot act"),
+        "{error}"
+    );
     fx.close(TENURED + BALLOTS_WINDOW)?.ok_or("closed")?;
     let mut invalid = invalid_codes(&fx.motion(1)?);
     invalid.sort_by_key(|(pid, _)| pid.into_uuid());
@@ -825,7 +837,7 @@ fn an_opinion_needs_its_authors_own_dispatched_turn() -> TestResult {
     let own = turn_of(&mut fx, TurnSubjectKind::RecallOpinion, 2, TENURED)?;
     let other = turn_of(&mut fx, TurnSubjectKind::RecallOpinion, 3, TENURED)?;
     fx.claim_turn(other, TENURED)?;
-    let insert = "INSERT INTO ops_org_recall_opinions(motion_id,participation_id,organization_id,turn_id,opinion,recorded_at_ms) VALUES(?1,?2,?3,?4,'He should go.',?5)";
+    let insert = "INSERT INTO ops_org_proceeding_opinions(subject_id,participation_id,organization_id,turn_id,opinion,recorded_at_ms) VALUES(?1,?2,?3,?4,'He should go.',?5)";
     // Its own turn is still PENDING; the dispatched turn is another's.
     for turn in [own, other] {
         let error = fx.refused(
@@ -838,7 +850,7 @@ fn an_opinion_needs_its_authors_own_dispatched_turn() -> TestResult {
                 TENURED
             ],
         )?;
-        assert!(error.contains("organization recall opinion"), "{error}");
+        assert!(error.contains("organization proceeding opinion"), "{error}");
     }
     assert!(fx.motion(1)?.opinions.is_empty());
     Ok(())
@@ -1022,5 +1034,76 @@ fn a_recall_and_a_selection_never_stand_side_by_side() -> TestResult {
         ],
     )?;
     assert!(error.contains("organization motion open"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn proceedings_tie_their_scope_to_a_motion_and_the_orchestrator_scope_takes_no_act() -> TestResult {
+    let mut fx = Fixture::open(&[1, 2, 3, 4, 5])?;
+    fx.seat(1, 1)?;
+    fx.open_recall(1, TENURED)?;
+    let turn = turn_of(&mut fx, TurnSubjectKind::RecallOpinion, 2, TENURED)?;
+    let org = fx.org().into_uuid();
+    let (team_subject, orchestrator_subject) = (Uuid::from_u128(0x5B1), Uuid::from_u128(0x5B2));
+    // Without the insert guard, so that only the table check speaks.
+    fx.m.catalog
+        .connection
+        .execute("DROP TRIGGER ops_org_proceedings_insert_guard", params![])?;
+    let root = "INSERT INTO ops_org_proceedings(subject_id,organization_id,scope,motion_id,origin,signal_id,owner_grounds,phase,opinions_deadline_ms,ballots_deadline_ms) VALUES(?1,?2,?3,?4,'OWNER_REQUEST',NULL,NULL,'OPINIONS',?5,?6)";
+    // A team recall's subject is its motion; the Orchestrator's has none.
+    for (subject, scope, motion) in [
+        (team_subject, "TEAM_RECALL", Some(motion_id(1))),
+        (orchestrator_subject, "ORCHESTRATOR", Some(motion_id(1))),
+    ] {
+        let error = fx.refused(
+            root,
+            params![
+                subject.as_bytes(),
+                org.as_bytes(),
+                scope,
+                motion.map(Uuid::into_bytes),
+                TENURED + 10,
+                TENURED + 20
+            ],
+        )?;
+        assert!(error.contains("check constraint"), "{scope}: {error}");
+    }
+    fx.m.catalog.connection.execute(
+        root,
+        params![
+            orchestrator_subject.as_bytes(),
+            org.as_bytes(),
+            "ORCHESTRATOR",
+            None::<[u8; 16]>,
+            TENURED + 10,
+            TENURED + 20
+        ],
+    )?;
+    // Until slice 6 adds its branch, nothing is recorded under it.
+    let member = fx.pid(2)?.into_uuid();
+    let opinion = fx.refused(
+        "INSERT INTO ops_org_proceeding_opinions(subject_id,participation_id,organization_id,turn_id,opinion,recorded_at_ms) VALUES(?1,?2,?3,?4,'Replace them.',?5)",
+        params![
+            orchestrator_subject.as_bytes(),
+            member.as_bytes(),
+            org.as_bytes(),
+            turn.as_bytes(),
+            TENURED + 11
+        ],
+    )?;
+    assert!(
+        opinion.contains("organization proceeding opinion"),
+        "{opinion}"
+    );
+    let act = fx.refused(
+        "INSERT INTO ops_org_proceeding_ballot_acts(subject_id,participation_id,organization_id,turn_id,kind,reason,invalid_code,recorded_at_ms) VALUES(?1,?2,?3,NULL,'INVALID',NULL,'NO_REPLY',?4)",
+        params![
+            orchestrator_subject.as_bytes(),
+            member.as_bytes(),
+            org.as_bytes(),
+            TENURED + 11
+        ],
+    )?;
+    assert!(act.contains("organization proceeding ballot act"), "{act}");
     Ok(())
 }

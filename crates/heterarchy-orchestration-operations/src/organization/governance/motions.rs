@@ -48,17 +48,17 @@ const INSERT_MOTION_SQL: &str = crate::static_sql::StaticSql::dml(
 )
 .as_str();
 const INSERT_PROCEEDINGS_SQL: &str = crate::static_sql::StaticSql::dml(
-    "INSERT INTO ops_org_recall_proceedings(motion_id,organization_id,origin,signal_id,owner_grounds,phase,opinions_deadline_ms,ballots_deadline_ms) VALUES(?1,?2,?3,?4,?5,'OPINIONS',?6,?7)",
+    "INSERT INTO ops_org_proceedings(subject_id,organization_id,scope,motion_id,origin,signal_id,owner_grounds,phase,opinions_deadline_ms,ballots_deadline_ms) VALUES(?1,?2,'TEAM_RECALL',?1,?3,?4,?5,'OPINIONS',?6,?7)",
 )
 .as_str();
 const INSERT_EXCLUSION_SQL: &str = crate::static_sql::StaticSql::dml(
-    "INSERT INTO ops_org_recall_exclusions(motion_id,participation_id,organization_id,reason) VALUES(?1,?2,?3,?4)",
+    "INSERT INTO ops_org_proceeding_exclusions(subject_id,participation_id,organization_id,reason) VALUES(?1,?2,?3,?4)",
 )
 .as_str();
 /// A member's recorded responses in the Organization, newest first: ballot
 /// acts, opinions, and statements whose turn COMPLETED.
 const RESPONSES_SQL: &str = crate::static_sql::StaticSql::dml(
-    "SELECT r.recorded_at_ms,r.kind,r.invalid_code FROM (SELECT a.recorded_at_ms AS recorded_at_ms,a.kind AS kind,a.invalid_code AS invalid_code FROM ops_org_recall_ballot_acts AS a WHERE a.organization_id=?1 AND a.participation_id=?2 UNION ALL SELECT o.recorded_at_ms AS recorded_at_ms,'OPINION' AS kind,NULL AS invalid_code FROM ops_org_recall_opinions AS o WHERE o.organization_id=?1 AND o.participation_id=?2 UNION ALL SELECT st.recorded_at_ms AS recorded_at_ms,'STATEMENT' AS kind,NULL AS invalid_code FROM ops_org_successor_statements AS st JOIN ops_org_governance_turns AS g ON g.turn_id=st.turn_id WHERE st.organization_id=?1 AND st.participation_id=?2 AND g.state='COMPLETED') AS r ORDER BY r.recorded_at_ms DESC,r.kind LIMIT 16",
+    "SELECT r.recorded_at_ms,r.kind,r.invalid_code FROM (SELECT a.recorded_at_ms AS recorded_at_ms,a.kind AS kind,a.invalid_code AS invalid_code FROM ops_org_proceeding_ballot_acts AS a WHERE a.organization_id=?1 AND a.participation_id=?2 UNION ALL SELECT o.recorded_at_ms AS recorded_at_ms,'OPINION' AS kind,NULL AS invalid_code FROM ops_org_proceeding_opinions AS o WHERE o.organization_id=?1 AND o.participation_id=?2 UNION ALL SELECT st.recorded_at_ms AS recorded_at_ms,'STATEMENT' AS kind,NULL AS invalid_code FROM ops_org_successor_statements AS st JOIN ops_org_governance_turns AS g ON g.turn_id=st.turn_id WHERE st.organization_id=?1 AND st.participation_id=?2 AND g.state='COMPLETED') AS r ORDER BY r.recorded_at_ms DESC,r.kind LIMIT 16",
 )
 .as_str();
 const INSERT_ROSTER_SQL: &str = crate::static_sql::StaticSql::dml(

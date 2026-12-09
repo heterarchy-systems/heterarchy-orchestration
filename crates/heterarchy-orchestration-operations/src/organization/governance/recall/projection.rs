@@ -26,19 +26,19 @@ const PENDING_SIGNALS_SQL: &str = crate::static_sql::StaticSql::dml(
 )
 .as_str();
 const PROCEEDINGS_SQL: &str = crate::static_sql::StaticSql::dml(
-    "SELECT origin,signal_id,owner_grounds,phase,opinions_deadline_ms,ballots_deadline_ms,ballots_started_at_ms,void_cause FROM ops_org_recall_proceedings WHERE motion_id=?1",
+    "SELECT origin,signal_id,owner_grounds,phase,opinions_deadline_ms,ballots_deadline_ms,ballots_started_at_ms,void_cause FROM ops_org_proceedings WHERE motion_id=?1",
 )
 .as_str();
 const OPINIONS_SQL: &str = crate::static_sql::StaticSql::dml(
-    "SELECT o.participation_id,p.agent_profile_id,o.turn_id,o.opinion,o.recorded_at_ms FROM ops_org_recall_opinions AS o JOIN ops_workspace_participations AS p ON p.workspace_id=o.organization_id AND p.participation_id=o.participation_id WHERE o.motion_id=?1 ORDER BY o.participation_id",
+    "SELECT o.participation_id,p.agent_profile_id,o.turn_id,o.opinion,o.recorded_at_ms FROM ops_org_proceeding_opinions AS o JOIN ops_workspace_participations AS p ON p.workspace_id=o.organization_id AND p.participation_id=o.participation_id WHERE o.subject_id=?1 ORDER BY o.participation_id",
 )
 .as_str();
 const BALLOT_ACTS_SQL: &str = crate::static_sql::StaticSql::dml(
-    "SELECT a.participation_id,p.agent_profile_id,a.turn_id,a.kind,a.reason,a.invalid_code,a.recorded_at_ms FROM ops_org_recall_ballot_acts AS a JOIN ops_workspace_participations AS p ON p.workspace_id=a.organization_id AND p.participation_id=a.participation_id WHERE a.motion_id=?1 ORDER BY a.participation_id",
+    "SELECT a.participation_id,p.agent_profile_id,a.turn_id,a.kind,a.reason,a.invalid_code,a.recorded_at_ms FROM ops_org_proceeding_ballot_acts AS a JOIN ops_workspace_participations AS p ON p.workspace_id=a.organization_id AND p.participation_id=a.participation_id WHERE a.subject_id=?1 ORDER BY a.participation_id",
 )
 .as_str();
 const EXCLUSIONS_SQL: &str = crate::static_sql::StaticSql::dml(
-    "SELECT x.participation_id,p.agent_profile_id,x.reason FROM ops_org_recall_exclusions AS x JOIN ops_workspace_participations AS p ON p.workspace_id=x.organization_id AND p.participation_id=x.participation_id WHERE x.motion_id=?1 ORDER BY x.participation_id",
+    "SELECT x.participation_id,p.agent_profile_id,x.reason FROM ops_org_proceeding_exclusions AS x JOIN ops_workspace_participations AS p ON p.workspace_id=x.organization_id AND p.participation_id=x.participation_id WHERE x.subject_id=?1 ORDER BY x.participation_id",
 )
 .as_str();
 const REVIEW_SQL: &str = crate::static_sql::StaticSql::dml(

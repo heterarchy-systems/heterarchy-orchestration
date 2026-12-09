@@ -94,11 +94,11 @@ const DEFER_TEAM_PENDING_SQL: &str = crate::static_sql::StaticSql::dml(
 )
 .as_str();
 const NOT_RUN_COUNT_SQL: &str = crate::static_sql::StaticSql::dml(
-    "SELECT COUNT(*) FROM ops_org_recall_proceedings WHERE signal_id=?1 AND void_cause='NOT_RUN'",
+    "SELECT COUNT(*) FROM ops_org_proceedings WHERE scope='TEAM_RECALL' AND signal_id=?1 AND void_cause='NOT_RUN'",
 )
 .as_str();
 const RECALLS_OF_SIGNAL_SQL: &str = crate::static_sql::StaticSql::dml(
-    "SELECT COUNT(*) FROM ops_org_recall_proceedings WHERE signal_id=?1",
+    "SELECT COUNT(*) FROM ops_org_proceedings WHERE scope='TEAM_RECALL' AND signal_id=?1",
 )
 .as_str();
 const OPEN_RECALL_SQL: &str = crate::static_sql::StaticSql::dml(
@@ -124,7 +124,7 @@ const ANY_OPEN_DECISION_SQL: &str = crate::static_sql::StaticSql::dml(
 /// closed RETAINED (kind 0), or the owner's KEEP of a recall review
 /// (kind 1). An `OWNER_REQUEST` vote is no retention.
 const LATEST_RETENTION_SQL: &str = crate::static_sql::StaticSql::dml(
-    "SELECT r.kind,r.id,r.closed_at_ms FROM (SELECT 0 AS kind,m.motion_id AS id,m.closed_at_ms AS closed_at_ms FROM ops_org_motions AS m JOIN ops_org_recall_proceedings AS p ON p.motion_id=m.motion_id WHERE m.organization_id=?1 AND m.team_id=?2 AND p.origin='SIGNAL' AND m.state='CLOSED' AND m.outcome='RETAINED' AND m.leadership_revision_at_open=?3 UNION ALL SELECT 1 AS kind,d.decision_id AS id,d.closed_at_ms AS closed_at_ms FROM ops_org_owner_decisions AS d WHERE d.organization_id=?1 AND d.team_id=?2 AND d.kind='RECALL_REVIEW' AND d.state='RESOLVED' AND d.resolution='KEEP' AND d.leadership_revision_at_open=?3) AS r ORDER BY r.closed_at_ms DESC,r.kind DESC LIMIT 1",
+    "SELECT r.kind,r.id,r.closed_at_ms FROM (SELECT 0 AS kind,m.motion_id AS id,m.closed_at_ms AS closed_at_ms FROM ops_org_motions AS m JOIN ops_org_proceedings AS p ON p.motion_id=m.motion_id WHERE m.organization_id=?1 AND m.team_id=?2 AND p.origin='SIGNAL' AND m.state='CLOSED' AND m.outcome='RETAINED' AND m.leadership_revision_at_open=?3 UNION ALL SELECT 1 AS kind,d.decision_id AS id,d.closed_at_ms AS closed_at_ms FROM ops_org_owner_decisions AS d WHERE d.organization_id=?1 AND d.team_id=?2 AND d.kind='RECALL_REVIEW' AND d.state='RESOLVED' AND d.resolution='KEEP' AND d.leadership_revision_at_open=?3) AS r ORDER BY r.closed_at_ms DESC,r.kind DESC LIMIT 1",
 )
 .as_str();
 

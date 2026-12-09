@@ -414,7 +414,7 @@ fn the_incumbent_never_votes_on_its_own_recall_and_the_roster_is_frozen() -> Tes
     );
     let other_turn = plan.pending.first().ok_or("opinion turn")?.turn_id;
     fx.refused(
-        "INSERT INTO ops_org_recall_opinions(motion_id,participation_id,organization_id,turn_id,opinion,recorded_at_ms) VALUES(?1,?2,?3,?4,'Keep me',?5)",
+        "INSERT INTO ops_org_proceeding_opinions(subject_id,participation_id,organization_id,turn_id,opinion,recorded_at_ms) VALUES(?1,?2,?3,?4,'Keep me',?5)",
         params![
             motion_id(1).as_bytes(),
             incumbent.into_uuid().as_bytes(),
@@ -430,7 +430,7 @@ fn the_incumbent_never_votes_on_its_own_recall_and_the_roster_is_frozen() -> Tes
         |row| row.get(0),
     )?;
     fx.refused(
-        "INSERT INTO ops_org_recall_ballot_acts(motion_id,participation_id,organization_id,turn_id,kind,reason,invalid_code,recorded_at_ms) VALUES(?1,?2,?3,?4,'YES',NULL,NULL,?5)",
+        "INSERT INTO ops_org_proceeding_ballot_acts(subject_id,participation_id,organization_id,turn_id,kind,reason,invalid_code,recorded_at_ms) VALUES(?1,?2,?3,?4,'YES',NULL,NULL,?5)",
         params![
             motion_id(1).as_bytes(),
             incumbent.into_uuid().as_bytes(),
@@ -766,8 +766,8 @@ fn guards_keep_leadership_bases_ballots_rosters_and_closed_motions_honest() -> T
             "immutable ops_org_motion_ballots",
         ),
         (
-            "UPDATE ops_org_recall_ballot_acts SET kind='YES' WHERE motion_id=?1",
-            "immutable ops_org_recall_ballot_acts",
+            "UPDATE ops_org_proceeding_ballot_acts SET kind='YES' WHERE subject_id=?1",
+            "immutable ops_org_proceeding_ballot_acts",
         ),
         (
             "UPDATE ops_org_motion_electorate SET eligibility='INELIGIBLE' WHERE motion_id=?1",
