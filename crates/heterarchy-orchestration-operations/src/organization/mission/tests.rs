@@ -1274,7 +1274,13 @@ fn legacy_mission_creation_still_rejects_a_native_organization() -> TestResult {
 #[test]
 fn sidecar_restores_a_drifted_trigger_body_and_leaves_current_ones_alone() -> TestResult {
     let fx = Fixture::open()?;
-    assert!(super::schema::stale_triggers(&fx.catalog.connection)?.is_empty());
+    let stale_triggers = |fx: &Fixture| {
+        super::super::schema::stale_triggers(
+            &fx.catalog.connection,
+            &[super::schema::schema_objects()],
+        )
+    };
+    assert!(stale_triggers(&fx)?.is_empty());
 
     // Simulate a database that still carries an older guard body.
     let guard = "ops_org_team_leadership_merit_guard";
@@ -1286,16 +1292,16 @@ fn sidecar_restores_a_drifted_trigger_body_and_leaves_current_ones_alone() -> Te
     fx.catalog.connection.execute_batch_raw(&format!(
         "CREATE OR REPLACE FUNCTION {function} RETURNS TRIGGER LANGUAGE plpgsql AS $old$ BEGIN RETURN NEW; END; $old$"
     ))?;
-    let stale = super::schema::stale_triggers(&fx.catalog.connection)?;
+    let stale = stale_triggers(&fx)?;
     assert_eq!(
         stale.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
         vec![guard]
     );
 
     let transaction = fx.catalog.connection.unchecked_transaction()?;
-    super::schema::ensure_pg_sidecar_objects(&transaction)?;
+    super::super::schema::ensure_pg_sidecar_tables(&transaction)?;
     transaction.commit()?;
-    assert!(super::schema::stale_triggers(&fx.catalog.connection)?.is_empty());
+    assert!(stale_triggers(&fx)?.is_empty());
 
     // The restored guard rejects a seat without its disposition again.
     let member = fx.member(1)?;

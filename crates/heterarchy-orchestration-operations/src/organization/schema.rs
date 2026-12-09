@@ -4,8 +4,10 @@
 //! `IF NOT EXISTS` for existing version-7 catalogs, the same sidecar pattern
 //! the DAG-run Organization binding and acceptance tables use.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use crate::OperationsError;
-use crate::pg_db::{Connection, OptionalExtension, Transaction};
+use crate::pg_db::{Connection, Transaction};
 use crate::static_sql::StaticSql;
 
 macro_rules! org_registry_ddl {
@@ -130,8 +132,11 @@ pub(crate) fn create_schema(transaction: &Transaction<'_>) -> Result<(), Operati
     super::governance::schema::create_schema(transaction)
 }
 
-/// Create the Organization, Mission and governance objects in an existing
-/// version-7 catalog.
+/// Create the Organization, Mission and governance tables and indexes in an
+/// existing version-7 catalog, then re-create every Mission and governance
+/// trigger that is missing or whose installed body differs from the current
+/// DDL, after one catalog read for all of them. A second start re-creates
+/// nothing. Rows are never rewritten.
 pub(crate) fn ensure_pg_sidecar_tables(
     transaction: &Transaction<'_>,
 ) -> Result<(), OperationsError> {
@@ -145,12 +150,20 @@ pub(crate) fn ensure_pg_sidecar_tables(
     ] {
         transaction.execute_batch(sql)?;
     }
-    super::mission::schema::ensure_pg_sidecar_objects(transaction)?;
-    super::governance::schema::ensure_pg_sidecar_objects(transaction)
+    super::mission::schema::ensure_pg_sidecar_tables(transaction)?;
+    super::governance::schema::ensure_pg_sidecar_tables(transaction)?;
+    let objects = [mission_schema_objects(), governance_schema_objects()];
+    for (_, sql) in stale_triggers(transaction, &objects)? {
+        transaction.execute_batch(sql)?;
+    }
+    Ok(())
 }
 
-/// The installed function body of one named trigger in the current schema.
-const TRIGGER_SOURCE_SQL: &str = "SELECT p.prosrc FROM pg_catalog.pg_trigger tg JOIN pg_catalog.pg_class c ON c.oid=tg.tgrelid JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace JOIN pg_catalog.pg_proc p ON p.oid=tg.tgfoid WHERE n.nspname=current_schema() AND tg.tgname=$1 AND NOT tg.tgisinternal";
+/// Installed trigger names and function bodies on the named tables (a comma
+/// separated list) of the current schema. The lookup goes through the
+/// `(relname, relnamespace)` and `(tgrelid, tgname)` catalog indexes, so its
+/// cost does not grow with the other schemas of the database.
+const TRIGGER_SOURCES_SQL: &str = "SELECT tg.tgname::text,p.prosrc FROM pg_catalog.pg_namespace n JOIN pg_catalog.pg_class c ON c.relnamespace=n.oid JOIN pg_catalog.pg_trigger tg ON tg.tgrelid=c.oid JOIN pg_catalog.pg_proc p ON p.oid=tg.tgfoid WHERE n.nspname=current_schema() AND c.relname=ANY(string_to_array($1,',')::name[]) AND NOT tg.tgisinternal";
 const TRIGGER_BODY_QUOTE: &str = "$ops_trig$";
 
 /// The PL/pgSQL body the translated trigger DDL installs, if the translation
@@ -162,28 +175,42 @@ fn expected_trigger_source(sql: &str) -> Option<String> {
     Some(body.to_owned())
 }
 
-/// The triggers of `objects` that are missing in the current schema or whose
-/// installed body differs from the current translated DDL, with that DDL.
-/// Re-running the DDL replaces the function and the trigger, so a later body
-/// fix reaches an existing database.
-pub(super) fn stale_triggers(
+/// The table a trigger DDL is declared `ON`.
+fn trigger_table(sql: &str) -> Option<&str> {
+    let (_, rest) = sql.split_once(" ON ")?;
+    rest.split_whitespace().next()
+}
+
+/// The triggers of `object_sets` that are missing in the current schema or
+/// whose installed body differs from the current translated DDL, with that
+/// DDL, read with one catalog query. Re-running the DDL replaces the function
+/// and the trigger, so a later body fix reaches an existing database.
+pub(in crate::organization) fn stale_triggers(
     connection: &Connection,
-    objects: &'static [(&'static str, &'static str, &'static str)],
+    object_sets: &[&'static [(&'static str, &'static str, &'static str)]],
 ) -> Result<Vec<(&'static str, &'static str)>, OperationsError> {
-    let mut stale = Vec::new();
-    for &(kind, name, sql) in objects {
-        if kind != "trigger" {
-            continue;
-        }
-        let installed: Option<String> = connection
-            .query_row_raw(TRIGGER_SOURCE_SQL, crate::pg_db::params![name], |row| {
-                row.get(0)
-            })
-            .optional()?;
-        let current = expected_trigger_source(sql);
-        if installed.is_none() || current.is_none() || installed != current {
-            stale.push((name, sql));
-        }
+    let triggers: Vec<(&'static str, &'static str)> = object_sets
+        .iter()
+        .flat_map(|objects| objects.iter())
+        .filter(|(kind, _, _)| *kind == "trigger")
+        .map(|&(_, name, sql)| (name, sql))
+        .collect();
+    let tables: BTreeSet<&str> = triggers
+        .iter()
+        .filter_map(|(_, sql)| trigger_table(sql))
+        .collect();
+    let tables = tables.into_iter().collect::<Vec<_>>().join(",");
+    let mut installed = BTreeMap::new();
+    for row in connection.query_rows_raw(TRIGGER_SOURCES_SQL, crate::pg_db::params![tables])? {
+        let name: String = row.get(0)?;
+        let source: String = row.get(1)?;
+        installed.insert(name, source);
     }
-    Ok(stale)
+    Ok(triggers
+        .into_iter()
+        .filter(|(name, sql)| {
+            let current = expected_trigger_source(sql);
+            current.is_none() || installed.get(*name) != current.as_ref()
+        })
+        .collect())
 }

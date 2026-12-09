@@ -9,7 +9,7 @@
 //! the shared installed-body comparison, scoped to the current schema.
 
 use crate::OperationsError;
-use crate::pg_db::{Connection, Transaction};
+use crate::pg_db::Transaction;
 use crate::static_sql::StaticSql;
 
 macro_rules! governance_table {
@@ -250,25 +250,13 @@ pub(in crate::organization) fn create_schema(
     Ok(())
 }
 
-/// Create the governance tables and indexes in an existing version-7 catalog
-/// and re-create every governance trigger that is missing or whose installed
-/// body differs from the current DDL. Rows are never rewritten.
-pub(in crate::organization) fn ensure_pg_sidecar_objects(
+/// Create the governance tables and indexes in an existing version-7
+/// catalog; the Organization sidecar brings the triggers current.
+pub(in crate::organization) fn ensure_pg_sidecar_tables(
     transaction: &Transaction<'_>,
 ) -> Result<(), OperationsError> {
     for sql in SIDECAR_TABLES {
         transaction.execute_batch(sql)?;
     }
-    for (_, sql) in stale_triggers(transaction)? {
-        transaction.execute_batch(sql)?;
-    }
     Ok(())
-}
-
-/// Governance triggers that are missing or whose installed body differs
-/// from the current translated DDL, with that DDL.
-pub(super) fn stale_triggers(
-    connection: &Connection,
-) -> Result<Vec<(&'static str, &'static str)>, OperationsError> {
-    super::super::schema::stale_triggers(connection, OBJECTS)
 }

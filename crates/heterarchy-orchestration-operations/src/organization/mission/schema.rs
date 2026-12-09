@@ -8,7 +8,7 @@
 //! serves both paths. Triggers follow every table they reference.
 
 use crate::OperationsError;
-use crate::pg_db::{Connection, Transaction};
+use crate::pg_db::Transaction;
 use crate::static_sql::StaticSql;
 
 /// One table DDL in both its canonical and its existing-catalog form.
@@ -492,28 +492,14 @@ pub(in crate::organization) fn create_schema(
     Ok(())
 }
 
-/// Create the Mission tables and index in an existing version-7 catalog and
-/// bring every Mission trigger to its current text. A trigger whose
-/// installed body already matches is left untouched, so a second start is a
-/// no-op; a missing or different one is re-created (`CREATE OR REPLACE
-/// FUNCTION`, `DROP TRIGGER IF EXISTS`, `CREATE TRIGGER`) in this
-/// transaction. Rows are never rewritten.
-pub(in crate::organization) fn ensure_pg_sidecar_objects(
+/// Create the Mission tables and index in an existing version-7 catalog;
+/// the Organization sidecar brings the triggers current. Rows are never
+/// rewritten.
+pub(in crate::organization) fn ensure_pg_sidecar_tables(
     transaction: &Transaction<'_>,
 ) -> Result<(), OperationsError> {
     for sql in SIDECAR_TABLES {
         transaction.execute_batch(sql)?;
     }
-    for sql in stale_triggers(transaction)?.into_iter().map(|(_, sql)| sql) {
-        transaction.execute_batch(sql)?;
-    }
     Ok(())
-}
-
-/// Mission triggers that are missing or whose installed body differs from
-/// the current translated DDL, with that DDL.
-pub(super) fn stale_triggers(
-    connection: &Connection,
-) -> Result<Vec<(&'static str, &'static str)>, OperationsError> {
-    super::super::schema::stale_triggers(connection, OBJECTS)
 }

@@ -895,7 +895,8 @@ fn replays_return_current_state_and_reused_ids_are_rejected() -> TestResult {
 #[test]
 fn guards_keep_leadership_bases_ballots_rosters_and_closed_motions_honest() -> TestResult {
     let mut fx = Fixture::open(&[1, 2, 3, 4])?;
-    assert!(super::schema::stale_triggers(&fx.m.catalog.connection)?.is_empty());
+    let objects = [super::schema::schema_objects()];
+    assert!(super::super::schema::stale_triggers(&fx.m.catalog.connection, &objects)?.is_empty());
     fx.seat(1, 1)?;
     fx.open_recall(1, TENURED)?;
     fx.votes(1, &[(2, Yes), (3, No), (4, No)], TENURED)?;
