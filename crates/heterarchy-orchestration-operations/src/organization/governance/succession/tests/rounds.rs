@@ -61,9 +61,16 @@ fn rounds_reopen_on_new_inputs_or_after_an_hour_and_the_third_failure_asks_the_o
         open_due(&mut fx, now + 1)?,
         idle(SuccessorStanding::WaitingReopen)
     );
+    let waiting = fx.governance(now + 1)?;
     assert_eq!(
-        fx.governance(now + 1)?.successor_standing,
-        SuccessorStanding::WaitingReopen
+        (waiting.successor_standing, waiting.successor_waiting),
+        (
+            SuccessorStanding::WaitingReopen,
+            Some(SuccessorWaiting {
+                reason: SuccessorWaitingReason::ReopenTimer,
+                reopen_at_ms: Some(now + HOUR),
+            })
+        )
     );
     fx.remove(5, now + 2)?;
     now = declined_round(&mut fx, now + 3)?;
@@ -102,6 +109,100 @@ fn stalled(fx: &mut Fixture) -> Result<(OrganizationOwnerDecisionView, i64), Box
     Ok((open_decision(fx, now)?, now))
 }
 
+/// At most one owner decision is OPEN per Team: a second one is refused,
+/// and a missing verifier supersedes the stalled-selection decision.
+#[test]
+fn a_missing_verifier_supersedes_a_stall_and_one_decision_stays_open() -> TestResult {
+    let mut fx = Fixture::open(&[1, 2, 3, 4, 5])?;
+    let (stall, now) = stalled(&mut fx)?;
+    let (org, team) = (fx.org().into_uuid(), fx.team_id());
+    let revision = i64::try_from(stall.leadership_revision_at_open)?;
+    let error = fx.refused(
+        "INSERT INTO ops_org_owner_decisions(decision_id,organization_id,team_id,kind,sequence,state,leadership_revision_at_open,opened_at_ms) VALUES(?1,?2,?3,'VERIFIER_UNAVAILABLE',1,'OPEN',?4,?5)",
+        crate::pg_db::params![
+            Uuid::from_u128(77).as_bytes(),
+            org.as_bytes(),
+            team.as_bytes(),
+            revision,
+            now
+        ],
+    )?;
+    assert!(error.contains("open_team_idx"), "{error}");
+    // The Orchestrator's profile retires (the Profile catalog shares the
+    // schema in production); no other leader can verify.
+    let connection = &fx.m.catalog.connection;
+    connection.execute(
+        "CREATE TABLE agent_profiles(profile_id BLOB NOT NULL, lifecycle_state INTEGER NOT NULL)",
+        crate::pg_db::params![],
+    )?;
+    connection.execute(
+        "INSERT INTO agent_profiles(profile_id,lifecycle_state) SELECT agent_profile_id,3 FROM ops_workspace_participations WHERE participation_id=?1",
+        crate::pg_db::params![fx.m.orchestrator().into_uuid().as_bytes()],
+    )?;
+    // Until the driver opens the verifier decision, the stall it replaces
+    // is no longer the owner's to answer and none is shown.
+    let due = fx.governance(now + 1)?;
+    assert_eq!(
+        (due.successor_standing, due.owner_decision),
+        (SuccessorStanding::OwnerDecisionDue, None)
+    );
+    assert_eq!(
+        open_due(&mut fx, now + 1)?,
+        idle(SuccessorStanding::OwnerDecisionOpen)
+    );
+    let decision = open_decision(&fx, now + 1)?;
+    assert_eq!(decision.kind, OwnerDecisionKind::VerifierUnavailable);
+    assert!(matches!(
+        resolve(&mut fx, stall.decision_id, OwnerResolution::Retry, now + 1),
+        Err(OrganizationError::Governance(
+            OrganizationGovernanceRejection::OwnerDecisionNotOpen
+        ))
+    ));
+    Ok(())
+}
+
+/// The kinds of the Team's OPEN owner decisions.
+fn open_kinds(fx: &Fixture) -> Result<Option<String>, Box<dyn Error>> {
+    Ok(fx.m.catalog.connection.query_row(
+        "SELECT string_agg(kind,',') FROM ops_org_owner_decisions WHERE state='OPEN'",
+        crate::pg_db::params![],
+        |row| row.get(0),
+    )?)
+}
+
+/// A round in which no turn reached a runner closes `NOT_SELECTED` without
+/// counting toward the owner; when the third counted round closes while a
+/// decision of another kind is OPEN, the stall yields to it.
+#[test]
+fn unstarted_rounds_never_stall_and_a_stall_yields_to_an_open_decision() -> TestResult {
+    let mut fx = Fixture::open(&[1, 2, 3, 4, 5])?;
+    let mut now = one_candidate(&mut fx)?;
+    for _ in 0..3 {
+        opened(&mut fx, now)?;
+        assert_eq!(plan(&mut fx, now)?.len(), 1);
+        // The statement turn is never claimed (no runner, or no slot).
+        assert_eq!(
+            decide(&mut fx, now + HOUR)?,
+            Some(SelectionOutcome::NotSelected)
+        );
+        now += 2 * HOUR;
+    }
+    assert_eq!(open_kinds(&fx)?, None);
+    now = declined_round(&mut fx, now)? + HOUR;
+    now = declined_round(&mut fx, now)? + HOUR;
+    opened(&mut fx, now)?;
+    fx.m.catalog.connection.execute(
+        "INSERT INTO ops_org_owner_decisions(decision_id,organization_id,team_id,kind,sequence,state,leadership_revision_at_open,opened_at_ms) SELECT ?1,organization_id,team_id,'VERIFIER_UNAVAILABLE',1,'OPEN',leadership_revision_at_open,?2 FROM ops_org_successor_selections WHERE state='OPEN'",
+        crate::pg_db::params![Uuid::from_u128(78).as_bytes(), now],
+    )?;
+    assert_eq!(
+        round(&mut fx, &[(2, Act::Declines)], now)?,
+        Some(SelectionOutcome::NotSelected)
+    );
+    assert_eq!(open_kinds(&fx)?.as_deref(), Some("VERIFIER_UNAVAILABLE"));
+    Ok(())
+}
+
 #[test]
 fn keep_orchestrator_reopens_only_on_new_inputs_and_never_asks_again_at_that_revision() -> TestResult
 {
@@ -123,6 +224,13 @@ fn keep_orchestrator_reopens_only_on_new_inputs_and_never_asks_again_at_that_rev
     assert_eq!(
         open_due(&mut fx, now + 5 * HOUR)?,
         idle(SuccessorStanding::WaitingReopen)
+    );
+    assert_eq!(
+        fx.governance(now + 5 * HOUR)?.successor_waiting,
+        Some(SuccessorWaiting {
+            reason: SuccessorWaitingReason::OrchestratorKept,
+            reopen_at_ms: None,
+        })
     );
     // Each change of the inputs reopens once; no timer does, and the
     // failures after the answer never reach the owner again.

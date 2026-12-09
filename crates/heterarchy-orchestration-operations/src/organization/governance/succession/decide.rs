@@ -3,9 +3,12 @@
 //! phase has nothing left to wait for, cancel the waiting turns, write
 //! every member's final standing, rank the ACCEPTED members through the
 //! pure policy ranking and seat a unique winner with a leadership revision
-//! CAS. The third consecutive `NOT_SELECTED` round opens one owner
-//! decision, unless the owner already kept the Orchestrator at this
-//! leadership revision. Statements and judgments count only when the turn
+//! CAS. The third `NOT_SELECTED` round in which a governance turn ran
+//! opens one owner decision, unless the owner already kept the
+//! Orchestrator at this leadership revision or another owner decision is
+//! OPEN. A round in which no turn ever reached a runner (every turn only
+//! released, or left waiting until the deadline) is infrastructure, not a
+//! stall: it closes `NOT_SELECTED` and does not count. Statements and judgments count only when the turn
 //! that recorded them COMPLETED.
 
 use heterarchy_orchestration_policy::organization_governance::MeritLeaderlessReason;
@@ -27,8 +30,8 @@ use super::owner;
 use super::selection::{OpenSelection, open_selection};
 use super::turns::{cancel_waiting, verification_settled};
 use super::types::{
-    Criterion, Judgment, MemberStanding, OwnerDecisionKind, SelectionNotSelectedReason,
-    SelectionOutcome, SelectionVoidReason, StatementState, TurnState,
+    Criterion, Judgment, MemberStanding, OwnerDecisionKind, SelectionDecision,
+    SelectionNotSelectedReason, SelectionOutcome, SelectionVoidReason, StatementState, TurnState,
 };
 use super::work::team_facts;
 
@@ -53,9 +56,10 @@ const SEAT_SUCCESSOR_SQL: &str = crate::static_sql::StaticSql::dml(
 )
 .as_str();
 /// `NOT_SELECTED` rounds of this leadership revision after the round the
-/// owner last resolved.
+/// owner last resolved in which a turn ran: one still carries its run (a
+/// release clears it) or was skipped because its actor cannot run.
 const UNRESOLVED_FAILURES_SQL: &str = crate::static_sql::StaticSql::dml(
-    "SELECT COUNT(*) FROM ops_org_successor_selections AS s WHERE s.organization_id=?1 AND s.team_id=?2 AND s.leadership_revision_at_open=?3 AND s.outcome='NOT_SELECTED' AND s.round>COALESCE((SELECT MAX(x.round) FROM ops_org_owner_decisions AS d JOIN ops_org_successor_selections AS x ON x.selection_id=d.opening_selection_id WHERE d.organization_id=?1 AND d.team_id=?2 AND d.kind='SUCCESSOR_SELECTION_STALLED' AND d.state='RESOLVED' AND d.leadership_revision_at_open=?3),0)",
+    "SELECT COUNT(*) FROM ops_org_successor_selections AS s WHERE s.organization_id=?1 AND s.team_id=?2 AND s.leadership_revision_at_open=?3 AND s.outcome='NOT_SELECTED' AND EXISTS(SELECT 1 FROM ops_org_governance_turns AS t WHERE t.selection_id=s.selection_id AND (t.run_id IS NOT NULL OR t.state='SKIPPED')) AND s.round>COALESCE((SELECT MAX(x.round) FROM ops_org_owner_decisions AS d JOIN ops_org_successor_selections AS x ON x.selection_id=d.opening_selection_id WHERE d.organization_id=?1 AND d.team_id=?2 AND d.kind='SUCCESSOR_SELECTION_STALLED' AND d.state='RESOLVED' AND d.leadership_revision_at_open=?3),0)",
 )
 .as_str();
 
@@ -283,7 +287,7 @@ fn decide_ranked(
 }
 
 /// Seat the selected member, or open the owner decision after the third
-/// consecutive `NOT_SELECTED` round.
+/// counted `NOT_SELECTED` round.
 fn apply(
     tx: &Transaction<'_>,
     selection: &OpenSelection,
@@ -355,14 +359,15 @@ fn apply(
     }
 }
 
-/// Decide the OPEN selection of the Team when it is moot or due; `None`
-/// when there is none or it is not due yet.
+/// Decide the OPEN selection of the Team when it is moot or due, with the
+/// runs of the DISPATCHED turns that cancelled; `None` when there is none
+/// or it is not due yet.
 pub(super) fn decide(
     tx: &Transaction<'_>,
     organization_id: OrganizationId,
     team_id: Uuid,
     now_ms: i64,
-) -> Result<Option<SelectionOutcome>, OperationsError> {
+) -> Result<Option<SelectionDecision>, OperationsError> {
     let Some(selection) = open_selection(tx, organization_id, team_id)? else {
         return Ok(None);
     };
@@ -375,18 +380,21 @@ pub(super) fn decide(
     } else {
         None
     };
-    let closing = if let Some(reason) = moot {
-        cancel_waiting(tx, selection.selection_id, None, now_ms)?;
+    let (closing, cancelled_runs) = if let Some(reason) = moot {
+        let cancelled = cancel_waiting(tx, selection.selection_id, None, now_ms)?;
         let closing = Closing::Voided(reason);
         close(tx, &selection, &closing, now_ms)?;
-        closing
+        (closing, cancelled)
     } else if now_ms >= selection.verification_deadline_ms || verification_settled(tx, &selection)?
     {
-        cancel_waiting(tx, selection.selection_id, None, now_ms)?;
-        decide_ranked(tx, &selection, now_ms)?
+        let cancelled = cancel_waiting(tx, selection.selection_id, None, now_ms)?;
+        (decide_ranked(tx, &selection, now_ms)?, cancelled)
     } else {
         return Ok(None);
     };
     apply(tx, &selection, &closing, now_ms)?;
-    Ok(Some(closing.outcome()))
+    Ok(Some(SelectionDecision {
+        outcome: closing.outcome(),
+        cancelled_runs,
+    }))
 }

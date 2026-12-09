@@ -203,16 +203,40 @@ impl OwnerResolution {
 
 label_enum!(@projection
     /// Where a Team stands on the way to a successor. `SelectionDue`: a
-    /// selection would open on the next driver step.
+    /// selection would open on the next driver step. `OwnerDecisionDue`:
+    /// no verifier is available and the owner decision that asks about it
+    /// opens on the next driver step. `OwnerDecisionOpen`: the Team's OPEN
+    /// owner decision is the one the owner answers.
     SuccessorStanding {
         NotApplicable => "NOT_APPLICABLE",
         NoQualifiedMember => "NO_QUALIFIED_MEMBER",
         SelectionDue => "SELECTION_DUE",
         SelectionOpen => "SELECTION_OPEN",
         WaitingReopen => "WAITING_REOPEN",
+        OwnerDecisionDue => "OWNER_DECISION_DUE",
         OwnerDecisionOpen => "OWNER_DECISION_OPEN",
     }
 );
+
+label_enum!(@projection
+    /// Why a Team waits to reopen. `ReopenTimer`: the last round closed
+    /// `NOT_SELECTED`; changed inputs or the reopen time reopen it.
+    /// `OrchestratorKept`: the owner kept the Orchestrator at this
+    /// leadership revision; only changed inputs (after a stall) or an
+    /// available verifier (after a missing one) reopen it, with no timer.
+    SuccessorWaitingReason {
+        ReopenTimer => "REOPEN_TIMER",
+        OrchestratorKept => "ORCHESTRATOR_KEPT",
+    }
+);
+
+/// What a `WAITING_REOPEN` Team waits for; `reopen_at_ms` is `None` when
+/// no timer applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SuccessorWaiting {
+    pub reason: SuccessorWaitingReason,
+    pub reopen_at_ms: Option<i64>,
+}
 
 /// What one driver step did for one Team.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -345,6 +369,25 @@ pub enum ClaimOutcome {
     /// The turn is no longer PENDING or its phase has passed; it was
     /// cancelled when still PENDING.
     Gone,
+    /// The turn was released less than `TURN_RELEASE_BACKOFF_MS` ago.
+    Deferred,
+}
+
+/// What planning the OPEN selection's phase did.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SuccessorPlan {
+    /// PENDING turns ready to claim (a turn released within the backoff
+    /// is left out).
+    pub pending: Vec<PendingTurn>,
+    /// Runs of DISPATCHED turns the end of the statements phase cancelled.
+    pub cancelled_runs: Vec<Uuid>,
+}
+
+/// A decided selection and the runs of the DISPATCHED turns it cancelled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectionDecision {
+    pub outcome: SelectionOutcome,
+    pub cancelled_runs: Vec<Uuid>,
 }
 
 /// A dispatched turn that produced no reply.
@@ -452,6 +495,10 @@ pub struct SuccessorTurnView {
     pub failure_code: Option<String>,
     pub created_at_ms: i64,
     pub finished_at_ms: Option<i64>,
+    /// Times the turn went back to PENDING because its run never started.
+    pub release_count: u64,
+    pub last_release_code: Option<String>,
+    pub last_released_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

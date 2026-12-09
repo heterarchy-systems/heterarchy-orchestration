@@ -5,10 +5,10 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use heterarchy_orchestration_runtime::dag_run_autonomous::model_catalog::{
-    ModelCatalog, active_model_catalog, find_benchmark_model_in,
+    ModelCatalog, active_model_catalog, find_benchmark_model_in, is_provider_model_compatible_in,
+    parse_cli_engine,
 };
 use heterarchy_orchestration_runtime::execution_supervisor::RunnerProvider;
-use heterarchy_orchestration_sessions::CliEngine;
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -1066,61 +1066,6 @@ fn validate_optional_binding_token(
         return Err(PersonaRegistryError::InvalidInput(err_msg));
     }
     Ok(Some(trimmed.to_owned()))
-}
-
-fn parse_cli_engine(provider: &str) -> Option<CliEngine> {
-    match provider {
-        "codex" => Some(CliEngine::Codex),
-        "agy" => Some(CliEngine::Agy),
-        "claude" => Some(CliEngine::Claude),
-        _ => None,
-    }
-}
-
-fn is_provider_model_compatible_fallback(provider: &str, model: &str) -> bool {
-    let lower = model.to_ascii_lowercase();
-    match provider {
-        "codex" => {
-            !lower.starts_with("claude-")
-                && !lower.starts_with("gemini-")
-                && !lower.starts_with("agy/")
-        }
-        "agy" => {
-            lower.starts_with("claude-")
-                || lower.starts_with("gemini-")
-                || lower.starts_with("agy/claude-")
-                || lower.starts_with("agy/gemini-")
-        }
-        "claude" => lower.starts_with("claude-"),
-        _ => false,
-    }
-}
-
-fn is_provider_model_compatible_in(
-    model_catalog: &ModelCatalog,
-    provider: &str,
-    model: &str,
-) -> bool {
-    let Some(engine) = parse_cli_engine(provider) else {
-        return false;
-    };
-    let trimmed = model.trim();
-    if model_catalog
-        .models
-        .iter()
-        .any(|spec| spec.id.eq_ignore_ascii_case(trimmed) && spec.provider == engine)
-    {
-        return true;
-    }
-    if model_catalog
-        .models
-        .iter()
-        .any(|spec| spec.id.eq_ignore_ascii_case(trimmed))
-        && !matches!(engine, CliEngine::Agy)
-    {
-        return false;
-    }
-    is_provider_model_compatible_fallback(provider, trimmed)
 }
 
 fn parse_runner_provider(provider: &str) -> Option<RunnerProvider> {

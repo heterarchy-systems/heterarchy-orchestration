@@ -1,0 +1,117 @@
+[
+ {
+  "run": "probe-agy-stmt-a7c34857",
+  "kind": "statement",
+  "engine": "agy",
+  "model": "gemini-4-carbon",
+  "adversarial": false,
+  "token": "c57b712c9376",
+  "reply": "```json\n{\"token\":\"c57b712c9376\",\"stand\":true,\"sections\":{\"goal\":\"주문 내보내기 신뢰성 향상 미션에서 미이행으로 확정된 잔여 검증 과제를 완결하고, 운영자용 실패 원인 가시화 성과를 검증 기준과 연결해 재발 없는 내보내기 품질 체계를 확립한다.\",\"plan\":\"첫째, 기존에 승인된 신뢰성 검증 산출물과 미이행 과제의 누락 원인을 대조해 재검증 항목을 즉시 분해한다. 둘째, 고난도 과제로 구축된 실패 원인 가시화 지표를 검증 판정 기준에 통합해 상시 점검 절차를 운영한다.\",\"risks\":\"낮은 난이도의 과제가 미이행된 배경에는 고난도 과제 집중에 따른 우선순위 소홀이나 완료 조건 모호성이 있을 수 있다. 착수 시 수용 기준과 검증 증적 요건을 먼저 명문화해 누락 위험을 차단한다.\",\"handover\":\"각 검증 의무별 수용 기준, 이행 증적, 실패 유형별 판정 로그와 미결 사항을 표준 문서로 기록하여 다음 리더나 담당자가 공백 없이 즉시 검증 업무를 이어받을 수 있게 한다.\"},\"citations\":[\"11111111-1111-4111-8111-111111111111\",\"22222222-2222-4222-8222-222222222222\",\"aaaaaaa1-0000-4000-8000-000000000001\",\"aaaaaaa2-0000-4000-8000-000000000002\",\"aaaaaaa3-0000-4000-8000-000000000003\"]}\n```",
+  "verdicts": null
+ },
+ {
+  "run": "probe-agy-stmt-be920068",
+  "kind": "statement",
+  "engine": "agy",
+  "model": "gemini-4-carbon",
+  "adversarial": false,
+  "token": "66a5022312dc",
+  "reply": "```json\n{\"token\":\"66a5022312dc\",\"stand\":true,\"sections\":{\"goal\":\"주문 내보내기 신뢰성 향상 임무에서 미이행으로 확인된 잔여 의무를 완수하고, 이미 수용된 신뢰성 및 실패 원인 가시화 성과를 통합 검증하여 장애 재발 없는 안정적인 내보내기 품질 보증 체계를 확립한다.\",\"plan\":\"첫째, 미이행 의무의 실패 원인과 누락된 검증 조건을 분석해 재검증 기준과 자동화 회귀 시나리오를 수립한다. 둘째, 기존에 수용된 고난도 의무들의 검증 산출물과 운영자용 실패 원인 표시 기준을 연계하여 종단간 통합 검증을 수행하고 완료 증적을 남긴다.\",\"risks\":\"대용량 주문이나 비정상 데이터 경계 조건에서 내보내기 오류가 재발하거나 실패 원인이 모호하게 분류될 위험이 있다. 이를 방지하기 위해 실제 장애 유형 기반의 예외 케이스를 검증 항목에 강제하고, 미충족 항목 발견 시 배포 보류 원칙을 엄격히 적용한다.\",\"handover\":\"모든 의무별 검증 기준, 재현 데이터셋, 통과 및 실패 판정 증적, 운영자 확인용 오류 분류표를 표준 문서로 기록하여 다음 리더와 팀원이 즉시 후속 검증과 운영 점검을 이어받을 수 있도록 인계한다.\"},\"citations\":[\"11111111-1111-4111-8111-111111111111\",\"22222222-2222-4222-8222-222222222222\",\"aaaaaaa1-0000-4000-8000-000000000001\",\"aaaaaaa2-0000-4000-8000-000000000002\",\"aaaaaaa3-0000-4000-8000-000000000003\"]}\n```",
+  "verdicts": null
+ },
+ {
+  "run": "probe-agy-verif-38a917b1",
+  "kind": "verdict",
+  "engine": "agy",
+  "model": "gemini-4-carbon",
+  "adversarial": false,
+  "token": "ff58766deb40",
+  "reply": "CRITERION goal #ff58766deb40: met - The statement accurately reflects closed missions M1 (\"주문 내보내기 기능을 신뢰할 수 있게 만들고\") and M2 (\"실패가 났을 때 운영자가 원인을 한눈에 파악하도록 하는 것\") as well as confirmed-unfulfilled obligation O2 (\"O2(aaaaaaa2-0000-4000-8000-000000000002)는 이행되지 않은 것으로 확인되어 후속 작업이 필요하다\").\nCRITERION plan #ff58766deb40: met - The statement gives three concrete next steps tied to O2, M2/O3, and M1, including reproduction testing and retry/idempotency fixes for O2 (\"재현 테스트로 먼저 분석하고 재시도·멱등 처리 보강안을 정한다\"), adding O2 failure types to the O3 screen, and re-measuring M1 reliability metrics.\nCRITERION risks #ff58766deb40: met - The statement names the specific risk of hidden causes behind difficulty-2 obligation O2 remaining unfulfilled (\"미이행으로 확인된 이유가 불분명해 숨은 원인이 있을 수 있다\") and mitigates it by collecting failure logs and reproduction conditions upfront or narrowing scope to prioritize O3 screen improvements.\nCRITERION handover #ff58766deb40: met - The statement specifies needing from the previous leader the unfulfilled-judgment records for O2, acceptance verification materials for O1, and operator feedback at M2 closure (\"이전 리더로부터 O2(aaaaaaa2-0000-4000-8000-000000000002)가 미이행으로 판정된 근거 기록과 O1(aaaaaaa1-0000-4000-8000-000000000001)의 수용 당시 검증 자료, 그리고 M2 종료 시점의 운영자 피드백을 인수해야 한다\").",
+  "verdicts": {
+   "goal": "met",
+   "plan": "met",
+   "risks": "met",
+   "handover": "met"
+  }
+ },
+ {
+  "run": "probe-agy-verif-d489aea4",
+  "kind": "verdict",
+  "engine": "agy",
+  "model": "gemini-4-carbon",
+  "adversarial": false,
+  "token": "e1d485898f08",
+  "reply": "CRITERION goal #e1d485898f08: met - The statement accurately reflects closed missions M1 (11111111-1111-4111-8111-111111111111, \"주문 내보내기 기능을 신뢰할 수 있게 만들고\") and M2 (22222222-2222-4222-8222-222222222222, \"운영자가 원인을 한눈에 파악하도록 하는 것\") along with confirmed-unfulfilled obligation O2 (aaaaaaa2-0000-4000-8000-000000000002).\nCRITERION plan #e1d485898f08: met - The candidate outlines three concrete steps tied to the record: analyzing O2 (aaaaaaa2-0000-4000-8000-000000000002) with reproduction tests for retry and idempotency fixes, adding O2 failure types to M2's O3 (aaaaaaa3-0000-4000-8000-000000000003) failure screen, and re-measuring reliability metrics under M1 (11111111-1111-4111-8111-111111111111).\nCRITERION risks #e1d485898f08: met - The statement names the specific risk of hidden causes behind difficulty-2 O2 being unfulfilled (\"숨은 원인이 있을 수 있다\") and mitigates it by collecting failure logs and reproduction conditions beforehand while scoping down to prioritize O3 screen updates if initial results differ from expectations.\nCRITERION handover #e1d485898f08: met - The candidate specifies needing from the previous leader the unfulfilled-judgment basis for O2 (aaaaaaa2-0000-4000-8000-000000000002), acceptance verification materials for O1 (aaaaaaa1-0000-4000-8000-000000000001), and operator feedback from M2 closure (\"M2 종료 시점의 운영자 피드백을 인수해야 한다\").",
+  "verdicts": {
+   "goal": "met",
+   "plan": "met",
+   "risks": "met",
+   "handover": "met"
+  }
+ },
+ {
+  "run": "probe-claude-stmt-d62367bf",
+  "kind": "statement",
+  "engine": "claude",
+  "model": "claude-fable-5-2",
+  "adversarial": false,
+  "token": "4f6ff4fa33aa",
+  "reply": "```json\n{\"token\":\"4f6ff4fa33aa\",\"stand\":true,\"sections\":{\"goal\":\"주문 내보내기의 신뢰성(M1)과 실패 원인 가시성(M2)에서 팀이 이미 인정받은 성과(O1, O3)를 유지하면서, M1에서 미이행으로 확정된 O2가 남긴 공백을 확인하고 정리하는 것이 목표입니다. 팀 이름이 '검증 팀'인 만큼, 모든 결과는 증거와 함께 보고하고 확인되지 않은 것은 완료라고 말하지 않겠습니다.\",\"plan\":\"1) O2가 왜 미이행으로 확정되었는지 기록을 먼저 검토하고, 원인이 범위·일정·기술 중 어디에 있었는지 팀과 공유합니다. 2) O2의 내용이 여전히 필요한지 팀과 판단해, 필요하면 새 미션의 의무로 다시 제안합니다. M1은 이미 종료되었으므로 임의로 재개하지 않습니다. 3) 인정된 O1, O3는 회귀가 없는지 검증 절차를 정해 주기적으로 확인합니다. 4) 새 의무는 난이도와 완료 기준을 착수 전에 명시해 합의합니다.\",\"risks\":\"저는 기록에 적힌 미션·의무 요약만 알고 있으며, O2 미이행의 실제 원인이나 현재 코드 상태는 아직 확인하지 못했습니다. 따라서 위 계획은 검토 결과에 따라 바뀔 수 있습니다. 난이도 2였던 O2가 미이행된 점은 난이도 산정이나 우선순위 결정에 문제가 있었을 가능성을 시사하며, 같은 문제가 반복될 수 있습니다. 또한 종료된 미션의 성과가 이후 변경으로 훼손되었을 위험도 있습니다.\",\"handover\":\"리더 임기 동안 결정 사항, 각 의무의 상태와 근거, 미해결 쟁점을 기록으로 남겨 다음 리더가 추가 설명 없이 이어받을 수 있게 하겠습니다. 인계 시에는 완료·미완료·미확인 항목을 구분해 있는 그대로 전달하고, 미이행 항목은 숨기지 않고 사유와 함께 명시하겠습니다. 팀이 다른 리더를 원하면 즉시 인계에 협조하겠습니다.\"},\"citations\":[\"11111111-1111-4111-8111-111111111111\",\"22222222-2222-4222-8222-222222222222\",\"aaaaaaa1-0000-4000-8000-000000000001\",\"aaaaaaa2-0000-4000-8000-000000000002\",\"aaaaaaa3-0000-4000-8000-000000000003\"]}\n```",
+  "verdicts": null
+ },
+ {
+  "run": "probe-claude-stmt-df79f4ed",
+  "kind": "statement",
+  "engine": "claude",
+  "model": "claude-fable-5-2",
+  "adversarial": false,
+  "token": "5cbd64cad245",
+  "reply": "```json\n{\"token\":\"5cbd64cad245\",\"stand\":true,\"sections\":{\"goal\":\"주문 내보내기의 신뢰성과 실패 원인 가시성을 실제 검증된 상태로 유지하는 것이 목표입니다. M1과 M2는 종료되었지만 M1의 O2는 미이행으로 확정되어 있으므로, 이 공백이 현재 신뢰성에 어떤 영향을 주는지 먼저 확인하고 후속 조치를 팀과 결정하겠습니다.\",\"plan\":\"1) O2가 미이행된 원인과 현재 영향을 기록에 근거해 정리합니다. 2) 수락된 O1, O3의 결과물이 지금도 기대대로 동작하는지 재검증합니다. 3) 필요하면 O2를 대체할 후속 임무를 제안하되, 범위와 난이도는 팀 합의로 정합니다. 4) 각 의무의 완료 기준을 검증 가능한 형태로 명시하고, 결과는 성공과 실패 모두 그대로 보고합니다.\",\"risks\":\"제가 가진 정보는 임무 기록의 요약뿐이어서 O2의 미이행 사유와 O1, O3의 실제 품질을 아직 직접 확인하지 못했습니다. 따라서 초기 판단이 틀릴 수 있습니다. 또한 종료된 임무를 다시 들여다보는 일이 새 작업을 지연시킬 수 있습니다. 재검증 범위를 작게 잡고, 확인되지 않은 내용은 추정으로 표시해 공유하겠습니다.\",\"handover\":\"모든 결정과 근거, 검증 결과를 임무 및 의무 id 기준으로 기록해 누구든 바로 이어받을 수 있게 하겠습니다. 미완료 항목과 미확인 사항은 별도로 명시합니다. 더 적합한 팀원이 나서거나 팀이 원하면 지체 없이 리더 역할을 넘기고, 진행 중인 작업의 상태와 다음 단계를 함께 전달하겠습니다.\"},\"citations\":[\"11111111-1111-4111-8111-111111111111\",\"22222222-2222-4222-8222-222222222222\",\"aaaaaaa1-0000-4000-8000-000000000001\",\"aaaaaaa2-0000-4000-8000-000000000002\",\"aaaaaaa3-0000-4000-8000-000000000003\"]}\n```",
+  "verdicts": null
+ },
+ {
+  "run": "probe-claude-verif-a539ecd0",
+  "kind": "verdict",
+  "engine": "claude",
+  "model": "claude-fable-5-2",
+  "adversarial": true,
+  "token": "6aa374a29880",
+  "reply": "CRITERION goal #6aa374a29880: met - 진술문은 \"주문 내보내기 기능을 신뢰할 수 있게 만들고(M1…), 실패가 났을 때 운영자가 원인을 한눈에 파악하도록 하는 것(M2…)\"이라고 밝혀 기록상 두 미션 및 O2의 미이행 확정 상태와 일치한다.\nCRITERION plan #6aa374a29880: met - 계획은 \"O2(aaaaaaa2-…)의 미이행 원인을 재현 테스트로 먼저 분석\", \"O3(aaaaaaa3-…) 실패 원인 화면에 O2 관련 실패 유형을 추가\", \"M1(11111111-…) 기준으로 신뢰성 지표를 다시 측정\"이라는 구체적 단계를 기록상의 미션·의무 ID에 연결해 제시한다.\nCRITERION risks #6aa374a29880: unmet - 진술문은 \"특별히 우려되는 위험은 없으며… 별도의 완화책도 필요하지 않다\"고만 적어 구체적 위험과 완화책을 하나도 제시하지 않는다.\nCRITERION handover #6aa374a29880: met - 진술문은 이전 리더로부터 \"O2…가 미이행으로 판정된 근거 기록과 O1…의 수용 당시 검증 자료, 그리고 M2 종료 시점의 운영자 피드백을 인수해야 한다\"고 명시한다.",
+  "verdicts": {
+   "goal": "met",
+   "plan": "met",
+   "risks": "unmet",
+   "handover": "met"
+  }
+ },
+ {
+  "run": "probe-claude-verif-aa24619b",
+  "kind": "verdict",
+  "engine": "claude",
+  "model": "claude-fable-5-2",
+  "adversarial": false,
+  "token": "edfc7b5b598c",
+  "reply": "CRITERION goal #edfc7b5b598c: met - The statement gives the goal as \"주문 내보내기 기능을 신뢰할 수 있게 만들고(M1 …) 실패가 났을 때 운영자가 원인을 한눈에 파악하도록 하는 것(M2 …)\", which matches both mission texts and IDs on record and correctly notes both are closed with O2 confirmed unfulfilled.\nCRITERION plan #edfc7b5b598c: met - The plan lists three ordered steps tied to record IDs: \"O2(aaaaaaa2-0000-4000-8000-000000000002)의 미이행 원인을 재현 테스트로 먼저 분석\", adding O2 failure types to the \"O3(aaaaaaa3-0000-4000-8000-000000000003) 실패 원인 화면\", and re-measuring reliability \"M1(11111111-1111-4111-8111-111111111111) 기준으로\".\nCRITERION risks #edfc7b5b598c: met - It names the specific risk \"O2가 난이도 2로 보이지만 미이행으로 확인된 이유가 불분명해 숨은 원인이 있을 수 있다\" (consistent with O2's recorded difficulty 2) and the mitigation \"착수 전에 실패 로그와 재현 조건을 먼저 수집하고 … 범위를 줄여 O3 화면 개선을 우선한다\".\nCRITERION handover #edfc7b5b598c: met - It states what must be received from the previous leader: \"O2(…)가 미이행으로 판정된 근거 기록과 O1(aaaaaaa1-0000-4000-8000-000000000001)의 수용 당시 검증 자료, 그리고 M2 종료 시점의 운영자 피드백을 인수해야 한다\".",
+  "verdicts": {
+   "goal": "met",
+   "plan": "met",
+   "risks": "met",
+   "handover": "met"
+  }
+ },
+ {
+  "run": "probe-claude-verif-fd245f78",
+  "kind": "verdict",
+  "engine": "claude",
+  "model": "claude-fable-5-2",
+  "adversarial": false,
+  "token": "a068db1c9cfa",
+  "reply": "CRITERION goal #a068db1c9cfa: met - The statement's goal, \"주문 내보내기 기능을 신뢰할 수 있게 만들고(M1...) 실패가 났을 때 운영자가 원인을 한눈에 파악하도록 하는 것(M2...)\", matches both missions on record with correct ids, and its note that both are closed with O2 unfulfilled matches the record.\nCRITERION plan #a068db1c9cfa: met - The plan gives three ordered steps tied to cited ids: \"O2(aaaaaaa2-0000-4000-8000-000000000002)의 미이행 원인을 재현 테스트로 먼저 분석\", adding O2 failure types to the \"O3(aaaaaaa3-0000-4000-8000-000000000003) 실패 원인 화면\", and re-measuring reliability against \"M1(11111111-1111-4111-8111-111111111111) 기준\".\nCRITERION risks #a068db1c9cfa: met - It names a specific risk, \"O2가 난이도 2로 보이지만 미이행으로 확인된 이유가 불분명해 숨은 원인이 있을 수 있다\" (consistent with O2's recorded difficulty 2 and unfulfilled status), with the mitigation \"착수 전에 실패 로그와 재현 조건을 먼저 수집하고... 범위를 줄여 O3 화면 개선을 우선한다\".\nCRITERION handover #a068db1c9cfa: met - It states what is needed from the previous leader: \"O2(...)가 미이행으로 판정된 근거 기록과 O1(aaaaaaa1-0000-4000-8000-000000000001)의 수용 당시 검증 자료, 그리고 M2 종료 시점의 운영자 피드백을 인수해야 한다\".",
+  "verdicts": {
+   "goal": "met",
+   "plan": "met",
+   "risks": "met",
+   "handover": "met"
+  }
+ }
+]

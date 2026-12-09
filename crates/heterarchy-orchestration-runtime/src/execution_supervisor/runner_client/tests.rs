@@ -479,6 +479,19 @@ async fn reports_unavailable_and_timeout_cleanly() -> TestResult {
     Ok(())
 }
 
+#[tokio::test]
+async fn a_connection_dropped_after_the_request_is_not_reported_unavailable() -> TestResult {
+    // The daemon reads the whole run request and dies before answering: the
+    // run may have started, so the client must not claim it was never sent.
+    let (addr, server) = start_single_response_server(|_| Vec::new()).await?;
+    let outcome = RunnerHttpClient::new(addr)?
+        .execute_run(&sample_run_request("run-dropped"))
+        .await;
+    assert_eq!(outcome.err(), Some(RunnerClientError::Disconnected));
+    assert!(server.await??.request_line.starts_with("POST /v1/runs"));
+    Ok(())
+}
+
 #[test]
 fn builds_cli_run_request_from_snapshot_and_context() -> TestResult {
     let attempt_key = ExecutionAttemptKey::new(

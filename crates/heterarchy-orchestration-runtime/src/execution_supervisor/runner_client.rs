@@ -73,6 +73,11 @@ pub enum RunnerClientError {
     Capacity,
     #[error("runner daemon is unavailable")]
     Unavailable,
+    /// The connection failed after the request was handed to the daemon, so
+    /// the run may have started; unlike [`Self::Unavailable`] it is not a
+    /// proof that nothing ran.
+    #[error("runner daemon connection dropped after the request was sent")]
+    Disconnected,
     #[error("runner daemon request timed out")]
     Timeout,
     #[error("runner daemon returned an invalid HTTP response")]
@@ -610,7 +615,7 @@ impl RunnerHttpClient {
             let response = sender
                 .send_request(request)
                 .await
-                .map_err(|_| RunnerClientError::Unavailable)?;
+                .map_err(|_| RunnerClientError::Disconnected)?;
             if !valid_headers(response.headers()) {
                 return Err(RunnerClientError::Protocol);
             }

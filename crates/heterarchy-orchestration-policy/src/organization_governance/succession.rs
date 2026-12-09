@@ -26,7 +26,8 @@ pub const HIGH_DIFFICULTY_STARS: u64 = 4;
 pub const MIN_HIGH_DIFFICULTY_ACCEPTED: u64 = 2;
 /// Owner: the floor of the difficulty-weighted rate, in percent.
 pub const MIN_RATE_PERCENT: u64 = 30;
-/// Owner: consecutive `NOT_SELECTED` rounds before the owner is asked.
+/// Owner: `NOT_SELECTED` rounds in which a governance turn ran before the
+/// owner is asked.
 pub const FAILED_ROUNDS_BEFORE_OWNER: u64 = 3;
 /// Owner: verification mistakes after which a profile no longer verifies
 /// in the Organization.
@@ -44,6 +45,11 @@ pub const MAX_TURN_ATTEMPTS: u64 = 2;
 pub const MAX_TURNS_IN_FLIGHT: u64 = 2;
 /// One governance turn's runner timeout.
 pub const TURN_TIMEOUT_MS: u64 = 600 * 1_000;
+/// A DISPATCHED turn this long past its runner timeout is LOST.
+pub const TURN_LOST_GRACE_MS: u64 = 60 * 1_000;
+/// A turn released because its run never started is not claimed again
+/// before this long (one driver tick) has passed.
+pub const TURN_RELEASE_BACKOFF_MS: u64 = 5 * 1_000;
 /// Characters of one statement section after trimming.
 pub const MAX_STATEMENT_SECTION_CHARS: usize = 600;
 /// Citations of one statement.

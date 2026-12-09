@@ -218,6 +218,16 @@ pub(crate) struct TestHost {
 
 impl TestHost {
     pub(crate) async fn start(label: &str, mock_cli_py: &str) -> TestResult<Self> {
+        Self::start_with_runner(label, mock_cli_py, None).await
+    }
+
+    /// `runner_addr` routes runner-client calls (governance turns) to a
+    /// loopback stub.
+    pub(crate) async fn start_with_runner(
+        label: &str,
+        mock_cli_py: &str,
+        runner_addr: Option<SocketAddr>,
+    ) -> TestResult<Self> {
         let scratch = NonSsdTempDir::create(label)?;
         let worktree = scratch.path().join("worktree");
         let runtime_root = scratch.path().join("runtime");
@@ -262,7 +272,8 @@ impl TestHost {
                 "/usr/bin/python3",
                 ["-c", mock_cli_py],
             ))
-            .with_json_stream(true);
+            .with_json_stream(true)
+            .with_runner_addr(runner_addr);
         let dag_run_options = DagRunHostOptions::default()
             .with_worker_bearer_file(worker_bearer_path)
             .with_process_runner_config(runner_cfg);

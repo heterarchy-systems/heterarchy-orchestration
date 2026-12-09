@@ -401,3 +401,93 @@ fn malformed_replies_are_recorded_once_and_never_retried() -> TestResult {
     );
     Ok(())
 }
+
+/// A run that never started puts its turn back (same attempt, new token
+/// on the next claim, not before the backoff); a DISPATCHED turn past its
+/// timeout and grace is LOST, and its late result is dropped.
+#[test]
+fn an_unstarted_run_releases_its_turn_and_an_overdue_turn_is_lost() -> TestResult {
+    use heterarchy_orchestration_policy::organization_governance::succession::{
+        TURN_LOST_GRACE_MS, TURN_RELEASE_BACKOFF_MS, TURN_TIMEOUT_MS,
+    };
+    let mut fx = Fixture::open(&[1, 2, 3, 4, 5])?;
+    let (selection_id, now) = recalled_team(&mut fx)?;
+    let turns = plan(&mut fx, now)?;
+    let [first, second] = turns.as_slice() else {
+        return Err("two statement turns".into());
+    };
+    let held = dispatched(&mut fx, first.turn_id, now)?;
+    // Only the counted release may put a DISPATCHED turn back.
+    let error = fx.refused(
+        "UPDATE ops_org_governance_turns SET state='PENDING',profile_revision=NULL,engine=NULL,model=NULL,run_id=NULL,token=NULL,prompt_digest=NULL,dispatched_at_ms=NULL WHERE turn_id=?1",
+        params![first.turn_id.as_bytes()],
+    )?;
+    assert!(
+        error.contains("organization governance turn transition"),
+        "{error}"
+    );
+    let stale = held.token().to_owned();
+    let released_at = now + 10;
+    assert_eq!(
+        fx.m.catalog
+            .release_governance_turn(held, "CLI_BUSY", clock(released_at))?,
+        TurnRecorded::Recorded
+    );
+    let view = selection(&fx, selection_id)?;
+    let turn = view
+        .turns
+        .iter()
+        .find(|turn| turn.turn_id == first.turn_id)
+        .ok_or("released turn")?;
+    assert_eq!(
+        (
+            turn.state,
+            turn.attempt,
+            turn.run_id,
+            turn.release_count,
+            turn.last_release_code.as_deref()
+        ),
+        (TurnState::Pending, 1, None, 1, Some("CLI_BUSY"))
+    );
+    // Not handed out or claimable again within the backoff.
+    let backoff = i64::try_from(TURN_RELEASE_BACKOFF_MS)?;
+    let pending = plan(&mut fx, released_at + backoff - 1)?;
+    assert_eq!(
+        pending.iter().map(|turn| turn.turn_id).collect::<Vec<_>>(),
+        [second.turn_id]
+    );
+    assert_eq!(
+        claim(&mut fx, first.turn_id, released_at + backoff - 1)?,
+        ClaimOutcome::Deferred
+    );
+    let dispatched_at = released_at + backoff;
+    let again = dispatched(&mut fx, first.turn_id, dispatched_at)?;
+    assert_eq!(again.attempt(), 1);
+    assert_ne!(again.token(), stale);
+
+    let overdue = dispatched_at + i64::try_from(TURN_TIMEOUT_MS + TURN_LOST_GRACE_MS)?;
+    assert!(
+        fx.m.catalog
+            .expire_overdue_governance_turns(clock(overdue - 1))?
+            .is_empty()
+    );
+    let run_id = again.run_id();
+    assert_eq!(
+        fx.m.catalog
+            .expire_overdue_governance_turns(clock(overdue))?,
+        [(first.turn_id, run_id)]
+    );
+    let reply = statement_text(again.token(), false);
+    assert_eq!(
+        record_statement(&mut fx, again, &reply, overdue + 1)?,
+        TurnRecorded::Dropped
+    );
+    // LOST counts as the attempt: the next one is the second.
+    let next = plan(&mut fx, overdue + 2)?;
+    let retry = next
+        .iter()
+        .find(|turn| turn.actor == first.actor)
+        .ok_or("retry")?;
+    assert_eq!(retry.attempt, 2);
+    Ok(())
+}

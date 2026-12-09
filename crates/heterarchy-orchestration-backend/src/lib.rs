@@ -36,6 +36,7 @@ mod node_assignment_admission;
 pub mod node_chat;
 pub mod node_team;
 mod operations_import;
+mod org_governance_driver;
 mod organization;
 mod reviewer_participation;
 mod reviewer_qualification_rule;
@@ -525,6 +526,7 @@ struct BackendState {
     dag_run_drivers: dag_run_driver::DagRunAutonomousDriverRegistry,
     verification_queue: execution_substrate::VerificationQueue,
     autonomy_outbox: heterarchy_orchestration_runtime::AutonomyOutboxBridge,
+    org_governance: org_governance_driver::OrgGovernanceDriver,
 }
 
 impl BackendState {
@@ -562,6 +564,7 @@ impl BackendState {
             dag_run_drivers: dag_run_driver::DagRunAutonomousDriverRegistry::new(),
             verification_queue: execution_substrate::VerificationQueue::new(),
             autonomy_outbox,
+            org_governance: org_governance_driver::OrgGovernanceDriver::new(),
         }
     }
 
@@ -1252,6 +1255,26 @@ impl BackendState {
     }
 
     /// Track the whole admitted operation, including queue and Broker waits.
+    /// A catalog job of the governance driver: waits for admission instead
+    /// of failing on capacity, bounded by the driver's `stop`, so a job
+    /// owning a dispatched turn is never dropped because slots are busy.
+    async fn run_driver_catalog<T, F>(
+        &self,
+        stop: &CancellationToken,
+        operation: F,
+    ) -> Result<T, ApiError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&OrchestrationRuntime) -> Result<T, RuntimeError> + Send + 'static,
+    {
+        let job = self.catalog_job(operation);
+        let receiver = self
+            .catalog_execution
+            .spawn_waiting(CatalogLane::Ordinary, job, stop)
+            .await?;
+        receiver.await.map_err(|_| ApiError::Unavailable)?
+    }
+
     async fn run_owned<T, F>(&self, operation: F) -> Result<T, ApiError>
     where
         T: Send + 'static,
@@ -1508,11 +1531,19 @@ pub async fn serve_with_runtime_and_dag_run_options(
     let leadership_ticker_cancel = cancellation.child_token();
     let leadership_ticker =
         spawn_leadership_ticker(state.clone(), leadership_ticker_cancel.clone());
+    let org_governance_ticker_cancel = cancellation.child_token();
+    let org_governance_ticker = org_governance_driver::spawn_org_governance_ticker(
+        state.clone(),
+        org_governance_ticker_cancel.clone(),
+    );
 
     let shutdown_state = state.clone();
     let shutdown_auth = authorizer.clone();
     let shutdown = async move {
         cancellation.cancelled_owned().await;
+        // Driver turns stop before admission does: each either records
+        // through an admitted job or is left DISPATCHED for the boot sweep.
+        shutdown_state.org_governance.stop();
         shutdown_state.stop_admission();
         shutdown_auth.stop_admission();
     };
@@ -1521,6 +1552,9 @@ pub async fn serve_with_runtime_and_dag_run_options(
         .await;
     leadership_ticker_cancel.cancel();
     let _ = leadership_ticker.await;
+    org_governance_ticker_cancel.cancel();
+    let _ = org_governance_ticker.await;
+    state.org_governance.drain().await;
     catalog_poller_cancel.cancel();
     if let Some(poller) = catalog_poller {
         let _ = poller.await;

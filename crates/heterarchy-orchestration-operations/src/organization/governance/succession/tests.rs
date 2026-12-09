@@ -108,7 +108,9 @@ pub(super) fn opened(fx: &mut Fixture, now: i64) -> Result<Uuid, Box<dyn Error>>
 
 pub(super) fn plan(fx: &mut Fixture, now: i64) -> Result<Vec<PendingTurn>, OrganizationError> {
     let (org, team) = (fx.org(), fx.team_id());
-    fx.m.catalog.plan_successor_turns(org, team, clock(now))
+    fx.m.catalog
+        .plan_successor_turns(org, team, clock(now))
+        .map(|plan| plan.pending)
 }
 
 pub(super) fn decide(
@@ -118,6 +120,7 @@ pub(super) fn decide(
     let (org, team) = (fx.org(), fx.team_id());
     fx.m.catalog
         .decide_due_successor_selection(org, team, clock(now))
+        .map(|decision| decision.map(|decision| decision.outcome))
 }
 
 pub(super) fn dispatch(turn_id: Uuid) -> TurnDispatch {

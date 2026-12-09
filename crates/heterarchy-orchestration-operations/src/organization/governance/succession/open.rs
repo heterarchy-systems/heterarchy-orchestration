@@ -19,7 +19,10 @@ use super::super::super::mission::decode_uuid;
 use super::super::super::types::OrganizationId;
 use super::super::projection::count;
 use super::owner;
-use super::types::{DisqualifiedReason, OwnerDecisionKind, OwnerResolution, SuccessorStanding};
+use super::types::{
+    DisqualifiedReason, OwnerDecisionKind, OwnerResolution, SuccessorStanding, SuccessorWaiting,
+    SuccessorWaitingReason,
+};
 use super::work::{Inputs, MemberWork, TeamFacts, inputs, members, team_facts, verifier};
 
 const OPEN_SELECTION_SQL: &str = crate::static_sql::StaticSql::dml(
@@ -54,6 +57,8 @@ pub(super) struct Due {
 
 pub(super) enum Assessment {
     Idle(SuccessorStanding),
+    /// `WAITING_REOPEN` after a `NOT_SELECTED` round, and what for.
+    Waiting(SuccessorWaiting),
     /// No verifier; `kept`: the owner chose to keep the Orchestrator at this
     /// leadership revision, so nobody is asked again.
     VerifierUnavailable {
@@ -146,8 +151,8 @@ fn retried(
 /// Once the owner kept the Orchestrator at this leadership revision, only
 /// changed inputs reopen, for the rest of the revision: changed since the
 /// owner's answer for the round it answered, since the last round's open
-/// otherwise.
-fn reopen_allowed(
+/// otherwise. `None` when a round may reopen, else what it waits for.
+fn reopen_wait(
     connection: &Connection,
     organization_id: OrganizationId,
     team_id: Uuid,
@@ -155,7 +160,7 @@ fn reopen_allowed(
     last: &LastRound,
     now: Inputs,
     now_ms: i64,
-) -> Result<bool, OperationsError> {
+) -> Result<Option<SuccessorWaiting>, OperationsError> {
     let stalled = OwnerDecisionKind::SuccessorSelectionStalled;
     if let Some(kept) = owner::kept(
         connection,
@@ -169,7 +174,10 @@ fn reopen_allowed(
         } else {
             last.inputs
         };
-        return Ok(now != baseline);
+        return Ok((now == baseline).then_some(SuccessorWaiting {
+            reason: SuccessorWaitingReason::OrchestratorKept,
+            reopen_at_ms: None,
+        }));
     }
     if retried(
         connection,
@@ -178,13 +186,18 @@ fn reopen_allowed(
         leadership_revision,
         last.selection_id,
     )? {
-        return Ok(true);
+        return Ok(None);
     }
     let closed_at_ms = last
         .closed_at_ms
         .ok_or(OperationsError::Corrupt("organization successor round"))?;
     let reopen_at = closed_at_ms.saturating_add(signed(REOPEN_AFTER_MS)?);
-    Ok(now != last.inputs || now_ms >= reopen_at)
+    Ok(
+        (now == last.inputs && now_ms < reopen_at).then_some(SuccessorWaiting {
+            reason: SuccessorWaitingReason::ReopenTimer,
+            reopen_at_ms: Some(reopen_at),
+        }),
+    )
 }
 
 /// The successor standing of a Team and, when a selection is due, what it
@@ -214,6 +227,20 @@ pub(super) fn assess(
     }
     let stalled = OwnerDecisionKind::SuccessorSelectionStalled;
     if owner::open_decision_id(connection, organization_id, team_id, stalled)?.is_some() {
+        // Without a verifier no round can run: that decision replaces the
+        // stall, unless the owner already kept the Orchestrator for it.
+        if verifier(connection, organization_id, team_id, team.orchestrator)?.is_none()
+            && owner::kept(
+                connection,
+                organization_id,
+                team_id,
+                OwnerDecisionKind::VerifierUnavailable,
+                team.leadership_revision,
+            )?
+            .is_none()
+        {
+            return Ok(Assessment::VerifierUnavailable { kept: false });
+        }
         return Ok(Assessment::Idle(SuccessorStanding::OwnerDecisionOpen));
     }
     let current = inputs(connection, organization_id, team_id)?;
@@ -224,7 +251,7 @@ pub(super) fn assess(
         team.leadership_revision,
     )?;
     if let Some(last) = &last
-        && !reopen_allowed(
+        && let Some(waiting) = reopen_wait(
             connection,
             organization_id,
             team_id,
@@ -234,7 +261,7 @@ pub(super) fn assess(
             now_ms,
         )?
     {
-        return Ok(Assessment::Idle(SuccessorStanding::WaitingReopen));
+        return Ok(Assessment::Waiting(waiting));
     }
     let members = members(connection, organization_id, team_id, team.excluded)?;
     if !members.iter().any(|member| member.qualification.is_ok()) {
@@ -261,19 +288,39 @@ pub(super) fn assess(
     }))
 }
 
-/// The standing a read reports.
+/// The standing a read reports, and for `WAITING_REOPEN` what it waits
+/// for. `OWNER_DECISION_OPEN` only with the decision row OPEN: a missing
+/// verifier whose decision the driver has not opened yet is
+/// `OWNER_DECISION_DUE`.
 pub(in crate::organization::governance) fn standing(
     connection: &Connection,
     organization_id: OrganizationId,
     team_id: Uuid,
     now_ms: i64,
-) -> Result<SuccessorStanding, OperationsError> {
+) -> Result<(SuccessorStanding, Option<SuccessorWaiting>), OperationsError> {
     Ok(
         match assess(connection, organization_id, team_id, now_ms)? {
-            Assessment::Idle(standing) => standing,
-            Assessment::VerifierUnavailable { kept: true } => SuccessorStanding::WaitingReopen,
-            Assessment::VerifierUnavailable { kept: false } => SuccessorStanding::OwnerDecisionOpen,
-            Assessment::Due(_) => SuccessorStanding::SelectionDue,
+            Assessment::Idle(standing) => (standing, None),
+            Assessment::Waiting(waiting) => (SuccessorStanding::WaitingReopen, Some(waiting)),
+            Assessment::VerifierUnavailable { kept: true } => (
+                SuccessorStanding::WaitingReopen,
+                Some(SuccessorWaiting {
+                    reason: SuccessorWaitingReason::OrchestratorKept,
+                    reopen_at_ms: None,
+                }),
+            ),
+            Assessment::VerifierUnavailable { kept: false } => {
+                let unavailable = OwnerDecisionKind::VerifierUnavailable;
+                let opened =
+                    owner::open_decision_id(connection, organization_id, team_id, unavailable)?;
+                let standing = if opened.is_some() {
+                    SuccessorStanding::OwnerDecisionOpen
+                } else {
+                    SuccessorStanding::OwnerDecisionDue
+                };
+                (standing, None)
+            }
+            Assessment::Due(_) => (SuccessorStanding::SelectionDue, None),
         },
     )
 }

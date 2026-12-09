@@ -7,7 +7,7 @@ use heterarchy_orchestration_operations::organization::governance::{
     OrganizationMotionSummary, OrganizationMotionView, OrganizationOwnerDecisionView,
     OrganizationSuccessorSelectionSummary, OrganizationSuccessorSelectionView,
     OrganizationTeamGovernance, SuccessorSelectionMember, SuccessorStatementView,
-    SuccessorTurnView,
+    SuccessorTurnView, successor_policy,
 };
 
 use super::super::projection::leadership_wire;
@@ -16,9 +16,10 @@ use crate::wire::organization_governance::{
     OrganizationGovernanceTurnWire, OrganizationMotionBallotWire,
     OrganizationMotionRosterEntryWire, OrganizationMotionSummaryWire, OrganizationMotionTallyWire,
     OrganizationMotionWire, OrganizationOwnerDecisionWire, OrganizationSuccessorJudgmentWire,
-    OrganizationSuccessorSelectionMemberWire, OrganizationSuccessorSelectionSummaryWire,
-    OrganizationSuccessorSelectionWire, OrganizationSuccessorStatementSectionsWire,
-    OrganizationSuccessorStatementWire, OrganizationTeamGovernanceResponse,
+    OrganizationSuccessorPolicyWire, OrganizationSuccessorSelectionMemberWire,
+    OrganizationSuccessorSelectionSummaryWire, OrganizationSuccessorSelectionWire,
+    OrganizationSuccessorStatementSectionsWire, OrganizationSuccessorStatementWire,
+    OrganizationSuccessorWaitingWire, OrganizationTeamGovernanceResponse,
     OrganizationTeamGovernanceWire,
 };
 
@@ -131,6 +132,19 @@ pub(super) fn team_governance_response(
                 .map(selection_summary_wire),
             owner_decision: governance.owner_decision.as_ref().map(owner_decision_wire),
             successor_standing: label(governance.successor_standing.as_str()),
+            successor_waiting: governance.successor_waiting.map(|waiting| {
+                OrganizationSuccessorWaitingWire {
+                    reason: label(waiting.reason.as_str()),
+                    reopen_at_ms: waiting.reopen_at_ms,
+                }
+            }),
+            successor_policy: OrganizationSuccessorPolicyWire {
+                min_accepted: successor_policy::MIN_ACCEPTED_OBLIGATIONS,
+                min_high_difficulty_accepted: successor_policy::MIN_HIGH_DIFFICULTY_ACCEPTED,
+                high_difficulty_stars: successor_policy::HIGH_DIFFICULTY_STARS,
+                min_rate_percent: successor_policy::MIN_RATE_PERCENT,
+                max_stars: successor_policy::MAX_OBLIGATION_STARS,
+            },
         },
         motions: governance.motions.iter().map(summary_wire).collect(),
         selections: governance
@@ -148,7 +162,9 @@ fn actor_wire(actor: MotionParticipant) -> OrganizationGovernanceActorWire {
     }
 }
 
-fn owner_decision_wire(decision: &OrganizationOwnerDecisionView) -> OrganizationOwnerDecisionWire {
+pub(super) fn owner_decision_wire(
+    decision: &OrganizationOwnerDecisionView,
+) -> OrganizationOwnerDecisionWire {
     OrganizationOwnerDecisionWire {
         decision_id: decision.decision_id,
         kind: label(decision.kind.as_str()),
@@ -228,6 +244,8 @@ fn turn_wire(turn: &SuccessorTurnView) -> OrganizationGovernanceTurnWire {
         failure_code: turn.failure_code.clone(),
         created_at_ms: turn.created_at_ms,
         finished_at_ms: turn.finished_at_ms,
+        release_count: turn.release_count,
+        last_release_code: turn.last_release_code.clone(),
     }
 }
 

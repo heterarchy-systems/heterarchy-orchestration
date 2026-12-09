@@ -10,6 +10,7 @@ use crate::{OperationsError, WorkspaceParticipationId};
 use super::super::types::{OrganizationId, OrganizationTeamLeadership};
 use super::succession::{
     OrganizationOwnerDecisionView, OrganizationSuccessorSelectionSummary, SuccessorStanding,
+    SuccessorWaiting,
 };
 
 /// Newest motion summaries returned by one Team governance read.
@@ -211,6 +212,9 @@ pub struct OrganizationTeamGovernance {
     /// The OPEN owner decision of the Team, if any.
     pub owner_decision: Option<OrganizationOwnerDecisionView>,
     pub successor_standing: SuccessorStanding,
+    /// What a `WAITING_REOPEN` Team waits for; `None` for any other
+    /// standing.
+    pub successor_waiting: Option<SuccessorWaiting>,
 }
 
 /// Result of a governance mutation or its exact replay. The motion and the

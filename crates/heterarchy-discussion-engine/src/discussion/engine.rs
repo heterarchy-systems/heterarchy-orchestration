@@ -5595,6 +5595,7 @@ fn classify_failure(
             | RunnerClientError::InvalidRequest
             | RunnerClientError::Timeout => FailureDisposition::NonRetryable,
             RunnerClientError::Unavailable
+            | RunnerClientError::Disconnected
             | RunnerClientError::Protocol
             | RunnerClientError::Capacity => FailureDisposition::Transient,
             RunnerClientError::Rejected { status, .. } => {
@@ -5708,7 +5709,8 @@ fn classify_outcome_receipt(outcome: &TurnExecutionOutcome) -> AttemptReceiptRes
                 | RunnerClientError::Rejected { .. },
             ) => AttemptReceiptResolution::Direct(AttemptReceipt::NoDispatch),
             Some(
-                RunnerClientError::Protocol
+                RunnerClientError::Disconnected
+                | RunnerClientError::Protocol
                 | RunnerClientError::Timeout
                 | RunnerClientError::Capacity,
             ) => AttemptReceiptResolution::CancelThenResolve,
@@ -6237,7 +6239,9 @@ fn resolve_binary_override(
 
 fn describe_runner_error(error: &RunnerClientError) -> String {
     match error {
-        RunnerClientError::Unavailable => "heterarchy-runner 데몬에 연결할 수 없어요.".to_owned(),
+        RunnerClientError::Unavailable | RunnerClientError::Disconnected => {
+            "heterarchy-runner 데몬에 연결할 수 없어요.".to_owned()
+        }
         RunnerClientError::Timeout => "CLI 실행 시간이 제한 시간을 초과했어요.".to_owned(),
         RunnerClientError::Capacity => "heterarchy-runner 동시 실행 한도에 도달했어요.".to_owned(),
         RunnerClientError::Protocol => {
@@ -6481,7 +6485,9 @@ fn build_plan_handoff_client_failure(
     err: &RunnerClientError,
 ) -> DiscussionPlanHandoffErrorWire {
     let (default_code, rejected_msg) = match err {
-        RunnerClientError::Unavailable => ("RUNNER_UNAVAILABLE", None),
+        RunnerClientError::Unavailable | RunnerClientError::Disconnected => {
+            ("RUNNER_UNAVAILABLE", None)
+        }
         RunnerClientError::Timeout => ("CLI_TIMEOUT", None),
         RunnerClientError::Capacity => ("RUNNER_CAPACITY", None),
         RunnerClientError::Protocol => ("RUNNER_PROTOCOL_ERROR", None),

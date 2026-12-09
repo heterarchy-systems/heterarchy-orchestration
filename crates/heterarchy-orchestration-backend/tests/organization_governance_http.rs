@@ -1,7 +1,8 @@
 //! Organization governance HTTP contract: the wire shape of every governance
 //! route and the main failure codes, walking recall -> RECALLED, and the
 //! successor standing the system-run selection reads. No route opens, runs
-//! or decides a successor selection.
+//! or decides a successor selection by itself: `advance` only runs the due
+//! steps (see `succession`).
 //!
 //! The decision window is 5 minutes of the trusted server clock, and the
 //! routes take no clock override. The test reaches deadlines through the
@@ -16,7 +17,10 @@
     reason = "shared harness; this file does not need the worktree"
 )]
 mod harness;
+#[path = "organization_governance_http/succession.rs"]
+mod succession;
 
+use std::net::SocketAddr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use forge_domain::TimestampMillis;
@@ -102,12 +106,14 @@ const SUMMARY_KEYS: [&str; 9] = [
     "closedAtMs",
     "lockoutUntilMs",
 ];
-const GOVERNANCE_KEYS: [&str; 5] = [
+const GOVERNANCE_KEYS: [&str; 7] = [
     "openMotion",
     "recallLockedUntilMs",
     "openSelection",
     "ownerDecision",
     "successorStanding",
+    "successorWaiting",
+    "successorPolicy",
 ];
 const LEADERSHIP_KEYS: [&str; 6] = [
     "state",
@@ -159,24 +165,54 @@ struct Governed {
     organization: OrganizationId,
     team: Uuid,
     orchestrator: WorkspaceParticipationId,
+    orchestrator_profile: AgentProfileId,
     members: Vec<WorkspaceParticipationId>,
+    member_profiles: Vec<AgentProfileId>,
+}
+
+/// A member's execution preference; `None` creates a profile without one.
+type Preference = Option<(CliEngine, &'static str)>;
+const AGY: Preference = Some((CliEngine::Agy, MODEL));
+
+fn governed_profile(
+    runtime: &OrchestrationRuntime,
+    name: &str,
+    preference: Preference,
+) -> TestResult<AgentProfileId> {
+    let id = if let Some((engine, model)) = preference {
+        create_test_profile(runtime, name, &format!("{name} agent"), engine, model)?
+    } else {
+        let command = heterarchy_orchestration_runtime::AgentProfileCreateCommand {
+            request_id: Uuid::now_v7(),
+            stable_name: name.to_owned(),
+            display_name: format!("{name} agent"),
+            preferred_model: None,
+            preferred_reasoning: None,
+            base_capabilities: vec!["code".to_owned()],
+            created_at_ms: 1_000,
+        };
+        runtime
+            .create_agent_profile_with_execution_preference(command, None)?
+            .profile
+            .profile_id
+    };
+    Ok(AgentProfileId::from_uuid(id)?)
 }
 
 impl Governed {
-    async fn start() -> TestResult<Self> {
-        let host = TestHost::start("organization-governance", NOOP_CLI_PY).await?;
+    async fn start(runner: Option<SocketAddr>) -> TestResult<Self> {
+        Self::start_with(runner, [AGY; 4]).await
+    }
+
+    async fn start_with(
+        runner: Option<SocketAddr>,
+        preferences: [Preference; 4],
+    ) -> TestResult<Self> {
+        let host =
+            TestHost::start_with_runner("organization-governance", NOOP_CLI_PY, runner).await?;
         let base = now_ms()? - 3 * 3_600_000;
-        let profile = |name: &str| -> TestResult<AgentProfileId> {
-            let id = create_test_profile(
-                &host.runtime,
-                name,
-                &format!("{name} agent"),
-                CliEngine::Agy,
-                MODEL,
-            )?;
-            Ok(AgentProfileId::from_uuid(id)?)
-        };
         let organization = OrganizationId::from_uuid(Uuid::now_v7())?;
+        let orchestrator_profile = governed_profile(&host.runtime, "orchestrator", AGY)?;
         let created = host
             .runtime
             .create_organization(&CreateOrganizationCommand {
@@ -184,11 +220,15 @@ impl Governed {
                 organization_id: organization,
                 display_name: "Governed Org".to_owned(),
                 purpose: "Recall and elect leaders".to_owned(),
-                orchestrator_profile_id: profile("orchestrator")?,
+                orchestrator_profile_id: orchestrator_profile,
                 observed_at: TimestampMillis::new(base)?,
             })??;
-        let profiles = (0..4)
-            .map(|index| profile(&format!("member-{index}")))
+        let profiles = preferences
+            .iter()
+            .enumerate()
+            .map(|(index, preference)| {
+                governed_profile(&host.runtime, &format!("member-{index}"), *preference)
+            })
             .collect::<TestResult<Vec<_>>>()?;
         let team = Uuid::now_v7();
         let formed = host
@@ -223,10 +263,12 @@ impl Governed {
             .collect::<TestResult<Vec<_>>>()?;
         let governed = Self {
             orchestrator: created.organization.orchestrator_participation_id(),
+            orchestrator_profile,
             host,
             organization,
             team,
             members,
+            member_profiles: profiles,
         };
         governed.seat(base)?;
         Ok(governed)
@@ -558,7 +600,7 @@ async fn recall_to_recalled(governed: &Governed) -> TestResult {
 
 #[tokio::test]
 async fn governance_routes_walk_recall_and_read_the_successor_standing() -> TestResult {
-    let governed = Governed::start().await?;
+    let governed = Governed::start(None).await?;
     recall_to_recalled(&governed).await?;
 
     // Member 1's only work is one 1-star obligation: nobody qualifies, so
@@ -573,6 +615,17 @@ async fn governance_routes_walk_recall_and_read_the_successor_standing() -> Test
     );
     assert_eq!(team["governance"]["openSelection"], Value::Null);
     assert_eq!(team["governance"]["ownerDecision"], Value::Null);
+    assert_eq!(team["governance"]["successorWaiting"], Value::Null);
+    assert_eq!(
+        team["governance"]["successorPolicy"],
+        json!({
+            "minAccepted": 5,
+            "minHighDifficultyAccepted": 2,
+            "highDifficultyStars": 4,
+            "minRatePercent": 30,
+            "maxStars": 5,
+        })
+    );
     assert_eq!(team["selections"], json!([]));
     let motions = team["motions"].as_array().ok_or("motions")?;
     assert_eq!(motions.len(), 1);
@@ -606,7 +659,7 @@ async fn governance_routes_walk_recall_and_read_the_successor_standing() -> Test
 /// frozen voter.
 #[tokio::test]
 async fn recall_routes_open_one_motion_and_take_one_ballot_per_voter() -> TestResult {
-    let governed = Governed::start().await?;
+    let governed = Governed::start(None).await?;
     let recall = |revision: u64| {
         json!({
             "requestId": Uuid::now_v7(),

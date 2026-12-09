@@ -9,6 +9,7 @@
 mod governance;
 mod mission;
 mod staffing;
+pub mod succession;
 
 use heterarchy_orchestration_operations::OperationsCatalog;
 use heterarchy_orchestration_operations::organization::{

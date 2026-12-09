@@ -83,16 +83,19 @@ use super::requests::{
 use super::teams::load_team_view;
 use super::types::{OrganizationError, OrganizationId, OrganizationTeamView};
 
+/// The successor qualification thresholds, for reads that show them.
+pub use heterarchy_orchestration_policy::organization_governance::succession as successor_policy;
 pub use succession::{
     ClaimOutcome, Criterion, DispatchedTurn, DisqualifiedReason, Judgment, MAX_SELECTIONS_PER_READ,
     MemberStanding, OrganizationOwnerDecisionView, OrganizationSuccessorSelectionSummary,
     OrganizationSuccessorSelectionView, OwnerDecisionKind, OwnerDecisionReceipt,
     OwnerDecisionState, OwnerResolution, PendingTurn, ResolveOwnerDecisionRequest,
-    SelectionNotSelectedReason, SelectionOutcome, SelectionPhase, SelectionState,
-    SelectionVoidReason, StatementInvalidReason, StatementState, StatementUnderReview,
-    SuccessorJudgmentView, SuccessorSelectionMember, SuccessorStanding,
-    SuccessorStatementSectionsView, SuccessorStatementView, SuccessorStep, SuccessorTurnView,
-    TurnDispatch, TurnFailure, TurnRecorded, TurnState, TurnSubjectKind,
+    SelectionDecision, SelectionNotSelectedReason, SelectionOutcome, SelectionPhase,
+    SelectionState, SelectionVoidReason, StatementInvalidReason, StatementState,
+    StatementUnderReview, SuccessorJudgmentView, SuccessorPlan, SuccessorSelectionMember,
+    SuccessorStanding, SuccessorStatementSectionsView, SuccessorStatementView, SuccessorStep,
+    SuccessorTurnView, SuccessorWaiting, SuccessorWaitingReason, TurnDispatch, TurnFailure,
+    TurnRecorded, TurnState, TurnSubjectKind, governance_prompt_digest,
 };
 pub use types::{
     BallotChoice, MAX_MOTIONS_PER_READ, MotionBallotView, MotionEligibility, MotionKind,

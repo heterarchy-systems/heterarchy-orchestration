@@ -49,7 +49,7 @@ const SELECT_JUDGMENTS_SQL: &str = crate::static_sql::StaticSql::dml(
 )
 .as_str();
 const SELECT_TURNS_SQL: &str = crate::static_sql::StaticSql::dml(
-    "SELECT turn_id,subject_kind,subject_id,actor_participation_id,actor_profile_id,attempt,state,engine,model,run_id,failure_code,created_at_ms,finished_at_ms FROM ops_org_governance_turns WHERE selection_id=?1 ORDER BY created_at_ms,turn_id",
+    "SELECT turn_id,subject_kind,subject_id,actor_participation_id,actor_profile_id,attempt,state,engine,model,run_id,failure_code,created_at_ms,finished_at_ms,release_count,last_release_code,last_released_at_ms FROM ops_org_governance_turns WHERE selection_id=?1 ORDER BY created_at_ms,turn_id",
 )
 .as_str();
 const SELECT_DECISION_SQL: &str = crate::static_sql::StaticSql::dml(
@@ -215,6 +215,9 @@ fn decode_turn(row: &Row<'_>) -> Result<SuccessorTurnView, OperationsError> {
         failure_code: row.get(10)?,
         created_at_ms: row.get(11)?,
         finished_at_ms: row.get(12)?,
+        release_count: count(row, 13, label)?,
+        last_release_code: row.get(14)?,
+        last_released_at_ms: row.get(15)?,
     })
 }
 

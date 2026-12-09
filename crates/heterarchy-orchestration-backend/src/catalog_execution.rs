@@ -8,6 +8,7 @@ use std::sync::{
 };
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::warn;
 
@@ -91,6 +92,51 @@ impl CatalogExecution {
             .lock()
             .map_err(|_| ApiError::Unavailable)?;
         let admitted = self.try_admit(lane)?;
+        Ok(self.spawn_admitted(admitted, operation))
+    }
+
+    /// Like `spawn`, but wait for an admission slot instead of failing on
+    /// capacity: for system work whose operation owns state that must not
+    /// be dropped because the slots are busy. Gives up only when `stop` is
+    /// cancelled or admission stops; the operation is then dropped unrun.
+    pub(super) async fn spawn_waiting<T, F>(
+        &self,
+        lane: CatalogLane,
+        operation: F,
+        stop: &CancellationToken,
+    ) -> Result<oneshot::Receiver<Result<T, ApiError>>, ApiError>
+    where
+        T: Send + 'static,
+        F: Future<Output = Result<T, ApiError>> + Send + 'static,
+    {
+        let slots = match lane {
+            CatalogLane::Ordinary => Arc::clone(&self.admitted_slots),
+            CatalogLane::Control => Arc::clone(&self.control_slots),
+        };
+        let admitted = tokio::select! {
+            biased;
+            () = stop.cancelled() => return Err(ApiError::Unavailable),
+            permit = slots.acquire_owned() => permit.map_err(|_| ApiError::Unavailable)?,
+        };
+        let _gate = self
+            .admission_gate
+            .lock()
+            .map_err(|_| ApiError::Unavailable)?;
+        if !self.accepting.load(Ordering::Acquire) {
+            return Err(ApiError::Unavailable);
+        }
+        Ok(self.spawn_admitted(admitted, operation))
+    }
+
+    fn spawn_admitted<T, F>(
+        &self,
+        admitted: OwnedSemaphorePermit,
+        operation: F,
+    ) -> oneshot::Receiver<Result<T, ApiError>>
+    where
+        T: Send + 'static,
+        F: Future<Output = Result<T, ApiError>> + Send + 'static,
+    {
         let (sender, receiver) = oneshot::channel();
         let _tracked = self.tasks.spawn(async move {
             let _admitted = admitted;
@@ -101,7 +147,7 @@ impl CatalogExecution {
             // Observer loss does not cancel an admitted mutation or its readback.
             let _disconnected = sender.send(result);
         });
-        Ok(receiver)
+        receiver
     }
 
     /// Track a bounded `DagRunRuntimeDispatcher` supervision task in `tasks` so
@@ -318,6 +364,81 @@ mod tests {
         )
         .await?;
         drop(next.map_err(|_| "cancelled grant retained the slot")?);
+        Ok(())
+    }
+
+    /// Waiting admission never drops its operation for capacity: it runs
+    /// once a slot frees, and is dropped unrun only when stopped.
+    #[tokio::test]
+    async fn waiting_admission_outlasts_saturated_slots_and_yields_only_to_stop()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let execution = CatalogExecution::new();
+        let release = CancellationToken::new();
+        let mut held = Vec::new();
+        for _ in 0..CATALOG_ADMISSION_CAPACITY {
+            let barrier = release.clone();
+            held.push(
+                execution
+                    .spawn(CatalogLane::Ordinary, async move {
+                        barrier.cancelled().await;
+                        Ok(())
+                    })
+                    .map_err(|_| "admission closed")?,
+            );
+        }
+        assert!(matches!(
+            execution.spawn(CatalogLane::Ordinary, async { Ok(()) }),
+            Err(ApiError::Capacity)
+        ));
+        let stop = CancellationToken::new();
+        let mut waiting =
+            Box::pin(execution.spawn_waiting(CatalogLane::Ordinary, async { Ok(7) }, &stop));
+        poll_fn(|cx| {
+            assert!(waiting.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        release.cancel();
+        let receiver = tokio::time::timeout(std::time::Duration::from_secs(2), waiting)
+            .await?
+            .map_err(|_| "waiting admission failed")?;
+        assert_eq!(receiver.await?.map_err(|_| "operation failed")?, 7);
+        for receiver in held {
+            receiver.await?.map_err(|_| "held operation failed")?;
+        }
+
+        // Saturated again, a stop gives up the wait without running it.
+        let release = CancellationToken::new();
+        for _ in 0..CATALOG_ADMISSION_CAPACITY {
+            let barrier = release.clone();
+            drop(
+                execution
+                    .spawn(CatalogLane::Ordinary, async move {
+                        barrier.cancelled().await;
+                        Ok(())
+                    })
+                    .map_err(|_| "admission closed")?,
+            );
+        }
+        let ran = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&ran);
+        let stopped = CancellationToken::new();
+        stopped.cancel();
+        let outcome = execution
+            .spawn_waiting(
+                CatalogLane::Ordinary,
+                async move {
+                    flag.store(true, Ordering::Release);
+                    Ok(())
+                },
+                &stopped,
+            )
+            .await;
+        assert!(matches!(outcome, Err(ApiError::Unavailable)));
+        release.cancel();
+        execution.stop_admission();
+        execution.drain().await;
+        assert!(!ran.load(Ordering::Acquire));
         Ok(())
     }
 

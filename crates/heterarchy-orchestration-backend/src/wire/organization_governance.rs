@@ -36,6 +36,53 @@ pub struct OrganizationMotionCloseRequest {
     pub expected_leadership_revision: u64,
 }
 
+/// `POST …/governance/successor-selections/advance`. The request carries
+/// no result or act payload: the route only runs the steps that are due
+/// now. `requestId` is validated and echoed, not stored: a repeated
+/// request just runs whatever is due again.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OrganizationSuccessorAdvanceRequest {
+    pub request_id: String,
+}
+
+/// `POST …/governance/owner-decisions/{decisionId}/resolve`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OrganizationOwnerDecisionResolveRequest {
+    pub request_id: String,
+    /// `RETRY` | `KEEP_ORCHESTRATOR` for a stalled selection;
+    /// `REINSTATE_VERIFIER` | `KEEP_ORCHESTRATOR` for an unavailable verifier.
+    pub resolution: String,
+}
+
+/// What one `advance` did. Launched turns run asynchronously.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OrganizationSuccessorAdvanceWire {
+    pub request_id: Uuid,
+    pub opened_selection_id: Option<Uuid>,
+    pub launched_turn_ids: Vec<Uuid>,
+    pub skipped_turn_ids: Vec<Uuid>,
+    /// `SELECTED` | `NOT_SELECTED` | `VOIDED`.
+    pub decided_outcome: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OrganizationSuccessorAdvanceResponse {
+    pub advance: OrganizationSuccessorAdvanceWire,
+    /// The Team governance read after the steps.
+    pub governance: OrganizationTeamGovernanceResponse,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OrganizationOwnerDecisionResolveResponse {
+    pub decision: OrganizationOwnerDecisionWire,
+    pub replayed: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OrganizationMotionTallyWire {
@@ -127,10 +174,43 @@ pub struct OrganizationTeamGovernanceWire {
     /// The recall lockout still in force at the server read time.
     pub recall_locked_until_ms: Option<i64>,
     pub open_selection: Option<OrganizationSuccessorSelectionSummaryWire>,
+    /// Present exactly when `successor_standing` is `OWNER_DECISION_OPEN`;
+    /// both come from one read.
     pub owner_decision: Option<OrganizationOwnerDecisionWire>,
     /// `NOT_APPLICABLE` | `NO_QUALIFIED_MEMBER` | `SELECTION_DUE` |
-    /// `SELECTION_OPEN` | `WAITING_REOPEN` | `OWNER_DECISION_OPEN`.
+    /// `SELECTION_OPEN` | `WAITING_REOPEN` | `OWNER_DECISION_DUE` |
+    /// `OWNER_DECISION_OPEN`. `OWNER_DECISION_DUE`: no verifier is
+    /// available and the owner decision opens on the next driver step.
     pub successor_standing: String,
+    /// Present exactly when `successor_standing` is `WAITING_REOPEN`.
+    pub successor_waiting: Option<OrganizationSuccessorWaitingWire>,
+    /// The fixed successor qualification thresholds.
+    pub successor_policy: OrganizationSuccessorPolicyWire,
+}
+
+/// What a `WAITING_REOPEN` Team waits for.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OrganizationSuccessorWaitingWire {
+    /// `REOPEN_TIMER`: changed inputs or `reopen_at_ms` reopen.
+    /// `ORCHESTRATOR_KEPT`: the owner kept the Orchestrator; no timer.
+    pub reason: String,
+    /// `None` when no timer applies.
+    pub reopen_at_ms: Option<i64>,
+}
+
+/// Successor qualification: at least `min_accepted` accepted obligations,
+/// `min_high_difficulty_accepted` of them rated `high_difficulty_stars` or
+/// more out of `max_stars`, and a difficulty-weighted acceptance rate of at
+/// least `min_rate_percent`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OrganizationSuccessorPolicyWire {
+    pub min_accepted: u64,
+    pub min_high_difficulty_accepted: u64,
+    pub high_difficulty_stars: u64,
+    pub min_rate_percent: u64,
+    pub max_stars: u64,
 }
 
 /// Every governance POST answers with this body.
@@ -263,6 +343,12 @@ pub struct OrganizationGovernanceTurnWire {
     pub failure_code: Option<String>,
     pub created_at_ms: i64,
     pub finished_at_ms: Option<i64>,
+    /// Times the turn went back to PENDING because its run never started
+    /// (no attempt used); 0 when never released.
+    pub release_count: u64,
+    /// `CLI_BUSY` | `RUNNER_BUSY` | `RUNNER_UNREACHABLE` |
+    /// `RUNNER_UNAVAILABLE`; `null` when never released.
+    pub last_release_code: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]

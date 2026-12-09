@@ -107,7 +107,7 @@ const fn message(rejection: OrganizationGovernanceRejection) -> &'static str {
         R::OwnerDecisionNotFound => "The owner decision does not exist in this Team.",
         R::OwnerDecisionNotOpen => "The owner decision was already resolved or superseded.",
         R::OwnerDecisionNotResolvable => {
-            "This owner decision closes on its own once a verifier is available."
+            "This resolution does not answer this kind of owner decision."
         }
     }
 }

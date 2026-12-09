@@ -29,6 +29,10 @@ const OPEN_DECISION_SQL: &str = crate::static_sql::StaticSql::dml(
     "SELECT decision_id FROM ops_org_owner_decisions WHERE organization_id=?1 AND team_id=?2 AND kind=?3 AND state='OPEN'",
 )
 .as_str();
+const ANY_OPEN_DECISION_SQL: &str = crate::static_sql::StaticSql::dml(
+    "SELECT 1 FROM ops_org_owner_decisions WHERE organization_id=?1 AND team_id=?2 AND state='OPEN'",
+)
+.as_str();
 const NEXT_SEQUENCE_SQL: &str = crate::static_sql::StaticSql::dml(
     "SELECT COALESCE(MAX(sequence),0)+1 FROM ops_org_owner_decisions WHERE organization_id=?1 AND team_id=?2 AND kind=?3",
 )
@@ -138,8 +142,10 @@ pub(super) fn reinstated_at(
     )?)
 }
 
-/// Open one decision of `kind` unless one is OPEN; its identity follows
-/// from the Team, the kind and its sequence.
+/// Open one decision of `kind` unless the Team already has an OPEN
+/// decision of any kind: at most one is OPEN per Team, and a caller that
+/// must replace one supersedes it first. Its identity follows from the
+/// Team, the kind and its sequence.
 pub(super) fn open(
     tx: &Transaction<'_>,
     organization_id: OrganizationId,
@@ -149,10 +155,17 @@ pub(super) fn open(
     opening_selection_id: Option<Uuid>,
     now_ms: i64,
 ) -> Result<(), OperationsError> {
-    if open_decision_id(tx, organization_id, team_id, kind)?.is_some() {
+    let organization = organization_id.into_uuid();
+    let any_open = tx
+        .query_row(
+            ANY_OPEN_DECISION_SQL,
+            params![organization.as_bytes(), team_id.as_bytes()],
+            |_| Ok(()),
+        )
+        .optional()?;
+    if any_open.is_some() {
         return Ok(());
     }
-    let organization = organization_id.into_uuid();
     let sequence: i64 = tx.query_row(
         NEXT_SEQUENCE_SQL,
         params![organization.as_bytes(), team_id.as_bytes(), kind.as_str()],
@@ -242,7 +255,7 @@ fn require_resolvable(
     now_ms: i64,
 ) -> Result<(), OrganizationError> {
     if decision.state != OwnerDecisionState::Open
-        || standing(tx, request.organization_id, request.team_id, now_ms)?
+        || standing(tx, request.organization_id, request.team_id, now_ms)?.0
             != SuccessorStanding::OwnerDecisionOpen
     {
         return Err(rejected(Rejection::OwnerDecisionNotOpen));

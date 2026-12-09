@@ -43,6 +43,69 @@ pub use store::{
 
 use schema::BAKED_EFFORT_SUFFIXES;
 
+/// The CLI engine a provider name (`codex`, `agy`, `claude`) names.
+#[must_use]
+pub fn parse_cli_engine(provider: &str) -> Option<CliEngine> {
+    match provider {
+        "codex" => Some(CliEngine::Codex),
+        "agy" => Some(CliEngine::Agy),
+        "claude" => Some(CliEngine::Claude),
+        _ => None,
+    }
+}
+
+/// Name-based compatibility of a model with a provider, for models the
+/// catalog does not list.
+#[must_use]
+pub fn is_provider_model_compatible_fallback(provider: &str, model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    match provider {
+        "codex" => {
+            !lower.starts_with("claude-")
+                && !lower.starts_with("gemini-")
+                && !lower.starts_with("agy/")
+        }
+        "agy" => {
+            lower.starts_with("claude-")
+                || lower.starts_with("gemini-")
+                || lower.starts_with("agy/claude-")
+                || lower.starts_with("agy/gemini-")
+        }
+        "claude" => lower.starts_with("claude-"),
+        _ => false,
+    }
+}
+
+/// Whether `provider` can run `model`: the catalog decides for a listed
+/// model, the name-based fallback otherwise.
+#[must_use]
+pub fn is_provider_model_compatible_in(
+    model_catalog: &ModelCatalog,
+    provider: &str,
+    model: &str,
+) -> bool {
+    let Some(engine) = parse_cli_engine(provider) else {
+        return false;
+    };
+    let trimmed = model.trim();
+    if model_catalog
+        .models
+        .iter()
+        .any(|spec| spec.id.eq_ignore_ascii_case(trimmed) && spec.provider == engine)
+    {
+        return true;
+    }
+    if model_catalog
+        .models
+        .iter()
+        .any(|spec| spec.id.eq_ignore_ascii_case(trimmed))
+        && !matches!(engine, CliEngine::Agy)
+    {
+        return false;
+    }
+    is_provider_model_compatible_fallback(provider, trimmed)
+}
+
 /// Lookup the catalog's default benchmark model inside `catalog`.
 #[must_use]
 pub fn default_benchmark_model_in(catalog: &ModelCatalog) -> Option<&BenchmarkModelSpec> {

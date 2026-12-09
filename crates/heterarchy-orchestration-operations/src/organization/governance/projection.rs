@@ -371,9 +371,12 @@ pub(super) fn team_governance(
     let recall_locked_until_ms =
         recall_lockout(connection, organization_id, team_id)?.filter(|until| *until > now_ms);
     let (open_selection, selections) = selection_summaries(connection, organization_id, team_id)?;
-    let successor_standing = successor_standing(connection, organization_id, team_id, now_ms)?;
-    // An OPEN decision whose condition no longer holds is superseded on the
-    // next driver step; until then the owner does not see it.
+    let (successor_standing, successor_waiting) =
+        successor_standing(connection, organization_id, team_id, now_ms)?;
+    // Read with the standing in this snapshot: the decision is shown only
+    // while the standing is `OWNER_DECISION_OPEN`, which needs its row
+    // OPEN. An OPEN decision whose condition no longer holds is superseded
+    // on the next driver step; until then the owner does not see it.
     let owner_decision = if successor_standing == SuccessorStanding::OwnerDecisionOpen {
         open_owner_decision(connection, organization_id, team_id)?
     } else {
@@ -389,5 +392,6 @@ pub(super) fn team_governance(
         selections,
         owner_decision,
         successor_standing,
+        successor_waiting,
     })
 }

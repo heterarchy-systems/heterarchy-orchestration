@@ -16,7 +16,7 @@ use crate::pg_db::{Transaction, params};
 
 use super::super::super::types::OrganizationError;
 use super::selection::OpenSelection;
-use super::turns::{TurnRow, finish, live_phase, load_turn, require_failure_code};
+use super::turns::{TurnRow, finish, live_phase, load_turn, release_row, require_failure_code};
 use super::types::{
     Criterion, DispatchedTurn, Judgment, StatementInvalidReason, StatementState, TurnFailure,
     TurnRecorded, TurnState, TurnSubjectKind,
@@ -88,8 +88,10 @@ fn live_dispatched(
     Ok(Some((row, selection)))
 }
 
-fn reply_digest(reply: &str) -> [u8; 32] {
-    Sha256::digest(reply.as_bytes()).into()
+/// SHA-256, the digest of every Organization request payload, over a
+/// governance turn's prompt or raw reply.
+pub(super) fn turn_text_digest(text: &str) -> [u8; 32] {
+    Sha256::digest(text.as_bytes()).into()
 }
 
 /// The cited ids of this Team's missions and obligations.
@@ -205,7 +207,7 @@ pub(super) fn record_statement(
     else {
         return Ok(TurnRecorded::Dropped);
     };
-    let digest = reply_digest(reply);
+    let digest = turn_text_digest(reply);
     let token = row.token.as_deref().unwrap_or_default();
     let (state, code) = match parse_statement_reply(reply, token) {
         Err(defect) => {
@@ -265,7 +267,7 @@ pub(super) fn record_verdict(
     else {
         return Ok(TurnRecorded::Dropped);
     };
-    let digest = reply_digest(reply);
+    let digest = turn_text_digest(reply);
     let token = row.token.as_deref().unwrap_or_default();
     let parsed = parse_verdict_reply(reply, token);
     let reports = parsed.as_deref().unwrap_or_default();
@@ -303,6 +305,24 @@ pub(super) fn record_verdict(
 
 /// A failed runner call of a DISPATCHED turn. A dispatched turn cannot be
 /// skipped.
+/// Release a DISPATCHED turn whose run never started back to PENDING; a
+/// turn no longer DISPATCHED to the handle's run is left alone.
+pub(super) fn release(
+    tx: &Transaction<'_>,
+    turn: DispatchedTurn,
+    code: &str,
+    now_ms: i64,
+) -> Result<TurnRecorded, OrganizationError> {
+    require_failure_code(code)?;
+    match still_dispatched(tx, turn)? {
+        Some(row) => {
+            release_row(tx, row.turn_id, code, now_ms)?;
+            Ok(TurnRecorded::Recorded)
+        }
+        None => Ok(TurnRecorded::Dropped),
+    }
+}
+
 pub(super) fn record_failure(
     tx: &Transaction<'_>,
     turn: DispatchedTurn,
