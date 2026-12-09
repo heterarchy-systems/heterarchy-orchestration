@@ -339,7 +339,9 @@ async fn tick(state: &BackendState, stop: &CancellationToken) {
     }
 }
 
-/// The 5 s successor-selection ticker; its first tick runs at once.
+/// The 5 s successor-selection ticker. Like the leadership ticker, its
+/// first Broker owner check, and so the boot sweep, runs one period after
+/// boot rather than at once.
 pub(crate) fn spawn_org_governance_ticker(
     state: BackendState,
     stop: CancellationToken,
@@ -347,6 +349,7 @@ pub(crate) fn spawn_org_governance_ticker(
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(5));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker.tick().await;
         loop {
             tokio::select! {
                 biased;
