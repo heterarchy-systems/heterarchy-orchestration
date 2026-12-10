@@ -46,6 +46,10 @@ impl CatalogExecution {
         }
     }
 
+    pub(super) fn is_accepting(&self) -> bool {
+        self.accepting.load(Ordering::Acquire)
+    }
+
     pub(super) fn try_admit(&self, lane: CatalogLane) -> Result<OwnedSemaphorePermit, ApiError> {
         if !self.accepting.load(Ordering::Acquire) {
             return Err(ApiError::Unavailable);

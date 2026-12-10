@@ -450,8 +450,4 @@ impl McpTokenCatalogPort for MemoryCatalog {
     fn list(&mut self, limit: usize) -> Result<Vec<RegisteredMcpToken>, Self::Error> {
         Ok(self.records.values().take(limit).cloned().collect())
     }
-
-    fn count(&mut self) -> Result<usize, Self::Error> {
-        Ok(self.records.len())
-    }
 }

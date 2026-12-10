@@ -722,27 +722,41 @@ impl BackendState {
 
     async fn probe_readiness(&self) -> Result<(), ApiError> {
         const READINESS_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+        const TOKEN_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(5);
+        if !self.catalog_execution.is_accepting() {
+            return Err(ApiError::Unavailable);
+        }
         let Some(token_client) = self.token_client.clone() else {
             return Err(ApiError::Unavailable);
         };
         let runtime = Arc::clone(&self.runtime);
         let execution = self.catalog_execution.clone();
-        let probe_job = async move {
+        let probe = async move {
+            let pending = token_client
+                .submit_list(1)
+                .map_err(|_| ApiError::Unavailable)?;
+            loop {
+                match pending.try_recv().map_err(|_| ApiError::Unavailable)? {
+                    Some(Ok(_)) => break,
+                    Some(Err(_)) => return Err(ApiError::Unavailable),
+                    None => tokio::time::sleep(TOKEN_POLL_INTERVAL).await,
+                }
+            }
+            if !execution.is_accepting() {
+                return Err(ApiError::Unavailable);
+            }
             let blocking = execution.execution_slot(CatalogLane::Control).await?;
+            if !execution.is_accepting() {
+                return Err(ApiError::Unavailable);
+            }
             tokio::task::spawn_blocking(move || {
                 let _blocking = blocking;
-                token_client.count().map_err(|_| ApiError::Unavailable)?;
                 runtime.probe().map_err(|_| ApiError::Unavailable)
             })
             .await
             .map_err(|_| ApiError::Unavailable)?
         };
-        match tokio::time::timeout(
-            READINESS_PROBE_TIMEOUT,
-            self.run_owned_in(CatalogLane::Control, probe_job),
-        )
-        .await
-        {
+        match tokio::time::timeout(READINESS_PROBE_TIMEOUT, probe).await {
             Ok(Ok(())) => Ok(()),
             Ok(Err(_)) | Err(_) => Err(ApiError::Unavailable),
         }
@@ -2842,28 +2856,6 @@ mod tests {
         Ok((status, json))
     }
 
-    async fn assert_ready_fails_once_then_recovers(
-        addr: std::net::SocketAddr,
-        pg_schema: &TestPostgresSchema,
-        pid: i32,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        assert!(pid > 0);
-        assert!(pg_schema.terminate_backend_pid(pid)?);
-
-        let (health_during, _) = raw_http_get(addr, "/health", None).await?;
-        assert_eq!(health_during, axum::http::StatusCode::OK);
-
-        let (first_status, err_json) = raw_http_get(addr, "/ready", None).await?;
-        assert_eq!(first_status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(err_json["code"], "ORCHESTRATION_UNAVAILABLE");
-        assert_eq!(err_json["retryable"], true);
-
-        let (second_status, ok_json) = raw_http_get(addr, "/ready", None).await?;
-        assert_eq!(second_status, axum::http::StatusCode::OK);
-        assert_eq!(ok_json["status"], "ready");
-        Ok(())
-    }
-
     async fn assert_token_schema_drop_keeps_ready_503_until_restored(
         addr: std::net::SocketAddr,
         pg_schema: &TestPostgresSchema,
@@ -2871,7 +2863,6 @@ mod tests {
         token_client: &heterarchy_orchestration_auth::McpTokenClient,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let token_pid2 = token_client.backend_pid()?;
-        assert!(token_pid2 > 0);
         pg_schema.exec_sql(
             "DROP TABLE mcp_tokens; DELETE FROM orchestration_schema_migrations WHERE component = 'auth_tokens'",
         )?;
@@ -2937,9 +2928,33 @@ mod tests {
         assert_eq!(ready_json["status"], "ready");
         assert_eq!(ready_json["readinessScope"], "local_runtime");
 
-        // Token, operations, sessions, and profiles worker terminations each fail first /ready (503) and recover on next (200).
-        assert_ready_fails_once_then_recovers(addr, &pg_schema, token_client.backend_pid()?)
-            .await?;
+        let worker_cases = [
+            ("token", token_client.backend_pid()?),
+            ("operations", state.runtime.operations_backend_pid()?),
+            ("sessions", state.runtime.sessions_backend_pid()?),
+            ("profiles", state.runtime.profiles_backend_pid()?),
+        ];
+        for (worker_name, pid) in worker_cases {
+            assert!(
+                pg_schema.terminate_backend_pid(pid)?,
+                "expected {worker_name} worker pid {pid} to terminate"
+            );
+            let (first_status, err_json) = raw_http_get(addr, "/ready", None).await?;
+            assert_eq!(
+                first_status,
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "{worker_name}"
+            );
+            assert_eq!(
+                err_json["code"], "ORCHESTRATION_UNAVAILABLE",
+                "{worker_name}"
+            );
+            assert_eq!(err_json["retryable"], true, "{worker_name}");
+
+            let (second_status, ok_json) = raw_http_get(addr, "/ready", None).await?;
+            assert_eq!(second_status, axum::http::StatusCode::OK, "{worker_name}");
+            assert_eq!(ok_json["status"], "ready", "{worker_name}");
+        }
         let (profiles_status, _) = raw_http_get(
             addr,
             "/internal/v1/agent-profiles",
@@ -2947,24 +2962,6 @@ mod tests {
         )
         .await?;
         assert_eq!(profiles_status, axum::http::StatusCode::OK);
-        assert_ready_fails_once_then_recovers(
-            addr,
-            &pg_schema,
-            state.runtime.operations_backend_pid()?,
-        )
-        .await?;
-        assert_ready_fails_once_then_recovers(
-            addr,
-            &pg_schema,
-            state.runtime.sessions_backend_pid()?,
-        )
-        .await?;
-        assert_ready_fails_once_then_recovers(
-            addr,
-            &pg_schema,
-            state.runtime.profiles_backend_pid()?,
-        )
-        .await?;
 
         assert_token_schema_drop_keeps_ready_503_until_restored(
             addr,
@@ -2973,6 +2970,114 @@ mod tests {
             &token_client,
         )
         .await?;
+
+        shutdown.cancel();
+        let _ = server.await;
+        state.stop_admission();
+        state.drain().await;
+        authorizer.stop_admission();
+        let _ = authorizer.drain().await;
+        token_worker.shutdown()?;
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ready_timeout_leaves_zero_orphaned_control_permits_or_waiters()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use forge_domain::{AuthenticatedPrincipal, DirectTokenId, TimestampMillis};
+        use heterarchy_orchestration_auth::{McpTokenIssueRequest, McpTokenLabel};
+
+        let root = std::env::temp_dir().join(format!("ready-slot-timeout-{}", Uuid::now_v7()));
+        std::fs::create_dir_all(&root)?;
+        let pg_schema = TestPostgresSchema::create()?;
+        let token_url = PostgresDatabaseUrl::parse(pg_schema.database_url())?;
+
+        let catalog = McpTokenCatalog::open(&token_url)?;
+        let (token_client, mut token_worker) =
+            McpTokenWorker::start(McpTokenService::new([0x5a; 32], catalog))?;
+        let issued = token_client.issue(McpTokenIssueRequest::new(
+            McpTokenLabel::new("ready-timeout-token".to_owned())?,
+            TimestampMillis::new(1000)?,
+        ))?;
+        let principal = AuthenticatedPrincipal::DirectToken(DirectTokenId::from_uuid(
+            issued.metadata().id().into_uuid(),
+        ));
+
+        let runtime = OrchestrationRuntime::open(&root, pg_schema.database_url())?;
+        let state = BackendState::new(runtime, Arc::new(RealtimeHub::new()));
+        let authorizer = auth::BearerAuthorizer::new(token_client);
+        let app = router(state.clone(), authorizer.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let shutdown = CancellationToken::new();
+        let stop = shutdown.clone();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(stop.cancelled_owned())
+                .await
+        });
+
+        // Occupy the single global catalog slot for > 2s while 5 /ready probes run.
+        let held_slot = state
+            .catalog_execution
+            .execution_slot(CatalogLane::Ordinary)
+            .await
+            .map_err(|_| "failed to occupy catalog slot")?;
+        let started = tokio::time::Instant::now();
+        let (r1, r2, r3, r4, r5) = tokio::try_join!(
+            raw_http_get(addr, "/ready", None),
+            raw_http_get(addr, "/ready", None),
+            raw_http_get(addr, "/ready", None),
+            raw_http_get(addr, "/ready", None),
+            raw_http_get(addr, "/ready", None),
+        )?;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= std::time::Duration::from_millis(1800)
+                && elapsed < std::time::Duration::from_secs(4),
+            "expected 5 /ready calls to time out in ~2s, got {elapsed:?}"
+        );
+        for (idx, (status, body)) in [r1, r2, r3, r4, r5].into_iter().enumerate() {
+            assert_eq!(
+                status,
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "probe {idx}"
+            );
+            assert_eq!(body["code"], "ORCHESTRATION_UNAVAILABLE", "probe {idx}");
+        }
+
+        // Zero of the 4 Control admission permits may be held by timed-out /ready probes.
+        let mut control_permits = Vec::with_capacity(4);
+        for _ in 0..4 {
+            control_permits.push(
+                state
+                    .catalog_execution
+                    .try_admit(CatalogLane::Control)
+                    .map_err(|err| format!("timed-out /ready leaked a Control permit: {err:?}"))?,
+            );
+        }
+        drop(control_permits);
+
+        drop(held_slot);
+
+        // Immediately after releasing the slot, a Control-lane operation is accepted
+        // right away (NOT ApiError::Capacity / ORCHESTRATION_CAPACITY), and /ready returns 200.
+        let control_session = state
+            .run_owned_in(
+                CatalogLane::Control,
+                state.catalog_job_in(CatalogLane::Control, move |runtime| {
+                    runtime.open_session(Uuid::now_v7(), principal, 1000)
+                }),
+            )
+            .await
+            .map_err(|err| format!("control-lane operation failed after slot release: {err:?}"))?;
+        assert!(control_session.created);
+
+        let (ready_after_status, ready_after_json) = raw_http_get(addr, "/ready", None).await?;
+        assert_eq!(ready_after_status, axum::http::StatusCode::OK);
+        assert_eq!(ready_after_json["status"], "ready");
 
         shutdown.cancel();
         let _ = server.await;

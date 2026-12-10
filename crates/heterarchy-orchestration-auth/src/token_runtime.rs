@@ -155,16 +155,6 @@ impl McpTokenRuntime {
         self.client.list(limit)
     }
 
-    /// Count durable token metadata records through the owned worker.
-    ///
-    /// # Errors
-    ///
-    /// Returns the token worker error when the bounded count request cannot be
-    /// completed.
-    pub fn count(&self) -> Result<usize, McpTokenClientError> {
-        self.client.count()
-    }
-
     /// Stop admission, drain the bounded worker, and join its owner thread.
     ///
     /// # Errors
