@@ -31,6 +31,7 @@ const INSERT_REQUEST_SQL: &str = crate::static_sql::StaticSql::dml(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum OrganizationOperation {
     CreateOrganization,
+    ArchiveOrganization,
     CreateTeam,
     AddTeamMember,
     RemoveTeamMember,
@@ -62,6 +63,7 @@ impl OrganizationOperation {
     const fn as_str(self) -> &'static str {
         match self {
             Self::CreateOrganization => "CREATE_ORGANIZATION",
+            Self::ArchiveOrganization => "ARCHIVE_ORGANIZATION",
             Self::CreateTeam => "CREATE_TEAM",
             Self::AddTeamMember => "ADD_TEAM_MEMBER",
             Self::RemoveTeamMember => "REMOVE_TEAM_MEMBER",
@@ -92,6 +94,7 @@ impl OrganizationOperation {
     fn decode(value: &str) -> Result<Self, OperationsError> {
         match value {
             "CREATE_ORGANIZATION" => Ok(Self::CreateOrganization),
+            "ARCHIVE_ORGANIZATION" => Ok(Self::ArchiveOrganization),
             "CREATE_TEAM" => Ok(Self::CreateTeam),
             "ADD_TEAM_MEMBER" => Ok(Self::AddTeamMember),
             "REMOVE_TEAM_MEMBER" => Ok(Self::RemoveTeamMember),

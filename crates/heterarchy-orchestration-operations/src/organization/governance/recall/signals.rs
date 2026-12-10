@@ -36,7 +36,7 @@ use super::types::{
 const LABEL: &str = "organization recall signal";
 
 const INSERT_EPOCHS_SQL: &str = crate::static_sql::StaticSql::dml(
-    "INSERT INTO ops_org_recall_signal_epochs(organization_id,enabled_at_ms,scanned_through_ms) SELECT r.organization_id,?1,?1 FROM ops_org_registry AS r WHERE NOT EXISTS(SELECT 1 FROM ops_org_recall_signal_epochs AS e WHERE e.organization_id=r.organization_id)",
+    "INSERT INTO ops_org_recall_signal_epochs(organization_id,enabled_at_ms,scanned_through_ms) SELECT r.organization_id,?1,?1 FROM ops_org_registry AS r JOIN ops_org_workspace_links AS wl ON wl.organization_id=r.organization_id WHERE r.state='ACTIVE' AND NOT EXISTS(SELECT 1 FROM ops_org_recall_signal_epochs AS e WHERE e.organization_id=r.organization_id)",
 )
 .as_str();
 /// DECIDED dispositions of an ACTIVE Team's started plans, from the
@@ -44,7 +44,7 @@ const INSERT_EPOCHS_SQL: &str = crate::static_sql::StaticSql::dml(
 /// mark's millisecond after the last scan is still seen), without a signal
 /// of their Mission yet, with the Team's current leadership.
 const CANDIDATES_SQL: &str = crate::static_sql::StaticSql::dml(
-    "SELECT d.disposition_id,d.organization_id,d.team_id,d.mission_id,d.plan_id,d.plan_revision,d.leadership_revision_before,d.leadership_revision_after,d.recorded_at_ms,l.state,l.revision,l.leader_participation_id,l.updated_at_ms,pl.started_at_ms FROM ops_org_mission_dispositions AS d JOIN ops_org_recall_signal_epochs AS e ON e.organization_id=d.organization_id JOIN ops_org_team_leadership AS l ON l.organization_id=d.organization_id AND l.team_id=d.team_id JOIN ops_teams AS ot ON ot.workspace_id=d.organization_id AND ot.team_id=d.team_id JOIN ops_org_mission_plans AS pl ON pl.plan_id=d.plan_id WHERE d.kind='DECIDED' AND d.recorded_at_ms>=e.scanned_through_ms AND ot.state='ACTIVE' AND pl.started_at_ms IS NOT NULL AND NOT EXISTS(SELECT 1 FROM ops_org_recall_signals AS s WHERE s.organization_id=d.organization_id AND s.team_id=d.team_id AND s.kind='POOR_MISSION_RESULT' AND s.grounds_key=d.mission_id) ORDER BY d.recorded_at_ms,d.disposition_id",
+    "SELECT d.disposition_id,d.organization_id,d.team_id,d.mission_id,d.plan_id,d.plan_revision,d.leadership_revision_before,d.leadership_revision_after,d.recorded_at_ms,l.state,l.revision,l.leader_participation_id,l.updated_at_ms,pl.started_at_ms FROM ops_org_mission_dispositions AS d JOIN ops_org_registry AS r ON r.organization_id=d.organization_id JOIN ops_org_workspace_links AS wl ON wl.organization_id=r.organization_id JOIN ops_org_recall_signal_epochs AS e ON e.organization_id=d.organization_id JOIN ops_org_team_leadership AS l ON l.organization_id=d.organization_id AND l.team_id=d.team_id JOIN ops_teams AS ot ON ot.workspace_id=d.organization_id AND ot.team_id=d.team_id JOIN ops_org_mission_plans AS pl ON pl.plan_id=d.plan_id WHERE r.state='ACTIVE' AND d.kind='DECIDED' AND d.recorded_at_ms>=e.scanned_through_ms AND ot.state='ACTIVE' AND pl.started_at_ms IS NOT NULL AND NOT EXISTS(SELECT 1 FROM ops_org_recall_signals AS s WHERE s.organization_id=d.organization_id AND s.team_id=d.team_id AND s.kind='POOR_MISSION_RESULT' AND s.grounds_key=d.mission_id) ORDER BY d.recorded_at_ms,d.disposition_id",
 )
 .as_str();
 /// Advance every Organization's scan mark to its newest DECIDED

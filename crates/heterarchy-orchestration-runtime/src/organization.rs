@@ -12,12 +12,14 @@ mod orchestrator;
 mod staffing;
 pub mod succession;
 
+use forge_domain::WorkspaceId;
 use heterarchy_orchestration_operations::OperationsCatalog;
 use heterarchy_orchestration_operations::organization::{
-    AddOrganizationTeamMemberCommand, CreateOrganizationCommand, CreateOrganizationTeamCommand,
-    OrganizationCreateReceipt, OrganizationError, OrganizationId, OrganizationLedger,
-    OrganizationRecord, OrganizationTeamReceipt, RemoveOrganizationTeamMemberCommand,
-    RetireOrganizationTeamCommand,
+    AddOrganizationTeamMemberCommand, ArchiveOrganizationCommand, CreateOrganizationCommand,
+    CreateOrganizationTeamCommand, OrganizationArchiveReceipt, OrganizationCreateReceipt,
+    OrganizationError, OrganizationId, OrganizationLedger, OrganizationRecord,
+    OrganizationTeamReceipt, RemoveOrganizationTeamMemberCommand, RetireOrganizationTeamCommand,
+    WorkspaceOrganizationRead,
 };
 use heterarchy_orchestration_policy::organization_governance::is_model_excluded_in_set;
 use heterarchy_orchestration_sessions::{
@@ -95,12 +97,34 @@ impl OrchestrationRuntime {
     ) -> OrganizationOutcome<OrganizationCreateReceipt> {
         let profiles = self.profile_catalog_guard()?;
         let mut catalog = self.catalog()?;
-        if !catalog.organization_request_recorded(command.request_id)?
-            && ensure_profile_admissible(&profiles, command.orchestrator_profile_id)?.is_none()
-        {
-            return Ok(Err(OrganizationError::ProfileNotFound));
-        }
-        split_organization_result(catalog.create_organization(command))
+        let profile_admissible =
+            ensure_profile_admissible(&profiles, command.orchestrator_profile_id)?.is_some();
+        split_organization_result(
+            catalog.create_organization_with_profile_admission(command, profile_admissible),
+        )
+    }
+
+    /// The ACTIVE Organization linked to `workspace_id` with its activity, or
+    /// none.
+    ///
+    /// # Errors
+    /// Infrastructure failures.
+    pub fn workspace_organization(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> Result<WorkspaceOrganizationRead, RuntimeError> {
+        Ok(self.catalog()?.workspace_organization(workspace_id)?)
+    }
+
+    /// Archive an idle native Organization.
+    ///
+    /// # Errors
+    /// Infrastructure failures; domain rejections are the inner error.
+    pub fn archive_organization(
+        &self,
+        command: &ArchiveOrganizationCommand,
+    ) -> OrganizationOutcome<OrganizationArchiveReceipt> {
+        split_organization_result(self.catalog()?.archive_organization(command))
     }
 
     /// Every registered Organization, oldest first.
@@ -195,7 +219,7 @@ impl OrchestrationRuntime {
     ) -> OrganizationOutcome<OrganizationTeamReceipt> {
         let profiles = self.profile_catalog_guard()?;
         let mut catalog = self.catalog()?;
-        if catalog.is_native_organization(organization_id.scope())?
+        if catalog.has_active_organization_authority(organization_id)?
             && !catalog.organization_request_recorded(request_id)?
             && let Err(rejected) =
                 admit_member_profiles(&profiles, &catalog, organization_id, members)?

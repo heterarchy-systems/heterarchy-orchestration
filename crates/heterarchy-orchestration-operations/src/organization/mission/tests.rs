@@ -1219,18 +1219,22 @@ fn submission_dag_run_must_be_staffed_by_the_same_team() -> TestResult {
         .catalog
         .create_organization_team(&team_cmd(org, 2, 4, &[4, 5])?)?
         .team;
-    let foreign_run = create_run(&mut fx.catalog, org.scope(), 1)?;
+    let run_workspace = fx
+        .organization
+        .workspace_id()
+        .ok_or("organization workspace")?;
+    let foreign_run = create_run(&mut fx.catalog, run_workspace, 1)?;
     fx.catalog.bind_dag_run_organization_staffing(&bind_cmd(
         foreign_run,
-        org.scope(),
+        run_workspace,
         &fx.organization,
         &other,
     ))?;
-    let own_run = create_run(&mut fx.catalog, org.scope(), 2)?;
+    let own_run = create_run(&mut fx.catalog, run_workspace, 2)?;
     let team = fx.team.clone();
     fx.catalog.bind_dag_run_organization_staffing(&bind_cmd(
         own_run,
-        org.scope(),
+        run_workspace,
         &fx.organization,
         &team,
     ))?;

@@ -87,6 +87,7 @@ pub struct OrganizationRecord {
     pub(super) orchestrator_participation_id: WorkspaceParticipationId,
     pub(super) created_at_ms: i64,
     pub(super) updated_at_ms: i64,
+    pub(super) workspace_id: Option<WorkspaceId>,
 }
 
 impl OrganizationRecord {
@@ -134,6 +135,58 @@ impl OrganizationRecord {
     pub const fn updated_at_ms(&self) -> i64 {
         self.updated_at_ms
     }
+
+    /// Linked Workspace identity; `None` only for pre-P1 unlinked rows.
+    #[must_use]
+    pub const fn workspace_id(&self) -> Option<WorkspaceId> {
+        self.workspace_id
+    }
+}
+
+/// Running work and open governance that keep an Organization busy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct OrganizationActivity {
+    pub running_runs: u64,
+    pub open_missions: u64,
+    pub open_governance: u64,
+    pub dispatched_turns: u64,
+}
+
+impl OrganizationActivity {
+    #[must_use]
+    pub const fn is_busy(self) -> bool {
+        self.running_runs > 0
+            || self.open_missions > 0
+            || self.open_governance > 0
+            || self.dispatched_turns > 0
+    }
+
+    /// Non-zero activity categories formatted for the `ORGANIZATION_BUSY` error message.
+    #[must_use]
+    pub fn busy_summary(self) -> String {
+        let mut categories = Vec::with_capacity(4);
+        if self.running_runs > 0 {
+            categories.push(format!("runningRuns={}", self.running_runs));
+        }
+        if self.open_missions > 0 {
+            categories.push(format!("openMissions={}", self.open_missions));
+        }
+        if self.open_governance > 0 {
+            categories.push(format!("openGovernance={}", self.open_governance));
+        }
+        if self.dispatched_turns > 0 {
+            categories.push(format!("dispatchedTurns={}", self.dispatched_turns));
+        }
+        categories.join(", ")
+    }
+}
+
+/// The ACTIVE Organization linked to one Workspace with its activity, or none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceOrganizationRead {
+    pub workspace_id: WorkspaceId,
+    pub organization: Option<OrganizationRecord>,
+    pub activity: Option<OrganizationActivity>,
 }
 
 /// Used capacity of one Organization; limits are the module constants.
@@ -299,6 +352,13 @@ pub struct OrganizationCreateReceipt {
     pub replayed: bool,
 }
 
+/// Result of an Organization archive or its exact replay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrganizationArchiveReceipt {
+    pub organization: OrganizationRecord,
+    pub replayed: bool,
+}
+
 /// Result of an Organization Team mutation or its exact replay. A replay
 /// returns the current Team projection.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -312,9 +372,17 @@ pub struct OrganizationTeamReceipt {
 pub struct CreateOrganizationCommand {
     pub request_id: Uuid,
     pub organization_id: OrganizationId,
+    pub workspace_id: WorkspaceId,
     pub display_name: String,
     pub purpose: String,
     pub orchestrator_profile_id: AgentProfileId,
+    pub observed_at: TimestampMillis,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArchiveOrganizationCommand {
+    pub request_id: Uuid,
+    pub organization_id: OrganizationId,
     pub observed_at: TimestampMillis,
 }
 
@@ -375,6 +443,16 @@ pub enum OrganizationError {
     OrganizationNotFound,
     #[error("identity is not usable as a native organization")]
     ScopeConflict,
+    #[error("workspace scope is not active")]
+    WorkspaceScopeNotActive,
+    #[error("workspace already has an active organization")]
+    WorkspaceHasOrganization,
+    #[error("organization is already archived")]
+    OrganizationArchived,
+    #[error("organization is busy: {}", .0.busy_summary())]
+    OrganizationBusy(OrganizationActivity),
+    #[error("organization is not linked to the run workspace")]
+    ProjectMismatch,
     #[error("request id was already used for a different payload")]
     RequestIdReused,
     #[error("agent profile not found")]

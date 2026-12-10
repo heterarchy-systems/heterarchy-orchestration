@@ -75,14 +75,16 @@ pub use staffing::{
     OrganizationTeamStaffingRead, OrganizationTeamStaffingSnapshot,
 };
 pub use types::{
-    AddOrganizationTeamMemberCommand, CreateOrganizationCommand, CreateOrganizationTeamCommand,
-    MAX_ORGANIZATION_AGENTS, MAX_ORGANIZATION_DISPLAY_NAME_CHARS, MAX_ORGANIZATION_PURPOSE_CHARS,
-    MAX_ORGANIZATION_TEAM_MEMBERS, MAX_ORGANIZATION_TEAM_ROLE_CHARS, MAX_ORGANIZATION_TEAMS,
-    MAX_ORGANIZATIONS_PER_READ, OrganizationCapacity, OrganizationCreateReceipt, OrganizationError,
-    OrganizationId, OrganizationLedger, OrganizationRecord, OrganizationState,
-    OrganizationTeamLeader, OrganizationTeamLeadership, OrganizationTeamLeadershipBasis,
-    OrganizationTeamLeadershipState, OrganizationTeamMemberInput, OrganizationTeamReceipt,
-    OrganizationTeamView, RemoveOrganizationTeamMemberCommand, RetireOrganizationTeamCommand,
+    AddOrganizationTeamMemberCommand, ArchiveOrganizationCommand, CreateOrganizationCommand,
+    CreateOrganizationTeamCommand, MAX_ORGANIZATION_AGENTS, MAX_ORGANIZATION_DISPLAY_NAME_CHARS,
+    MAX_ORGANIZATION_PURPOSE_CHARS, MAX_ORGANIZATION_TEAM_MEMBERS,
+    MAX_ORGANIZATION_TEAM_ROLE_CHARS, MAX_ORGANIZATION_TEAMS, MAX_ORGANIZATIONS_PER_READ,
+    OrganizationActivity, OrganizationArchiveReceipt, OrganizationCapacity,
+    OrganizationCreateReceipt, OrganizationError, OrganizationId, OrganizationLedger,
+    OrganizationRecord, OrganizationState, OrganizationTeamLeader, OrganizationTeamLeadership,
+    OrganizationTeamLeadershipBasis, OrganizationTeamLeadershipState, OrganizationTeamMemberInput,
+    OrganizationTeamReceipt, OrganizationTeamView, RemoveOrganizationTeamMemberCommand,
+    RetireOrganizationTeamCommand, WorkspaceOrganizationRead,
 };
 
 /// A policy input the service built itself was refused: an invariant
@@ -116,17 +118,61 @@ fn commit_mutation(
 
 impl OperationsCatalog {
     /// Create a native Organization with an existing Agent Profile as its
-    /// Orchestrator. Exact replays of the request id return the stored
-    /// Organization.
+    /// Orchestrator, linked to an ACTIVE Workspace scope. Exact replays of the
+    /// request id return the stored Organization.
     ///
     /// # Errors
     /// Rejects invalid text, request-id reuse, identities already used by any
-    /// legacy or native governance state, and storage failures.
+    /// legacy or native governance state, inactive or occupied Workspace
+    /// scopes, and storage failures.
     pub fn create_organization(
         &mut self,
         command: &CreateOrganizationCommand,
     ) -> Result<OrganizationCreateReceipt, OrganizationError> {
-        registry::create_organization(&mut self.connection, command)
+        registry::create_organization(&mut self.connection, command, true)
+    }
+
+    /// Create a native Organization enforcing the full check order including
+    /// caller-verified Orchestrator profile admission after Workspace checks.
+    ///
+    /// # Errors
+    /// Same rejections as [`Self::create_organization`], plus
+    /// `ProfileNotFound` when `profile_admissible` is false after scope and
+    /// Workspace checks pass.
+    pub fn create_organization_with_profile_admission(
+        &mut self,
+        command: &CreateOrganizationCommand,
+        profile_admissible: bool,
+    ) -> Result<OrganizationCreateReceipt, OrganizationError> {
+        registry::create_organization(&mut self.connection, command, profile_admissible)
+    }
+
+    /// The ACTIVE Organization linked to `workspace_id` with its current
+    /// activity counts, or `None` when none is active/linked.
+    ///
+    /// # Errors
+    /// Fails closed on corrupt registry or link state, or storage failures.
+    pub fn workspace_organization(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> Result<WorkspaceOrganizationRead, OperationsError> {
+        let transaction = self.connection.unchecked_transaction()?;
+        let read = registry::workspace_organization(&transaction, workspace_id)?;
+        commit_read(transaction)?;
+        Ok(read)
+    }
+
+    /// Archive an idle native Organization in one immediate transaction,
+    /// dismissing any PENDING recall and Orchestrator signals.
+    ///
+    /// # Errors
+    /// Rejects unknown, already-archived, or busy Organizations, request-id
+    /// reuse, invalid input, and storage failures.
+    pub fn archive_organization(
+        &mut self,
+        command: &ArchiveOrganizationCommand,
+    ) -> Result<OrganizationArchiveReceipt, OrganizationError> {
+        registry::archive_organization(&mut self.connection, command)
     }
 
     /// Every registered Organization, oldest first, bounded by
@@ -176,6 +222,21 @@ impl OperationsCatalog {
         let registered = is_registered_organization(&transaction, scope)?;
         commit_read(transaction)?;
         Ok(registered)
+    }
+
+    /// Whether `organization_id` holds active, workspace-linked Profile
+    /// governance authority.
+    ///
+    /// # Errors
+    /// Fails closed on corrupt/mixed governance state or storage failures.
+    pub fn has_active_organization_authority(
+        &self,
+        organization_id: OrganizationId,
+    ) -> Result<bool, OperationsError> {
+        let transaction = self.connection.unchecked_transaction()?;
+        let active = authority::has_profile_authority(&transaction, organization_id)?;
+        commit_read(transaction)?;
+        Ok(active)
     }
 
     /// Form an Organization Team from existing Agent Profiles. The Team starts
@@ -237,7 +298,30 @@ impl OperationsCatalog {
         team_id: Uuid,
     ) -> Result<OrganizationTeamStaffingRead, OperationsError> {
         let transaction = self.connection.unchecked_transaction()?;
-        let read = staffing::staffing_snapshot(&transaction, organization_id, team_id)?;
+        let read = staffing::staffing_snapshot(&transaction, organization_id, None, team_id)?;
+        commit_read(transaction)?;
+        Ok(read)
+    }
+
+    /// Consistent read of one Organization Team for `DagRun` staffing in
+    /// `run_workspace_id`, enforcing the Organization's Workspace link before
+    /// looking up the Team.
+    ///
+    /// # Errors
+    /// Fails closed on corrupt or mixed governance state.
+    pub fn organization_team_staffing_snapshot_for_workspace(
+        &self,
+        organization_id: OrganizationId,
+        run_workspace_id: WorkspaceId,
+        team_id: Uuid,
+    ) -> Result<OrganizationTeamStaffingRead, OperationsError> {
+        let transaction = self.connection.unchecked_transaction()?;
+        let read = staffing::staffing_snapshot(
+            &transaction,
+            organization_id,
+            Some(run_workspace_id),
+            team_id,
+        )?;
         commit_read(transaction)?;
         Ok(read)
     }

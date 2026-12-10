@@ -19,6 +19,15 @@ macro_rules! org_registry_ddl {
     };
 }
 
+macro_rules! org_workspace_links_ddl {
+    ($create:literal) => {
+        concat!(
+            $create,
+            " ops_org_workspace_links (organization_id BLOB PRIMARY KEY NOT NULL REFERENCES ops_org_registry(organization_id) CHECK(length(organization_id)=16 AND organization_id!=zeroblob(16)), workspace_id BLOB NOT NULL REFERENCES ops_workspace_scope_registry(workspace_id) CHECK(length(workspace_id)=16 AND workspace_id!=zeroblob(16)), request_id BLOB NOT NULL UNIQUE CHECK(length(request_id)=16 AND request_id!=zeroblob(16)), linked_at_ms INTEGER NOT NULL CHECK(linked_at_ms>=0), CHECK(organization_id!=workspace_id))"
+        )
+    };
+}
+
 macro_rules! org_requests_ddl {
     ($create:literal) => {
         concat!(
@@ -67,6 +76,42 @@ macro_rules! org_dag_run_staffing_members_ddl {
 const ORG_REGISTRY_SQL: &str = StaticSql::ddl(org_registry_ddl!("CREATE TABLE")).as_str();
 const ORG_REGISTRY_IF_NOT_EXISTS_SQL: &str =
     StaticSql::ddl(org_registry_ddl!("CREATE TABLE IF NOT EXISTS")).as_str();
+const ORG_WORKSPACE_LINKS_SQL: &str =
+    StaticSql::ddl(org_workspace_links_ddl!("CREATE TABLE")).as_str();
+const ORG_WORKSPACE_LINKS_IF_NOT_EXISTS_SQL: &str =
+    StaticSql::ddl(org_workspace_links_ddl!("CREATE TABLE IF NOT EXISTS")).as_str();
+const ORG_WORKSPACE_LINKS_WORKSPACE_IDX_SQL: &str = StaticSql::ddl(
+    "CREATE INDEX ops_org_workspace_links_workspace_idx ON ops_org_workspace_links(workspace_id)",
+)
+.as_str();
+const ORG_WORKSPACE_LINKS_WORKSPACE_IDX_IF_NOT_EXISTS_SQL: &str = StaticSql::ddl(
+    "CREATE INDEX IF NOT EXISTS ops_org_workspace_links_workspace_idx ON ops_org_workspace_links(workspace_id)",
+)
+.as_str();
+const ORG_WORKSPACE_LINKS_INSERT_GUARD_SQL: &str = StaticSql::ddl(
+    "CREATE TRIGGER ops_org_workspace_links_insert_guard BEFORE INSERT ON ops_org_workspace_links WHEN NEW.organization_id=NEW.workspace_id OR NOT EXISTS(SELECT 1 FROM ops_workspace_scope_registry s WHERE s.workspace_id=NEW.workspace_id AND s.state='ACTIVE') OR NOT EXISTS(SELECT 1 FROM ops_org_registry r WHERE r.organization_id=NEW.organization_id AND r.state='ACTIVE') OR EXISTS(SELECT 1 FROM ops_org_workspace_links l JOIN ops_org_registry r ON r.organization_id=l.organization_id WHERE l.workspace_id=NEW.workspace_id AND r.state='ACTIVE') BEGIN SELECT RAISE(ABORT,'organization workspace link'); END",
+)
+.as_str();
+const ORG_WORKSPACE_LINKS_IMMUTABLE_UPDATE_SQL: &str = StaticSql::ddl(
+    "CREATE TRIGGER ops_org_workspace_links_immutable_update BEFORE UPDATE ON ops_org_workspace_links BEGIN SELECT RAISE(ABORT,'immutable ops_org_workspace_links'); END",
+)
+.as_str();
+const ORG_WORKSPACE_LINKS_IMMUTABLE_DELETE_SQL: &str = StaticSql::ddl(
+    "CREATE TRIGGER ops_org_workspace_links_immutable_delete BEFORE DELETE ON ops_org_workspace_links BEGIN SELECT RAISE(ABORT,'immutable ops_org_workspace_links'); END",
+)
+.as_str();
+/// `ARCHIVED` is final and immutable columns never move; a state change is
+/// `ACTIVE -> ARCHIVED` leaving display name, purpose, seat and revision alone.
+const ORG_REGISTRY_STATE_GUARD_SQL: &str = StaticSql::ddl(
+    "CREATE TRIGGER ops_org_registry_state_guard BEFORE UPDATE ON ops_org_registry WHEN OLD.state='ARCHIVED' OR NEW.organization_id!=OLD.organization_id OR NEW.create_request_id!=OLD.create_request_id OR NEW.created_at_ms!=OLD.created_at_ms OR (NEW.state!=OLD.state AND (OLD.state!='ACTIVE' OR NEW.state!='ARCHIVED' OR NEW.display_name!=OLD.display_name OR NEW.purpose!=OLD.purpose OR NEW.orchestrator_participation_id!=OLD.orchestrator_participation_id OR NEW.revision!=OLD.revision)) BEGIN SELECT RAISE(ABORT,'organization registry state transition'); END",
+)
+.as_str();
+/// Organization staffing binds only an ACTIVE Organization linked to the run's
+/// own Workspace.
+const ORG_DAG_RUN_STAFFING_WORKSPACE_GUARD_SQL: &str = StaticSql::ddl(
+    "CREATE TRIGGER ops_org_dag_run_staffing_workspace_guard BEFORE INSERT ON ops_org_dag_run_staffing WHEN NOT EXISTS(SELECT 1 FROM ops_org_workspace_links l JOIN ops_org_registry r ON r.organization_id=l.organization_id WHERE l.organization_id=NEW.organization_id AND l.workspace_id=NEW.run_workspace_id AND r.state='ACTIVE') OR NOT EXISTS(SELECT 1 FROM ops_dag_runs dr WHERE dr.dag_run_id=NEW.dag_run_id AND dr.workspace_id=NEW.run_workspace_id) BEGIN SELECT RAISE(ABORT,'organization staffing workspace mismatch'); END",
+)
+.as_str();
 const ORG_REQUESTS_SQL: &str = StaticSql::ddl(org_requests_ddl!("CREATE TABLE")).as_str();
 const ORG_REQUESTS_IF_NOT_EXISTS_SQL: &str =
     StaticSql::ddl(org_requests_ddl!("CREATE TABLE IF NOT EXISTS")).as_str();
@@ -88,11 +133,13 @@ const ORG_DAG_RUN_STAFFING_MEMBERS_IF_NOT_EXISTS_SQL: &str = StaticSql::ddl(
 )
 .as_str();
 
-/// Canonical Organization tables in foreign-key order. They follow the Team,
-/// participation and DAG-run tables they reference.
+/// Canonical Organization tables, index and triggers in foreign-key order.
+/// They follow the Workspace scope, Team, participation and DAG-run tables
+/// they reference.
 pub(crate) const fn schema_objects() -> &'static [(&'static str, &'static str, &'static str)] {
     &[
         ("table", "ops_org_registry", ORG_REGISTRY_SQL),
+        ("table", "ops_org_workspace_links", ORG_WORKSPACE_LINKS_SQL),
         ("table", "ops_org_requests", ORG_REQUESTS_SQL),
         ("table", "ops_org_team_settings", ORG_TEAM_SETTINGS_SQL),
         ("table", "ops_org_team_leadership", ORG_TEAM_LEADERSHIP_SQL),
@@ -105,6 +152,36 @@ pub(crate) const fn schema_objects() -> &'static [(&'static str, &'static str, &
             "table",
             "ops_org_dag_run_staffing_members",
             ORG_DAG_RUN_STAFFING_MEMBERS_SQL,
+        ),
+        (
+            "index",
+            "ops_org_workspace_links_workspace_idx",
+            ORG_WORKSPACE_LINKS_WORKSPACE_IDX_SQL,
+        ),
+        (
+            "trigger",
+            "ops_org_workspace_links_insert_guard",
+            ORG_WORKSPACE_LINKS_INSERT_GUARD_SQL,
+        ),
+        (
+            "trigger",
+            "ops_org_workspace_links_immutable_update",
+            ORG_WORKSPACE_LINKS_IMMUTABLE_UPDATE_SQL,
+        ),
+        (
+            "trigger",
+            "ops_org_workspace_links_immutable_delete",
+            ORG_WORKSPACE_LINKS_IMMUTABLE_DELETE_SQL,
+        ),
+        (
+            "trigger",
+            "ops_org_registry_state_guard",
+            ORG_REGISTRY_STATE_GUARD_SQL,
+        ),
+        (
+            "trigger",
+            "ops_org_dag_run_staffing_workspace_guard",
+            ORG_DAG_RUN_STAFFING_WORKSPACE_GUARD_SQL,
         ),
     ]
 }
@@ -133,26 +210,32 @@ pub(crate) fn create_schema(transaction: &Transaction<'_>) -> Result<(), Operati
 }
 
 /// Create the Organization, Mission and governance tables and indexes in an
-/// existing version-7 catalog, then re-create every Mission and governance
-/// trigger that is missing or whose installed body differs from the current
-/// DDL, after one catalog read for all of them. A second start re-creates
-/// nothing. Rows are never rewritten.
+/// existing version-7 catalog, then re-create every Organization, Mission and
+/// governance trigger that is missing or whose installed body differs from the
+/// current DDL, after one catalog read for all of them. A second start
+/// re-creates nothing. Rows are never rewritten.
 pub(crate) fn ensure_pg_sidecar_tables(
     transaction: &Transaction<'_>,
 ) -> Result<(), OperationsError> {
     for sql in [
         ORG_REGISTRY_IF_NOT_EXISTS_SQL,
+        ORG_WORKSPACE_LINKS_IF_NOT_EXISTS_SQL,
         ORG_REQUESTS_IF_NOT_EXISTS_SQL,
         ORG_TEAM_SETTINGS_IF_NOT_EXISTS_SQL,
         ORG_TEAM_LEADERSHIP_IF_NOT_EXISTS_SQL,
         ORG_DAG_RUN_STAFFING_IF_NOT_EXISTS_SQL,
         ORG_DAG_RUN_STAFFING_MEMBERS_IF_NOT_EXISTS_SQL,
+        ORG_WORKSPACE_LINKS_WORKSPACE_IDX_IF_NOT_EXISTS_SQL,
     ] {
         transaction.execute_batch(sql)?;
     }
     super::mission::schema::ensure_pg_sidecar_tables(transaction)?;
     super::governance::schema::ensure_pg_sidecar_tables(transaction)?;
-    let objects = [mission_schema_objects(), governance_schema_objects()];
+    let objects = [
+        schema_objects(),
+        mission_schema_objects(),
+        governance_schema_objects(),
+    ];
     for (_, sql) in stale_triggers(transaction, &objects)? {
         transaction.execute_batch(sql)?;
     }

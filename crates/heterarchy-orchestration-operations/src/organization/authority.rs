@@ -13,7 +13,11 @@ use crate::pg_db::{Connection, OptionalExtension, params};
 use super::types::{OrganizationError, OrganizationId, OrganizationState};
 
 const SELECT_REGISTRY_STATE_SQL: &str = crate::static_sql::StaticSql::dml(
-    "SELECT state FROM ops_org_registry WHERE organization_id=?1",
+    "SELECT r.state,l.workspace_id IS NOT NULL FROM ops_org_registry AS r LEFT JOIN ops_org_workspace_links AS l ON l.organization_id=r.organization_id WHERE r.organization_id=?1",
+)
+.as_str();
+const EXISTS_REGISTRY_ROW_SQL: &str = crate::static_sql::StaticSql::dml(
+    "SELECT EXISTS(SELECT 1 FROM ops_org_registry WHERE organization_id=?1)",
 )
 .as_str();
 const EXISTS_VERIFIED_IMPORT_ROW_SQL: &str = crate::static_sql::StaticSql::dml(
@@ -61,18 +65,18 @@ pub(crate) fn governance_authority(
     scope: WorkspaceId,
 ) -> Result<Option<GovernanceAuthority>, OperationsError> {
     let scope_bytes = scope.into_uuid();
-    let registered: Option<String> = connection
+    let registered: Option<(String, bool)> = connection
         .query_row(
             SELECT_REGISTRY_STATE_SQL,
             params![scope_bytes.as_bytes()],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    if let Some(state) = registered {
+    if let Some((state, linked)) = registered {
         ensure_no_legacy_governance(connection, scope)?;
-        return Ok(match OrganizationState::decode(&state)? {
-            OrganizationState::Active => Some(GovernanceAuthority::Profile),
-            OrganizationState::Archived => None,
+        return Ok(match (OrganizationState::decode(&state)?, linked) {
+            (OrganizationState::Active, true) => Some(GovernanceAuthority::Profile),
+            (OrganizationState::Active, false) | (OrganizationState::Archived, _) => None,
         });
     }
     if crate::teams::workspace_import_verified(connection, scope)? {
@@ -136,19 +140,25 @@ pub(crate) fn ensure_team_read_scope(
     }
 }
 
+/// Whether `organization_id` currently holds active, linked Profile authority.
+pub(super) fn has_profile_authority(
+    connection: &Connection,
+    organization_id: OrganizationId,
+) -> Result<bool, OperationsError> {
+    Ok(governance_authority(connection, organization_id.scope())?
+        == Some(GovernanceAuthority::Profile))
+}
+
 /// Whether `scope` has a native Organization registry row in any state.
 pub(crate) fn is_registered_organization(
     connection: &Connection,
     scope: WorkspaceId,
 ) -> Result<bool, OperationsError> {
-    let registered: Option<String> = connection
-        .query_row(
-            SELECT_REGISTRY_STATE_SQL,
-            params![scope.into_uuid().as_bytes()],
-            |row| row.get(0),
-        )
-        .optional()?;
-    Ok(registered.is_some())
+    Ok(connection.query_row(
+        EXISTS_REGISTRY_ROW_SQL,
+        params![scope.into_uuid().as_bytes()],
+        |row| row.get(0),
+    )?)
 }
 
 /// A fresh native Organization identity must not already be used by any

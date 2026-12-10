@@ -72,6 +72,7 @@ impl OrganizationTeamDagRunStaffing {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OrganizationTeamDagRunStaffingSnapshot {
     OrganizationNotFound,
+    ProjectMismatch,
     TeamNotFound,
     TeamNotActive,
     /// Neither an ACTIVE Team Leader nor the Orchestrator profile resolves.
@@ -122,15 +123,23 @@ impl OrchestrationRuntime {
     pub fn resolve_organization_team_dag_run_staffing(
         &self,
         organization_id: OrganizationId,
+        run_workspace_id: WorkspaceId,
         team_id: Uuid,
         request_id: Uuid,
     ) -> Result<OrganizationTeamDagRunStaffingSnapshot, RuntimeError> {
         let read = self
             .catalog()?
-            .organization_team_staffing_snapshot(organization_id, team_id)?;
+            .organization_team_staffing_snapshot_for_workspace(
+                organization_id,
+                run_workspace_id,
+                team_id,
+            )?;
         let snapshot = match read {
             OrganizationTeamStaffingRead::OrganizationNotFound => {
                 return Ok(OrganizationTeamDagRunStaffingSnapshot::OrganizationNotFound);
+            }
+            OrganizationTeamStaffingRead::ProjectMismatch => {
+                return Ok(OrganizationTeamDagRunStaffingSnapshot::ProjectMismatch);
             }
             OrganizationTeamStaffingRead::TeamNotFound => {
                 return Ok(OrganizationTeamDagRunStaffingSnapshot::TeamNotFound);

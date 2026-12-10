@@ -50,13 +50,36 @@ fn org_id(seed: u128) -> Result<OrganizationId, Box<dyn Error>> {
     Ok(OrganizationId::from_uuid(Uuid::from_u128(0x0E00 + seed))?)
 }
 
+pub(super) fn register_workspace_scope(
+    catalog: &mut OperationsCatalog,
+    seed: u128,
+) -> Result<WorkspaceId, Box<dyn Error>> {
+    let workspace_id = Uuid::from_u128(0x0F00 + seed);
+    let scope = crate::WorkspaceProjectScope::new(
+        workspace_id,
+        Uuid::from_u128(0x1F00 + seed),
+        1,
+        1,
+        format!("file:///workspace-{seed}"),
+    )?;
+    catalog.register_workspace_scope(&crate::ScopeRegistrationCommand::new(
+        Uuid::from_u128(0x2F00 + seed),
+        0,
+        scope,
+        500,
+    )?)?;
+    Ok(WorkspaceId::from_uuid(workspace_id))
+}
+
 pub(super) fn create_org(
     catalog: &mut OperationsCatalog,
     seed: u128,
 ) -> Result<OrganizationRecord, Box<dyn Error>> {
+    let workspace_id = register_workspace_scope(catalog, seed)?;
     let receipt = catalog.create_organization(&CreateOrganizationCommand {
         request_id: Uuid::from_u128(0x1_0000 + seed),
         organization_id: org_id(seed)?,
+        workspace_id,
         display_name: format!("Org {seed}"),
         purpose: "Ship native organizations".to_owned(),
         orchestrator_profile_id: profile(ORCHESTRATOR)?,
@@ -126,26 +149,94 @@ pub(super) fn retire_cmd(
     })
 }
 
+fn assert_create_workspace_rejections(
+    catalog: &mut OperationsCatalog,
+    command: &CreateOrganizationCommand,
+) -> TestResult {
+    let unknown_workspace = WorkspaceId::from_uuid(Uuid::from_u128(0x0F99));
+    assert!(matches!(
+        catalog.create_organization_with_profile_admission(
+            &CreateOrganizationCommand {
+                request_id: Uuid::from_u128(0x71),
+                organization_id: org_id(91)?,
+                workspace_id: unknown_workspace,
+                ..command.clone()
+            },
+            false,
+        ),
+        Err(OrganizationError::WorkspaceScopeNotActive)
+    ));
+    assert!(matches!(
+        catalog.create_organization_with_profile_admission(
+            &CreateOrganizationCommand {
+                request_id: Uuid::from_u128(0x72),
+                organization_id: OrganizationId::from_uuid(unknown_workspace.into_uuid())?,
+                workspace_id: unknown_workspace,
+                ..command.clone()
+            },
+            false,
+        ),
+        Err(OrganizationError::ScopeConflict)
+    ));
+    let unregistered_ws = register_workspace_scope(catalog, 92)?;
+    catalog.unregister_workspace_scope(&crate::ScopeUnregisterCommand::new(
+        Uuid::from_u128(0x73),
+        unregistered_ws,
+        1,
+        600,
+    )?)?;
+    assert!(matches!(
+        catalog.create_organization(&CreateOrganizationCommand {
+            request_id: Uuid::from_u128(0x74),
+            organization_id: org_id(92)?,
+            workspace_id: unregistered_ws,
+            ..command.clone()
+        }),
+        Err(OrganizationError::WorkspaceScopeNotActive)
+    ));
+    assert!(matches!(
+        catalog.create_organization_with_profile_admission(
+            &CreateOrganizationCommand {
+                request_id: Uuid::from_u128(0x75),
+                organization_id: org_id(93)?,
+                ..command.clone()
+            },
+            false,
+        ),
+        Err(OrganizationError::ProfileNotFound)
+    ));
+    Ok(())
+}
+
 #[test]
 fn organization_create_replays_exactly_and_rejects_reuse_and_occupied_scopes() -> TestResult {
     let (_guard, mut catalog) = TempCatalog::open()?;
+    let workspace_id = register_workspace_scope(&mut catalog, 1)?;
     let command = CreateOrganizationCommand {
         request_id: Uuid::from_u128(0x77),
         organization_id: org_id(1)?,
+        workspace_id,
         display_name: "Platform".to_owned(),
         purpose: String::new(),
         orchestrator_profile_id: profile(ORCHESTRATOR)?,
         observed_at: at(1_000)?,
     };
+
+    assert_create_workspace_rejections(&mut catalog, &command)?;
+
     let created = catalog.create_organization(&command)?;
     assert!(!created.replayed);
     assert_eq!(created.organization.state(), OrganizationState::Active);
     assert_eq!(created.organization.revision(), 1);
+    assert_eq!(created.organization.workspace_id(), Some(workspace_id));
 
-    let replay = catalog.create_organization(&CreateOrganizationCommand {
-        observed_at: at(9_000)?,
-        ..command.clone()
-    })?;
+    let replay = catalog.create_organization_with_profile_admission(
+        &CreateOrganizationCommand {
+            observed_at: at(9_000)?,
+            ..command.clone()
+        },
+        false,
+    )?;
     assert!(replay.replayed);
     assert_eq!(replay.organization, created.organization);
 
@@ -154,6 +245,30 @@ fn organization_create_replays_exactly_and_rejects_reuse_and_occupied_scopes() -
         ..command.clone()
     });
     assert!(matches!(reused, Err(OrganizationError::RequestIdReused)));
+
+    let other_workspace = register_workspace_scope(&mut catalog, 2)?;
+    let reused_workspace = catalog.create_organization(&CreateOrganizationCommand {
+        workspace_id: other_workspace,
+        ..command.clone()
+    });
+    assert!(matches!(
+        reused_workspace,
+        Err(OrganizationError::RequestIdReused)
+    ));
+
+    // Second active Organization on the same workspace is rejected before profile checks.
+    assert!(matches!(
+        catalog.create_organization_with_profile_admission(
+            &CreateOrganizationCommand {
+                request_id: Uuid::from_u128(0x76),
+                organization_id: org_id(94)?,
+                workspace_id,
+                ..command.clone()
+            },
+            false,
+        ),
+        Err(OrganizationError::WorkspaceHasOrganization)
+    ));
 
     // The receipt table accepts later-slice operation labels; this slice
     // fails closed on any label outside its own closed set.
@@ -475,6 +590,78 @@ pub(super) fn bind_cmd(
     }
 }
 
+fn assert_staffing_rejects_foreign_workspace(
+    catalog: &mut OperationsCatalog,
+    organization: &OrganizationRecord,
+    team: &OrganizationTeamView,
+) -> TestResult {
+    let org = organization.organization_id();
+    let foreign_workspace = register_workspace_scope(catalog, 55)?;
+    assert_eq!(
+        catalog.organization_team_staffing_snapshot_for_workspace(
+            org,
+            foreign_workspace,
+            Uuid::from_u128(0xDEAD),
+        )?,
+        OrganizationTeamStaffingRead::ProjectMismatch
+    );
+    let foreign_run = create_run(catalog, foreign_workspace, 55)?;
+    assert!(matches!(
+        catalog.bind_dag_run_organization_staffing(&bind_cmd(
+            foreign_run,
+            foreign_workspace,
+            organization,
+            team
+        )),
+        Err(OrganizationError::ProjectMismatch)
+    ));
+    let direct_mismatch = catalog.connection.execute(
+        "INSERT INTO ops_org_dag_run_staffing(dag_run_id,run_workspace_id,organization_id,team_id,coordinator_kind,coordinator_participation_id,team_revision,team_leadership_revision,org_revision,roster_digest,bound_at_ms) VALUES(?1,?2,?3,?4,'ORCHESTRATOR',?5,1,1,1,?6,7000)",
+        params![
+            foreign_run.as_bytes(),
+            foreign_workspace.into_uuid().as_bytes(),
+            org.into_uuid().as_bytes(),
+            team.team().team_id().as_bytes(),
+            organization.orchestrator_participation_id().into_uuid().as_bytes(),
+            [0x22_u8; 32].as_slice(),
+        ],
+    );
+    assert!(
+        direct_mismatch.as_ref().err().is_some_and(|err| err
+            .to_string()
+            .contains("organization staffing workspace mismatch")),
+        "expected staffing trigger abort, got: {direct_mismatch:?}"
+    );
+    Ok(())
+}
+
+fn seed_legacy_team(
+    catalog: &OperationsCatalog,
+    workspace_id: WorkspaceId,
+    team_id: Uuid,
+) -> TestResult {
+    catalog.connection.execute(
+        "INSERT INTO ops_teams(team_id,workspace_id,name,purpose,state,revision,created_by_key,created_by_display_name,created_by_participation_id,created_by_profile_id,created_by_participant_id,created_by_session_id,created_at_ms,updated_at_ms,formed_at_ms) VALUES(?1,?2,'Legacy Team','Mutual exclusion check','ACTIVE',1,'operator','Local operator',NULL,NULL,NULL,NULL,1000,1000,1000)",
+        params![team_id.as_bytes(), workspace_id.into_uuid().as_bytes()],
+    )?;
+    Ok(())
+}
+
+fn legacy_bind_cmd(
+    dag_run_id: Uuid,
+    workspace_id: WorkspaceId,
+    team_id: Uuid,
+) -> BindDagRunOrganizationCommand {
+    BindDagRunOrganizationCommand {
+        dag_run_id,
+        workspace_id,
+        team_id,
+        leader_participant_id: Uuid::from_u128(0x9_0000),
+        leadership_revision: 1,
+        bound_at_ms: 7_000,
+    }
+}
+
 #[test]
 fn dag_run_staffing_binds_observed_roster_once_and_excludes_legacy_binding() -> TestResult {
     let (_guard, mut catalog) = TempCatalog::open()?;
@@ -490,7 +677,11 @@ fn dag_run_staffing_binds_observed_roster_once_and_excludes_legacy_binding() -> 
     };
     assert_eq!(snapshot.team, team);
 
-    let run_workspace = org.scope();
+    let run_workspace = organization
+        .workspace_id()
+        .ok_or("organization workspace")?;
+    assert_staffing_rejects_foreign_workspace(&mut catalog, &organization, &team)?;
+
     let dag_run_id = create_run(&mut catalog, run_workspace, 1)?;
     let command = bind_cmd(dag_run_id, run_workspace, &organization, &team);
 
@@ -527,14 +718,13 @@ fn dag_run_staffing_binds_observed_roster_once_and_excludes_legacy_binding() -> 
     );
 
     // A run carries at most one Team binding.
-    let legacy = catalog.bind_dag_run_organization(&BindDagRunOrganizationCommand {
+    let legacy_team_id = Uuid::from_u128(0x9_1001);
+    seed_legacy_team(&catalog, run_workspace, legacy_team_id)?;
+    let legacy = catalog.bind_dag_run_organization(&legacy_bind_cmd(
         dag_run_id,
-        workspace_id: run_workspace,
-        team_id: team.team().team_id(),
-        leader_participant_id: Uuid::from_u128(0x9_0000),
-        leadership_revision: 1,
-        bound_at_ms: 7_000,
-    });
+        run_workspace,
+        legacy_team_id,
+    ));
     assert!(legacy.is_err());
 
     // After a membership change the observed revision no longer binds.
@@ -558,14 +748,11 @@ fn dag_run_staffing_binds_observed_roster_once_and_excludes_legacy_binding() -> 
 
     // The other direction: a legacy-bound run never gains Organization staffing.
     let legacy_run = create_run(&mut catalog, run_workspace, 3)?;
-    let legacy_binding = catalog.bind_dag_run_organization(&BindDagRunOrganizationCommand {
-        dag_run_id: legacy_run,
-        workspace_id: run_workspace,
-        team_id: team.team().team_id(),
-        leader_participant_id: Uuid::from_u128(0x9_0000),
-        leadership_revision: 1,
-        bound_at_ms: 7_000,
-    })?;
+    let legacy_binding = catalog.bind_dag_run_organization(&legacy_bind_cmd(
+        legacy_run,
+        run_workspace,
+        legacy_team_id,
+    ))?;
     assert!(matches!(
         catalog.bind_dag_run_organization_staffing(&bind_cmd(
             legacy_run,
@@ -578,7 +765,7 @@ fn dag_run_staffing_binds_observed_roster_once_and_excludes_legacy_binding() -> 
         ))
     ));
     assert_eq!(catalog.get_dag_run_organization_staffing(legacy_run)?, None);
-    assert_eq!(legacy_binding.team_id(), team.team().team_id());
+    assert_eq!(legacy_binding.team_id(), legacy_team_id);
     Ok(())
 }
 
@@ -651,7 +838,8 @@ fn team_view_reads_joined_members_past_many_historical_rows() -> TestResult {
 #[test]
 fn workspace_scope_registration_rejects_a_native_organization_id() -> TestResult {
     let (_guard, mut catalog) = TempCatalog::open()?;
-    let org = create_org(&mut catalog, 7)?.organization_id();
+    let organization = create_org(&mut catalog, 7)?;
+    let org = organization.organization_id();
     let scope = crate::WorkspaceProjectScope::new(
         org.into_uuid(),
         Uuid::from_u128(0x7_7001),
@@ -669,6 +857,528 @@ fn workspace_scope_registration_rejects_a_native_organization_id() -> TestResult
         registered,
         Err(crate::OperationsError::Conflict(_))
     ));
-    assert!(catalog.list_active_workspace_scopes()?.is_empty());
+    let active = catalog.list_active_workspace_scopes()?;
+    assert_eq!(active.len(), 1);
+    assert_eq!(
+        Some(active[0].scope().workspace_id()),
+        organization.workspace_id().map(WorkspaceId::into_uuid)
+    );
     Ok(())
+}
+
+#[test]
+fn workspace_link_and_registry_state_triggers_enforce_immutability_and_final_archive() -> TestResult
+{
+    let (_guard, mut catalog) = TempCatalog::open()?;
+    let org = create_org(&mut catalog, 21)?;
+    let ws1 = org.workspace_id().ok_or("ws1")?;
+    let ws2 = register_workspace_scope(&mut catalog, 22)?;
+
+    let update_link = catalog.connection.execute(
+        "UPDATE ops_org_workspace_links SET workspace_id=?2 WHERE organization_id=?1",
+        params![
+            org.organization_id().into_uuid().as_bytes(),
+            ws2.into_uuid().as_bytes(),
+        ],
+    );
+    assert!(
+        update_link.as_ref().err().is_some_and(|err| err
+            .to_string()
+            .contains("immutable ops_org_workspace_links")),
+        "expected immutable update abort, got: {update_link:?}"
+    );
+
+    let delete_link = catalog.connection.execute(
+        "DELETE FROM ops_org_workspace_links WHERE organization_id=?1",
+        params![org.organization_id().into_uuid().as_bytes()],
+    );
+    assert!(
+        delete_link.as_ref().err().is_some_and(|err| err
+            .to_string()
+            .contains("immutable ops_org_workspace_links")),
+        "expected immutable delete abort, got: {delete_link:?}"
+    );
+
+    // Archive makes the registry row final, while letting a fresh Organization
+    // claim the same Workspace (C1a / O1).
+    let archived = catalog.archive_organization(&ArchiveOrganizationCommand {
+        request_id: Uuid::from_u128(0xA_0001),
+        organization_id: org.organization_id(),
+        observed_at: at(5_000)?,
+    })?;
+    assert!(!archived.replayed);
+    assert_eq!(archived.organization.state(), OrganizationState::Archived);
+    assert_eq!(archived.organization.revision(), org.revision());
+    assert_eq!(archived.organization.workspace_id(), Some(ws1));
+
+    let reactivate = catalog.connection.execute(
+        "UPDATE ops_org_registry SET state='ACTIVE',updated_at_ms=6000 WHERE organization_id=?1",
+        params![org.organization_id().into_uuid().as_bytes()],
+    );
+    assert!(
+        reactivate.as_ref().err().is_some_and(|err| err
+            .to_string()
+            .contains("organization registry state transition")),
+        "expected archived state transition abort, got: {reactivate:?}"
+    );
+
+    let empty_read = catalog.workspace_organization(ws1)?;
+    assert_eq!(empty_read.organization, None);
+    assert_eq!(empty_read.activity, None);
+
+    let replacement = catalog.create_organization(&CreateOrganizationCommand {
+        request_id: Uuid::from_u128(0xA_0002),
+        organization_id: org_id(23)?,
+        workspace_id: ws1,
+        display_name: "Replacement Org".to_owned(),
+        purpose: "Fresh living organization on re-registered workspace".to_owned(),
+        orchestrator_profile_id: profile(ORCHESTRATOR)?,
+        observed_at: at(6_000)?,
+    })?;
+    assert!(!replacement.replayed);
+    assert_eq!(replacement.organization.workspace_id(), Some(ws1));
+    let active_read = catalog.workspace_organization(ws1)?;
+    assert_eq!(active_read.organization, Some(replacement.organization));
+    assert_eq!(active_read.activity, Some(OrganizationActivity::default()));
+    Ok(())
+}
+
+fn seed_unlinked_organization(
+    catalog: &OperationsCatalog,
+    unlinked_id: OrganizationId,
+    unlinked_team: Uuid,
+) -> TestResult {
+    let orch_part = Uuid::from_u128(0xB_0001);
+    catalog.connection.execute(
+        "INSERT INTO ops_workspace_participations(workspace_id,agent_profile_id,participation_id,created_at_ms,revision) VALUES(?1,?2,?3,1000,1)",
+        params![
+            unlinked_id.into_uuid().as_bytes(),
+            profile(ORCHESTRATOR)?.into_uuid().as_bytes(),
+            orch_part.as_bytes(),
+        ],
+    )?;
+    catalog.connection.execute(
+        "INSERT INTO ops_org_registry(organization_id,display_name,purpose,state,orchestrator_participation_id,revision,create_request_id,created_at_ms,updated_at_ms) VALUES(?1,'Legacy Unlinked','Pre-P1','ACTIVE',?2,1,?3,1000,1000)",
+        params![
+            unlinked_id.into_uuid().as_bytes(),
+            orch_part.as_bytes(),
+            Uuid::from_u128(0xB_0002).as_bytes(),
+        ],
+    )?;
+    catalog.connection.execute(
+        "INSERT INTO ops_teams(team_id,workspace_id,name,purpose,state,revision,created_by_key,created_by_display_name,created_by_participation_id,created_by_profile_id,created_by_participant_id,created_by_session_id,created_at_ms,updated_at_ms,formed_at_ms) VALUES(?1,?2,'Legacy Team','Purpose','ACTIVE',1,'operator','Local operator',NULL,NULL,NULL,NULL,1000,1000,1000)",
+        params![unlinked_team.as_bytes(), unlinked_id.into_uuid().as_bytes()],
+    )?;
+    catalog.connection.execute(
+        "INSERT INTO ops_org_team_settings(organization_id,team_id,max_members,revision) VALUES(?1,?2,4,1)",
+        params![unlinked_id.into_uuid().as_bytes(), unlinked_team.as_bytes()],
+    )?;
+    catalog.connection.execute(
+        "INSERT INTO ops_org_team_leadership(organization_id,team_id,state,leader_participation_id,revision,basis,basis_ref,updated_at_ms) VALUES(?1,?2,'LEADERLESS',NULL,1,'VACATED',NULL,1000)",
+        params![unlinked_id.into_uuid().as_bytes(), unlinked_team.as_bytes()],
+    )?;
+    catalog.connection.execute(
+        "INSERT INTO ops_org_recall_signal_epochs(organization_id,enabled_at_ms,scanned_through_ms) VALUES(?1,1000,1000)",
+        params![unlinked_id.into_uuid().as_bytes()],
+    )?;
+    catalog.connection.execute(
+        "INSERT INTO ops_org_orchestrator_signals(signal_id,organization_id,kind,grounds_key,seat_revision,orchestrator_participation_id,facts_json,detected_at_ms,state) VALUES(?1,?2,'POOR_DIRECT_RESULT',?3,1,?4,'{}',1000,'PENDING')",
+        params![
+            Uuid::from_u128(0xB_0004).as_bytes(),
+            unlinked_id.into_uuid().as_bytes(),
+            Uuid::from_u128(0xB_0005).as_bytes(),
+            orch_part.as_bytes(),
+        ],
+    )?;
+    Ok(())
+}
+
+#[test]
+fn unlinked_and_archived_organizations_refuse_mutations_binds_and_tickers_while_serving_reads()
+-> TestResult {
+    let (_guard, mut catalog) = TempCatalog::open()?;
+    let unlinked_id = org_id(31)?;
+    let unlinked_team = Uuid::from_u128(0xB_0003);
+    seed_unlinked_organization(&catalog, unlinked_id, unlinked_team)?;
+
+    assert!(!catalog.has_active_organization_authority(unlinked_id)?);
+    let listed = catalog.list_organizations()?;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].workspace_id(), None);
+    let ledger = catalog.organization_ledger(unlinked_id)?;
+    assert_eq!(ledger.organization.workspace_id(), None);
+    assert_eq!(ledger.teams.len(), 1);
+    let run_ws = register_workspace_scope(&mut catalog, 32)?;
+    let run_id = create_run(&mut catalog, run_ws, 32)?;
+    let unlinked_bind = bind_cmd(run_id, run_ws, &ledger.organization, &ledger.teams[0]);
+
+    // Mutations, staffing snapshot and bind refuse unlinked Organizations.
+    assert!(matches!(
+        catalog.create_organization_team(&team_cmd(unlinked_id, 9, 4, &[1, 2])?),
+        Err(OrganizationError::OrganizationNotFound)
+    ));
+    assert_eq!(
+        catalog.organization_team_staffing_snapshot(unlinked_id, unlinked_team)?,
+        OrganizationTeamStaffingRead::OrganizationNotFound
+    );
+    assert!(matches!(
+        catalog.bind_dag_run_organization_staffing(&unlinked_bind),
+        Err(OrganizationError::OrganizationNotFound)
+    ));
+    // Governance due queries skip unlinked Organizations (C2/O16).
+    assert!(catalog.governance_driver_teams(None, 32)?.is_empty());
+    assert!(
+        catalog
+            .orchestrator_driver_organizations(None, 32)?
+            .is_empty()
+    );
+
+    // Unknown workspace returns None/None (O3).
+    let unknown_ws = WorkspaceId::from_uuid(Uuid::from_u128(0xB_9999));
+    let unknown_read = catalog.workspace_organization(unknown_ws)?;
+    assert_eq!(unknown_read.workspace_id, unknown_ws);
+    assert_eq!(unknown_read.organization, None);
+    assert_eq!(unknown_read.activity, None);
+
+    // Archive is the one mutation accepted by an unlinked Organization and
+    // dismisses its PENDING orchestrator signal.
+    let archived = catalog.archive_organization(&ArchiveOrganizationCommand {
+        request_id: Uuid::from_u128(0xB_0006),
+        organization_id: unlinked_id,
+        observed_at: at(3_000)?,
+    })?;
+    assert!(!archived.replayed);
+    assert_eq!(archived.organization.state(), OrganizationState::Archived);
+    assert_eq!(archived.organization.workspace_id(), None);
+    assert_eq!(archived.organization.revision(), 1);
+
+    // Native reads still serve archived Organizations; mutations and binds refuse them.
+    let archived_ledger = catalog.organization_ledger(unlinked_id)?;
+    assert_eq!(
+        archived_ledger.organization.state(),
+        OrganizationState::Archived
+    );
+    assert!(matches!(
+        catalog.create_organization_team(&team_cmd(unlinked_id, 10, 4, &[1, 2])?),
+        Err(OrganizationError::OrganizationNotFound)
+    ));
+    assert_eq!(
+        catalog.organization_team_staffing_snapshot(unlinked_id, unlinked_team)?,
+        OrganizationTeamStaffingRead::OrganizationNotFound
+    );
+    assert!(matches!(
+        catalog.bind_dag_run_organization_staffing(&unlinked_bind),
+        Err(OrganizationError::OrganizationNotFound)
+    ));
+    assert!(catalog.governance_driver_teams(None, 32)?.is_empty());
+    assert!(
+        catalog
+            .orchestrator_driver_organizations(None, 32)?
+            .is_empty()
+    );
+    Ok(())
+}
+
+fn archive_attempt(
+    catalog: &mut OperationsCatalog,
+    organization_id: OrganizationId,
+    seed: u128,
+    now_ms: i64,
+) -> Result<OrganizationArchiveReceipt, OrganizationError> {
+    let observed_at = TimestampMillis::new(now_ms)
+        .map_err(|_| crate::OperationsError::Bounds("test timestamp"))?;
+    catalog.archive_organization(&ArchiveOrganizationCommand {
+        request_id: Uuid::from_u128(0xC_1000 + seed),
+        organization_id,
+        observed_at,
+    })
+}
+
+fn assert_archive_blocks_runs_and_missions(
+    fx: &mut mission::tests::Fixture,
+    organization: &OrganizationRecord,
+    workspace_id: WorkspaceId,
+    team: &OrganizationTeamView,
+) -> TestResult {
+    let org = organization.organization_id();
+    let run_id = create_run(&mut fx.catalog, workspace_id, 41)?;
+    fx.catalog.bind_dag_run_organization_staffing(&bind_cmd(
+        run_id,
+        workspace_id,
+        organization,
+        team,
+    ))?;
+    let Err(OrganizationError::OrganizationBusy(busy)) =
+        archive_attempt(&mut fx.catalog, org, 1, 10_000)
+    else {
+        return Err("expected OrganizationBusy for ACTIVE run".into());
+    };
+    assert_eq!(busy.running_runs, 1);
+    assert!(busy.busy_summary().contains("runningRuns=1"));
+    fx.catalog.connection.execute(
+        "UPDATE ops_dag_runs SET state='CANDIDATE_READY',converged_commit_oid='bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',converged_tree_blake3=?2,converged_diff_digest=?2 WHERE dag_run_id=?1",
+        params![run_id.as_bytes(), [0xBB_u8; 32].as_slice()],
+    )?;
+    assert_eq!(
+        fx.catalog.workspace_organization(workspace_id)?.activity,
+        Some(OrganizationActivity {
+            running_runs: 1,
+            open_missions: 0,
+            open_governance: 0,
+            dispatched_turns: 0,
+        })
+    );
+    assert!(matches!(
+        archive_attempt(&mut fx.catalog, org, 2, 10_000),
+        Err(OrganizationError::OrganizationBusy(OrganizationActivity {
+            running_runs: 1,
+            ..
+        }))
+    ));
+    fx.catalog.connection.execute(
+        "UPDATE ops_dag_runs SET state='ABORTED' WHERE dag_run_id=?1",
+        params![run_id.as_bytes()],
+    )?;
+
+    fx.started(1, &[(10, 1, 1)], &[1])?;
+    let Err(OrganizationError::OrganizationBusy(busy)) =
+        archive_attempt(&mut fx.catalog, org, 3, 10_000)
+    else {
+        return Err("expected OrganizationBusy for OPEN mission".into());
+    };
+    assert_eq!(busy.open_missions, 1);
+    assert!(busy.busy_summary().contains("openMissions=1"));
+    fx.accepted(1, 10)?;
+    fx.qualify(1, &[1])?;
+    fx.respond(1, 1, mission::MissionCandidateResponse::Accepted)?;
+    fx.evaluate(1, None)?;
+    Ok(())
+}
+
+fn assert_archive_blocks_governance_and_turns(
+    fx: &mut mission::tests::Fixture,
+    org: OrganizationId,
+    team_id: Uuid,
+) -> Result<i64, Box<dyn Error>> {
+    let clock = |ms: i64| {
+        move || TimestampMillis::new(ms).map_err(|_| crate::OperationsError::Bounds("clock"))
+    };
+    let recall_at = 3_602_000_i64;
+    let open_recall = governance::OrganizationGovernanceRequest {
+        request_id: Uuid::from_u128(0xC_3001),
+        organization_id: org,
+        team_id,
+        motion_id: Uuid::from_u128(0xC_3002),
+        command: governance::OrganizationGovernanceCommand::OpenRecall {
+            expected_leadership_revision: 2,
+            grounds: Some("Verify busy check".to_owned()),
+        },
+    };
+    fx.catalog
+        .execute_organization_governance(&open_recall, clock(recall_at))?;
+    let Err(OrganizationError::OrganizationBusy(busy)) =
+        archive_attempt(&mut fx.catalog, org, 4, recall_at + 10)
+    else {
+        return Err("expected OrganizationBusy for OPEN governance".into());
+    };
+    assert_eq!(busy.open_governance, 1);
+    assert_eq!(busy.dispatched_turns, 0);
+    assert!(busy.busy_summary().contains("openGovernance=1"));
+
+    let plan = fx
+        .catalog
+        .plan_recall_turns(org, team_id, clock(recall_at + 20))?;
+    let first_turn = plan.pending.first().ok_or("pending recall opinion turn")?;
+    let dispatch = governance::TurnDispatch {
+        profile_revision: 1,
+        engine: "codex".to_owned(),
+        model: None,
+        run_id: Uuid::from_u128(0xC_3003),
+        prompt_digest: [7_u8; 32],
+    };
+    let governance::ClaimOutcome::Claimed(handle) =
+        fx.catalog
+            .claim_governance_turn(first_turn.turn_id, &dispatch, clock(recall_at + 30))?
+    else {
+        return Err("expected Claimed turn".into());
+    };
+    let Err(OrganizationError::OrganizationBusy(busy)) =
+        archive_attempt(&mut fx.catalog, org, 5, recall_at + 40)
+    else {
+        return Err("expected OrganizationBusy for DISPATCHED turn".into());
+    };
+    assert_eq!(busy.open_governance, 1);
+    assert_eq!(busy.dispatched_turns, 1);
+    assert!(busy.busy_summary().contains("dispatchedTurns=1"));
+
+    let reply = format!(
+        "```json\n{{\"token\":\"{}\",\"opinion\":\"Reviewed.\"}}\n```",
+        handle.token()
+    );
+    fx.catalog
+        .record_recall_opinion_result(*handle, &reply, clock(recall_at + 50))?;
+    let after_deadlines = recall_at + 10_000_000;
+    fx.catalog
+        .plan_recall_turns(org, team_id, clock(after_deadlines))?;
+    fx.catalog
+        .close_due_recall(org, team_id, clock(after_deadlines))?;
+    Ok(after_deadlines)
+}
+
+fn seed_pending_archive_signals(
+    catalog: &OperationsCatalog,
+    organization: &OrganizationRecord,
+    team_id: Uuid,
+    leader_participation: crate::WorkspaceParticipationId,
+    signal_at: i64,
+) -> Result<(Uuid, Uuid), Box<dyn Error>> {
+    let org = organization.organization_id();
+    catalog.connection.execute(
+        "INSERT INTO ops_org_recall_signal_epochs(organization_id,enabled_at_ms,scanned_through_ms) VALUES(?1,?2,?2)",
+        params![org.into_uuid().as_bytes(), signal_at],
+    )?;
+    let recall_signal_id = Uuid::from_u128(0xC_5001);
+    catalog.connection.execute(
+        "INSERT INTO ops_org_recall_signals(signal_id,organization_id,team_id,kind,grounds_key,leader_participation_id,leadership_revision,facts_json,detected_at_ms,state) VALUES(?1,?2,?3,'POOR_MISSION_RESULT',?4,?5,2,'{}',?6,'PENDING')",
+        params![
+            recall_signal_id.as_bytes(),
+            org.into_uuid().as_bytes(),
+            team_id.as_bytes(),
+            Uuid::from_u128(0xC_5002).as_bytes(),
+            leader_participation.into_uuid().as_bytes(),
+            signal_at + 100,
+        ],
+    )?;
+    let orch_signal_id = Uuid::from_u128(0xC_5003);
+    catalog.connection.execute(
+        "INSERT INTO ops_org_orchestrator_signals(signal_id,organization_id,kind,grounds_key,seat_revision,orchestrator_participation_id,facts_json,detected_at_ms,state) VALUES(?1,?2,'POOR_DIRECT_RESULT',?3,1,?4,'{}',?5,'PENDING')",
+        params![
+            orch_signal_id.as_bytes(),
+            org.into_uuid().as_bytes(),
+            Uuid::from_u128(0xC_5004).as_bytes(),
+            organization
+                .orchestrator_participation_id()
+                .into_uuid()
+                .as_bytes(),
+            signal_at + 200,
+        ],
+    )?;
+    Ok((recall_signal_id, orch_signal_id))
+}
+
+fn assert_archive_dismisses_pending_signals_and_replays(
+    catalog: &mut OperationsCatalog,
+    organization: &OrganizationRecord,
+    workspace_id: WorkspaceId,
+    team_id: Uuid,
+    leader_participation: crate::WorkspaceParticipationId,
+    signal_at: i64,
+) -> TestResult {
+    let org = organization.organization_id();
+    let (recall_signal_id, orch_signal_id) = seed_pending_archive_signals(
+        catalog,
+        organization,
+        team_id,
+        leader_participation,
+        signal_at,
+    )?;
+
+    assert_eq!(
+        catalog.workspace_organization(workspace_id)?.activity,
+        Some(OrganizationActivity::default())
+    );
+    let archive_at = signal_at + 500;
+    let archive_cmd = ArchiveOrganizationCommand {
+        request_id: Uuid::from_u128(0xC_6001),
+        organization_id: org,
+        observed_at: at(archive_at)?,
+    };
+    let archived = catalog.archive_organization(&archive_cmd)?;
+    assert!(!archived.replayed);
+    assert_eq!(archived.organization.state(), OrganizationState::Archived);
+    assert_eq!(archived.organization.revision(), 1);
+    assert_eq!(archived.organization.updated_at_ms(), archive_at);
+
+    for (table, signal_id) in [
+        ("ops_org_recall_signals", recall_signal_id),
+        ("ops_org_orchestrator_signals", orch_signal_id),
+    ] {
+        let sql = format!(
+            "SELECT state,close_reason,closed_at_ms,retry_after_ms FROM {table} WHERE signal_id=?1"
+        );
+        let (state, reason, closed_at, retry): (String, Option<String>, Option<i64>, Option<i64>) =
+            catalog
+                .connection
+                .query_row(&sql, params![signal_id.as_bytes()], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })?;
+        assert_eq!(state, "DISMISSED");
+        assert_eq!(reason.as_deref(), Some("ORGANIZATION_ARCHIVED"));
+        assert_eq!(closed_at, Some(archive_at));
+        assert_eq!(retry, None);
+    }
+    assert_eq!(
+        governance::RecallSignalCloseReason::parse("ORGANIZATION_ARCHIVED"),
+        Some(governance::RecallSignalCloseReason::OrganizationArchived)
+    );
+
+    let replayed_archive = catalog.archive_organization(&archive_cmd)?;
+    assert!(replayed_archive.replayed);
+    assert_eq!(replayed_archive.organization, archived.organization);
+    assert!(matches!(
+        catalog.archive_organization(&ArchiveOrganizationCommand {
+            organization_id: org_id(999)?,
+            ..archive_cmd
+        }),
+        Err(OrganizationError::RequestIdReused)
+    ));
+    assert!(matches!(
+        archive_attempt(catalog, org_id(999)?, 98, archive_at + 50),
+        Err(OrganizationError::OrganizationNotFound)
+    ));
+    assert!(matches!(
+        archive_attempt(catalog, org, 99, archive_at + 100),
+        Err(OrganizationError::OrganizationArchived)
+    ));
+
+    let replayed_create = catalog.create_organization(&CreateOrganizationCommand {
+        request_id: Uuid::from_u128(0x1_0001),
+        organization_id: org,
+        workspace_id,
+        display_name: "Org 1".to_owned(),
+        purpose: "Ship native organizations".to_owned(),
+        orchestrator_profile_id: profile(ORCHESTRATOR)?,
+        observed_at: at(archive_at + 200)?,
+    })?;
+    assert!(replayed_create.replayed);
+    assert_eq!(
+        replayed_create.organization.state(),
+        OrganizationState::Archived
+    );
+    Ok(())
+}
+
+#[test]
+fn archive_organization_blocks_each_activity_category_and_dismisses_pending_signals() -> TestResult
+{
+    let mut fx = mission::tests::Fixture::open_with(6, &[1, 2, 3])?;
+    let organization = fx.organization.clone();
+    let org = organization.organization_id();
+    let workspace_id = organization
+        .workspace_id()
+        .ok_or("organization workspace")?;
+    let team = fx.team.clone();
+    let team_id = team.team().team_id();
+    let leader_participation = fx.member(1)?;
+
+    assert_archive_blocks_runs_and_missions(&mut fx, &organization, workspace_id, &team)?;
+    let after_deadlines = assert_archive_blocks_governance_and_turns(&mut fx, org, team_id)?;
+    assert_archive_dismisses_pending_signals_and_replays(
+        &mut fx.catalog,
+        &organization,
+        workspace_id,
+        team_id,
+        leader_participation,
+        after_deadlines + 1_000,
+    )
 }

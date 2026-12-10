@@ -76,6 +76,7 @@ pub struct OrganizationTeamStaffingSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OrganizationTeamStaffingRead {
     OrganizationNotFound,
+    ProjectMismatch,
     TeamNotFound,
     TeamNotActive,
     Ready(Box<OrganizationTeamStaffingSnapshot>),
@@ -173,6 +174,7 @@ pub struct DagRunTeamRef {
 pub(super) fn staffing_snapshot(
     connection: &Connection,
     organization_id: OrganizationId,
+    run_workspace_id: Option<WorkspaceId>,
     team_id: Uuid,
 ) -> Result<OrganizationTeamStaffingRead, OperationsError> {
     match require_profile_authority(connection, organization_id) {
@@ -183,6 +185,11 @@ pub(super) fn staffing_snapshot(
     let Some(organization) = load_organization(connection, organization_id)? else {
         return Ok(OrganizationTeamStaffingRead::OrganizationNotFound);
     };
+    if let Some(run_workspace_id) = run_workspace_id
+        && organization.workspace_id() != Some(run_workspace_id)
+    {
+        return Ok(OrganizationTeamStaffingRead::ProjectMismatch);
+    }
     let Some(team) = load_team_view(connection, organization_id, team_id)? else {
         return Ok(OrganizationTeamStaffingRead::TeamNotFound);
     };
@@ -347,6 +354,9 @@ pub(super) fn bind_staffing(
     require_profile_authority(transaction, command.organization_id)?;
     let organization = load_organization(transaction, command.organization_id)?
         .ok_or(OrganizationError::OrganizationNotFound)?;
+    if organization.workspace_id() != Some(command.run_workspace_id) {
+        return Err(OrganizationError::ProjectMismatch);
+    }
     let team = load_team_view(transaction, command.organization_id, command.team_id)?
         .ok_or(OrganizationError::TeamNotFound)?;
     ensure_observed_roster(command, &organization, &team)?;

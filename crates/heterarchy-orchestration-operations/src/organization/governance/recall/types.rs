@@ -80,6 +80,7 @@ label_enum!(RecallSignalCloseReason {
     CoveredByRetention => "COVERED_BY_RETENTION",
     LeadershipChanged => "LEADERSHIP_CHANGED",
     TeamRetired => "TEAM_RETIRED",
+    OrganizationArchived => "ORGANIZATION_ARCHIVED",
 });
 
 label_enum!(RecallReviewCause {
