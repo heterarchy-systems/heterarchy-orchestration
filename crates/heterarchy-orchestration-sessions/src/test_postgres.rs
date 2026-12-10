@@ -745,6 +745,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn advisory_lock_guards_live_schemas_and_sweep_drops_only_unlocked_stale_uuid_v7()
     -> Result<(), Box<dyn std::error::Error>> {
         let base_url = TestPostgresSchema::base_database_url();
@@ -792,6 +793,10 @@ mod tests {
         let stale_unlocked_setup_lock =
             IndependentAdvisoryLock::acquire(&base_url, &stale_unlocked_name)?;
         let stale_unlocked = RawSchemaCleanup::create(&base_url, stale_unlocked_name)?;
+        let stale_capped_name = format!("test_{}", uuid_v7_with_timestamp_ms(15_000).simple());
+        let stale_capped_setup_lock =
+            IndependentAdvisoryLock::acquire(&base_url, &stale_capped_name)?;
+        let stale_capped = RawSchemaCleanup::create(&base_url, stale_capped_name)?;
 
         let stale_locked_name = format!("test_{}", uuid_v7_with_timestamp_ms(20_000).simple());
         let held_lock = IndependentAdvisoryLock::acquire(&base_url, &stale_locked_name)?;
@@ -827,8 +832,16 @@ mod tests {
             RawSchemaCleanup::create(&base_url, format!("test_custom_{suffix}"))?;
 
         drop(stale_unlocked_setup_lock);
+        drop(stale_capped_setup_lock);
+        // Two eligible schemas, cap 1: one sweep stops at its cap.
+        assert_eq!(try_sweep_stale_test_schemas(&base_url, now_ms, 1)?, 1);
+        assert!(
+            schema_exists(&base_url, stale_capped.name())?,
+            "sweep must not drop past its cap"
+        );
         let dropped = try_sweep_stale_test_schemas(&base_url, now_ms, STALE_SWEEP_DROP_CAP)?;
-        assert!(dropped >= 1, "expected at least stale_unlocked to be swept");
+        assert!(dropped >= 1, "expected stale_capped to be swept");
+        assert!(!schema_exists(&base_url, stale_capped.name())?);
 
         assert!(
             !schema_exists(&base_url, stale_unlocked.name())?,

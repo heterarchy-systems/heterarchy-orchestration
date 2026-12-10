@@ -403,7 +403,7 @@ impl PgConn {
         F: FnOnce(&mut postgres::Client) -> Result<T, DiscussionStoreError> + Send + 'static,
     {
         self.worker.exec(move |state| {
-            let client = state.ensure_client()?;
+            let client = state.ensure_top_level_client()?;
             let outcome = job(client);
             if let Err(DiscussionStoreError::Postgres(ref detail)) = outcome {
                 state.drop_if_fatal_detail(detail);

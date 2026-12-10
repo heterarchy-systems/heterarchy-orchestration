@@ -332,14 +332,7 @@ async fn discussion_manager_new_with_database_url_targets_explicit_schema() -> T
 #[tokio::test]
 async fn discussion_worker_reconnects_after_termination_without_interrupting_in_progress_session()
 -> TestResult {
-    use heterarchy_orchestration_runtime::execution_supervisor::RunnerProvider;
-
-    use super::NewSessionRecord;
-    use crate::discussion::wire::{
-        DiscussionAppliedPersonasWire, DiscussionModelsWire, DiscussionSeatSpecWire,
-        DiscussionStatus, DiscussionStepStatus, DiscussionStepWire,
-    };
-    use crate::discussion_harness::DiscussionParticipantRole;
+    use crate::discussion::wire::DiscussionStatus;
 
     let dir = TempDir::new("disc-pg-worker-reconnect")?;
     let schema = TestPostgresSchema::create()?;
@@ -357,60 +350,7 @@ async fn discussion_worker_reconnects_after_termination_without_interrupting_in_
             schema.database_url(),
             1_700_000_000_000,
         )?;
-        let seat = |id: &str, provider| DiscussionSeatSpecWire {
-            id: id.to_owned(),
-            label: None,
-            provider,
-            model_id: id.to_owned(),
-            effect: "high".to_owned(),
-            attached_skills: Vec::new(),
-            assistant_count: 0,
-            assistant: None,
-        };
-        let models = DiscussionModelsWire {
-            a: seat("model-a", RunnerProvider::Codex),
-            moderator: seat("model-moderator", RunnerProvider::Codex),
-            b: seat("model-b", RunnerProvider::Agy),
-            c: None,
-            d: None,
-            e: None,
-        };
-        let steps = vec![DiscussionStepWire {
-            step_index: 0,
-            round: 1,
-            role: DiscussionParticipantRole::A,
-            opening: true,
-            blind_parallel: true,
-            convergence_gate: false,
-            is_steering: false,
-            short_label: "A 의견".to_owned(),
-            title: "A 의견".to_owned(),
-            instruction: "A 의견 작성".to_owned(),
-            status: DiscussionStepStatus::Running,
-        }];
-        seeder.create_session(&NewSessionRecord {
-            session_id: "live-running-session",
-            request_id: "req-live-running",
-            title: "Reconnect in-progress guard",
-            goal: "Verify PgWorker reconnect does not re-run reconcile_interrupted_sessions",
-            preset_id: "standard-debate",
-            harness_version: "test",
-            workspace_id: None,
-            workspace_name: None,
-            workspace_path: None,
-            models: &models,
-            attached_skills: &[],
-            skill_instructions: &[],
-            image_paths: &[],
-            personas: &DiscussionAppliedPersonasWire::default(),
-            enable_web_search: false,
-            enable_ui_mockups: false,
-            round_counter: 1,
-            max_rounds: 2,
-            round1_mode: None,
-            steps: &steps,
-            now_ms: 1_700_000_000_100,
-        })?;
+        seed_running_session(&mut seeder, "live-running-session")?;
     }
 
     let observer = DiscussionTestDb::open_url(schema.database_url())?;
@@ -444,6 +384,120 @@ async fn discussion_worker_reconnects_after_termination_without_interrupting_in_
 
     let pid2 = manager.store_backend_pid().await?;
     assert_ne!(pid2, pid1);
+    Ok(())
+}
+
+/// Seed one in-progress (`Running`) session; a re-run of the store-open
+/// `reconcile_interrupted_sessions` would mark it interrupted.
+fn seed_running_session(store: &mut DiscussionStore, session_id: &str) -> TestResult {
+    use heterarchy_orchestration_runtime::execution_supervisor::RunnerProvider;
+
+    use super::NewSessionRecord;
+    use crate::discussion::wire::{
+        DiscussionAppliedPersonasWire, DiscussionModelsWire, DiscussionSeatSpecWire,
+        DiscussionStepStatus, DiscussionStepWire,
+    };
+    use crate::discussion_harness::DiscussionParticipantRole;
+
+    let seat = |id: &str, provider| DiscussionSeatSpecWire {
+        id: id.to_owned(),
+        label: None,
+        provider,
+        model_id: id.to_owned(),
+        effect: "high".to_owned(),
+        attached_skills: Vec::new(),
+        assistant_count: 0,
+        assistant: None,
+    };
+    let models = DiscussionModelsWire {
+        a: seat("model-a", RunnerProvider::Codex),
+        moderator: seat("model-moderator", RunnerProvider::Codex),
+        b: seat("model-b", RunnerProvider::Agy),
+        c: None,
+        d: None,
+        e: None,
+    };
+    let steps = vec![DiscussionStepWire {
+        step_index: 0,
+        round: 1,
+        role: DiscussionParticipantRole::A,
+        opening: true,
+        blind_parallel: true,
+        convergence_gate: false,
+        is_steering: false,
+        short_label: "A 의견".to_owned(),
+        title: "A 의견".to_owned(),
+        instruction: "A 의견 작성".to_owned(),
+        status: DiscussionStepStatus::Running,
+    }];
+    store.create_session(&NewSessionRecord {
+        session_id,
+        request_id: &format!("req-{session_id}"),
+        title: "Reconnect in-progress guard",
+        goal: "Verify PgWorker reconnect does not re-run reconcile_interrupted_sessions",
+        preset_id: "standard-debate",
+        harness_version: "test",
+        workspace_id: None,
+        workspace_name: None,
+        workspace_path: None,
+        models: &models,
+        attached_skills: &[],
+        skill_instructions: &[],
+        image_paths: &[],
+        personas: &DiscussionAppliedPersonasWire::default(),
+        enable_web_search: false,
+        enable_ui_mockups: false,
+        round_counter: 1,
+        max_rounds: 2,
+        round1_mode: None,
+        steps: &steps,
+        now_ms: 1_700_000_000_100,
+    })?;
+    Ok(())
+}
+
+#[test]
+fn discussion_commit_on_terminated_connection_rolls_back_and_reconnects_without_reconcile()
+-> TestResult {
+    use crate::discussion::wire::DiscussionStatus;
+
+    let dir = TempDir::new("disc-pg-tx-terminate")?;
+    let schema = TestPostgresSchema::create()?;
+    let mut store = DiscussionStore::open_with_database_url(
+        dir.path(),
+        schema.database_url(),
+        1_700_000_000_000,
+    )?;
+    seed_running_session(&mut store, "tx-boundary-session")?;
+    let pid = store.backend_pid()?;
+
+    let tx = store.conn.begin_immediate()?;
+    let changed = tx.execute(
+        "UPDATE discussion_sessions SET title = ?1 WHERE session_id = ?2",
+        discussion_pg_params!["uncommitted-title", "tx-boundary-session"],
+    )?;
+    assert_eq!(changed, 1);
+    assert!(schema.terminate_backend_pid(pid)?);
+    assert!(
+        tx.commit().is_err(),
+        "COMMIT on a terminated connection must fail"
+    );
+
+    // Nothing autocommitted: an independent connection sees the pre-transaction row.
+    let observer = DiscussionTestDb::open_url(schema.database_url())?;
+    let title: String = observer.query_row(
+        "SELECT title FROM discussion_sessions WHERE session_id = ?1",
+        discussion_pg_params!["tx-boundary-session"],
+        |row| row.get(0),
+    )?;
+    assert_eq!(title, "Reconnect in-progress guard");
+
+    // The next command reconnects without re-running interrupted-session reconcile.
+    let after = store
+        .get_session("tx-boundary-session")?
+        .ok_or("seeded session missing after reconnect")?;
+    assert_eq!(after.response.status, DiscussionStatus::Running);
+    assert_ne!(store.backend_pid()?, pid);
     Ok(())
 }
 

@@ -106,6 +106,17 @@ impl PgWorkerState {
         self.client.as_mut().ok_or(PgWorkerError::Disconnected)
     }
 
+    /// Client for a job that may open its own transaction; refused inside a `PgTx`,
+    /// where the job's own COMMIT would commit the outer transaction early.
+    pub(crate) fn ensure_top_level_client(&mut self) -> Result<&mut Client, PgWorkerError> {
+        if self.tx_active {
+            return Err(PgWorkerError::Transaction(
+                "transaction already active".to_owned(),
+            ));
+        }
+        self.ensure_client()
+    }
+
     pub(crate) fn begin_tx(
         &mut self,
         immediate_lock: Option<(&'static str, i32)>,
@@ -183,10 +194,11 @@ impl PgWorkerState {
                 Ok(())
             }
             Err(error) => {
-                if is_connection_fatal_pg_error(&error)
-                    || self.client.as_ref().is_some_and(Client::is_closed)
-                {
-                    self.drop_client();
+                let fatal = is_connection_fatal_pg_error(&error)
+                    || self.client.as_ref().is_some_and(Client::is_closed);
+                // The session may still be inside the transaction, so never reuse it.
+                self.drop_client();
+                if fatal {
                     return Ok(());
                 }
                 Err(PgWorkerError::Transaction(redact_pg_error(

@@ -243,10 +243,11 @@ impl PgWorkerState {
                 Ok(())
             }
             Err(error) => {
-                if is_connection_fatal_pg_error(&error)
-                    || self.client.as_ref().is_some_and(Client::is_closed)
-                {
-                    self.drop_client();
+                let fatal = is_connection_fatal_pg_error(&error)
+                    || self.client.as_ref().is_some_and(Client::is_closed);
+                // The session may still be inside the transaction, so never reuse it.
+                self.drop_client();
+                if fatal {
                     return Ok(());
                 }
                 Err(Error::from_pg("rollback", &error))
