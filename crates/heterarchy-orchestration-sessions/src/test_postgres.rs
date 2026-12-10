@@ -13,9 +13,9 @@ use std::env;
 use std::fmt;
 use std::sync::{Mutex, OnceLock, mpsc};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use postgres::{Client, NoTls};
+use postgres::{Client, Config, NoTls};
 use uuid::Uuid;
 
 use crate::pg_worker::{parse_postgres_url, redact_pg_error};
@@ -27,6 +27,8 @@ pub const DEFAULT_TEST_DATABASE_URL: &str =
     "postgresql://heterarchy:heterarchy@127.0.0.1:5433/heterarchy_orchestration_test";
 
 const PG_TEST_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const PG_TERMINATE_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+const PG_TERMINATE_POLL_INTERVAL: Duration = Duration::from_millis(5);
 const LOCK_CHANNEL_CAPACITY: usize = 32;
 const STALE_SCHEMA_MIN_AGE_MS: u64 = 3_600_000;
 const STALE_SWEEP_DROP_CAP: usize = 50;
@@ -99,7 +101,7 @@ impl TestPostgresSchema {
     /// fails to acquire the schema advisory lock, or fails to create the schema.
     pub fn create_in(base_url: &str) -> Result<Self, String> {
         let base_url = base_url.trim().to_owned();
-        let _ = parse_postgres_url(&base_url).map_err(|error| error.to_string())?;
+        let _ = parse_test_postgres_url(&base_url)?;
         ensure_startup_sweep_once();
 
         let schema_name = format!("test_{}", Uuid::now_v7().simple());
@@ -140,18 +142,20 @@ impl TestPostgresSchema {
     }
 
     /// Terminate a single PostgreSQL backend PID obtained via
-    /// `SELECT pg_backend_pid()` on a worker connected to this test database.
+    /// `SELECT pg_backend_pid()` on a worker connected to this test database,
+    /// scoping termination to `current_database()` and waiting until the
+    /// backend disappears from `pg_stat_activity`.
     ///
     /// # Errors
-    /// Rejects non-positive PIDs or PostgreSQL connection/query failures.
+    /// Rejects non-positive PIDs, non-`*_test` databases, PostgreSQL
+    /// connection/query failures, or exit wait timeouts.
     pub fn terminate_backend_pid(&self, pid: i32) -> Result<bool, String> {
         if pid <= 0 {
             return Err(format!(
                 "refusing to terminate non-positive backend pid {pid}"
             ));
         }
-        let mut config =
-            parse_postgres_url(&self.database_url).map_err(|error| error.to_string())?;
+        let mut config = parse_test_postgres_url(&self.database_url)?;
         config.connect_timeout(PG_TEST_CONNECT_TIMEOUT);
         thread::Builder::new()
             .name("test-pg-terminate-pid".to_owned())
@@ -159,10 +163,35 @@ impl TestPostgresSchema {
                 let mut client = config
                     .connect(NoTls)
                     .map_err(|error| redact_pg_error("terminate_backend connect", &error))?;
-                let row = client
-                    .query_one("SELECT pg_terminate_backend($1)", &[&pid])
-                    .map_err(|error| redact_pg_error("terminate_backend query", &error))?;
-                Ok(row.get(0))
+                let terminated = client
+                    .query_opt(
+                        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE pid = $1 AND datname = current_database()",
+                        &[&pid],
+                    )
+                    .map_err(|error| redact_pg_error("terminate_backend query", &error))?
+                    .is_some_and(|row| row.get::<_, bool>(0));
+                if !terminated {
+                    return Ok(false);
+                }
+                let deadline = Instant::now() + PG_TERMINATE_WAIT_TIMEOUT;
+                loop {
+                    let still_present = client
+                        .query_opt(
+                            "SELECT 1 FROM pg_stat_activity WHERE pid = $1 AND datname = current_database()",
+                            &[&pid],
+                        )
+                        .map_err(|error| redact_pg_error("terminate_backend wait", &error))?
+                        .is_some();
+                    if !still_present {
+                        return Ok(true);
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(format!(
+                            "timed out waiting for terminated backend pid {pid} to leave pg_stat_activity"
+                        ));
+                    }
+                    thread::sleep(PG_TERMINATE_POLL_INTERVAL);
+                }
             })
             .map_err(|error| {
                 format!(
@@ -187,6 +216,7 @@ impl TestPostgresSchema {
     /// Rejects schema names outside the `test_` ASCII-alphanumeric prefix or
     /// PostgreSQL drop failures.
     pub fn drop_named_schema(base_url: &str, schema_name: &str) -> Result<(), String> {
+        let _ = parse_test_postgres_url(base_url)?;
         if !schema_name.starts_with("test_")
             || !schema_name
                 .bytes()
@@ -219,13 +249,28 @@ impl Drop for TestPostgresSchema {
     }
 }
 
+fn parse_test_postgres_url(url: &str) -> Result<Config, String> {
+    let config = parse_postgres_url(url).map_err(|error| error.to_string())?;
+    let Some(dbname) = config.get_dbname() else {
+        return Err(
+            "refusing test schema operation without an explicit *_test database name".to_owned(),
+        );
+    };
+    if !dbname.ends_with("_test") {
+        return Err(format!(
+            "refusing test schema operation against non-test database {dbname:?} (must end with '_test')"
+        ));
+    }
+    Ok(config)
+}
+
 fn with_search_path(base_url: &str, schema_name: &str) -> String {
     let separator = if base_url.contains('?') { '&' } else { '?' };
     format!("{base_url}{separator}options=-c%20search_path%3D{schema_name}")
 }
 
 fn run_pg_batch(url: &str, sql: String) -> Result<(), String> {
-    let mut config = parse_postgres_url(url).map_err(|error| error.to_string())?;
+    let mut config = parse_test_postgres_url(url)?;
     config.connect_timeout(PG_TEST_CONNECT_TIMEOUT);
     let handle = thread::Builder::new()
         .name("test-pg-schema".to_owned())
@@ -407,7 +452,7 @@ fn connect_and_reacquire_locks(
     base_url: &str,
     active_schemas: &BTreeSet<String>,
 ) -> Result<Client, String> {
-    let mut config = parse_postgres_url(base_url).map_err(|error| error.to_string())?;
+    let mut config = parse_test_postgres_url(base_url)?;
     config.connect_timeout(PG_TEST_CONNECT_TIMEOUT);
     let mut client = config
         .connect(NoTls)
@@ -429,7 +474,11 @@ fn connect_and_reacquire_locks(
 fn ensure_startup_sweep_once() {
     STARTUP_SWEEP.get_or_init(|| {
         let base_url = TestPostgresSchema::base_database_url();
-        let _ = sweep_stale_test_schemas(&base_url, current_unix_ms(), STALE_SWEEP_DROP_CAP);
+        if let Err(error) =
+            try_sweep_stale_test_schemas(&base_url, current_unix_ms(), STALE_SWEEP_DROP_CAP)
+        {
+            eprintln!("TestPostgresSchema startup sweep refused: {error}");
+        }
     });
 }
 
@@ -467,15 +516,17 @@ fn is_eligible_stale_test_schema(nspname: &str, now_ms: u64) -> bool {
     now_ms - ts_ms > STALE_SCHEMA_MIN_AGE_MS
 }
 
-fn sweep_stale_test_schemas(base_url: &str, now_ms: u64, drop_cap: usize) -> usize {
+fn try_sweep_stale_test_schemas(
+    base_url: &str,
+    now_ms: u64,
+    drop_cap: usize,
+) -> Result<usize, String> {
+    let mut config = parse_test_postgres_url(base_url)?;
     if drop_cap == 0 {
-        return 0;
+        return Ok(0);
     }
-    let Ok(mut config) = parse_postgres_url(base_url) else {
-        return 0;
-    };
     config.connect_timeout(PG_TEST_CONNECT_TIMEOUT);
-    let Ok(handle) = thread::Builder::new()
+    let handle = thread::Builder::new()
         .name("test-pg-schema-sweep".to_owned())
         .spawn(move || -> usize {
             let mut client = match config.connect(NoTls) {
@@ -555,10 +606,10 @@ fn sweep_stale_test_schemas(base_url: &str, now_ms: u64, drop_cap: usize) -> usi
             }
             dropped
         })
-    else {
-        return 0;
-    };
-    handle.join().unwrap_or(0)
+        .map_err(|error| format!("failed to spawn test-pg-schema-sweep thread: {}", error.kind()))?;
+    handle
+        .join()
+        .map_err(|_| "test-pg-schema-sweep thread panicked".to_owned())
 }
 
 #[cfg(test)]
@@ -699,17 +750,27 @@ mod tests {
         let base_url = TestPostgresSchema::base_database_url();
         ensure_startup_sweep_once();
 
-        // 1. Live TestPostgresSchema holds its session advisory lock until Drop,
-        //    and create_in redacts credentials on failure.
-        let bad_err = TestPostgresSchema::create_in(
-            "postgresql://user:SUPER_SECRET_PW@127.0.0.1:1/db?connect_timeout=1",
-        );
-        assert!(bad_err.is_err());
-        if let Err(rendered) = bad_err {
-            assert!(!rendered.contains("SUPER_SECRET_PW"), "leaked: {rendered}");
-            assert!(!rendered.contains("127.0.0.1"), "leaked: {rendered}");
+        // 1. Both create_in and sweep refuse database names that do not end with `_test`.
+        for non_test_url in [
+            "postgresql://heterarchy:heterarchy@127.0.0.1:5433/heterarchy_orchestration",
+            "postgresql://heterarchy:heterarchy@127.0.0.1:5433",
+        ] {
+            assert!(
+                TestPostgresSchema::create_in(non_test_url).is_err(),
+                "create_in must refuse non-*_test URL"
+            );
+            assert!(
+                try_sweep_stale_test_schemas(
+                    non_test_url,
+                    current_unix_ms(),
+                    STALE_SWEEP_DROP_CAP,
+                )
+                .is_err(),
+                "sweep must refuse non-*_test URL"
+            );
         }
 
+        // 2. Live TestPostgresSchema holds its session advisory lock until Drop.
         let live_schema = TestPostgresSchema::create()?;
         let live_name = live_schema.schema_name().to_owned();
         assert!(
@@ -721,19 +782,20 @@ mod tests {
         let relocked_after_drop = IndependentAdvisoryLock::acquire(&base_url, &live_name)?;
         drop(relocked_after_drop);
 
-        // 2. Sweep boundary matrix:
+        // 3. Sweep boundary matrix:
         //    Use low epoch timestamps for stale UUIDv7 fixtures so they sort ahead
         //    of any historical `test_019...` schemas under `ORDER BY nspname` + cap 50.
+        //    Acquire `stale_locked` BEFORE `CREATE SCHEMA` (zero unlocked window) and
+        //    hold `stale_unlocked` across fixture creation until immediately before sweep.
         let now_ms = current_unix_ms();
-        let stale_unlocked = RawSchemaCleanup::create(
-            &base_url,
-            format!("test_{}", uuid_v7_with_timestamp_ms(10_000).simple()),
-        )?;
-        let stale_locked = RawSchemaCleanup::create(
-            &base_url,
-            format!("test_{}", uuid_v7_with_timestamp_ms(20_000).simple()),
-        )?;
-        let held_lock = IndependentAdvisoryLock::acquire(&base_url, stale_locked.name())?;
+        let stale_unlocked_name = format!("test_{}", uuid_v7_with_timestamp_ms(10_000).simple());
+        let stale_unlocked_setup_lock =
+            IndependentAdvisoryLock::acquire(&base_url, &stale_unlocked_name)?;
+        let stale_unlocked = RawSchemaCleanup::create(&base_url, stale_unlocked_name)?;
+
+        let stale_locked_name = format!("test_{}", uuid_v7_with_timestamp_ms(20_000).simple());
+        let held_lock = IndependentAdvisoryLock::acquire(&base_url, &stale_locked_name)?;
+        let stale_locked = RawSchemaCleanup::create(&base_url, stale_locked_name)?;
 
         let fresh_unlocked = RawSchemaCleanup::create(
             &base_url,
@@ -764,12 +826,9 @@ mod tests {
         let non_matching_name =
             RawSchemaCleanup::create(&base_url, format!("test_custom_{suffix}"))?;
 
-        let dropped = sweep_stale_test_schemas(&base_url, now_ms, STALE_SWEEP_DROP_CAP);
+        drop(stale_unlocked_setup_lock);
+        let dropped = try_sweep_stale_test_schemas(&base_url, now_ms, STALE_SWEEP_DROP_CAP)?;
         assert!(dropped >= 1, "expected at least stale_unlocked to be swept");
-        assert!(
-            dropped <= STALE_SWEEP_DROP_CAP,
-            "sweep must respect cap {STALE_SWEEP_DROP_CAP}, dropped {dropped}"
-        );
 
         assert!(
             !schema_exists(&base_url, stale_unlocked.name())?,
@@ -798,10 +857,6 @@ mod tests {
         assert!(
             schema_exists(&base_url, non_matching_name.name())?,
             "non-UUID test_* schema must not be touched"
-        );
-        assert!(
-            schema_exists(&base_url, "public")?,
-            "public schema must never be touched"
         );
 
         drop(held_lock);

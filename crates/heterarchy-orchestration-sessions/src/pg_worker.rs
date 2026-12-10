@@ -17,6 +17,9 @@ use thiserror::Error;
 
 const WORKER_QUEUE_CAPACITY: usize = 16;
 const PG_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const PG_KEEPALIVES_IDLE: Duration = Duration::from_secs(30);
+const PG_KEEPALIVES_INTERVAL: Duration = Duration::from_secs(10);
+const PG_KEEPALIVES_RETRIES: u32 = 3;
 
 type PgJob<E> = Box<dyn FnOnce(&mut WorkerSession<E>) + Send + 'static>;
 type InitFn<E> = Box<dyn Fn(&mut Client) -> Result<bool, E> + Send + 'static>;
@@ -65,7 +68,13 @@ pub fn parse_postgres_url(url: &str) -> Result<Config, PgUrlError> {
     {
         return Err(PgUrlError);
     }
-    trimmed.parse::<Config>().map_err(|_| PgUrlError)
+    let mut config = trimmed.parse::<Config>().map_err(|_| PgUrlError)?;
+    config
+        .keepalives(true)
+        .keepalives_idle(PG_KEEPALIVES_IDLE)
+        .keepalives_interval(PG_KEEPALIVES_INTERVAL)
+        .keepalives_retries(PG_KEEPALIVES_RETRIES);
+    Ok(config)
 }
 
 /// Invalid PostgreSQL connection URL (redacted so credentials are never logged).

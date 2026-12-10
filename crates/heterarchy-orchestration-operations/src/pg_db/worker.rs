@@ -35,6 +35,7 @@ pub(crate) enum BeginWriteLock {
     WithHandler(WriteLockBusyHandler),
 }
 
+// Reconnect omits schema re-validation under the operational rule that the backend is stopped before restoring or replacing the DB.
 fn connect_and_configure(
     config: &Config,
     read_only: bool,
@@ -150,28 +151,39 @@ impl PgWorkerState {
         if let Err(error) = begin_result {
             return Err(self.pg_err("begin", &error));
         }
+        self.tx_active = true;
 
+        // Every lock-step failure, including a closed client, must reach the cleanup
+        // below so `tx_active` never stays set without an owning `Transaction`.
         let lock_outcome = match write_lock {
             BeginWriteLock::None => Ok(()),
             BeginWriteLock::WithHandler(callback) => self.acquire_write_lock_with_handler(callback),
-            BeginWriteLock::Blocking => {
-                let result = self.ensure_client()?.batch_execute(
-                    "SELECT pg_advisory_xact_lock(hashtextextended(current_schema() || ':ops_write', 0))",
-                );
-                result.map_err(|error| self.pg_err("write lock", &error))
-            }
+            BeginWriteLock::Blocking => match self.ensure_client() {
+                Ok(client) => client
+                    .batch_execute(
+                        "SELECT pg_advisory_xact_lock(hashtextextended(current_schema() || ':ops_write', 0))",
+                    )
+                    .map_err(|error| self.pg_err("write lock", &error)),
+                Err(error) => Err(error),
+            },
         };
         if let Err(error) = lock_outcome {
-            if let Some(client) = self.client.as_mut()
-                && !client.is_closed()
-            {
-                let _ = client.batch_execute("ROLLBACK");
+            self.tx_active = false;
+            if self.client.as_ref().is_some_and(Client::is_closed) {
+                self.drop_client();
+            } else if let Some(client) = self.client.as_mut() {
+                if let Err(rollback_error) = client.batch_execute("ROLLBACK") {
+                    // Classify (57P01/08*/closed drop the dead client); a non-fatal
+                    // ROLLBACK failure also drops it so no BEGIN outlives tx_active=false.
+                    let _ = self.pg_err("begin rollback", &rollback_error);
+                    self.drop_client();
+                } else {
+                    self.sweep_closed_client();
+                }
             }
-            self.sweep_closed_client();
             return Err(error);
         }
 
-        self.tx_active = true;
         Ok(())
     }
 

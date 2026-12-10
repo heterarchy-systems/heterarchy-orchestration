@@ -45,6 +45,9 @@ const PG_COMPONENT_NAME: &str = "auth_tokens";
 const PG_APPLICATION_ID: i64 = 0x4846_544b;
 const PG_SCHEMA_VERSION: i32 = 1;
 const PG_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const PG_KEEPALIVES_IDLE: Duration = Duration::from_secs(30);
+const PG_KEEPALIVES_INTERVAL: Duration = Duration::from_secs(10);
+const PG_KEEPALIVES_RETRIES: u32 = 3;
 const PG_WORKER_QUEUE_CAPACITY: usize = 16;
 const MAX_DATABASE_URL_BYTES: usize = 2048;
 const WORKER_THREAD_NAME: &str = "heterarchy-auth-pg";
@@ -226,7 +229,12 @@ impl McpTokenCatalog {
             .as_str()
             .parse::<Config>()
             .map_err(|_| McpTokenCatalogError::InvalidDatabaseUrl)?;
-        config.connect_timeout(PG_CONNECT_TIMEOUT);
+        config
+            .connect_timeout(PG_CONNECT_TIMEOUT)
+            .keepalives(true)
+            .keepalives_idle(PG_KEEPALIVES_IDLE)
+            .keepalives_interval(PG_KEEPALIVES_INTERVAL)
+            .keepalives_retries(PG_KEEPALIVES_RETRIES);
 
         let (cmd_tx, cmd_rx) = mpsc::sync_channel::<PgTokenCommand>(PG_WORKER_QUEUE_CAPACITY);
         let (init_tx, init_rx) = mpsc::sync_channel::<Result<bool, McpTokenCatalogError>>(1);
@@ -1111,7 +1119,6 @@ mod tests {
         assert_eq!(pg.count()?, 1);
 
         let pid1 = pg.backend_pid()?;
-        assert!(pid1 > 0, "expected positive pg_backend_pid, got {pid1}");
         assert!(schema.terminate_backend_pid(pid1)?);
 
         // First command after termination must fail without automatic retry.
@@ -1127,7 +1134,7 @@ mod tests {
             Some(token.clone())
         );
         let pid2 = pg.backend_pid()?;
-        assert!(pid2 > 0 && pid2 != pid1);
+        assert_ne!(pid2, pid1);
         drop(pg);
 
         // ExistingOnly mode reconnects when schema remains valid, and fails closed
@@ -1135,7 +1142,6 @@ mod tests {
         let existing = McpTokenCatalog::open_existing(schema.url())?
             .ok_or("expected initialized existing catalog")?;
         let ro_pid1 = existing.backend_pid()?;
-        assert!(ro_pid1 > 0);
         assert!(schema.terminate_backend_pid(ro_pid1)?);
         assert!(matches!(
             existing.count(),
@@ -1144,7 +1150,6 @@ mod tests {
         assert_eq!(existing.count()?, 1);
 
         let ro_pid2 = existing.backend_pid()?;
-        assert!(ro_pid2 > 0);
         schema.exec_sql("DROP TABLE mcp_tokens")?;
         assert!(schema.terminate_backend_pid(ro_pid2)?);
         assert!(matches!(
@@ -1155,6 +1160,43 @@ mod tests {
             existing.count(),
             Err(McpTokenCatalogError::Schema("mcp_tokens"))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn postgres_worker_disconnect_on_mutation_fails_once_without_double_apply_and_reconnects()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let schema = TestPostgresSchema::create()?;
+        let mut pg = McpTokenCatalog::open(schema.url())?;
+        let observer = McpTokenCatalog::open_existing(schema.url())?
+            .ok_or("expected initialized existing catalog")?;
+
+        let token_uuid = Uuid::now_v7();
+        let token = RegisteredMcpToken::issue(
+            McpTokenId::from_uuid(token_uuid),
+            McpTokenLabel::new("mutation-disconnect".to_owned())?,
+            McpTokenDigest::new(*blake3::hash(token_uuid.as_bytes()).as_bytes()),
+            TimestampMillis::new(3000)?,
+        )?;
+
+        let pid1 = pg.backend_pid()?;
+        assert!(schema.terminate_backend_pid(pid1)?);
+
+        // First mutation call after disconnect must fail once without silent retry.
+        assert!(matches!(
+            pg.issue(&token),
+            Err(McpTokenCatalogError::Postgres(_))
+        ));
+        // Independent reader confirms the mutation was not applied on the dead connection.
+        assert_eq!(observer.get(token.id())?, None);
+        assert_eq!(observer.count()?, 0);
+
+        // Retrying the non-idempotent PK/UNIQUE insert reconnects and succeeds once.
+        pg.issue(&token)?;
+        assert_eq!(pg.get(token.id())?, Some(token.clone()));
+        assert_eq!(observer.get(token.id())?, Some(token));
+        assert_eq!(pg.count()?, 1);
+        assert_ne!(pg.backend_pid()?, pid1);
         Ok(())
     }
 }

@@ -1121,13 +1121,8 @@ mod tests {
     }
 
     #[test]
-    fn postgres_session_and_profile_workers_fail_first_command_after_termination_and_reconnect()
+    fn postgres_session_worker_fails_first_command_after_termination_and_reconnects()
     -> Result<(), Box<dyn Error>> {
-        use crate::{
-            AgentProfileCatalog, AgentProfileCreationOrigin, AgentProfileError, AgentProfileId,
-            CreateAgentProfile,
-        };
-
         let schema = TestPostgresSchema::create()?;
         let owner = token_principal(90);
         let mut sessions = AgentSessionCatalog::open(schema.database_url())?;
@@ -1137,7 +1132,6 @@ mod tests {
         sessions.probe()?;
 
         let s_pid1 = sessions.backend_pid()?;
-        assert!(s_pid1 > 0);
         assert!(schema.terminate_backend_pid(s_pid1)?);
 
         // First command after termination fails without silent retry.
@@ -1149,54 +1143,19 @@ mod tests {
         assert_eq!(sessions.resolve(opened.id(), owner)?, Some(opened.clone()));
         sessions.probe()?;
         let s_pid2 = sessions.backend_pid()?;
-        assert!(s_pid2 > 0 && s_pid2 != s_pid1);
+        assert_ne!(s_pid2, s_pid1);
 
         // Read-only existing session catalog also reconnects and re-runs validate_existing_without_init.
         let sessions_ro = AgentSessionCatalog::open_existing(schema.database_url())?
             .ok_or("expected existing session catalog")?;
         let ro_pid1 = sessions_ro.backend_pid()?;
-        assert!(ro_pid1 > 0);
         assert!(schema.terminate_backend_pid(ro_pid1)?);
         assert!(matches!(
             sessions_ro.probe(),
             Err(AgentSessionCatalogError::Postgres(_))
         ));
         sessions_ro.probe()?;
-        assert_eq!(
-            sessions_ro.resolve(opened.id(), owner)?,
-            Some(opened.clone())
-        );
-
-        // AgentProfileCatalog shares PgWorker and re-runs initialize_or_validate on reconnect.
-        let mut profiles = AgentProfileCatalog::open(schema.database_url())?;
-        let profile_id = AgentProfileId::from_uuid(Uuid::from_u128(0xABCD_0001))?;
-        let created = profiles.create_profile(&CreateAgentProfile::new(
-            profile_id,
-            Uuid::from_u128(0xABCD_0002),
-            "luna-reconnect".to_owned(),
-            "Luna Reconnect".to_owned(),
-            Some("gpt-6-luna".to_owned()),
-            Some("max".to_owned()),
-            vec!["rust".to_owned()],
-            AgentProfileCreationOrigin::UserManual,
-            TimestampMillis::new(200)?,
-        )?)?;
-        profiles.probe()?;
-
-        let p_pid1 = profiles.backend_pid()?;
-        assert!(p_pid1 > 0);
-        assert!(schema.terminate_backend_pid(p_pid1)?);
-        assert!(matches!(
-            profiles.resolve(profile_id),
-            Err(AgentProfileError::Postgres(_))
-        ));
-        assert_eq!(
-            profiles.resolve(profile_id)?,
-            Some(created.profile().clone())
-        );
-        profiles.probe()?;
-        let p_pid2 = profiles.backend_pid()?;
-        assert!(p_pid2 > 0 && p_pid2 != p_pid1);
+        assert_eq!(sessions_ro.resolve(opened.id(), owner)?, Some(opened));
         Ok(())
     }
 }

@@ -700,7 +700,6 @@ mod tests {
         assert_eq!(before, "initial");
 
         let pid1 = conn.backend_pid()?;
-        assert!(pid1 > 0);
         assert!(schema.terminate_backend_pid(pid1)?);
 
         // First command after termination (using the cached prepared statement) MUST fail (no retry).
@@ -727,7 +726,7 @@ mod tests {
         assert_eq!(cached_again, "initial");
 
         let pid2 = conn.backend_pid()?;
-        assert!(pid2 > 0 && pid2 != pid1);
+        assert_ne!(pid2, pid1);
         let parallel_workers: String =
             conn.query_row_raw("SHOW max_parallel_workers_per_gather", [], |row| row.get(0))?;
         assert_eq!(parallel_workers, "0");
@@ -747,7 +746,6 @@ mod tests {
     ) -> Result<(), Box<dyn std::error::Error>> {
         let ro_conn = Connection::open_postgres_read_only(schema.database_url())?;
         let ro_pid1 = ro_conn.backend_pid()?;
-        assert!(ro_pid1 > 0);
         assert!(schema.terminate_backend_pid(ro_pid1)?);
         let ro_first: Result<String, Error> = ro_conn.query_row(
             "SELECT label FROM reconnect_items WHERE id = ?1",
@@ -787,7 +785,6 @@ mod tests {
                 params![2_i64, "uncommitted-before-kill"],
             )?;
             let tx_pid = tx.backend_pid()?;
-            assert!(tx_pid > 0);
             assert!(schema.terminate_backend_pid(tx_pid)?);
 
             let stmt_a = tx.execute(
@@ -815,7 +812,6 @@ mod tests {
                 params![5_i64, "uncommitted-drop-path"],
             )?;
             let tx2_pid = tx2.backend_pid()?;
-            assert!(tx2_pid > 0);
             assert!(schema.terminate_backend_pid(tx2_pid)?);
             assert!(
                 tx2.execute(
@@ -832,6 +828,150 @@ mod tests {
         let lock_timeout_after_tx: String =
             conn.query_row_raw("SHOW lock_timeout", [], |row| row.get(0))?;
         assert_eq!(lock_timeout_after_tx, "3456ms");
+        Ok(())
+    }
+
+    #[test]
+    fn disconnect_between_last_statement_and_commit_errors_without_committing_and_reconnects()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let schema = TestPostgresSchema::create()?;
+        let mut conn = Connection::open_postgres(schema.database_url())?;
+        conn.execute_batch(
+            "CREATE TABLE commit_fence_items (id INTEGER PRIMARY KEY, label TEXT NOT NULL);",
+        )?;
+        conn.execute(
+            "INSERT INTO commit_fence_items(id, label) VALUES (?1, ?2)",
+            params![1_i64, "committed-baseline"],
+        )?;
+
+        {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "INSERT INTO commit_fence_items(id, label) VALUES (?1, ?2)",
+                params![2_i64, "uncommitted-pre-commit-kill"],
+            )?;
+            let tx_pid = tx.backend_pid()?;
+            assert!(schema.terminate_backend_pid(tx_pid)?);
+            assert!(tx.commit().is_err());
+        }
+
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM commit_fence_items", [], |row| {
+            row.get(0)
+        })?;
+        assert_eq!(count, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_rollback_on_dead_connection_returns_ok_and_next_command_reconnects()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let schema = TestPostgresSchema::create()?;
+        let mut conn = Connection::open_postgres(schema.database_url())?;
+        conn.execute_batch(
+            "CREATE TABLE rollback_fence_items (id INTEGER PRIMARY KEY, label TEXT NOT NULL);",
+        )?;
+
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO rollback_fence_items(id, label) VALUES (?1, ?2)",
+            params![1_i64, "uncommitted-explicit-rollback"],
+        )?;
+        let tx_pid = tx.backend_pid()?;
+        assert!(schema.terminate_backend_pid(tx_pid)?);
+        tx.rollback()?;
+
+        let count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM rollback_fence_items", [], |row| {
+                row.get(0)
+            })?;
+        assert_eq!(count, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn write_lock_failure_in_begin_tx_resets_tx_active_and_reconnects_after_disconnect()
+    -> Result<(), Box<dyn std::error::Error>> {
+        static BUSY_KILL_HOOK: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
+        fn abort_after_hook(_attempts: i32) -> bool {
+            if let Ok(mut guard) = BUSY_KILL_HOOK.lock()
+                && let Some(hook) = guard.take()
+            {
+                hook();
+            }
+            false
+        }
+
+        let schema = Arc::new(TestPostgresSchema::create()?);
+        let mut blocker = Connection::open_postgres(schema.database_url())?;
+        let mut conn = Connection::open_postgres(schema.database_url())?;
+        conn.execute_batch("CREATE TABLE lock_fail_items (id INTEGER PRIMARY KEY);")?;
+        conn.busy_timeout(Duration::from_millis(40))?;
+
+        let _held_write_lock = blocker.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        // 1. Blocking write-lock failure (`55P03`) rolls back BEGIN and resets `tx_active = false`,
+        //    so a subsequent disconnect fails once and then reconnects cleanly.
+        assert!(
+            conn.transaction_with_behavior(TransactionBehavior::Immediate)
+                .is_err()
+        );
+        let pid_after_lock_timeout = conn.backend_pid()?;
+        assert!(schema.terminate_backend_pid(pid_after_lock_timeout)?);
+        let first_after_kill: Result<i64, Error> =
+            conn.query_row("SELECT COUNT(*) FROM lock_fail_items", [], |row| row.get(0));
+        assert!(first_after_kill.is_err());
+        let count_after_reconnect: i64 =
+            conn.query_row("SELECT COUNT(*) FROM lock_fail_items", [], |row| row.get(0))?;
+        assert_eq!(count_after_reconnect, 0);
+
+        // 2. Try-lock failure where the connection dies before `begin_tx`'s `ROLLBACK` classifies
+        //    the fatal `ROLLBACK` error, drops the dead client, resets `tx_active = false`, and
+        //    reconnects immediately on the next command without failing a second time.
+        let pid_before_busy_kill = conn.backend_pid()?;
+        let schema_for_hook = Arc::clone(&schema);
+        if let Ok(mut guard) = BUSY_KILL_HOOK.lock() {
+            *guard = Some(Box::new(move || {
+                let _ = schema_for_hook.terminate_backend_pid(pid_before_busy_kill);
+            }));
+        }
+        conn.busy_handler(Some(abort_after_hook))?;
+        assert!(
+            conn.transaction_with_behavior(TransactionBehavior::Immediate)
+                .is_err()
+        );
+        let immediate_reconnect: i64 =
+            conn.query_row("SELECT COUNT(*) FROM lock_fail_items", [], |row| row.get(0))?;
+        assert_eq!(immediate_reconnect, 0);
+        assert_ne!(conn.backend_pid()?, pid_before_busy_kill);
+        Ok(())
+    }
+
+    #[test]
+    fn nested_begin_transaction_is_rejected_without_corrupting_outer_transaction()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let schema = TestPostgresSchema::create()?;
+        let conn = Connection::open_postgres(schema.database_url())?;
+        conn.execute_batch("CREATE TABLE nested_tx_items (id INTEGER PRIMARY KEY);")?;
+
+        let outer = conn.unchecked_transaction()?;
+        outer.execute("INSERT INTO nested_tx_items(id) VALUES (?1)", [1_i64])?;
+
+        match conn.unchecked_transaction() {
+            Err(Error::Worker(detail)) => {
+                assert!(
+                    detail.contains("transaction already active"),
+                    "unexpected nested tx error: {detail}"
+                );
+            }
+            other => return Err(format!("expected Worker error, got {other:?}").into()),
+        }
+
+        outer.execute("INSERT INTO nested_tx_items(id) VALUES (?1)", [2_i64])?;
+        outer.commit()?;
+
+        let count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM nested_tx_items", [], |row| row.get(0))?;
+        assert_eq!(count, 2);
         Ok(())
     }
 }
