@@ -283,7 +283,7 @@ async fn assert_organization_create_contract(
     );
 
     let (status, replay) = post(host, CREATE, &create_body).await?;
-    assert!(status.is_success());
+    assert_eq!(status, StatusCode::CREATED, "unexpected body: {replay}");
     assert_eq!(replay["replayed"], json!(true));
     assert_eq!(replay["organization"], *organization);
 

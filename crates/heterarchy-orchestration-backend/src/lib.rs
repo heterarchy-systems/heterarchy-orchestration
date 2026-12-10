@@ -2646,33 +2646,49 @@ mod tests {
         Ok(())
     }
 
+    const AUTH_BOOTSTRAP_MODE_ENV: &str = "HETERARCHY_TEST_AUTH_BOOTSTRAP_MODE";
+    const AUTH_BOOTSTRAP_DATA_ENV: &str = "HETERARCHY_TEST_AUTH_BOOTSTRAP_DATA";
+    const AUTH_BOOTSTRAP_PEPPER_ENV: &str = "HETERARCHY_TEST_AUTH_BOOTSTRAP_PEPPER";
+    const AUTH_BOOTSTRAP_DB_URL_ENV: &str = "HETERARCHY_TEST_AUTH_BOOTSTRAP_DB_URL";
+
+    fn maybe_run_auth_bootstrap_child() -> Result<bool, Box<dyn std::error::Error>> {
+        let (Some(mode), Some(data_dir), Some(db_url)) = (
+            std::env::var_os(AUTH_BOOTSTRAP_MODE_ENV),
+            std::env::var_os(AUTH_BOOTSTRAP_DATA_ENV),
+            std::env::var_os(AUTH_BOOTSTRAP_DB_URL_ENV),
+        ) else {
+            return Ok(false);
+        };
+        let data_dir = std::path::PathBuf::from(data_dir);
+        let explicit_pepper =
+            std::env::var_os(AUTH_BOOTSTRAP_PEPPER_ENV).map(std::path::PathBuf::from);
+        let database_url = PostgresDatabaseUrl::parse(db_url.to_string_lossy().as_ref())?;
+        let bootstrap = if mode == "init" {
+            TokenAuthorityBootstrap::AppGlobal(McpTokenBootstrapMode::InitializeAuthority)
+        } else {
+            TokenAuthorityBootstrap::AppGlobal(McpTokenBootstrapMode::ExistingAuthority)
+        };
+        let runtime = start_authorities(bootstrap, &data_dir, explicit_pepper, &database_url)?;
+        drop(runtime);
+        Ok(true)
+    }
+
+    fn assert_child_ok(label: &str, output: &std::process::Output) {
+        assert!(
+            output.status.success(),
+            "{label} failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn start_authorities_uses_explicit_env_and_data_dir_pepper_without_keychain()
     -> Result<(), Box<dyn std::error::Error>> {
         use std::os::unix::fs::{PermissionsExt, symlink};
         use std::process::Command;
 
-        const CHILD_MODE_ENV: &str = "HETERARCHY_TEST_AUTH_BOOTSTRAP_MODE";
-        const CHILD_DATA_ENV: &str = "HETERARCHY_TEST_AUTH_BOOTSTRAP_DATA";
-        const CHILD_PEPPER_ENV: &str = "HETERARCHY_TEST_AUTH_BOOTSTRAP_PEPPER";
-        const CHILD_DB_URL_ENV: &str = "HETERARCHY_TEST_AUTH_BOOTSTRAP_DB_URL";
-
-        if let (Some(mode), Some(data_dir), Some(db_url)) = (
-            std::env::var_os(CHILD_MODE_ENV),
-            std::env::var_os(CHILD_DATA_ENV),
-            std::env::var_os(CHILD_DB_URL_ENV),
-        ) {
-            let data_dir = std::path::PathBuf::from(data_dir);
-            let explicit_pepper = std::env::var_os(CHILD_PEPPER_ENV).map(std::path::PathBuf::from);
-            let database_url = PostgresDatabaseUrl::parse(db_url.to_string_lossy().as_ref())?;
-            let bootstrap = if mode == "init" {
-                TokenAuthorityBootstrap::AppGlobal(McpTokenBootstrapMode::InitializeAuthority)
-            } else {
-                TokenAuthorityBootstrap::AppGlobal(McpTokenBootstrapMode::ExistingAuthority)
-            };
-            let runtime = start_authorities(bootstrap, &data_dir, explicit_pepper, &database_url)?;
-            drop(runtime);
+        if maybe_run_auth_bootstrap_child()? {
             return Ok(());
         }
 
@@ -2702,9 +2718,9 @@ mod tests {
                 .args(["--exact", test_name, "--nocapture"])
                 .env("HOME", &home)
                 .env_remove("XDG_DATA_HOME")
-                .env(CHILD_MODE_ENV, mode)
-                .env(CHILD_DATA_ENV, &data_dir)
-                .env(CHILD_DB_URL_ENV, pg_schema.database_url());
+                .env(AUTH_BOOTSTRAP_MODE_ENV, mode)
+                .env(AUTH_BOOTSTRAP_DATA_ENV, &data_dir)
+                .env(AUTH_BOOTSTRAP_DB_URL_ENV, pg_schema.database_url());
             if let Some(path) = env_pepper {
                 command.env(
                     heterarchy_orchestration_auth::TokenAuthorityPaths::PEPPER_FILE_ENV,
@@ -2716,38 +2732,23 @@ mod tests {
                 );
             }
             if let Some(path) = arg_pepper {
-                command.env(CHILD_PEPPER_ENV, path);
+                command.env(AUTH_BOOTSTRAP_PEPPER_ENV, path);
             }
             command.output()
         };
 
         let init_output = run_child("init", Some(&pepper_path), None)?;
-        assert!(
-            init_output.status.success(),
-            "env pepper init failed ({}): {}",
-            init_output.status,
-            String::from_utf8_lossy(&init_output.stderr),
-        );
+        assert_child_ok("env pepper init", &init_output);
         assert_eq!(std::fs::read(&pepper_path)?.len(), 32);
 
         let reopen_output = run_child("existing", None, Some(&pepper_path))?;
-        assert!(
-            reopen_output.status.success(),
-            "explicit BackendConfig pepper reopen failed ({}): {}",
-            reopen_output.status,
-            String::from_utf8_lossy(&reopen_output.stderr),
-        );
+        assert_child_ok("explicit BackendConfig pepper reopen", &reopen_output);
 
         let data_pepper = data_dir.join(heterarchy_orchestration_auth::DEFAULT_PEPPER_FILE_NAME);
         std::fs::copy(&pepper_path, &data_pepper)?;
         std::fs::set_permissions(&data_pepper, std::fs::Permissions::from_mode(0o400))?;
         let data_dir_output = run_child("existing", None, None)?;
-        assert!(
-            data_dir_output.status.success(),
-            "data_dir 0400 pepper fallback failed ({}): {}",
-            data_dir_output.status,
-            String::from_utf8_lossy(&data_dir_output.stderr),
-        );
+        assert_child_ok("data_dir 0400 pepper fallback", &data_dir_output);
 
         std::fs::set_permissions(&data_pepper, std::fs::Permissions::from_mode(0o600))?;
         std::fs::remove_file(&data_pepper)?;
