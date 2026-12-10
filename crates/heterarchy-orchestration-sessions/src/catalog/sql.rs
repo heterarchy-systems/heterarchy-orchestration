@@ -112,3 +112,7 @@ pub(super) const LOAD_SESSION_FOR_UPDATE_SQL: &str = StaticSql::dml(
 FROM agent_sessions WHERE session_id = $1 FOR UPDATE",
 )
 .as_str();
+
+pub(super) const PROBE_SESSION_CATALOG_SQL: &str = StaticSql::dml("SELECT 1::int4").as_str();
+
+pub(super) const SELECT_BACKEND_PID_SQL: &str = StaticSql::dml("SELECT pg_backend_pid()").as_str();

@@ -144,3 +144,20 @@ pub(crate) fn redact_pg_error(operation: &'static str, error: &postgres::Error) 
         None => format!("{operation} failed"),
     }
 }
+
+/// Returns `true` when `error` indicates a closed connection, transport I/O
+/// failure, or PostgreSQL shutdown/connection exception (`57P01`..`57P03`, `08*`).
+pub(crate) fn is_connection_fatal_pg_error(error: &postgres::Error) -> bool {
+    if error.is_closed() {
+        return true;
+    }
+    if std::error::Error::source(error)
+        .is_some_and(<dyn std::error::Error + 'static>::is::<std::io::Error>)
+    {
+        return true;
+    }
+    error.code().is_some_and(|state| {
+        let code = state.code();
+        matches!(code, "57P01" | "57P02" | "57P03") || code.starts_with("08")
+    })
+}

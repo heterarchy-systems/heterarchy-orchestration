@@ -101,6 +101,8 @@ ON CONFLICT (component) DO NOTHING",
 pub(super) const COUNT_TOKENS_SQL: &str =
     StaticSql::dml("SELECT COUNT(*) FROM mcp_tokens").as_str();
 
+pub(super) const SELECT_BACKEND_PID_SQL: &str = StaticSql::dml("SELECT pg_backend_pid()").as_str();
+
 pub(super) const FIND_ACTIVE_BY_DIGEST_SQL: &str =
     StaticSql::dml("SELECT token_id FROM mcp_tokens WHERE token_digest = $1 AND state = 1")
         .as_str();

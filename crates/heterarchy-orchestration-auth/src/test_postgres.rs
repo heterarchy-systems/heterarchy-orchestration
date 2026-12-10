@@ -30,4 +30,11 @@ impl TestPostgresSchema {
         self.inner.exec_sql(sql)?;
         Ok(())
     }
+
+    pub(crate) fn terminate_backend_pid(
+        &self,
+        pid: i32,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        Ok(self.inner.terminate_backend_pid(pid)?)
+    }
 }

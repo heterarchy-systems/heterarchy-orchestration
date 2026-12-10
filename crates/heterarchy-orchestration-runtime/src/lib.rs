@@ -497,18 +497,61 @@ impl OrchestrationRuntime {
             .map_err(Into::into)
     }
 
-    /// Prove that the runtime can still enter its catalog owner.
+    /// Prove that the runtime can still enter its catalog owners and execute a
+    /// lightweight PostgreSQL round-trip across operations, sessions, and profiles.
     ///
     /// # Errors
-    /// Returns a poisoned-owner error after a previous panic while holding the
-    /// catalog lock.
+    /// Returns a poisoned-owner error or durable catalog transport failure.
     pub fn probe(&self) -> Result<(), RuntimeError> {
-        let guard = self
+        {
+            let operations = self
+                .operations
+                .lock()
+                .map_err(|_| RuntimeError::CatalogOwnerPoisoned)?;
+            operations.probe()?;
+        }
+        {
+            let sessions = self
+                .sessions
+                .lock()
+                .map_err(|_| RuntimeError::CatalogOwnerPoisoned)?;
+            sessions.probe().map_err(RuntimeError::SessionCatalog)?;
+        }
+        {
+            let profiles = self
+                .profiles
+                .lock()
+                .map_err(|_| RuntimeError::CatalogOwnerPoisoned)?;
+            profiles.probe()?;
+        }
+        Ok(())
+    }
+
+    #[doc(hidden)]
+    pub fn operations_backend_pid(&self) -> Result<i32, RuntimeError> {
+        let operations = self
             .operations
             .lock()
             .map_err(|_| RuntimeError::CatalogOwnerPoisoned)?;
-        drop(guard);
-        Ok(())
+        operations.backend_pid().map_err(Into::into)
+    }
+
+    #[doc(hidden)]
+    pub fn sessions_backend_pid(&self) -> Result<i32, RuntimeError> {
+        let sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| RuntimeError::CatalogOwnerPoisoned)?;
+        sessions.backend_pid().map_err(RuntimeError::SessionCatalog)
+    }
+
+    #[doc(hidden)]
+    pub fn profiles_backend_pid(&self) -> Result<i32, RuntimeError> {
+        let profiles = self
+            .profiles
+            .lock()
+            .map_err(|_| RuntimeError::CatalogOwnerPoisoned)?;
+        profiles.backend_pid().map_err(Into::into)
     }
 
     /// Read one Workspace approval policy from Orchestration authority.

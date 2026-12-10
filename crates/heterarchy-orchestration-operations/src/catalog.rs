@@ -33,7 +33,7 @@ pub(crate) const VERSION: i64 = OPERATIONS_SCHEMA_VERSION;
 use sql::{
     ADVISORY_LOCK_SQL, COUNT_OPS_SCHEMA_OBJECTS_SQL, EXISTS_ACTIVE_WORKSPACE_IMPORT_SQL,
     IDENTITY_SQL, IMPORT_INDEX_SQL, IMPORTS_SQL, INSERT_CATALOG_IDENTITY_SQL, INSERT_IMPORT_SQL,
-    LIST_OPS_SCHEMA_OBJECTS_SQL, PAGES_SQL, SCHEMA_MIGRATIONS_EXISTS_SQL,
+    LIST_OPS_SCHEMA_OBJECTS_SQL, PAGES_SQL, PROBE_CATALOG_SQL, SCHEMA_MIGRATIONS_EXISTS_SQL,
     SCHEMA_MIGRATIONS_TABLE_SQL, SELECT_CATALOG_DESTINATION_SQL, SELECT_IMPORT_PROGRESS_SQL,
     SELECT_SCHEMA_VERSION_SQL, SELECT_VERIFIED_IMPORT_MIGRATION_SQL, UPSERT_SCHEMA_VERSION_SQL,
 };
@@ -255,9 +255,11 @@ impl OperationsCatalog {
             };
         };
         let url = schema.database_url().to_owned();
-        let connection =
-            Connection::open_postgres_with_keepalive(&url, "pg-operations-ro", Some(schema))?;
-        connection.execute_batch_raw("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")?;
+        let connection = Connection::open_postgres_read_only_with_keepalive(
+            &url,
+            "pg-operations-ro",
+            Some(schema),
+        )?;
         validate_existing_postgres_read_only(&connection, destination)?;
         Ok(Self {
             connection,
@@ -268,6 +270,28 @@ impl OperationsCatalog {
     #[must_use]
     pub const fn destination_id(&self) -> Uuid {
         self.destination
+    }
+
+    /// Perform a lightweight `SELECT 1` database round-trip proving this
+    /// operations catalog's PostgreSQL worker is live.
+    ///
+    /// # Errors
+    /// Returns storage or transport errors when the catalog worker cannot
+    /// execute a query.
+    pub fn probe(&self) -> Result<(), OperationsError> {
+        let value: i64 = self
+            .connection
+            .query_row_raw(PROBE_CATALOG_SQL, [], |row| row.get(0))?;
+        if value == 1 {
+            Ok(())
+        } else {
+            Err(OperationsError::Conflict("catalog probe"))
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn backend_pid(&self) -> Result<i32, OperationsError> {
+        self.connection.backend_pid().map_err(Into::into)
     }
 
     /// Returns whether agent-initiated recall elections are currently admitted (`INV-R5`).

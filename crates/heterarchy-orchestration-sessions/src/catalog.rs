@@ -20,16 +20,18 @@ use postgres::GenericClient;
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::pg_worker::{PgWorker, PgWorkerError, is_unique_violation};
+use crate::pg_worker::{
+    PgCatalogError, PgWorker, PgWorkerError, detail_has_fatal_sqlstate, is_unique_violation,
+};
 
 mod sql;
 use sql::{
     ADVISORY_LOCK_SQL, AGENT_SESSIONS_INDEX_SQL, AGENT_SESSIONS_TABLE_EXISTS_SQL,
     AGENT_SESSIONS_TABLE_SQL, CLOSE_SESSION_SQL, INSERT_SESSION_SQL, LOAD_SESSION_FOR_UPDATE_SQL,
-    LOAD_SESSION_SQL, MIGRATE_V1_TO_V2_SQL, SCHEMA_MIGRATIONS_EXISTS_SQL,
-    SCHEMA_MIGRATIONS_TABLE_SQL, SELECT_SCHEMA_VERSION_SQL,
-    SELECT_SESSION_ID_BY_REQUEST_ANY_PRINCIPAL_SQL, SELECT_SESSION_ID_BY_REQUEST_SQL,
-    UPSERT_SCHEMA_VERSION_SQL,
+    LOAD_SESSION_SQL, MIGRATE_V1_TO_V2_SQL, PROBE_SESSION_CATALOG_SQL,
+    SCHEMA_MIGRATIONS_EXISTS_SQL, SCHEMA_MIGRATIONS_TABLE_SQL, SELECT_BACKEND_PID_SQL,
+    SELECT_SCHEMA_VERSION_SQL, SELECT_SESSION_ID_BY_REQUEST_ANY_PRINCIPAL_SQL,
+    SELECT_SESSION_ID_BY_REQUEST_SQL, UPSERT_SCHEMA_VERSION_SQL,
 };
 
 /// Advisory lock / application identifier for the logical Agent session catalog.
@@ -42,7 +44,7 @@ const UUID_BYTES: usize = 16;
 
 /// PostgreSQL-backed app-global logical Agent session catalog.
 pub struct AgentSessionCatalog {
-    worker: PgWorker,
+    worker: PgWorker<AgentSessionCatalogError>,
 }
 
 impl fmt::Debug for AgentSessionCatalog {
@@ -61,8 +63,7 @@ impl AgentSessionCatalog {
     /// Rejects invalid connection URLs, connectivity failures, or incompatible
     /// schema versions.
     pub fn open(database_url: &str) -> Result<Self, AgentSessionCatalogError> {
-        let worker = PgWorker::connect(database_url, "pg-agent-sessions")?;
-        worker.exec(initialize_or_validate)?;
+        let worker = PgWorker::connect(database_url, "pg-agent-sessions", initialize_or_validate)?;
         Ok(Self { worker })
     }
 
@@ -74,12 +75,13 @@ impl AgentSessionCatalog {
     /// Rejects invalid URLs, connectivity errors, damaged schemas, or
     /// unsupported schema versions.
     pub fn open_existing(database_url: &str) -> Result<Option<Self>, AgentSessionCatalogError> {
-        let worker = PgWorker::connect(database_url, "pg-agent-sessions-ro")?;
-        let initialized = worker.exec(validate_existing_without_init)?;
-        if !initialized {
-            return Ok(None);
-        }
-        Ok(Some(Self { worker }))
+        let worker = PgWorker::connect_optional(
+            database_url,
+            "pg-agent-sessions-ro",
+            validate_existing_without_init,
+            || AgentSessionCatalogError::Schema("agent_sessions"),
+        )?;
+        Ok(worker.map(|worker| Self { worker }))
     }
 
     /// Alias preserved for read-only callers validating an existing catalog
@@ -330,6 +332,47 @@ impl AgentSessionCatalog {
                 ))
             })?;
             Ok(closed)
+        })
+    }
+
+    /// Perform a lightweight `SELECT 1` database round-trip proving this
+    /// session catalog's PostgreSQL worker is live.
+    ///
+    /// # Errors
+    /// Returns PostgreSQL transport or query errors.
+    pub fn probe(&self) -> Result<(), AgentSessionCatalogError> {
+        self.worker.exec(|client| {
+            let row = client
+                .query_one(PROBE_SESSION_CATALOG_SQL, &[])
+                .map_err(|error| {
+                    AgentSessionCatalogError::Postgres(crate::pg_worker::redact_pg_error(
+                        "session catalog probe",
+                        &error,
+                    ))
+                })?;
+            let value: i32 = row.get(0);
+            if value == 1 {
+                Ok(())
+            } else {
+                Err(AgentSessionCatalogError::Postgres(
+                    "session catalog probe returned unexpected value".to_owned(),
+                ))
+            }
+        })
+    }
+
+    #[doc(hidden)]
+    pub fn backend_pid(&self) -> Result<i32, AgentSessionCatalogError> {
+        self.worker.exec(|client| {
+            let row = client
+                .query_one(SELECT_BACKEND_PID_SQL, &[])
+                .map_err(|error| {
+                    AgentSessionCatalogError::Postgres(crate::pg_worker::redact_pg_error(
+                        "session catalog backend_pid",
+                        &error,
+                    ))
+                })?;
+            Ok(row.get(0))
         })
     }
 }
@@ -780,6 +823,12 @@ impl From<PgWorkerError> for AgentSessionCatalogError {
     }
 }
 
+impl PgCatalogError for AgentSessionCatalogError {
+    fn is_connection_fatal(&self) -> bool {
+        matches!(self, Self::Postgres(detail) if detail_has_fatal_sqlstate(detail))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error;
@@ -1043,7 +1092,7 @@ mod tests {
             reopened.resolve(opened.session().id(), owner)?,
             Some(opened.session().clone())
         );
-        let pins_exist: bool = reopened.worker.exec(|client| -> Result<bool, AgentSessionCatalogError> {
+        let pins_exist: bool = reopened.worker.exec(|client| {
             Ok(client
                 .query_one(
                     "SELECT to_regclass(format('%I.home_acceptance_session_pins', current_schema())) IS NOT NULL",
@@ -1068,6 +1117,86 @@ mod tests {
             AgentSessionCatalog::open_existing(schema.database_url()),
             Err(AgentSessionCatalogError::Schema(_))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn postgres_session_and_profile_workers_fail_first_command_after_termination_and_reconnect()
+    -> Result<(), Box<dyn Error>> {
+        use crate::{
+            AgentProfileCatalog, AgentProfileCreationOrigin, AgentProfileError, AgentProfileId,
+            CreateAgentProfile,
+        };
+
+        let schema = TestPostgresSchema::create()?;
+        let owner = token_principal(90);
+        let mut sessions = AgentSessionCatalog::open(schema.database_url())?;
+        let opened = sessions
+            .open_session(&command(91, 92, owner, 100)?)?
+            .into_session();
+        sessions.probe()?;
+
+        let s_pid1 = sessions.backend_pid()?;
+        assert!(s_pid1 > 0);
+        assert!(schema.terminate_backend_pid(s_pid1)?);
+
+        // First command after termination fails without silent retry.
+        assert!(matches!(
+            sessions.resolve(opened.id(), owner),
+            Err(AgentSessionCatalogError::Postgres(_))
+        ));
+        // Second command reconnects with schema validation + search_path restored.
+        assert_eq!(sessions.resolve(opened.id(), owner)?, Some(opened.clone()));
+        sessions.probe()?;
+        let s_pid2 = sessions.backend_pid()?;
+        assert!(s_pid2 > 0 && s_pid2 != s_pid1);
+
+        // Read-only existing session catalog also reconnects and re-runs validate_existing_without_init.
+        let sessions_ro = AgentSessionCatalog::open_existing(schema.database_url())?
+            .ok_or("expected existing session catalog")?;
+        let ro_pid1 = sessions_ro.backend_pid()?;
+        assert!(ro_pid1 > 0);
+        assert!(schema.terminate_backend_pid(ro_pid1)?);
+        assert!(matches!(
+            sessions_ro.probe(),
+            Err(AgentSessionCatalogError::Postgres(_))
+        ));
+        sessions_ro.probe()?;
+        assert_eq!(
+            sessions_ro.resolve(opened.id(), owner)?,
+            Some(opened.clone())
+        );
+
+        // AgentProfileCatalog shares PgWorker and re-runs initialize_or_validate on reconnect.
+        let mut profiles = AgentProfileCatalog::open(schema.database_url())?;
+        let profile_id = AgentProfileId::from_uuid(Uuid::from_u128(0xABCD_0001))?;
+        let created = profiles.create_profile(&CreateAgentProfile::new(
+            profile_id,
+            Uuid::from_u128(0xABCD_0002),
+            "luna-reconnect".to_owned(),
+            "Luna Reconnect".to_owned(),
+            Some("gpt-6-luna".to_owned()),
+            Some("max".to_owned()),
+            vec!["rust".to_owned()],
+            AgentProfileCreationOrigin::UserManual,
+            TimestampMillis::new(200)?,
+        )?)?;
+        profiles.probe()?;
+
+        let p_pid1 = profiles.backend_pid()?;
+        assert!(p_pid1 > 0);
+        assert!(schema.terminate_backend_pid(p_pid1)?);
+        assert!(matches!(
+            profiles.resolve(profile_id),
+            Err(AgentProfileError::Postgres(_))
+        ));
+        assert_eq!(
+            profiles.resolve(profile_id)?,
+            Some(created.profile().clone())
+        );
+        profiles.probe()?;
+        let p_pid2 = profiles.backend_pid()?;
+        assert!(p_pid2 > 0 && p_pid2 != p_pid1);
         Ok(())
     }
 }

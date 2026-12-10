@@ -126,6 +126,8 @@ pub(super) const SELECT_CATALOG_DESTINATION_SQL: &str = StaticSql::dml(
 )
 .as_str();
 
+pub(super) const PROBE_CATALOG_SQL: &str = StaticSql::dml("SELECT 1::bigint").as_str();
+
 pub(super) const INSERT_CATALOG_IDENTITY_SQL: &str =
     StaticSql::dml("INSERT INTO ops_catalog_identity(singleton,destination_id) VALUES(1,?1)")
         .as_str();

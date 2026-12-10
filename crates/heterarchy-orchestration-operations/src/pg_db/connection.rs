@@ -14,7 +14,7 @@ use crate::pg_db::error::Error;
 use crate::pg_db::registry::{create_ephemeral_schema, get_or_create_schema_for_path};
 use crate::pg_db::translate::{translate_batch, translate_statement};
 use crate::pg_db::value::{Params, PgParam, Row, bind_params_for_statement};
-use crate::pg_db::worker::PgWorker;
+use crate::pg_db::worker::{BeginWriteLock, PgWorker};
 
 /// Transaction concurrency behavior mirroring SQLite's deferred vs immediate
 /// writer serialization semantics.
@@ -49,7 +49,7 @@ impl Connection {
     /// Rejects invalid URLs or PostgreSQL connection failures without echoing
     /// credentials.
     pub fn open_postgres(database_url: &str) -> Result<Self, Error> {
-        Self::open_postgres_named(database_url, "pg-operations", None)
+        Self::open_postgres_named(database_url, "pg-operations", false, None)
     }
 
     /// Open a read-only PostgreSQL session (`default_transaction_read_only = on`).
@@ -57,14 +57,7 @@ impl Connection {
     /// # Errors
     /// Rejects invalid URLs, connection failures, or session configuration errors.
     pub fn open_postgres_read_only(database_url: &str) -> Result<Self, Error> {
-        let conn = Self::open_postgres_named(database_url, "pg-operations-ro", None)?;
-        conn.worker.exec(|state| {
-            state
-                .client
-                .batch_execute("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")
-                .map_err(|error| Error::from_pg("set read only", &error))
-        })?;
-        Ok(conn)
+        Self::open_postgres_named(database_url, "pg-operations-ro", true, None)
     }
 
     pub(crate) fn open_postgres_with_keepalive(
@@ -72,15 +65,24 @@ impl Connection {
         thread_name: &str,
         keepalive: Option<Arc<TestPostgresSchema>>,
     ) -> Result<Self, Error> {
-        Self::open_postgres_named(database_url, thread_name, keepalive)
+        Self::open_postgres_named(database_url, thread_name, false, keepalive)
+    }
+
+    pub(crate) fn open_postgres_read_only_with_keepalive(
+        database_url: &str,
+        thread_name: &str,
+        keepalive: Option<Arc<TestPostgresSchema>>,
+    ) -> Result<Self, Error> {
+        Self::open_postgres_named(database_url, thread_name, true, keepalive)
     }
 
     fn open_postgres_named(
         database_url: &str,
         thread_name: &str,
+        read_only: bool,
         keepalive: Option<Arc<TestPostgresSchema>>,
     ) -> Result<Self, Error> {
-        let worker = PgWorker::connect(database_url, thread_name)?;
+        let worker = PgWorker::connect(database_url, thread_name, read_only)?;
         Ok(Self {
             worker,
             in_transaction: AtomicBool::new(false),
@@ -99,7 +101,7 @@ impl Connection {
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, Error> {
         let schema = get_or_create_schema_for_path(path.as_ref())?;
         let url = schema.database_url().to_owned();
-        Self::open_postgres_named(&url, "pg-operations-test", Some(schema))
+        Self::open_postgres_named(&url, "pg-operations-test", false, Some(schema))
     }
 
     /// Open a fresh ephemeral PostgreSQL test schema (used by unit tests
@@ -110,7 +112,7 @@ impl Connection {
     pub fn open_in_memory() -> Result<Self, Error> {
         let schema = create_ephemeral_schema()?;
         let url = schema.database_url().to_owned();
-        Self::open_postgres_named(&url, "pg-operations-mem", Some(schema))
+        Self::open_postgres_named(&url, "pg-operations-mem", false, Some(schema))
     }
 
     /// Connection-scoped `INV-R5` recall runtime admission flag. Resets to
@@ -157,13 +159,7 @@ impl Connection {
     /// Returns PostgreSQL session configuration failures.
     pub fn busy_timeout(&self, timeout: Duration) -> Result<(), Error> {
         let ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
-        let stmt = format!("SET lock_timeout = '{ms}ms'");
-        self.worker.exec(move |state| {
-            state
-                .client
-                .batch_execute(&stmt)
-                .map_err(|error| Error::from_pg("set lock_timeout", &error))
-        })
+        self.worker.exec(move |state| state.set_lock_timeout_ms(ms))
     }
 
     /// Begin a deferred transaction (`BEGIN`).
@@ -195,37 +191,26 @@ impl Connection {
 
     fn begin_transaction(&self, behavior: TransactionBehavior) -> Result<Transaction<'_>, Error> {
         let handler = self.busy_handler.lock().ok().and_then(|guard| *guard);
-        self.worker.exec(move |state| {
-            state
-                .client
-                .batch_execute("BEGIN")
-                .map_err(|error| Error::from_pg("begin", &error))?;
-            if matches!(
-                behavior,
-                TransactionBehavior::Immediate | TransactionBehavior::Exclusive
-            ) {
-                let lock_result = if let Some(callback) = handler {
-                    acquire_write_lock_with_handler(&mut state.client, callback)
-                } else {
-                    state
-                        .client
-                        .batch_execute(
-                            "SELECT pg_advisory_xact_lock(hashtextextended(current_schema() || ':ops_write', 0))",
-                        )
-                        .map_err(|error| Error::from_pg("write lock", &error))
-                };
-                if let Err(error) = lock_result {
-                    let _ = state.client.batch_execute("ROLLBACK");
-                    return Err(error);
-                }
+        let write_lock = match (behavior, handler) {
+            (TransactionBehavior::Deferred, _) => BeginWriteLock::None,
+            (TransactionBehavior::Immediate | TransactionBehavior::Exclusive, Some(callback)) => {
+                BeginWriteLock::WithHandler(callback)
             }
-            Ok(())
-        })?;
+            (TransactionBehavior::Immediate | TransactionBehavior::Exclusive, None) => {
+                BeginWriteLock::Blocking
+            }
+        };
+        self.worker.exec(move |state| state.begin_tx(write_lock))?;
         self.in_transaction.store(true, Ordering::Release);
         Ok(Transaction {
             conn: self,
             committed: false,
         })
+    }
+
+    #[doc(hidden)]
+    pub fn backend_pid(&self) -> Result<i32, Error> {
+        self.query_row_raw("SELECT pg_backend_pid()", [], |row| row.get(0))
     }
 
     /// Execute raw PostgreSQL SQL directly without SQLite translation (used for
@@ -247,10 +232,7 @@ impl Connection {
         let owned_sql = sql.to_owned();
         self.worker.exec(move |state| {
             state.clear_cache();
-            state
-                .client
-                .batch_execute(&owned_sql)
-                .map_err(|error| Error::from_pg("batch_execute_raw", &error))
+            state.batch_execute("batch_execute_raw", &owned_sql)
         })
     }
 
@@ -310,10 +292,7 @@ impl Connection {
         self.worker.exec(move |state| {
             state.clear_cache();
             for stmt in statements {
-                state
-                    .client
-                    .batch_execute(&stmt)
-                    .map_err(|error| Error::from_pg("batch_execute", &error))?;
+                state.batch_execute("batch_execute", &stmt)?;
             }
             Ok(())
         })
@@ -482,11 +461,7 @@ impl Connection {
             let stmt = state.prepare_cached(&sql, &params)?;
             let bound = bind_params_for_statement(stmt.params(), &params)?;
             let refs: Vec<&(dyn ToSql + Sync)> = bound.iter().map(Box::as_ref).collect();
-            let modified = state
-                .client
-                .execute(&stmt, &refs)
-                .map_err(|error| Error::from_pg("execute", &error))?;
-            Ok(modified)
+            state.execute_statement(&stmt, &refs)
         })?;
         self.total_changes.fetch_add(modified, Ordering::AcqRel);
         usize::try_from(modified).map_err(|_| Error::Worker("row count overflow".to_owned()))
@@ -515,10 +490,7 @@ impl Connection {
             let stmt = state.prepare_cached(&sql, &params)?;
             let bound = bind_params_for_statement(stmt.params(), &params)?;
             let refs: Vec<&(dyn ToSql + Sync)> = bound.iter().map(Box::as_ref).collect();
-            let pg_rows = state
-                .client
-                .query(&stmt, &refs)
-                .map_err(|error| Error::from_pg("query", &error))?;
+            let pg_rows = state.query_statement(&stmt, &refs)?;
             let mut rows = Vec::with_capacity(pg_rows.len());
             for pg_row in &pg_rows {
                 rows.push(Row::from_pg_row(pg_row)?);
@@ -544,12 +516,9 @@ impl Transaction<'_> {
     pub fn commit(mut self) -> Result<(), Error> {
         self.committed = true;
         self.conn.in_transaction.store(false, Ordering::Release);
-        self.conn.worker.exec(|state| {
-            state
-                .client
-                .batch_execute("COMMIT")
-                .map_err(|error| Error::from_pg("commit", &error))
-        })
+        self.conn
+            .worker
+            .exec(super::worker::PgWorkerState::commit_tx)
     }
 
     /// Explicitly roll back this transaction (`ROLLBACK`).
@@ -559,12 +528,9 @@ impl Transaction<'_> {
     pub fn rollback(mut self) -> Result<(), Error> {
         self.committed = true;
         self.conn.in_transaction.store(false, Ordering::Release);
-        self.conn.worker.exec(|state| {
-            state
-                .client
-                .batch_execute("ROLLBACK")
-                .map_err(|error| Error::from_pg("rollback", &error))
-        })
+        self.conn
+            .worker
+            .exec(super::worker::PgWorkerState::rollback_tx)
     }
 }
 
@@ -580,12 +546,10 @@ impl Drop for Transaction<'_> {
     fn drop(&mut self) {
         if !self.committed {
             self.conn.in_transaction.store(false, Ordering::Release);
-            let _ = self.conn.worker.exec(|state| {
-                state
-                    .client
-                    .batch_execute("ROLLBACK")
-                    .map_err(|error| Error::from_pg("rollback", &error))
-            });
+            let _ = self
+                .conn
+                .worker
+                .exec(super::worker::PgWorkerState::rollback_tx);
         }
     }
 }
@@ -709,26 +673,165 @@ where
     }
 }
 
-fn acquire_write_lock_with_handler(
-    client: &mut postgres::Client,
-    callback: fn(i32) -> bool,
-) -> Result<(), Error> {
-    let mut attempts: i32 = 0;
-    loop {
-        let acquired: bool = client
-            .query_one(
-                "SELECT pg_try_advisory_xact_lock(hashtextextended(current_schema() || ':ops_write', 0))",
-                &[],
-            )
-            .map_err(|error| Error::from_pg("try write lock", &error))?
-            .get(0);
-        if acquired {
-            return Ok(());
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pg_db::params;
+
+    #[test]
+    fn worker_reconnects_after_termination_restoring_session_state_and_fencing_mid_tx_disconnect()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let schema = TestPostgresSchema::create()?;
+        let mut conn = Connection::open_postgres(schema.database_url())?;
+        conn.busy_timeout(Duration::from_millis(3456))?;
+        conn.execute_batch(
+            "CREATE TABLE reconnect_items (id INTEGER PRIMARY KEY, label TEXT NOT NULL);",
+        )?;
+        conn.execute(
+            "INSERT INTO reconnect_items(id, label) VALUES (?1, ?2)",
+            params![1_i64, "initial"],
+        )?;
+        // Prime the prepared-statement cache with a parameterized read before termination.
+        let before: String = conn.query_row(
+            "SELECT label FROM reconnect_items WHERE id = ?1",
+            [1_i64],
+            |row| row.get(0),
+        )?;
+        assert_eq!(before, "initial");
+
+        let pid1 = conn.backend_pid()?;
+        assert!(pid1 > 0);
+        assert!(schema.terminate_backend_pid(pid1)?);
+
+        // First command after termination (using the cached prepared statement) MUST fail (no retry).
+        let first_after_kill: Result<String, Error> = conn.query_row(
+            "SELECT label FROM reconnect_items WHERE id = ?1",
+            [1_i64],
+            |row| row.get(0),
+        );
+        assert!(first_after_kill.is_err());
+
+        // Second command reconnects, clears stale Statement cache, re-prepares, and restores session settings.
+        let after_reconnect: String = conn.query_row(
+            "SELECT label FROM reconnect_items WHERE id = ?1",
+            [1_i64],
+            |row| row.get(0),
+        )?;
+        assert_eq!(after_reconnect, "initial");
+        // Reuse the newly cached prepared statement on the reconnected client.
+        let cached_again: String = conn.query_row(
+            "SELECT label FROM reconnect_items WHERE id = ?1",
+            [1_i64],
+            |row| row.get(0),
+        )?;
+        assert_eq!(cached_again, "initial");
+
+        let pid2 = conn.backend_pid()?;
+        assert!(pid2 > 0 && pid2 != pid1);
+        let parallel_workers: String =
+            conn.query_row_raw("SHOW max_parallel_workers_per_gather", [], |row| row.get(0))?;
+        assert_eq!(parallel_workers, "0");
+        let lock_timeout: String = conn.query_row_raw("SHOW lock_timeout", [], |row| row.get(0))?;
+        assert_eq!(lock_timeout, "3456ms");
+        let current_schema: String =
+            conn.query_row_raw("SELECT current_schema()", [], |row| row.get(0))?;
+        assert_eq!(current_schema, schema.schema_name());
+
+        assert_read_only_reconnect(&schema)?;
+        assert_mid_tx_disconnect_fences_commits(&mut conn, &schema)?;
+        Ok(())
+    }
+
+    fn assert_read_only_reconnect(
+        schema: &TestPostgresSchema,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let ro_conn = Connection::open_postgres_read_only(schema.database_url())?;
+        let ro_pid1 = ro_conn.backend_pid()?;
+        assert!(ro_pid1 > 0);
+        assert!(schema.terminate_backend_pid(ro_pid1)?);
+        let ro_first: Result<String, Error> = ro_conn.query_row(
+            "SELECT label FROM reconnect_items WHERE id = ?1",
+            [1_i64],
+            |row| row.get(0),
+        );
+        assert!(ro_first.is_err());
+        let ro_label: String = ro_conn.query_row(
+            "SELECT label FROM reconnect_items WHERE id = ?1",
+            [1_i64],
+            |row| row.get(0),
+        )?;
+        assert_eq!(ro_label, "initial");
+        let ro_mode: String =
+            ro_conn.query_row_raw("SHOW default_transaction_read_only", [], |row| row.get(0))?;
+        assert_eq!(ro_mode, "on");
+        assert!(
+            ro_conn
+                .execute(
+                    "INSERT INTO reconnect_items(id, label) VALUES (?1, ?2)",
+                    params![99_i64, "forbidden-ro-write"],
+                )
+                .is_err()
+        );
+        Ok(())
+    }
+
+    fn assert_mid_tx_disconnect_fences_commits(
+        conn: &mut Connection,
+        schema: &TestPostgresSchema,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        // 1. Mid-tx disconnect fails subsequent statements AND commit without auto-committing.
+        {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "INSERT INTO reconnect_items(id, label) VALUES (?1, ?2)",
+                params![2_i64, "uncommitted-before-kill"],
+            )?;
+            let tx_pid = tx.backend_pid()?;
+            assert!(tx_pid > 0);
+            assert!(schema.terminate_backend_pid(tx_pid)?);
+
+            let stmt_a = tx.execute(
+                "INSERT INTO reconnect_items(id, label) VALUES (?1, ?2)",
+                params![3_i64, "mid-tx-after-kill-a"],
+            );
+            assert!(stmt_a.is_err());
+
+            // Statement B on the same broken transaction MUST NOT reconnect or auto-commit!
+            let stmt_b = tx.execute(
+                "INSERT INTO reconnect_items(id, label) VALUES (?1, ?2)",
+                params![4_i64, "mid-tx-after-kill-b"],
+            );
+            assert!(stmt_b.is_err());
+
+            assert!(tx.commit().is_err());
         }
-        if !callback(attempts) {
-            return Err(Error::Worker("write lock busy handler aborted".to_owned()));
+
+        // 2. `Drop for Transaction` after mid-tx disconnect clears tx_active without
+        //    reconnecting in Drop, allowing the next top-level command to reconnect cleanly.
+        {
+            let tx2 = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx2.execute(
+                "INSERT INTO reconnect_items(id, label) VALUES (?1, ?2)",
+                params![5_i64, "uncommitted-drop-path"],
+            )?;
+            let tx2_pid = tx2.backend_pid()?;
+            assert!(tx2_pid > 0);
+            assert!(schema.terminate_backend_pid(tx2_pid)?);
+            assert!(
+                tx2.execute(
+                    "INSERT INTO reconnect_items(id, label) VALUES (?1, ?2)",
+                    params![6_i64, "after-kill-drop-path"],
+                )
+                .is_err()
+            );
         }
-        attempts = attempts.saturating_add(1);
-        std::thread::sleep(Duration::from_millis(1));
+
+        let surviving_count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM reconnect_items", [], |row| row.get(0))?;
+        assert_eq!(surviving_count, 1);
+        let lock_timeout_after_tx: String =
+            conn.query_row_raw("SHOW lock_timeout", [], |row| row.get(0))?;
+        assert_eq!(lock_timeout_after_tx, "3456ms");
+        Ok(())
     }
 }

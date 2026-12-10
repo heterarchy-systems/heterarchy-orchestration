@@ -28,8 +28,8 @@ mod sql;
 use self::sql::{
     COUNT_TOKENS_SQL, DELETE_TOKEN_SQL, FIND_ACTIVE_BY_DIGEST_SQL, INSERT_MIGRATION_VERSION_SQL,
     INSERT_TOKEN_SQL, LIST_TOKEN_IDS_SQL, LOAD_TOKEN_SQL, SCHEMA_MIGRATIONS_TABLE_SQL,
-    SELECT_MIGRATION_VERSION_SQL, TABLE_EXISTS_SQL, TOKENS_INDEX_SQL, TOKENS_TABLE_SQL,
-    UPDATE_TERMINAL_TOKEN_SQL,
+    SELECT_BACKEND_PID_SQL, SELECT_MIGRATION_VERSION_SQL, TABLE_EXISTS_SQL, TOKENS_INDEX_SQL,
+    TOKENS_TABLE_SQL, UPDATE_TERMINAL_TOKEN_SQL,
 };
 
 /// Maximum number of token metadata records returned by a single bounded list query.
@@ -147,6 +147,9 @@ enum PgTokenCommand {
     },
     Count {
         reply: SyncSender<Result<usize, McpTokenCatalogError>>,
+    },
+    BackendPid {
+        reply: SyncSender<Result<i32, McpTokenCatalogError>>,
     },
     Delete {
         id: McpTokenId,
@@ -326,6 +329,11 @@ impl McpTokenCatalog {
         self.call(|reply| PgTokenCommand::Count { reply })
     }
 
+    #[doc(hidden)]
+    pub fn backend_pid(&self) -> Result<i32, McpTokenCatalogError> {
+        self.call(|reply| PgTokenCommand::BackendPid { reply })
+    }
+
     /// Permanently delete one token under its exact expected revision.
     ///
     /// # Errors
@@ -387,27 +395,34 @@ impl McpTokenCatalog {
     }
 }
 
+fn connect_and_initialize(
+    config: &Config,
+    mode: OpenMode,
+) -> Result<Option<Client>, McpTokenCatalogError> {
+    let mut client = config
+        .connect(NoTls)
+        .map_err(|error| pg_error("connect", &error))?;
+    if initialize_or_validate(&mut client, mode)? {
+        Ok(Some(client))
+    } else {
+        Ok(None)
+    }
+}
+
 fn run_worker(
     config: &Config,
     mode: OpenMode,
     init_tx: &SyncSender<Result<bool, McpTokenCatalogError>>,
     cmd_rx: &mpsc::Receiver<PgTokenCommand>,
 ) {
-    let mut client = match config.connect(NoTls) {
-        Ok(client) => client,
-        Err(error) => {
-            let _ = init_tx.send(Err(pg_error("connect", &error)));
-            return;
-        }
-    };
-
-    match initialize_or_validate(&mut client, mode) {
-        Ok(true) => {
+    let mut client = match connect_and_initialize(config, mode) {
+        Ok(Some(client)) => {
             if init_tx.send(Ok(true)).is_err() {
                 return;
             }
+            Some(client)
         }
-        Ok(false) => {
+        Ok(None) => {
             let _ = init_tx.send(Ok(false));
             return;
         }
@@ -415,10 +430,30 @@ fn run_worker(
             let _ = init_tx.send(Err(error));
             return;
         }
-    }
+    };
 
     while let Ok(command) = cmd_rx.recv() {
-        handle_command(&mut client, command);
+        if client.as_ref().is_none_or(Client::is_closed) {
+            client = None;
+            match connect_and_initialize(config, mode) {
+                Ok(Some(reconnected)) => {
+                    client = Some(reconnected);
+                }
+                Ok(None) => {
+                    reply_command_error(command, McpTokenCatalogError::Schema("mcp_tokens"));
+                    continue;
+                }
+                Err(error) => {
+                    reply_command_error(command, error);
+                    continue;
+                }
+            }
+        }
+        if let Some(ref mut active_client) = client
+            && handle_command(active_client, command)
+        {
+            client = None;
+        }
     }
 }
 
@@ -494,29 +529,89 @@ fn initialize_or_validate(
     }
 }
 
-fn handle_command(client: &mut Client, command: PgTokenCommand) {
+fn reply_command_error(command: PgTokenCommand, error: McpTokenCatalogError) {
     match command {
-        PgTokenCommand::Issue { token, reply } => {
-            let _ = reply.send(exec_issue(client, &token));
+        PgTokenCommand::Issue { reply, .. } | PgTokenCommand::Delete { reply, .. } => {
+            let _ = reply.send(Err(error));
         }
-        PgTokenCommand::Get { id, reply } => {
-            let _ = reply.send(exec_get(client, id));
+        PgTokenCommand::Get { reply, .. } | PgTokenCommand::FindActiveByDigest { reply, .. } => {
+            let _ = reply.send(Err(error));
         }
-        PgTokenCommand::FindActiveByDigest { digest, reply } => {
-            let _ = reply.send(exec_find_active_by_digest(client, digest));
-        }
-        PgTokenCommand::List { limit, reply } => {
-            let _ = reply.send(exec_list(client, limit));
+        PgTokenCommand::List { reply, .. } => {
+            let _ = reply.send(Err(error));
         }
         PgTokenCommand::Count { reply } => {
-            let _ = reply.send(exec_count(client));
+            let _ = reply.send(Err(error));
+        }
+        PgTokenCommand::BackendPid { reply } => {
+            let _ = reply.send(Err(error));
+        }
+        PgTokenCommand::Revoke { reply, .. } => {
+            let _ = reply.send(Err(error));
+        }
+        PgTokenCommand::Rotate { reply, .. } => {
+            let _ = reply.send(Err(error));
+        }
+    }
+}
+
+fn is_connection_fatal_catalog_error(error: &McpTokenCatalogError) -> bool {
+    let McpTokenCatalogError::Postgres(detail) = error else {
+        return false;
+    };
+    ["(SQLSTATE 57P01)", "(SQLSTATE 57P02)", "(SQLSTATE 57P03)"]
+        .iter()
+        .any(|marker| detail.ends_with(marker))
+        || detail.contains("(SQLSTATE 08")
+}
+
+fn send_command_outcome<T>(
+    client: &Client,
+    reply: &SyncSender<Result<T, McpTokenCatalogError>>,
+    outcome: Result<T, McpTokenCatalogError>,
+) -> bool {
+    let should_drop = client.is_closed()
+        || outcome
+            .as_ref()
+            .err()
+            .is_some_and(is_connection_fatal_catalog_error);
+    let _ = reply.send(outcome);
+    should_drop
+}
+
+fn handle_command(client: &mut Client, command: PgTokenCommand) -> bool {
+    match command {
+        PgTokenCommand::Issue { token, reply } => {
+            let outcome = exec_issue(client, &token);
+            send_command_outcome(client, &reply, outcome)
+        }
+        PgTokenCommand::Get { id, reply } => {
+            let outcome = exec_get(client, id);
+            send_command_outcome(client, &reply, outcome)
+        }
+        PgTokenCommand::FindActiveByDigest { digest, reply } => {
+            let outcome = exec_find_active_by_digest(client, digest);
+            send_command_outcome(client, &reply, outcome)
+        }
+        PgTokenCommand::List { limit, reply } => {
+            let outcome = exec_list(client, limit);
+            send_command_outcome(client, &reply, outcome)
+        }
+        PgTokenCommand::Count { reply } => {
+            let outcome = exec_count(client);
+            send_command_outcome(client, &reply, outcome)
+        }
+        PgTokenCommand::BackendPid { reply } => {
+            let outcome = exec_backend_pid(client);
+            send_command_outcome(client, &reply, outcome)
         }
         PgTokenCommand::Delete {
             id,
             expected_revision,
             reply,
         } => {
-            let _ = reply.send(exec_delete(client, id, expected_revision));
+            let outcome = exec_delete(client, id, expected_revision);
+            send_command_outcome(client, &reply, outcome)
         }
         PgTokenCommand::Revoke {
             id,
@@ -524,7 +619,8 @@ fn handle_command(client: &mut Client, command: PgTokenCommand) {
             disabled_at,
             reply,
         } => {
-            let _ = reply.send(exec_revoke(client, id, expected_revision, disabled_at));
+            let outcome = exec_revoke(client, id, expected_revision, disabled_at);
+            send_command_outcome(client, &reply, outcome)
         }
         PgTokenCommand::Rotate {
             id,
@@ -533,13 +629,8 @@ fn handle_command(client: &mut Client, command: PgTokenCommand) {
             disabled_at,
             reply,
         } => {
-            let _ = reply.send(exec_rotate(
-                client,
-                id,
-                expected_revision,
-                &replacement,
-                disabled_at,
-            ));
+            let outcome = exec_rotate(client, id, expected_revision, &replacement, disabled_at);
+            send_command_outcome(client, &reply, outcome)
         }
     }
 }
@@ -607,6 +698,13 @@ fn exec_count(client: &mut Client) -> Result<usize, McpTokenCatalogError> {
         .map_err(|error| pg_error("count_tokens", &error))?;
     let count: i64 = row.get(0);
     usize::try_from(count).map_err(|_| McpTokenCatalogError::Integrity)
+}
+
+fn exec_backend_pid(client: &mut Client) -> Result<i32, McpTokenCatalogError> {
+    let row = client
+        .query_one(SELECT_BACKEND_PID_SQL, &[])
+        .map_err(|error| pg_error("backend_pid", &error))?;
+    Ok(row.get(0))
 }
 
 fn exec_delete(
@@ -993,6 +1091,69 @@ mod tests {
                 user_version: 99,
                 ..
             })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn postgres_worker_fails_first_command_after_backend_termination_and_reconnects_on_next()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let schema = TestPostgresSchema::create()?;
+        let mut pg = McpTokenCatalog::open(schema.url())?;
+        let token_uuid = Uuid::now_v7();
+        let token = RegisteredMcpToken::issue(
+            McpTokenId::from_uuid(token_uuid),
+            McpTokenLabel::new("reconnect-proof".to_owned())?,
+            McpTokenDigest::new(*blake3::hash(token_uuid.as_bytes()).as_bytes()),
+            TimestampMillis::new(2000)?,
+        )?;
+        pg.issue(&token)?;
+        assert_eq!(pg.count()?, 1);
+
+        let pid1 = pg.backend_pid()?;
+        assert!(pid1 > 0, "expected positive pg_backend_pid, got {pid1}");
+        assert!(schema.terminate_backend_pid(pid1)?);
+
+        // First command after termination must fail without automatic retry.
+        assert!(matches!(
+            pg.find_active_by_digest(token.digest()),
+            Err(McpTokenCatalogError::Postgres(_))
+        ));
+
+        // Second command reconnects with search_path + schema validation restored.
+        assert_eq!(pg.count()?, 1);
+        assert_eq!(
+            pg.find_active_by_digest(token.digest())?,
+            Some(token.clone())
+        );
+        let pid2 = pg.backend_pid()?;
+        assert!(pid2 > 0 && pid2 != pid1);
+        drop(pg);
+
+        // ExistingOnly mode reconnects when schema remains valid, and fails closed
+        // with Schema("mcp_tokens") while keeping the worker alive if dropped.
+        let existing = McpTokenCatalog::open_existing(schema.url())?
+            .ok_or("expected initialized existing catalog")?;
+        let ro_pid1 = existing.backend_pid()?;
+        assert!(ro_pid1 > 0);
+        assert!(schema.terminate_backend_pid(ro_pid1)?);
+        assert!(matches!(
+            existing.count(),
+            Err(McpTokenCatalogError::Postgres(_))
+        ));
+        assert_eq!(existing.count()?, 1);
+
+        let ro_pid2 = existing.backend_pid()?;
+        assert!(ro_pid2 > 0);
+        schema.exec_sql("DROP TABLE mcp_tokens")?;
+        assert!(schema.terminate_backend_pid(ro_pid2)?);
+        assert!(matches!(
+            existing.count(),
+            Err(McpTokenCatalogError::Postgres(_))
+        ));
+        assert!(matches!(
+            existing.count(),
+            Err(McpTokenCatalogError::Schema("mcp_tokens"))
         ));
         Ok(())
     }

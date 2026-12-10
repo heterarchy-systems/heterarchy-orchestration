@@ -139,6 +139,41 @@ impl TestPostgresSchema {
         run_pg_batch(&self.database_url, sql.to_owned())
     }
 
+    /// Terminate a single PostgreSQL backend PID obtained via
+    /// `SELECT pg_backend_pid()` on a worker connected to this test database.
+    ///
+    /// # Errors
+    /// Rejects non-positive PIDs or PostgreSQL connection/query failures.
+    pub fn terminate_backend_pid(&self, pid: i32) -> Result<bool, String> {
+        if pid <= 0 {
+            return Err(format!(
+                "refusing to terminate non-positive backend pid {pid}"
+            ));
+        }
+        let mut config =
+            parse_postgres_url(&self.database_url).map_err(|error| error.to_string())?;
+        config.connect_timeout(PG_TEST_CONNECT_TIMEOUT);
+        thread::Builder::new()
+            .name("test-pg-terminate-pid".to_owned())
+            .spawn(move || -> Result<bool, String> {
+                let mut client = config
+                    .connect(NoTls)
+                    .map_err(|error| redact_pg_error("terminate_backend connect", &error))?;
+                let row = client
+                    .query_one("SELECT pg_terminate_backend($1)", &[&pid])
+                    .map_err(|error| redact_pg_error("terminate_backend query", &error))?;
+                Ok(row.get(0))
+            })
+            .map_err(|error| {
+                format!(
+                    "failed to spawn test-pg-terminate-pid thread: {}",
+                    error.kind()
+                )
+            })?
+            .join()
+            .map_err(|_| "test-pg-terminate-pid thread panicked".to_owned())?
+    }
+
     /// Keep the schema alive after this guard drops (used by multi-process
     /// harnesses that pass the schema URL from a seed step to a serve step and
     /// drop the schema explicitly during teardown).

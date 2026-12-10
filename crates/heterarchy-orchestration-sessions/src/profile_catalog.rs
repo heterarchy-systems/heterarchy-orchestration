@@ -14,7 +14,7 @@ use postgres::GenericClient;
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::pg_worker::{PgWorker, PgWorkerError};
+use crate::pg_worker::{PgCatalogError, PgWorker, PgWorkerError, detail_has_fatal_sqlstate};
 
 mod configuration;
 mod execution_preference;
@@ -462,7 +462,7 @@ impl AgentProfileCreateOutcome {
 /// PostgreSQL-backed app-global Profile catalog. This type has no method that can
 /// create or mutate Workspace participation or Forge effect authority.
 pub struct AgentProfileCatalog {
-    worker: PgWorker,
+    worker: PgWorker<AgentProfileError>,
 }
 
 impl fmt::Debug for AgentProfileCatalog {
@@ -481,8 +481,7 @@ impl AgentProfileCatalog {
     /// Rejects invalid connection URLs, connectivity failures, damaged schemas,
     /// or unsupported schema versions.
     pub fn open(database_url: &str) -> Result<Self, AgentProfileError> {
-        let worker = PgWorker::connect(database_url, "pg-agent-profiles")?;
-        worker.exec(initialize_or_validate)?;
+        let worker = PgWorker::connect(database_url, "pg-agent-profiles", initialize_or_validate)?;
         Ok(Self { worker })
     }
 
@@ -936,6 +935,47 @@ impl AgentProfileCatalog {
                 links,
                 truncated: false,
             })
+        })
+    }
+
+    /// Perform a lightweight `SELECT 1` database round-trip proving this
+    /// profile catalog's PostgreSQL worker is live.
+    ///
+    /// # Errors
+    /// Returns PostgreSQL transport or query errors.
+    pub fn probe(&self) -> Result<(), AgentProfileError> {
+        self.worker.exec(|client| {
+            let row = client
+                .query_one(sql::PROBE_PROFILE_CATALOG_SQL, &[])
+                .map_err(|error| {
+                    AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                        "profile catalog probe",
+                        &error,
+                    ))
+                })?;
+            let value: i32 = row.get(0);
+            if value == 1 {
+                Ok(())
+            } else {
+                Err(AgentProfileError::Postgres(
+                    "profile catalog probe returned unexpected value".to_owned(),
+                ))
+            }
+        })
+    }
+
+    #[doc(hidden)]
+    pub fn backend_pid(&self) -> Result<i32, AgentProfileError> {
+        self.worker.exec(|client| {
+            let row = client
+                .query_one(sql::SELECT_BACKEND_PID_SQL, &[])
+                .map_err(|error| {
+                    AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                        "profile catalog backend_pid",
+                        &error,
+                    ))
+                })?;
+            Ok(row.get(0))
         })
     }
 }
@@ -2240,6 +2280,16 @@ impl From<PgWorkerError> for AgentProfileError {
             PgWorkerError::InvalidDatabaseUrl => Self::InvalidDatabaseUrl,
             other => Self::Postgres(other.to_string()),
         }
+    }
+}
+
+impl PgCatalogError for AgentProfileError {
+    fn is_connection_fatal(&self) -> bool {
+        matches!(
+            self,
+            Self::Postgres(detail) | Self::ProfileMutationCommitUnconfirmed { detail, .. }
+                if detail_has_fatal_sqlstate(detail)
+        )
     }
 }
 

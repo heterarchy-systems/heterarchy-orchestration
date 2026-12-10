@@ -527,6 +527,7 @@ fn attach_dag_run_snapshot_committed_hook(
 #[derive(Debug, Clone)]
 struct BackendState {
     runtime: Arc<OrchestrationRuntime>,
+    token_client: Option<heterarchy_orchestration_auth::McpTokenClient>,
     catalog_execution: CatalogExecution,
     realtime: Arc<RealtimeHub>,
     coordinator_authority: Option<coordinator_authority::CoordinatorAuthority>,
@@ -567,6 +568,7 @@ impl BackendState {
         let autonomy_outbox = runtime.autonomy_outbox_bridge();
         Self {
             runtime,
+            token_client: None,
             catalog_execution: CatalogExecution::new(),
             realtime,
             coordinator_authority: None,
@@ -587,6 +589,15 @@ impl BackendState {
     #[cfg(test)]
     pub(crate) fn with_discussion_harness_path(mut self, path: std::path::PathBuf) -> Self {
         self.discussion_harness_path = Some(path);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_token_client(
+        mut self,
+        token_client: heterarchy_orchestration_auth::McpTokenClient,
+    ) -> Self {
+        self.token_client = Some(token_client);
         self
     }
 
@@ -707,6 +718,34 @@ impl BackendState {
         F: FnOnce(&OrchestrationRuntime) -> Result<T, RuntimeError> + Send + 'static,
     {
         self.run_owned(self.catalog_job(operation)).await
+    }
+
+    async fn probe_readiness(&self) -> Result<(), ApiError> {
+        const READINESS_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+        let Some(token_client) = self.token_client.clone() else {
+            return Err(ApiError::Unavailable);
+        };
+        let runtime = Arc::clone(&self.runtime);
+        let execution = self.catalog_execution.clone();
+        let probe_job = async move {
+            let blocking = execution.execution_slot(CatalogLane::Control).await?;
+            tokio::task::spawn_blocking(move || {
+                let _blocking = blocking;
+                token_client.count().map_err(|_| ApiError::Unavailable)?;
+                runtime.probe().map_err(|_| ApiError::Unavailable)
+            })
+            .await
+            .map_err(|_| ApiError::Unavailable)?
+        };
+        match tokio::time::timeout(
+            READINESS_PROBE_TIMEOUT,
+            self.run_owned_in(CatalogLane::Control, probe_job),
+        )
+        .await
+        {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) | Err(_) => Err(ApiError::Unavailable),
+        }
     }
 
     fn catalog_job<T, F>(
@@ -1670,7 +1709,8 @@ fn spawn_leadership_ticker(
     })
 }
 
-fn router(state: BackendState, authorizer: auth::BearerAuthorizer) -> Router {
+fn router(mut state: BackendState, authorizer: auth::BearerAuthorizer) -> Router {
+    state.token_client = Some(authorizer.token_client());
     // Only the `/internal` surface sits behind the bearer layer; `/health`
     // and `/ready` stay open for supervision. `route_layer` covers exactly
     // the routes registered on the protected router above it.
@@ -1771,7 +1811,7 @@ struct ReadinessResponse {
 }
 
 async fn ready(State(state): State<BackendState>) -> Result<Json<ReadinessResponse>, ApiError> {
-    state.run_catalog(OrchestrationRuntime::probe).await?;
+    state.probe_readiness().await?;
     let authority = state.coordinator_authority.as_ref();
     Ok(Json(ReadinessResponse {
         service: "heterarchy-orchestration-backend",
@@ -2323,8 +2363,11 @@ mod tests {
         let root = std::env::temp_dir().join(format!("readiness-scope-{}", Uuid::now_v7()));
         std::fs::create_dir_all(&root)?;
         let pg_schema = TestPostgresSchema::create()?;
+        let token_url = PostgresDatabaseUrl::parse(pg_schema.database_url())?;
+        let mut token_runtime = test_token_runtime(&token_url)?;
         let runtime = OrchestrationRuntime::open(&root, pg_schema.database_url())?;
-        let state = BackendState::new(runtime, Arc::new(RealtimeHub::new()));
+        let state = BackendState::new(runtime, Arc::new(RealtimeHub::new()))
+            .with_token_client(token_runtime.client());
         let Json(response) = ready(State(state.clone()))
             .await
             .map_err(|error| format!("readiness probe failed: {error:?}"))?;
@@ -2334,6 +2377,7 @@ mod tests {
         assert_eq!(response.coordinator_actor_proof, "unavailable");
         state.catalog_execution.stop_admission();
         state.catalog_execution.drain().await;
+        token_runtime.shutdown()?;
         drop(state);
         std::fs::remove_dir_all(root)?;
         Ok(())
@@ -2764,6 +2808,179 @@ mod tests {
             "symlinked data_dir pepper must report PepperRecoveryRequired on stderr, got: {symlink_stderr}"
         );
 
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    async fn raw_http_get(
+        addr: std::net::SocketAddr,
+        path: &str,
+        bearer: Option<&str>,
+    ) -> Result<(axum::http::StatusCode, serde_json::Value), Box<dyn std::error::Error>> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(addr).await?;
+        let auth_header = bearer
+            .map(|token| format!("Authorization: Bearer {token}\r\n"))
+            .unwrap_or_default();
+        let request = format!(
+            "GET {path} HTTP/1.1\r\nHost: {addr}\r\n{auth_header}Connection: close\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).await?;
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).await?;
+        let (head, body) = raw
+            .split_once("\r\n\r\n")
+            .ok_or("malformed HTTP response")?;
+        let status_line = head.lines().next().ok_or("missing HTTP status line")?;
+        let code = status_line
+            .split_whitespace()
+            .nth(1)
+            .ok_or("missing HTTP status code")?
+            .parse::<u16>()?;
+        let status = axum::http::StatusCode::from_u16(code)?;
+        let json: serde_json::Value = serde_json::from_str(body)?;
+        Ok((status, json))
+    }
+
+    async fn assert_ready_fails_once_then_recovers(
+        addr: std::net::SocketAddr,
+        pg_schema: &TestPostgresSchema,
+        pid: i32,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        assert!(pid > 0);
+        assert!(pg_schema.terminate_backend_pid(pid)?);
+
+        let (health_during, _) = raw_http_get(addr, "/health", None).await?;
+        assert_eq!(health_during, axum::http::StatusCode::OK);
+
+        let (first_status, err_json) = raw_http_get(addr, "/ready", None).await?;
+        assert_eq!(first_status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(err_json["code"], "ORCHESTRATION_UNAVAILABLE");
+        assert_eq!(err_json["retryable"], true);
+
+        let (second_status, ok_json) = raw_http_get(addr, "/ready", None).await?;
+        assert_eq!(second_status, axum::http::StatusCode::OK);
+        assert_eq!(ok_json["status"], "ready");
+        Ok(())
+    }
+
+    async fn assert_token_schema_drop_keeps_ready_503_until_restored(
+        addr: std::net::SocketAddr,
+        pg_schema: &TestPostgresSchema,
+        token_url: &PostgresDatabaseUrl,
+        token_client: &heterarchy_orchestration_auth::McpTokenClient,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let token_pid2 = token_client.backend_pid()?;
+        assert!(token_pid2 > 0);
+        pg_schema.exec_sql(
+            "DROP TABLE mcp_tokens; DELETE FROM orchestration_schema_migrations WHERE component = 'auth_tokens'",
+        )?;
+        assert!(pg_schema.terminate_backend_pid(token_pid2)?);
+
+        let (broken_1, _) = raw_http_get(addr, "/ready", None).await?;
+        assert_eq!(broken_1, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        let (broken_2, broken_json) = raw_http_get(addr, "/ready", None).await?;
+        assert_eq!(broken_2, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(broken_json["code"], "ORCHESTRATION_UNAVAILABLE");
+        assert_eq!(broken_json["retryable"], true);
+
+        drop(McpTokenCatalog::open(token_url)?);
+        let (restored_status, restored_json) = raw_http_get(addr, "/ready", None).await?;
+        assert_eq!(restored_status, axum::http::StatusCode::OK);
+        assert_eq!(restored_json["status"], "ready");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ready_endpoint_probes_token_and_runtime_catalogs_and_recovers_after_termination()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use forge_domain::TimestampMillis;
+        use heterarchy_orchestration_auth::{McpTokenIssueRequest, McpTokenLabel};
+
+        let root = std::env::temp_dir().join(format!("ready-db-probe-{}", Uuid::now_v7()));
+        std::fs::create_dir_all(&root)?;
+        let pg_schema = TestPostgresSchema::create()?;
+        let token_url = PostgresDatabaseUrl::parse(pg_schema.database_url())?;
+
+        drop(McpTokenCatalog::open(&token_url)?);
+        let existing_catalog = McpTokenCatalog::open_existing(&token_url)?
+            .ok_or("expected existing mcp_tokens schema")?;
+        let (token_client, mut token_worker) =
+            McpTokenWorker::start(McpTokenService::new([0x5a; 32], existing_catalog))?;
+        let issued = token_client.issue(McpTokenIssueRequest::new(
+            McpTokenLabel::new("ready-probe-token".to_owned())?,
+            TimestampMillis::new(1000)?,
+        ))?;
+
+        let runtime = OrchestrationRuntime::open(&root, pg_schema.database_url())?;
+        let state = BackendState::new(runtime, Arc::new(RealtimeHub::new()));
+        let authorizer = auth::BearerAuthorizer::new(token_client.clone());
+        let app = router(state.clone(), authorizer.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let shutdown = CancellationToken::new();
+        let stop = shutdown.clone();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(stop.cancelled_owned())
+                .await
+        });
+
+        let (health_status, health_json) = raw_http_get(addr, "/health", None).await?;
+        assert_eq!(health_status, axum::http::StatusCode::OK);
+        assert_eq!(health_json["status"], "alive");
+
+        let (ready_status, ready_json) = raw_http_get(addr, "/ready", None).await?;
+        assert_eq!(ready_status, axum::http::StatusCode::OK);
+        assert_eq!(ready_json["service"], "heterarchy-orchestration-backend");
+        assert_eq!(ready_json["status"], "ready");
+        assert_eq!(ready_json["readinessScope"], "local_runtime");
+
+        // Token, operations, sessions, and profiles worker terminations each fail first /ready (503) and recover on next (200).
+        assert_ready_fails_once_then_recovers(addr, &pg_schema, token_client.backend_pid()?)
+            .await?;
+        let (profiles_status, _) = raw_http_get(
+            addr,
+            "/internal/v1/agent-profiles",
+            Some(issued.reveal().as_str()),
+        )
+        .await?;
+        assert_eq!(profiles_status, axum::http::StatusCode::OK);
+        assert_ready_fails_once_then_recovers(
+            addr,
+            &pg_schema,
+            state.runtime.operations_backend_pid()?,
+        )
+        .await?;
+        assert_ready_fails_once_then_recovers(
+            addr,
+            &pg_schema,
+            state.runtime.sessions_backend_pid()?,
+        )
+        .await?;
+        assert_ready_fails_once_then_recovers(
+            addr,
+            &pg_schema,
+            state.runtime.profiles_backend_pid()?,
+        )
+        .await?;
+
+        assert_token_schema_drop_keeps_ready_503_until_restored(
+            addr,
+            &pg_schema,
+            &token_url,
+            &token_client,
+        )
+        .await?;
+
+        shutdown.cancel();
+        let _ = server.await;
+        state.stop_admission();
+        state.drain().await;
+        authorizer.stop_admission();
+        let _ = authorizer.drain().await;
+        token_worker.shutdown()?;
         std::fs::remove_dir_all(root)?;
         Ok(())
     }

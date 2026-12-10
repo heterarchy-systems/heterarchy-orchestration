@@ -279,3 +279,7 @@ pub(super) const SELECT_PROFILE_CAPABILITIES_SQL: &str = StaticSql::dml(
     "SELECT capability FROM agent_profile_capabilities WHERE profile_id = $1 ORDER BY capability",
 )
 .as_str();
+
+pub(super) const PROBE_PROFILE_CATALOG_SQL: &str = StaticSql::dml("SELECT 1::int4").as_str();
+
+pub(super) const SELECT_BACKEND_PID_SQL: &str = StaticSql::dml("SELECT pg_backend_pid()").as_str();

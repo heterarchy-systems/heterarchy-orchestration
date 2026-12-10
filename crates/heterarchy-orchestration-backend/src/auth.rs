@@ -56,6 +56,10 @@ impl BearerAuthorizer {
         }
     }
 
+    pub(crate) fn token_client(&self) -> McpTokenClient {
+        self.token_client.clone()
+    }
+
     /// Authenticate one `Bearer <token>` header value off the async path.
     ///
     /// The auth worker is a blocking OS-thread service; the bounded slot

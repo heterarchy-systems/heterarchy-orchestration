@@ -110,6 +110,17 @@ pub trait McpTokenCatalog: Send + 'static {
     /// # Errors
     /// Returns catalog access or stored-record validation errors; an absent record is represented by `None` where applicable.
     fn list(&mut self, limit: usize) -> Result<Vec<RegisteredMcpToken>, Self::Error>;
+
+    /// Count durable token metadata records currently stored in the catalog.
+    ///
+    /// # Errors
+    /// Returns catalog access errors.
+    fn count(&mut self) -> Result<usize, Self::Error>;
+
+    #[doc(hidden)]
+    fn backend_pid(&mut self) -> Result<i32, Self::Error> {
+        Ok(0)
+    }
 }
 
 /// Typed token issue input.  It contains metadata and a caller-observed time,
@@ -586,6 +597,23 @@ where
         Ok(records.iter().map(McpTokenMetadata::from_record).collect())
     }
 
+    /// Count durable token records in durable authority.
+    ///
+    /// # Errors
+    /// Returns catalog access errors.
+    pub fn count(&mut self) -> Result<usize, McpTokenServiceError> {
+        self.catalog
+            .count()
+            .map_err(|_| McpTokenServiceError::Catalog)
+    }
+
+    #[doc(hidden)]
+    pub fn backend_pid(&mut self) -> Result<i32, McpTokenServiceError> {
+        self.catalog
+            .backend_pid()
+            .map_err(|_| McpTokenServiceError::Catalog)
+    }
+
     fn generate_secret(&self) -> Result<(McpTokenReveal, McpTokenDigest), McpTokenServiceError> {
         let mut bytes = [0_u8; MCP_TOKEN_REVEAL_BYTES];
         getrandom::fill(&mut bytes).map_err(McpTokenServiceError::Randomness)?;
@@ -689,6 +717,14 @@ impl McpTokenCatalog for crate::token_catalog::McpTokenCatalog {
     fn list(&mut self, limit: usize) -> Result<Vec<RegisteredMcpToken>, Self::Error> {
         crate::token_catalog::McpTokenCatalog::list(self, limit)
     }
+
+    fn count(&mut self) -> Result<usize, Self::Error> {
+        crate::token_catalog::McpTokenCatalog::count(self)
+    }
+
+    fn backend_pid(&mut self) -> Result<i32, Self::Error> {
+        crate::token_catalog::McpTokenCatalog::backend_pid(self)
+    }
 }
 
 fn parse_bearer(value: &str) -> Result<McpTokenReveal, McpTokenServiceError> {
@@ -765,6 +801,13 @@ pub enum McpTokenRequest {
     List {
         limit: usize,
         response: Response<Vec<McpTokenMetadata>>,
+    },
+    Count {
+        response: Response<usize>,
+    },
+    #[doc(hidden)]
+    BackendPid {
+        response: Response<i32>,
     },
     Shutdown {
         response: Option<SyncSender<()>>,
@@ -1055,6 +1098,28 @@ impl McpTokenClient {
         self.submit_pending(|response| McpTokenRequest::List { limit, response })
     }
 
+    /// Count durable token metadata records through the bounded worker.
+    ///
+    /// # Errors
+    /// Returns worker admission, disconnected-response, or catalog service errors.
+    pub fn count(&self) -> Result<usize, McpTokenClientError> {
+        self.submit_count()?.recv()
+    }
+
+    /// Submit a non-blocking count request to the bounded worker.
+    ///
+    /// # Errors
+    /// Rejects admission when the bounded worker is full, stopping, or disconnected.
+    pub fn submit_count(&self) -> Result<PendingMcpToken<usize>, McpTokenClientError> {
+        self.submit_pending(|response| McpTokenRequest::Count { response })
+    }
+
+    #[doc(hidden)]
+    pub fn backend_pid(&self) -> Result<i32, McpTokenClientError> {
+        self.submit_pending(|response| McpTokenRequest::BackendPid { response })?
+            .recv()
+    }
+
     #[must_use]
     pub fn is_accepting(&self) -> bool {
         self.accepting.load(Ordering::Acquire)
@@ -1254,6 +1319,12 @@ where
                 McpTokenRequest::List { limit, response } => {
                     let _ignored = response.send(service.list(limit));
                 }
+                McpTokenRequest::Count { response } => {
+                    let _ignored = response.send(service.count());
+                }
+                McpTokenRequest::BackendPid { response } => {
+                    let _ignored = response.send(service.backend_pid());
+                }
             }
         }
         accepting.store(false, Ordering::Release);
@@ -1279,6 +1350,12 @@ fn drain_queued_requests(receiver: &Receiver<McpTokenRequest>) {
                 let _ignored = response.send(Err(McpTokenServiceError::WorkerShuttingDown));
             }
             McpTokenRequest::List { response, .. } => {
+                let _ignored = response.send(Err(McpTokenServiceError::WorkerShuttingDown));
+            }
+            McpTokenRequest::Count { response } => {
+                let _ignored = response.send(Err(McpTokenServiceError::WorkerShuttingDown));
+            }
+            McpTokenRequest::BackendPid { response } => {
                 let _ignored = response.send(Err(McpTokenServiceError::WorkerShuttingDown));
             }
             McpTokenRequest::Shutdown { response } => {
@@ -1389,6 +1466,10 @@ mod tests {
         fn list(&mut self, limit: usize) -> Result<Vec<RegisteredMcpToken>, Self::Error> {
             Ok(self.records.values().take(limit).cloned().collect())
         }
+
+        fn count(&mut self) -> Result<usize, Self::Error> {
+            Ok(self.records.len())
+        }
     }
 
     #[derive(Debug)]
@@ -1448,6 +1529,10 @@ mod tests {
 
         fn list(&mut self, limit: usize) -> Result<Vec<RegisteredMcpToken>, Self::Error> {
             self.inner.list(limit)
+        }
+
+        fn count(&mut self) -> Result<usize, Self::Error> {
+            self.inner.count()
         }
     }
 
@@ -1680,6 +1765,10 @@ mod tests {
 
         fn list(&mut self, _limit: usize) -> Result<Vec<RegisteredMcpToken>, Self::Error> {
             Ok(Vec::new())
+        }
+
+        fn count(&mut self) -> Result<usize, Self::Error> {
+            Ok(1)
         }
     }
 
