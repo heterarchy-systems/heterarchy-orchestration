@@ -329,6 +329,124 @@ async fn discussion_manager_new_with_database_url_targets_explicit_schema() -> T
     Ok(())
 }
 
+#[tokio::test]
+async fn discussion_worker_reconnects_after_termination_without_interrupting_in_progress_session()
+-> TestResult {
+    use heterarchy_orchestration_runtime::execution_supervisor::RunnerProvider;
+
+    use super::NewSessionRecord;
+    use crate::discussion::wire::{
+        DiscussionAppliedPersonasWire, DiscussionModelsWire, DiscussionSeatSpecWire,
+        DiscussionStatus, DiscussionStepStatus, DiscussionStepWire,
+    };
+    use crate::discussion_harness::DiscussionParticipantRole;
+
+    let dir = TempDir::new("disc-pg-worker-reconnect")?;
+    let schema = TestPostgresSchema::create()?;
+    let manager = crate::discussion::DiscussionManager::new_with_database_url(
+        dir.path().to_path_buf(),
+        schema.database_url().to_owned(),
+    );
+    manager.warm_up().await;
+
+    // Seed an in-progress (`Running`) discussion session after `manager` has already
+    // completed its one-time store open + `reconcile_interrupted_sessions`.
+    {
+        let mut seeder = DiscussionStore::open_with_database_url(
+            dir.path(),
+            schema.database_url(),
+            1_700_000_000_000,
+        )?;
+        let seat = |id: &str, provider| DiscussionSeatSpecWire {
+            id: id.to_owned(),
+            label: None,
+            provider,
+            model_id: id.to_owned(),
+            effect: "high".to_owned(),
+            attached_skills: Vec::new(),
+            assistant_count: 0,
+            assistant: None,
+        };
+        let models = DiscussionModelsWire {
+            a: seat("model-a", RunnerProvider::Codex),
+            moderator: seat("model-moderator", RunnerProvider::Codex),
+            b: seat("model-b", RunnerProvider::Agy),
+            c: None,
+            d: None,
+            e: None,
+        };
+        let steps = vec![DiscussionStepWire {
+            step_index: 0,
+            round: 1,
+            role: DiscussionParticipantRole::A,
+            opening: true,
+            blind_parallel: true,
+            convergence_gate: false,
+            is_steering: false,
+            short_label: "A 의견".to_owned(),
+            title: "A 의견".to_owned(),
+            instruction: "A 의견 작성".to_owned(),
+            status: DiscussionStepStatus::Running,
+        }];
+        seeder.create_session(&NewSessionRecord {
+            session_id: "live-running-session",
+            request_id: "req-live-running",
+            title: "Reconnect in-progress guard",
+            goal: "Verify PgWorker reconnect does not re-run reconcile_interrupted_sessions",
+            preset_id: "standard-debate",
+            harness_version: "test",
+            workspace_id: None,
+            workspace_name: None,
+            workspace_path: None,
+            models: &models,
+            attached_skills: &[],
+            skill_instructions: &[],
+            image_paths: &[],
+            personas: &DiscussionAppliedPersonasWire::default(),
+            enable_web_search: false,
+            enable_ui_mockups: false,
+            round_counter: 1,
+            max_rounds: 2,
+            round1_mode: None,
+            steps: &steps,
+            now_ms: 1_700_000_000_100,
+        })?;
+    }
+
+    let observer = DiscussionTestDb::open_url(schema.database_url())?;
+    let observer_pid: i32 =
+        observer.query_row("SELECT pg_backend_pid()", discussion_pg_params![], |row| {
+            row.get(0)
+        })?;
+
+    let before = manager.get_session("live-running-session").await?;
+    assert_eq!(before.status, DiscussionStatus::Running);
+
+    // Terminate ONLY the discussion worker's backend PID.
+    let pid1 = manager.store_backend_pid().await?;
+    assert_ne!(pid1, observer_pid);
+    assert!(schema.terminate_backend_pid(pid1)?);
+
+    // Unrelated connection in the same schema stays untouched.
+    let observer_pid_after: i32 =
+        observer.query_row("SELECT pg_backend_pid()", discussion_pg_params![], |row| {
+            row.get(0)
+        })?;
+    assert_eq!(observer_pid_after, observer_pid);
+
+    // First command after termination fails once (zero silent retry).
+    assert!(manager.get_session("live-running-session").await.is_err());
+
+    // Next command reconnects in place without re-opening the store or marking the
+    // in-progress session interrupted (`Unavailable` / `Partial`).
+    let after = manager.get_session("live-running-session").await?;
+    assert_eq!(after.status, DiscussionStatus::Running);
+
+    let pid2 = manager.store_backend_pid().await?;
+    assert_ne!(pid2, pid1);
+    Ok(())
+}
+
 #[test]
 #[ignore = "explicit live-copy dry-run parity proof via HETERARCHY_LIVE_DISC_SQLITE_COPY_DIR"]
 fn dry_run_live_sqlite_copy_import_parity() -> TestResult {

@@ -5375,6 +5375,15 @@ impl DiscussionManager {
         self.broadcast_snapshot(snapshot);
     }
 
+    /// Return the PostgreSQL backend PID currently owned by the discussion store worker.
+    ///
+    /// # Errors
+    /// Returns [`DiscussionError`] when the store cannot be opened or queried.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn store_backend_pid(&self) -> Result<i32, DiscussionError> {
+        self.with_store(|store| Ok(store.backend_pid()?)).await
+    }
+
     async fn with_store<T, F>(&self, operation: F) -> Result<T, DiscussionError>
     where
         T: Send + 'static,

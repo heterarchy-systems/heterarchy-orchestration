@@ -455,6 +455,15 @@ impl DiscussionStore {
         DiscussionTestDb::open(data_root)
     }
 
+    /// Return the PostgreSQL backend PID currently owned by this store's worker.
+    ///
+    /// # Errors
+    /// Returns [`DiscussionStoreError`] when the query fails.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn backend_pid(&self) -> Result<i32, DiscussionStoreError> {
+        self.conn.backend_pid()
+    }
+
     /// Export all rows from `data_root`'s isolated PostgreSQL schema into a v8
     /// `discussions.sqlite3` file and reset `data_root` to a fresh PostgreSQL schema
     /// so legacy SQLite downgrade/upgrade import contracts can be exercised end-to-end.

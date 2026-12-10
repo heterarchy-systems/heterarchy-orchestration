@@ -11,12 +11,9 @@ use std::ops::Deref;
 use postgres::types::{ToSql, Type};
 
 use super::DiscussionStoreError;
-use super::pg_worker::{PgWorker, PgWorkerError, redact_pg_error};
+use super::pg_worker::{PgWorker, PgWorkerError};
 
 const SCHEMA_TX_LOCK_TAG: i32 = 0x4844_5343;
-const BEGIN_SQL: &str = "BEGIN";
-const COMMIT_SQL: &str = "COMMIT";
-const ROLLBACK_SQL: &str = "ROLLBACK";
 const IMMEDIATE_LOCK_SQL: &str = "SELECT pg_advisory_xact_lock(hashtext(current_schema()), $1)";
 
 /// Typed PostgreSQL query parameter carrying exact wire type even for `NULL`.
@@ -405,15 +402,21 @@ impl PgConn {
         T: Send + 'static,
         F: FnOnce(&mut postgres::Client) -> Result<T, DiscussionStoreError> + Send + 'static,
     {
-        self.worker.exec(job)
+        self.worker.exec(move |state| {
+            let client = state.ensure_client()?;
+            let outcome = job(client);
+            if let Err(DiscussionStoreError::Postgres(ref detail)) = outcome {
+                state.drop_if_fatal_detail(detail);
+            }
+            outcome
+        })
     }
 
     pub(crate) fn execute_batch(&self, sql: &str) -> Result<(), DiscussionStoreError> {
         let owned_sql = sql.to_owned();
-        self.worker.exec(move |client| {
-            client
-                .batch_execute(&owned_sql)
-                .map_err(|error| DiscussionStoreError::Postgres(redact_pg_error("batch", &error)))
+        self.worker.exec(move |state| {
+            let result = state.ensure_client()?.batch_execute(&owned_sql);
+            result.map_err(|error| DiscussionStoreError::Postgres(state.pg_err("batch", &error)))
         })
     }
 
@@ -424,15 +427,25 @@ impl PgConn {
     ) -> Result<usize, DiscussionStoreError> {
         let translated = translate_sql_placeholders(sql);
         let values = params.into_pg_params();
-        self.worker.exec(move |client| {
-            let stmt = client.prepare(&translated).map_err(|error| {
-                DiscussionStoreError::Postgres(redact_pg_error("execute", &error))
-            })?;
+        self.worker.exec(move |state| {
+            let stmt = match state.ensure_client()?.prepare(&translated) {
+                Ok(stmt) => stmt,
+                Err(error) => {
+                    return Err(DiscussionStoreError::Postgres(
+                        state.pg_err("execute", &error),
+                    ));
+                }
+            };
             let bound = bind_pg_values(stmt.params(), &values)?;
             let refs: Vec<&(dyn ToSql + Sync)> = bound.iter().map(AsRef::as_ref).collect();
-            let changed = client.execute(&stmt, &refs).map_err(|error| {
-                DiscussionStoreError::Postgres(redact_pg_error("execute", &error))
-            })?;
+            let changed = match state.ensure_client()?.execute(&stmt, &refs) {
+                Ok(changed) => changed,
+                Err(error) => {
+                    return Err(DiscussionStoreError::Postgres(
+                        state.pg_err("execute", &error),
+                    ));
+                }
+            };
             usize::try_from(changed).map_err(|_| DiscussionStoreError::CorruptDatabase)
         })
     }
@@ -444,15 +457,25 @@ impl PgConn {
     ) -> Result<Vec<PgRow>, DiscussionStoreError> {
         let translated = translate_sql_placeholders(sql);
         let values = params.into_pg_params();
-        self.worker.exec(move |client| {
-            let stmt = client.prepare(&translated).map_err(|error| {
-                DiscussionStoreError::Postgres(redact_pg_error("query", &error))
-            })?;
+        self.worker.exec(move |state| {
+            let stmt = match state.ensure_client()?.prepare(&translated) {
+                Ok(stmt) => stmt,
+                Err(error) => {
+                    return Err(DiscussionStoreError::Postgres(
+                        state.pg_err("query", &error),
+                    ));
+                }
+            };
             let bound = bind_pg_values(stmt.params(), &values)?;
             let refs: Vec<&(dyn ToSql + Sync)> = bound.iter().map(AsRef::as_ref).collect();
-            let raw_rows = client.query(&stmt, &refs).map_err(|error| {
-                DiscussionStoreError::Postgres(redact_pg_error("query", &error))
-            })?;
+            let raw_rows = match state.ensure_client()?.query(&stmt, &refs) {
+                Ok(rows) => rows,
+                Err(error) => {
+                    return Err(DiscussionStoreError::Postgres(
+                        state.pg_err("query", &error),
+                    ));
+                }
+            };
             raw_rows.iter().map(decode_pg_row).collect()
         })
     }
@@ -482,7 +505,8 @@ impl PgConn {
     }
 
     pub(crate) fn transaction(&mut self) -> Result<PgTx<'_>, DiscussionStoreError> {
-        self.execute_batch(BEGIN_SQL)?;
+        self.worker
+            .exec(|state| state.begin_tx(None).map_err(DiscussionStoreError::from))?;
         Ok(PgTx {
             conn: self,
             finished: false,
@@ -490,22 +514,21 @@ impl PgConn {
     }
 
     pub(crate) fn begin_immediate(&mut self) -> Result<PgTx<'_>, DiscussionStoreError> {
-        self.execute_batch(BEGIN_SQL)?;
-        let tx = PgTx {
+        self.worker.exec(|state| {
+            state
+                .begin_tx(Some((IMMEDIATE_LOCK_SQL, SCHEMA_TX_LOCK_TAG)))
+                .map_err(DiscussionStoreError::from)
+        })?;
+        Ok(PgTx {
             conn: self,
             finished: false,
-        };
-        tx.conn
-            .worker
-            .exec::<(), DiscussionStoreError, _>(move |client| {
-                client
-                    .execute(IMMEDIATE_LOCK_SQL, &[&SCHEMA_TX_LOCK_TAG])
-                    .map_err(|error| {
-                        DiscussionStoreError::Postgres(redact_pg_error("advisory lock", &error))
-                    })?;
-                Ok(())
-            })?;
-        Ok(tx)
+        })
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn backend_pid(&self) -> Result<i32, DiscussionStoreError> {
+        self.query_row("SELECT pg_backend_pid()", [], |row| row.get(0))
+            .map_err(Into::into)
     }
 }
 
@@ -555,14 +578,19 @@ impl Deref for PgTx<'_> {
 impl PgTx<'_> {
     pub(crate) fn commit(mut self) -> Result<(), DiscussionStoreError> {
         self.finished = true;
-        self.conn.execute_batch(COMMIT_SQL)
+        self.conn
+            .worker
+            .exec(|state| state.commit_tx().map_err(DiscussionStoreError::from))
     }
 }
 
 impl Drop for PgTx<'_> {
     fn drop(&mut self) {
         if !self.finished {
-            let _ = self.conn.execute_batch(ROLLBACK_SQL);
+            let _ = self
+                .conn
+                .worker
+                .exec(|state| state.rollback_tx().map_err(DiscussionStoreError::from));
         }
     }
 }
