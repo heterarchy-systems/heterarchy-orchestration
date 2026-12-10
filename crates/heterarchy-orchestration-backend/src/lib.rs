@@ -524,6 +524,9 @@ fn attach_dag_run_snapshot_committed_hook(
     })
 }
 
+// 4 concurrent probes suffice for health checkers yet cannot fill the 16-slot token queue.
+const READINESS_PROBE_SLOTS: usize = 4;
+
 #[derive(Debug, Clone)]
 struct BackendState {
     runtime: Arc<OrchestrationRuntime>,
@@ -533,6 +536,7 @@ struct BackendState {
     coordinator_authority: Option<coordinator_authority::CoordinatorAuthority>,
     forge_query_slots: Arc<Semaphore>,
     discussion_harness_slots: Arc<Semaphore>,
+    readiness_probe_slots: Arc<Semaphore>,
     discussion_harness_path: Option<std::path::PathBuf>,
     model_catalog_store: Option<
         Arc<heterarchy_orchestration_runtime::dag_run_autonomous::model_catalog::ModelCatalogStore>,
@@ -574,6 +578,7 @@ impl BackendState {
             coordinator_authority: None,
             forge_query_slots: Arc::new(Semaphore::new(4)),
             discussion_harness_slots: Arc::new(Semaphore::new(4)),
+            readiness_probe_slots: Arc::new(Semaphore::new(READINESS_PROBE_SLOTS)),
             discussion_harness_path: None,
             model_catalog_store: None,
             discussion_manager,
@@ -723,6 +728,9 @@ impl BackendState {
     async fn probe_readiness(&self) -> Result<(), ApiError> {
         const READINESS_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
         const TOKEN_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(5);
+        let Ok(admission) = Arc::clone(&self.readiness_probe_slots).try_acquire_owned() else {
+            return Err(ApiError::Unavailable);
+        };
         if !self.catalog_execution.is_accepting() {
             return Err(ApiError::Unavailable);
         }
@@ -750,7 +758,8 @@ impl BackendState {
                 return Err(ApiError::Unavailable);
             }
             tokio::task::spawn_blocking(move || {
-                let _blocking = blocking;
+                // A probe stuck on a hung worker keeps its admission permit.
+                let _held = (blocking, admission);
                 runtime.probe().map_err(|_| ApiError::Unavailable)
             })
             .await
@@ -2983,6 +2992,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn ready_timeout_leaves_zero_orphaned_control_permits_or_waiters()
     -> Result<(), Box<dyn std::error::Error>> {
         use forge_domain::{AuthenticatedPrincipal, DirectTokenId, TimestampMillis};
@@ -3019,27 +3029,48 @@ mod tests {
                 .await
         });
 
-        // Occupy the single global catalog slot for > 2s while 5 /ready probes run.
+        // Occupy the single global catalog slot for > 2s while /ready probes run.
         let held_slot = state
             .catalog_execution
             .execution_slot(CatalogLane::Ordinary)
             .await
             .map_err(|_| "failed to occupy catalog slot")?;
         let started = tokio::time::Instant::now();
-        let (r1, r2, r3, r4, r5) = tokio::try_join!(
-            raw_http_get(addr, "/ready", None),
-            raw_http_get(addr, "/ready", None),
-            raw_http_get(addr, "/ready", None),
-            raw_http_get(addr, "/ready", None),
-            raw_http_get(addr, "/ready", None),
-        )?;
+        let gated = async {
+            tokio::try_join!(
+                raw_http_get(addr, "/ready", None),
+                raw_http_get(addr, "/ready", None),
+                raw_http_get(addr, "/ready", None),
+                raw_http_get(addr, "/ready", None),
+            )
+        };
+        // Once every readiness permit is held by a probe queued on the slot, one more
+        // /ready is refused at once instead of queueing behind them.
+        let beyond_gate = async {
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                while state.readiness_probe_slots.available_permits() > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .map_err(|_| "readiness permits were never all held")?;
+            let refused = raw_http_get(addr, "/ready", None).await?;
+            let gate_still_full = state.readiness_probe_slots.available_permits() == 0;
+            Ok::<_, Box<dyn std::error::Error>>((refused, gate_still_full))
+        };
+        let (gated, beyond_gate) = tokio::join!(gated, beyond_gate);
+        let (r1, r2, r3, r4) = gated?;
+        let (refused, gate_still_full) = beyond_gate?;
+        assert!(
+            gate_still_full,
+            "probe beyond the gate must be refused while the gated probes still wait"
+        );
         let elapsed = started.elapsed();
         assert!(
-            elapsed >= std::time::Duration::from_millis(1800)
-                && elapsed < std::time::Duration::from_secs(4),
-            "expected 5 /ready calls to time out in ~2s, got {elapsed:?}"
+            elapsed >= std::time::Duration::from_millis(1800),
+            "expected gated /ready calls to time out in ~2s, got {elapsed:?}"
         );
-        for (idx, (status, body)) in [r1, r2, r3, r4, r5].into_iter().enumerate() {
+        for (idx, (status, body)) in [r1, r2, r3, r4, refused].into_iter().enumerate() {
             assert_eq!(
                 status,
                 axum::http::StatusCode::SERVICE_UNAVAILABLE,
@@ -3047,6 +3078,11 @@ mod tests {
             );
             assert_eq!(body["code"], "ORCHESTRATION_UNAVAILABLE", "probe {idx}");
         }
+        assert_eq!(
+            state.readiness_probe_slots.available_permits(),
+            READINESS_PROBE_SLOTS,
+            "timed-out /ready probes must return their readiness permits"
+        );
 
         // Zero of the 4 Control admission permits may be held by timed-out /ready probes.
         let mut control_permits = Vec::with_capacity(4);
