@@ -2695,10 +2695,10 @@ mod tests {
         let run_child = |mode: &str,
                          env_pepper: Option<&std::path::Path>,
                          arg_pepper: Option<&std::path::Path>|
-         -> std::io::Result<std::process::ExitStatus> {
+         -> std::io::Result<std::process::Output> {
             let mut command = Command::new(&exe);
             command
-                .args(["--exact", test_name])
+                .args(["--exact", test_name, "--nocapture"])
                 .env("HOME", &home)
                 .env_remove("XDG_DATA_HOME")
                 .env(CHILD_MODE_ENV, mode)
@@ -2717,38 +2717,49 @@ mod tests {
             if let Some(path) = arg_pepper {
                 command.env(CHILD_PEPPER_ENV, path);
             }
-            command.status()
+            command.output()
         };
 
-        let init_status = run_child("init", Some(&pepper_path), None)?;
+        let init_output = run_child("init", Some(&pepper_path), None)?;
         assert!(
-            init_status.success(),
-            "env pepper init failed: {init_status}"
+            init_output.status.success(),
+            "env pepper init failed ({}): {}",
+            init_output.status,
+            String::from_utf8_lossy(&init_output.stderr),
         );
         assert_eq!(std::fs::read(&pepper_path)?.len(), 32);
 
-        let reopen_status = run_child("existing", None, Some(&pepper_path))?;
+        let reopen_output = run_child("existing", None, Some(&pepper_path))?;
         assert!(
-            reopen_status.success(),
-            "explicit BackendConfig pepper reopen failed: {reopen_status}"
+            reopen_output.status.success(),
+            "explicit BackendConfig pepper reopen failed ({}): {}",
+            reopen_output.status,
+            String::from_utf8_lossy(&reopen_output.stderr),
         );
 
         let data_pepper = data_dir.join(heterarchy_orchestration_auth::DEFAULT_PEPPER_FILE_NAME);
         std::fs::copy(&pepper_path, &data_pepper)?;
         std::fs::set_permissions(&data_pepper, std::fs::Permissions::from_mode(0o400))?;
-        let data_dir_status = run_child("existing", None, None)?;
+        let data_dir_output = run_child("existing", None, None)?;
         assert!(
-            data_dir_status.success(),
-            "data_dir 0400 pepper fallback failed: {data_dir_status}"
+            data_dir_output.status.success(),
+            "data_dir 0400 pepper fallback failed ({}): {}",
+            data_dir_output.status,
+            String::from_utf8_lossy(&data_dir_output.stderr),
         );
 
         std::fs::set_permissions(&data_pepper, std::fs::Permissions::from_mode(0o600))?;
         std::fs::remove_file(&data_pepper)?;
         symlink(&pepper_path, &data_pepper)?;
-        let symlink_status = run_child("existing", None, None)?;
+        let symlink_output = run_child("existing", None, None)?;
+        let symlink_stderr = String::from_utf8_lossy(&symlink_output.stderr);
         assert!(
-            !symlink_status.success(),
+            !symlink_output.status.success(),
             "symlinked data_dir pepper must fail closed instead of falling back"
+        );
+        assert!(
+            symlink_stderr.contains("PepperRecoveryRequired"),
+            "symlinked data_dir pepper must report PepperRecoveryRequired on stderr, got: {symlink_stderr}"
         );
 
         std::fs::remove_dir_all(root)?;

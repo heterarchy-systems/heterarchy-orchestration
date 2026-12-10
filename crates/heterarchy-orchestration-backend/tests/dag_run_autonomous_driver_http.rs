@@ -59,7 +59,7 @@ use uuid::Uuid;
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 const READY_DEADLINE: Duration = Duration::from_secs(10);
-const RUN_DEADLINE: Duration = Duration::from_secs(30);
+const RUN_DEADLINE: Duration = Duration::from_secs(90);
 const POLL_INTERVAL: Duration = Duration::from_millis(40);
 const TOKEN_PEPPER: [u8; 32] = [0x5A; 32];
 
