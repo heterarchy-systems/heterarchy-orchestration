@@ -236,14 +236,6 @@ impl OrchestrationRuntime {
             .catalog()?
             .list_dag_run_team_refs(workspace_id, dag_run_ids)?)
     }
-
-    /// Whether `scope` is a registered native Organization.
-    ///
-    /// # Errors
-    /// Infrastructure failures.
-    pub fn is_native_organization(&self, scope: WorkspaceId) -> Result<bool, RuntimeError> {
-        Ok(self.catalog()?.is_native_organization(scope)?)
-    }
 }
 
 /// Staff every joined member except the coordinator as a Worker, with run

@@ -213,17 +213,6 @@ impl OperationsCatalog {
         Ok(recorded)
     }
 
-    /// Whether `scope` is a registered native Organization in any state.
-    ///
-    /// # Errors
-    /// Storage failures.
-    pub fn is_native_organization(&self, scope: WorkspaceId) -> Result<bool, OperationsError> {
-        let transaction = self.connection.unchecked_transaction()?;
-        let registered = is_registered_organization(&transaction, scope)?;
-        commit_read(transaction)?;
-        Ok(registered)
-    }
-
     /// Whether `organization_id` holds active, workspace-linked Profile
     /// governance authority.
     ///

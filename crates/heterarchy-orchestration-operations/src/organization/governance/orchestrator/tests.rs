@@ -16,8 +16,9 @@ use uuid::Uuid;
 use super::super::super::OrganizationTeamStaffingRead;
 use super::super::super::mission::MissionVerdictInput;
 use super::super::super::mission::tests::{mission_id, obligation_id};
-use super::super::super::tests::{TestResult, team_cmd};
+use super::super::super::tests::{TestResult, at, team_cmd};
 use super::super::super::types::OrganizationTeamLeadershipState;
+use super::super::super::{ArchiveOrganizationCommand, OrganizationActivity};
 use super::super::succession::tests::{
     RECALL_AT, decline_text, dispatch, opened as team_selection_opened, qualified,
     recall as team_recall, verdict_text, work,
@@ -992,5 +993,78 @@ fn a_team_selection_keeps_its_frozen_verifier_across_the_orchestrator_swap() -> 
             .decide_due_successor_selection(org, team1, clock(t + 31))?
             .ok_or("team selection decided")?;
     assert_eq!(decided.outcome, SelectionOutcome::Selected);
+    Ok(())
+}
+
+/// The archive at `now` is refused with `open_governance` open subjects
+/// and nothing else, the count the Workspace read reports too.
+fn archive_refused(fx: &mut Fixture, open_governance: u64, now: i64) -> TestResult {
+    let busy = OrganizationActivity {
+        open_governance,
+        ..OrganizationActivity::default()
+    };
+    let workspace = fx.m.organization.workspace_id().ok_or("workspace")?;
+    assert_eq!(
+        fx.m.catalog.workspace_organization(workspace)?.activity,
+        Some(busy)
+    );
+    fx.m.next_request += 1;
+    let refused =
+        fx.m.catalog
+            .archive_organization(&ArchiveOrganizationCommand {
+                request_id: Uuid::from_u128(fx.m.next_request),
+                organization_id: fx.org(),
+                observed_at: at(now)?,
+            });
+    assert!(
+        matches!(&refused, Err(OrganizationError::OrganizationBusy(activity)) if *activity == busy),
+        "{refused:?}"
+    );
+    Ok(())
+}
+
+/// Every open governance subject refuses the archive (p1 §2, §6): the
+/// Team's successor selection and owner decision, the Orchestrator's vote,
+/// round, owner decision and PENDING replacement.
+#[test]
+fn every_open_team_or_orchestrator_subject_refuses_the_archive() -> TestResult {
+    let mut fx = Fixture::open(&[1, 2, 3, 4, 5])?;
+    led_team(&mut fx, 2, &[21, 22, 23], Some(0))?;
+    led_team(&mut fx, 3, &[31, 32, 33], Some(1))?;
+    fx.seat(1, 1)?;
+    work(&mut fx, 101, &[(2, &qualified(0))])?;
+    let closed = team_recall(&mut fx, 1, &[2, 3, 4, 5], RECALL_AT)?;
+    team_selection_opened(&mut fx, closed)?;
+    archive_refused(&mut fx, 1, closed)?;
+
+    let now = closed + 10;
+    assert_eq!(
+        ask(&mut fx, now)?.opened.kind,
+        OrchestratorSubjectKind::Motion
+    );
+    archive_refused(&mut fx, 2, now)?;
+    // REPLACE closes the vote and opens the round and the replacement.
+    vote(&mut fx, BallotChoice::Yes, now)?;
+    let first = opened(
+        &advance(&mut fx, now + 1)?,
+        OrchestratorSubjectKind::Selection,
+    )?;
+    archive_refused(&mut fx, 3, now + 1)?;
+    // The round goes to the owner; the replacement stays PENDING.
+    let referred = round(
+        &mut fx,
+        &[(21, Act::Stands), (31, Act::Stands)],
+        true,
+        now + 10,
+    )?;
+    opened(&referred, OrchestratorSubjectKind::OwnerDecision)?;
+    assert_eq!(selection(&fx, first)?.state, SelectionState::Closed);
+    archive_refused(&mut fx, 3, now + 12)?;
+
+    fx.m.catalog.connection.execute(
+        "INSERT INTO ops_org_owner_decisions(decision_id,organization_id,team_id,kind,sequence,state,leadership_revision_at_open,opened_at_ms) SELECT ?1,organization_id,team_id,'VERIFIER_UNAVAILABLE',1,'OPEN',leadership_revision_at_open,?2 FROM ops_org_successor_selections WHERE state='OPEN'",
+        params![Uuid::from_u128(0xDEC2).as_bytes(), now + 13],
+    )?;
+    archive_refused(&mut fx, 4, now + 13)?;
     Ok(())
 }

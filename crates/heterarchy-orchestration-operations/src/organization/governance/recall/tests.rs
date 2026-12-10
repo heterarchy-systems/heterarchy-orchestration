@@ -11,9 +11,12 @@ use uuid::Uuid;
 
 use super::super::super::mission::MissionVerdictInput;
 use super::super::super::mission::tests::mission_id;
-use super::super::super::tests::TestResult;
+use super::super::super::tests::{TestResult, at, create_org, team_cmd};
 use super::super::super::types::{
     OrganizationTeamLeadershipBasis, OrganizationTeamLeadershipState,
+};
+use super::super::super::{
+    ArchiveOrganizationCommand, OrganizationId, OrganizationRecord, OrganizationTeamView,
 };
 use super::super::DisqualifiedReason;
 use super::super::succession::tests::{
@@ -1106,5 +1109,137 @@ fn proceedings_tie_their_scope_to_a_motion_and_the_orchestrator_scope_takes_only
         ],
     )?;
     assert!(act.contains("organization proceeding ballot act"), "{act}");
+    Ok(())
+}
+
+/// Team 1 of the fixture's Organization led by member 1 through Mission
+/// `seat`, and its leaderless Team `idle` of members 4-6.
+fn led_and_leaderless(
+    fx: &mut Fixture,
+    seat: u128,
+    idle: u128,
+) -> Result<OrganizationTeamView, Box<dyn Error>> {
+    fx.seat(seat, 1)?;
+    let command = team_cmd(fx.org(), idle, 8, &[4, 5, 6])?;
+    Ok(fx.m.catalog.create_organization_team(&command)?.team)
+}
+
+/// Grounds for both scans at `start_at`: a poor Mission `mission` of the
+/// led Team and a poor Mission `mission + 1` of the leaderless Team.
+fn poor_results_of_both_kinds(
+    fx: &mut Fixture,
+    mission: u128,
+    leaderless: &OrganizationTeamView,
+    start_at: i64,
+) -> TestResult {
+    poor_mission(fx, mission, &[2, 3], start_at)?;
+    let led = std::mem::replace(&mut fx.m.team, leaderless.clone());
+    let direct = poor_mission(fx, mission + 1, &[4, 5], start_at);
+    fx.m.team = led;
+    direct
+}
+
+/// Run `body` with `organization` and its `team` as the fixture's own.
+fn on_organization<T>(
+    fx: &mut Fixture,
+    organization: &OrganizationRecord,
+    team: &OrganizationTeamView,
+    body: impl FnOnce(&mut Fixture) -> Result<T, Box<dyn Error>>,
+) -> Result<T, Box<dyn Error>> {
+    let home = std::mem::replace(&mut fx.m.organization, organization.clone());
+    let home_team = std::mem::replace(&mut fx.m.team, team.clone());
+    let result = body(fx);
+    fx.m.organization = home;
+    fx.m.team = home_team;
+    result
+}
+
+fn archive(fx: &mut Fixture, organization_id: OrganizationId, now: i64) -> TestResult {
+    fx.m.next_request += 1;
+    fx.m.catalog
+        .archive_organization(&ArchiveOrganizationCommand {
+            request_id: Uuid::from_u128(fx.m.next_request),
+            organization_id,
+            observed_at: at(now)?,
+        })?;
+    Ok(())
+}
+
+/// A pre-P1 Organization: registered and ACTIVE, linked to no Workspace.
+fn seed_unlinked(fx: &Fixture) -> Result<Uuid, Box<dyn Error>> {
+    let (organization, seat) = (Uuid::from_u128(0x0E77), Uuid::from_u128(0xD_0001));
+    let connection = &fx.m.catalog.connection;
+    connection.execute(
+        "INSERT INTO ops_workspace_participations(workspace_id,agent_profile_id,participation_id,created_at_ms,revision) VALUES(?1,?2,?3,1000,1)",
+        params![
+            organization.as_bytes(),
+            Uuid::from_u128(0xF0A0).as_bytes(),
+            seat.as_bytes()
+        ],
+    )?;
+    connection.execute(
+        "INSERT INTO ops_org_registry(organization_id,display_name,purpose,state,orchestrator_participation_id,revision,create_request_id,created_at_ms,updated_at_ms) VALUES(?1,'Unlinked','Pre-P1','ACTIVE',?2,1,?3,1000,1000)",
+        params![
+            organization.as_bytes(),
+            seat.as_bytes(),
+            Uuid::from_u128(0xD_0002).as_bytes()
+        ],
+    )?;
+    Ok(organization)
+}
+
+/// Epoch rows, PENDING recall signals and PENDING Orchestrator signals of
+/// `organization`.
+fn scanned(fx: &Fixture, organization: Uuid) -> Result<[i64; 3], Box<dyn Error>> {
+    let mut counts = [0; 3];
+    for (count, sql) in counts.iter_mut().zip([
+        "SELECT COUNT(*) FROM ops_org_recall_signal_epochs WHERE organization_id=?1",
+        "SELECT COUNT(*) FROM ops_org_recall_signals WHERE organization_id=?1 AND state='PENDING'",
+        "SELECT COUNT(*) FROM ops_org_orchestrator_signals WHERE organization_id=?1 AND state='PENDING'",
+    ]) {
+        *count = fx.m.catalog.connection.query_row(
+            sql,
+            params![organization.as_bytes()],
+            |row| row.get(0),
+        )?;
+    }
+    Ok(counts)
+}
+
+/// The scans give an epoch and signals only to a linked ACTIVE
+/// Organization (wire C2, O16): one archived after its epoch with the same
+/// grounds, one archived before any scan and an unlinked one gain neither.
+#[test]
+fn signal_scans_skip_archived_and_unlinked_organizations() -> TestResult {
+    let mut fx = Fixture::open(&[1, 2, 3])?;
+    let active = fx.org().into_uuid();
+    let active_idle = led_and_leaderless(&mut fx, 1, 2)?;
+    let archived = create_org(&mut fx.m.catalog, 2)?;
+    let archived_team =
+        fx.m.catalog
+            .create_organization_team(&team_cmd(archived.organization_id(), 3, 8, &[1, 2, 3])?)?
+            .team;
+    let archived_idle = on_organization(&mut fx, &archived, &archived_team, |fx| {
+        led_and_leaderless(fx, 11, 4)
+    })?;
+    let never_scanned = create_org(&mut fx.m.catalog, 3)?.organization_id();
+    archive(&mut fx, never_scanned, 5_000)?;
+    let unlinked = seed_unlinked(&fx)?;
+
+    assert_eq!(scan(&mut fx, 70_000)?, 0);
+    poor_results_of_both_kinds(&mut fx, 2, &active_idle, 80_000)?;
+    on_organization(&mut fx, &archived, &archived_team, |fx| {
+        poor_results_of_both_kinds(fx, 12, &archived_idle, 80_000)
+    })?;
+    archive(&mut fx, archived.organization_id(), 101_000)?;
+    assert_eq!(scan(&mut fx, 110_000)?, 2);
+
+    assert_eq!(scanned(&fx, active)?, [1, 1, 1]);
+    assert_eq!(
+        scanned(&fx, archived.organization_id().into_uuid())?,
+        [1, 0, 0]
+    );
+    assert_eq!(scanned(&fx, never_scanned.into_uuid())?, [0, 0, 0]);
+    assert_eq!(scanned(&fx, unlinked)?, [0, 0, 0]);
     Ok(())
 }

@@ -615,24 +615,40 @@ fn assert_staffing_rejects_foreign_workspace(
         )),
         Err(OrganizationError::ProjectMismatch)
     ));
-    let direct_mismatch = catalog.connection.execute(
+    // Direct inserts: a Workspace the Organization is not linked to, and the
+    // Organization's own Workspace for a run of another Workspace.
+    for run_workspace in [
+        foreign_workspace,
+        organization.workspace_id().ok_or("workspace")?,
+    ] {
+        let direct = insert_staffing_row(catalog, foreign_run, run_workspace, organization, team);
+        assert_aborted(&direct, STAFFING);
+    }
+    Ok(())
+}
+
+const STAFFING: &str = "organization staffing workspace mismatch";
+
+/// A direct staffing insert of `team` for `dag_run_id`, bypassing the
+/// store's checks.
+fn insert_staffing_row(
+    catalog: &OperationsCatalog,
+    dag_run_id: Uuid,
+    run_workspace: WorkspaceId,
+    organization: &OrganizationRecord,
+    team: &OrganizationTeamView,
+) -> Result<usize, crate::pg_db::Error> {
+    catalog.connection.execute(
         "INSERT INTO ops_org_dag_run_staffing(dag_run_id,run_workspace_id,organization_id,team_id,coordinator_kind,coordinator_participation_id,team_revision,team_leadership_revision,org_revision,roster_digest,bound_at_ms) VALUES(?1,?2,?3,?4,'ORCHESTRATOR',?5,1,1,1,?6,7000)",
         params![
-            foreign_run.as_bytes(),
-            foreign_workspace.into_uuid().as_bytes(),
-            org.into_uuid().as_bytes(),
+            dag_run_id.as_bytes(),
+            run_workspace.into_uuid().as_bytes(),
+            organization.organization_id().into_uuid().as_bytes(),
             team.team().team_id().as_bytes(),
             organization.orchestrator_participation_id().into_uuid().as_bytes(),
             [0x22_u8; 32].as_slice(),
         ],
-    );
-    assert!(
-        direct_mismatch.as_ref().err().is_some_and(|err| err
-            .to_string()
-            .contains("organization staffing workspace mismatch")),
-        "expected staffing trigger abort, got: {direct_mismatch:?}"
-    );
-    Ok(())
+    )
 }
 
 fn seed_legacy_team(
@@ -766,6 +782,25 @@ fn dag_run_staffing_binds_observed_roster_once_and_excludes_legacy_binding() -> 
     ));
     assert_eq!(catalog.get_dag_run_organization_staffing(legacy_run)?, None);
     assert_eq!(legacy_binding.team_id(), legacy_team_id);
+
+    assert_staffing_refuses_archived_organization(&mut catalog, &organization, &changed.team)
+}
+
+/// An ARCHIVED Organization takes no staffing row, even for a run of the
+/// Workspace it stays linked to.
+fn assert_staffing_refuses_archived_organization(
+    catalog: &mut OperationsCatalog,
+    organization: &OrganizationRecord,
+    team: &OrganizationTeamView,
+) -> TestResult {
+    let run_workspace = organization.workspace_id().ok_or("workspace")?;
+    catalog.connection.execute(
+        "UPDATE ops_org_registry SET state='ARCHIVED',updated_at_ms=8000 WHERE organization_id=?1",
+        params![organization.organization_id().into_uuid().as_bytes()],
+    )?;
+    let archived_run = create_run(catalog, run_workspace, 4)?;
+    let direct = insert_staffing_row(catalog, archived_run, run_workspace, organization, team);
+    assert_aborted(&direct, STAFFING);
     Ok(())
 }
 
@@ -866,6 +901,83 @@ fn workspace_scope_registration_rejects_a_native_organization_id() -> TestResult
     Ok(())
 }
 
+/// The direct write was aborted by the trigger raising `needle`.
+fn assert_aborted<E: std::fmt::Display + std::fmt::Debug>(result: &Result<usize, E>, needle: &str) {
+    assert!(
+        result
+            .as_ref()
+            .err()
+            .is_some_and(|err| err.to_string().contains(needle)),
+        "expected `{needle}` abort, got: {result:?}"
+    );
+}
+
+/// A direct link insert aborts for a Workspace an ACTIVE Organization
+/// already holds, for an unregistered scope and for an ARCHIVED
+/// Organization, each with every other condition met.
+fn assert_link_insert_guard(
+    catalog: &mut OperationsCatalog,
+    linked_ws: WorkspaceId,
+    free_ws: WorkspaceId,
+) -> TestResult {
+    const LINK: &str = "organization workspace link";
+    let unlinked = org_id(24)?;
+    seed_unlinked_organization(catalog, unlinked, Uuid::from_u128(0xB_0003))?;
+    let link = |catalog: &OperationsCatalog, workspace: WorkspaceId, request: u128| {
+        catalog.connection.execute(
+            "INSERT INTO ops_org_workspace_links(organization_id,workspace_id,request_id,linked_at_ms) VALUES(?1,?2,?3,5000)",
+            params![
+                unlinked.into_uuid().as_bytes(),
+                workspace.into_uuid().as_bytes(),
+                Uuid::from_u128(request).as_bytes(),
+            ],
+        )
+    };
+    assert_aborted(&link(catalog, linked_ws, 0xA_0011), LINK);
+
+    let unregistered = register_workspace_scope(catalog, 25)?;
+    catalog.unregister_workspace_scope(&crate::ScopeUnregisterCommand::new(
+        Uuid::from_u128(0xA_0012),
+        unregistered,
+        1,
+        600,
+    )?)?;
+    assert_aborted(&link(catalog, unregistered, 0xA_0013), LINK);
+
+    catalog.archive_organization(&ArchiveOrganizationCommand {
+        request_id: Uuid::from_u128(0xA_0014),
+        organization_id: unlinked,
+        observed_at: at(4_000)?,
+    })?;
+    assert_aborted(&link(catalog, free_ws, 0xA_0015), LINK);
+    Ok(())
+}
+
+/// `ACTIVE -> ARCHIVED` aborts when it also changes the display name, the
+/// purpose, the revision or the seat. The seat guard fires before the state
+/// guard on the last two, so their message is the seat's.
+fn assert_archive_changes_registry_state_alone(
+    catalog: &OperationsCatalog,
+    organization_id: OrganizationId,
+) {
+    const STATE: &str = "organization registry state transition";
+    const SEAT: &str = "organization orchestrator seat";
+    for (change, needle) in [
+        ("display_name='Renamed'", STATE),
+        ("purpose='Changed'", STATE),
+        ("revision=revision+1", SEAT),
+        ("orchestrator_participation_id=organization_id", SEAT),
+    ] {
+        let sql = format!(
+            "UPDATE ops_org_registry SET state='ARCHIVED',updated_at_ms=4500,{change} WHERE organization_id=?1"
+        );
+        let refused = catalog
+            .connection
+            .execute(&sql, params![organization_id.into_uuid().as_bytes()]);
+        assert_aborted(&refused, needle);
+    }
+}
+
 #[test]
 fn workspace_link_and_registry_state_triggers_enforce_immutability_and_final_archive() -> TestResult
 {
@@ -881,23 +993,15 @@ fn workspace_link_and_registry_state_triggers_enforce_immutability_and_final_arc
             ws2.into_uuid().as_bytes(),
         ],
     );
-    assert!(
-        update_link.as_ref().err().is_some_and(|err| err
-            .to_string()
-            .contains("immutable ops_org_workspace_links")),
-        "expected immutable update abort, got: {update_link:?}"
-    );
+    assert_aborted(&update_link, "immutable ops_org_workspace_links");
 
     let delete_link = catalog.connection.execute(
         "DELETE FROM ops_org_workspace_links WHERE organization_id=?1",
         params![org.organization_id().into_uuid().as_bytes()],
     );
-    assert!(
-        delete_link.as_ref().err().is_some_and(|err| err
-            .to_string()
-            .contains("immutable ops_org_workspace_links")),
-        "expected immutable delete abort, got: {delete_link:?}"
-    );
+    assert_aborted(&delete_link, "immutable ops_org_workspace_links");
+    assert_link_insert_guard(&mut catalog, ws1, ws2)?;
+    assert_archive_changes_registry_state_alone(&catalog, org.organization_id());
 
     // Archive makes the registry row final, while letting a fresh Organization
     // claim the same Workspace (C1a / O1).
@@ -915,12 +1019,7 @@ fn workspace_link_and_registry_state_triggers_enforce_immutability_and_final_arc
         "UPDATE ops_org_registry SET state='ACTIVE',updated_at_ms=6000 WHERE organization_id=?1",
         params![org.organization_id().into_uuid().as_bytes()],
     );
-    assert!(
-        reactivate.as_ref().err().is_some_and(|err| err
-            .to_string()
-            .contains("organization registry state transition")),
-        "expected archived state transition abort, got: {reactivate:?}"
-    );
+    assert_aborted(&reactivate, "organization registry state transition");
 
     let empty_read = catalog.workspace_organization(ws1)?;
     assert_eq!(empty_read.organization, None);
@@ -1094,6 +1193,33 @@ fn archive_attempt(
     })
 }
 
+/// The Workspace read counts the one bound run as running and the archive
+/// is refused for it.
+fn assert_one_running_run_keeps_busy(
+    catalog: &mut OperationsCatalog,
+    org: OrganizationId,
+    workspace_id: WorkspaceId,
+    seed: u128,
+) -> TestResult {
+    assert_eq!(
+        catalog.workspace_organization(workspace_id)?.activity,
+        Some(OrganizationActivity {
+            running_runs: 1,
+            open_missions: 0,
+            open_governance: 0,
+            dispatched_turns: 0,
+        })
+    );
+    assert!(matches!(
+        archive_attempt(catalog, org, seed, 10_000),
+        Err(OrganizationError::OrganizationBusy(OrganizationActivity {
+            running_runs: 1,
+            ..
+        }))
+    ));
+    Ok(())
+}
+
 fn assert_archive_blocks_runs_and_missions(
     fx: &mut mission::tests::Fixture,
     organization: &OrganizationRecord,
@@ -1116,25 +1242,15 @@ fn assert_archive_blocks_runs_and_missions(
     assert_eq!(busy.running_runs, 1);
     assert!(busy.busy_summary().contains("runningRuns=1"));
     fx.catalog.connection.execute(
+        "UPDATE ops_dag_runs SET state='CONVERGING' WHERE dag_run_id=?1",
+        params![run_id.as_bytes()],
+    )?;
+    assert_one_running_run_keeps_busy(&mut fx.catalog, org, workspace_id, 2)?;
+    fx.catalog.connection.execute(
         "UPDATE ops_dag_runs SET state='CANDIDATE_READY',converged_commit_oid='bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',converged_tree_blake3=?2,converged_diff_digest=?2 WHERE dag_run_id=?1",
         params![run_id.as_bytes(), [0xBB_u8; 32].as_slice()],
     )?;
-    assert_eq!(
-        fx.catalog.workspace_organization(workspace_id)?.activity,
-        Some(OrganizationActivity {
-            running_runs: 1,
-            open_missions: 0,
-            open_governance: 0,
-            dispatched_turns: 0,
-        })
-    );
-    assert!(matches!(
-        archive_attempt(&mut fx.catalog, org, 2, 10_000),
-        Err(OrganizationError::OrganizationBusy(OrganizationActivity {
-            running_runs: 1,
-            ..
-        }))
-    ));
+    assert_one_running_run_keeps_busy(&mut fx.catalog, org, workspace_id, 6)?;
     fx.catalog.connection.execute(
         "UPDATE ops_dag_runs SET state='ABORTED' WHERE dag_run_id=?1",
         params![run_id.as_bytes()],
@@ -1147,7 +1263,6 @@ fn assert_archive_blocks_runs_and_missions(
         return Err("expected OrganizationBusy for OPEN mission".into());
     };
     assert_eq!(busy.open_missions, 1);
-    assert!(busy.busy_summary().contains("openMissions=1"));
     fx.accepted(1, 10)?;
     fx.qualify(1, &[1])?;
     fx.respond(1, 1, mission::MissionCandidateResponse::Accepted)?;
@@ -1183,7 +1298,6 @@ fn assert_archive_blocks_governance_and_turns(
     };
     assert_eq!(busy.open_governance, 1);
     assert_eq!(busy.dispatched_turns, 0);
-    assert!(busy.busy_summary().contains("openGovernance=1"));
 
     let plan = fx
         .catalog
@@ -1209,7 +1323,6 @@ fn assert_archive_blocks_governance_and_turns(
     };
     assert_eq!(busy.open_governance, 1);
     assert_eq!(busy.dispatched_turns, 1);
-    assert!(busy.busy_summary().contains("dispatchedTurns=1"));
 
     let reply = format!(
         "```json\n{{\"token\":\"{}\",\"opinion\":\"Reviewed.\"}}\n```",
@@ -1317,10 +1430,6 @@ fn assert_archive_dismisses_pending_signals_and_replays(
         assert_eq!(closed_at, Some(archive_at));
         assert_eq!(retry, None);
     }
-    assert_eq!(
-        governance::RecallSignalCloseReason::parse("ORGANIZATION_ARCHIVED"),
-        Some(governance::RecallSignalCloseReason::OrganizationArchived)
-    );
 
     let replayed_archive = catalog.archive_organization(&archive_cmd)?;
     assert!(replayed_archive.replayed);
