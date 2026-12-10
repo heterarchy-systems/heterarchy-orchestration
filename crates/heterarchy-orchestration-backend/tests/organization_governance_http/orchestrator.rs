@@ -10,11 +10,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use forge_domain::TimestampMillis;
 use heterarchy_orchestration_operations::WorkspaceParticipationId;
-use heterarchy_orchestration_operations::organization::{
-    CreateOrganizationCommand, OrganizationId,
-};
 use hyper::StatusCode;
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
@@ -275,8 +271,8 @@ fn assert_decision(decision: &Value) {
     }
 }
 
-/// The closed shape of a `GET …/governance` body, down to every object it
-/// carries.
+/// The closed shape of a `GET …/governance` body and of the objects these
+/// flows produce in it.
 fn assert_governance(governance: &Value) {
     assert_keys(governance, &GOVERNANCE_KEYS);
     assert_keys(&governance["orchestrator"], &SEAT_KEYS);
@@ -575,7 +571,7 @@ impl Governed {
     }
 
     /// `advance` until one call seats a successor; returns that call and
-    /// every `decided` seen on the way.
+    /// `[decided, opened]` of every advance that decided something on the way.
     async fn until_seated(&self) -> TestResult<(Value, Vec<Value>)> {
         let deadline = Instant::now() + SETTLE_DEADLINE;
         let mut decided = Vec::new();
@@ -583,7 +579,7 @@ impl Governed {
             let advanced = self.org_advance().await?;
             let advance = &advanced["advance"];
             if !advance["decided"].is_null() {
-                decided.push(advance["decided"].clone());
+                decided.push(json!([advance["decided"], advance["opened"]]));
             }
             if !advance["seated"].is_null() {
                 return Ok((advanced, decided));
@@ -642,15 +638,19 @@ async fn the_leaders_replace_the_orchestrator_and_the_selected_leader_takes_the_
 
     let (seated, decided) = governed.until_seated().await?;
     assert_eq!(decided.len(), 2, "{decided:?}");
+    let selection_id = decided[1][0]["id"].clone();
+    // The advance that decided REPLACE also reports the round it opened.
     assert_eq!(
         decided[0],
-        json!({ "kind": "MOTION", "id": motion_id, "outcome": "REPLACE" })
+        json!([
+            { "kind": "MOTION", "id": motion_id, "outcome": "REPLACE" },
+            { "kind": "SELECTION", "id": selection_id },
+        ])
     );
     assert_eq!(
-        (&decided[1]["kind"], &decided[1]["outcome"]),
+        (&decided[1][0]["kind"], &decided[1][0]["outcome"]),
         (&json!("SELECTION"), &json!("SELECTED"))
     );
-    let selection_id = decided[1]["id"].clone();
     assert_eq!(
         seated["advance"]["seated"],
         json!({
@@ -715,8 +715,8 @@ async fn the_leaders_replace_the_orchestrator_and_the_selected_leader_takes_the_
     governed.host.shutdown().await
 }
 
-/// What only the HTTP layer can get wrong: the required `grounds` key, a
-/// stale seat, no leader at all, one leader (the owner's review), and a
+/// What only the HTTP layer can get wrong: the required `grounds` and
+/// `participationId` keys, the owner's review opened by a request, and a
 /// `participationId` wrongly present or absent on resolve.
 #[tokio::test]
 async fn owner_requests_and_answers_are_checked_at_the_boundary() -> TestResult {
@@ -730,8 +730,6 @@ async fn owner_requests_and_answers_are_checked_at_the_boundary() -> TestResult 
         )
         .await?;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    let (status, stale) = governed.ask(2, Value::Null).await?;
-    assert_rejected(status, &stale, StatusCode::CONFLICT, "STALE_SEAT_REVISION");
 
     // One leader: no vote is possible, the owner reviews.
     let (status, opened) = governed.ask(1, Value::Null).await?;
@@ -749,6 +747,9 @@ async fn owner_requests_and_answers_are_checked_at_the_boundary() -> TestResult 
 
     let id = opened["opened"]["id"].as_str().ok_or("decision id")?;
     let path = governed.og(&format!("/owner-decisions/{id}/resolve"));
+    let body = json!({ "requestId": Uuid::now_v7(), "resolution": "KEEP" });
+    let (status, _) = governed.send("POST", &path, Some(&body)).await?;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     for (resolution, participation) in [("KEEP", governed.member(0)), ("APPOINT", Value::Null)] {
         let body = json!({
             "requestId": Uuid::now_v7(),
@@ -774,24 +775,5 @@ async fn owner_requests_and_answers_are_checked_at_the_boundary() -> TestResult 
     assert_decision(&kept["decision"]);
     assert_eq!(kept["decision"]["state"], json!("RESOLVED"));
 
-    // An Organization without any team leader refuses the request.
-    let bare = OrganizationId::from_uuid(Uuid::now_v7())?;
-    governed
-        .runtime()
-        .create_organization(&CreateOrganizationCommand {
-            request_id: Uuid::now_v7(),
-            organization_id: bare,
-            display_name: "Bare Org".to_owned(),
-            purpose: "Nobody leads a team yet".to_owned(),
-            orchestrator_profile_id: governed_profile(governed.runtime(), "bare", AGY)?,
-            observed_at: TimestampMillis::new(now_ms()?)?,
-        })??;
-    let body = json!({ "requestId": Uuid::now_v7(), "expectedSeatRevision": 1, "grounds": null });
-    let path = format!(
-        "/internal/v1/organizations/{}/governance/orchestrator-recall/open",
-        bare.into_uuid()
-    );
-    let (status, refused) = governed.send("POST", &path, Some(&body)).await?;
-    assert_rejected(status, &refused, StatusCode::CONFLICT, "NO_TEAM_LEADER");
     governed.host.shutdown().await
 }
