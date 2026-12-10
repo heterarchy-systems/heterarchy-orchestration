@@ -743,6 +743,7 @@ dependencies = [
  "blake3",
  "forge-domain",
  "getrandom 0.4.3",
+ "heterarchy-orchestration-sessions",
  "postgres",
  "rustix",
  "security-framework",

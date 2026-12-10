@@ -1,24 +1,58 @@
 //! Isolated per-test PostgreSQL schema helper for parallel workspace tests.
 //!
 //! Creates a dedicated `test_<uuid>` schema inside `heterarchy_orchestration_test`
-//! (or the database configured via `HETERARCHY_ORCHESTRATION_TEST_DATABASE_URL`)
-//! and returns a connection URL pinned to that schema via
-//! `options=-c%20search_path%3D<schema>`. Never targets the live daemon database.
+//! (or the database configured via `HETERARCHY_ORCHESTRATION_TEST_DATABASE_URL`),
+//! guards live schemas with a process-lifetime PostgreSQL session advisory lock
+//! hosted on a dedicated non-Tokio OS thread, sweeps unlocked stale (>1h) leaked
+//! schemas once per process on startup, and returns a connection URL pinned to
+//! the isolated schema via `options=-c%20search_path%3D<schema>`.
+//! Never targets the live daemon database.
 
+use std::collections::{BTreeSet, HashMap};
 use std::env;
 use std::fmt;
+use std::sync::{Mutex, OnceLock, mpsc};
 use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use postgres::{Client, NoTls};
 use uuid::Uuid;
 
-use crate::pg_worker::parse_postgres_url;
+use crate::pg_worker::{parse_postgres_url, redact_pg_error};
 
 /// Environment variable overriding the PostgreSQL test database URL.
 pub const TEST_DATABASE_URL_ENV: &str = "HETERARCHY_ORCHESTRATION_TEST_DATABASE_URL";
 /// Default local PostgreSQL test database URL (never the live daemon database).
 pub const DEFAULT_TEST_DATABASE_URL: &str =
     "postgresql://heterarchy:heterarchy@127.0.0.1:5433/heterarchy_orchestration_test";
+
+const PG_TEST_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const LOCK_CHANNEL_CAPACITY: usize = 32;
+const STALE_SCHEMA_MIN_AGE_MS: u64 = 3_600_000;
+const STALE_SWEEP_DROP_CAP: usize = 50;
+const TEST_SCHEMA_NAME_LEN: usize = 37;
+
+static STARTUP_SWEEP: OnceLock<()> = OnceLock::new();
+static LOCK_WORKER: OnceLock<Mutex<Option<mpsc::SyncSender<LockCommand>>>> = OnceLock::new();
+
+enum LockCommand {
+    Acquire {
+        base_url: String,
+        schema_name: String,
+        reply: mpsc::SyncSender<Result<(), String>>,
+    },
+    Release {
+        base_url: String,
+        schema_name: String,
+        reply: mpsc::SyncSender<()>,
+    },
+}
+
+#[derive(Default)]
+struct LockSessionState {
+    client: Option<Client>,
+    active_schemas: BTreeSet<String>,
+}
 
 /// Owned isolated PostgreSQL schema dropped automatically unless retained.
 pub struct TestPostgresSchema {
@@ -53,7 +87,7 @@ impl TestPostgresSchema {
     ///
     /// # Errors
     /// Returns an error if the test database URL is invalid, refuses connection,
-    /// or fails to create the schema.
+    /// fails to acquire the schema advisory lock, or fails to create the schema.
     pub fn create() -> Result<Self, String> {
         Self::create_in(&Self::base_database_url())
     }
@@ -61,13 +95,20 @@ impl TestPostgresSchema {
     /// Create a fresh isolated `test_<uuid>` schema in the given PostgreSQL database.
     ///
     /// # Errors
-    /// Returns an error if the database URL is invalid, refuses connection, or
-    /// fails to create the schema.
+    /// Returns an error if the database URL is invalid, refuses connection,
+    /// fails to acquire the schema advisory lock, or fails to create the schema.
     pub fn create_in(base_url: &str) -> Result<Self, String> {
         let base_url = base_url.trim().to_owned();
+        let _ = parse_postgres_url(&base_url).map_err(|error| error.to_string())?;
+        ensure_startup_sweep_once();
+
         let schema_name = format!("test_{}", Uuid::now_v7().simple());
+        acquire_schema_lock(&base_url, &schema_name)?;
         let create_sql = format!("CREATE SCHEMA \"{schema_name}\"");
-        run_pg_batch(&base_url, create_sql)?;
+        if let Err(error) = run_pg_batch(&base_url, create_sql) {
+            release_schema_lock(&base_url, &schema_name);
+            return Err(error);
+        }
         let database_url = with_search_path(&base_url, &schema_name);
         Ok(Self {
             base_url,
@@ -105,7 +146,7 @@ impl TestPostgresSchema {
         self.drop_on_drop = false;
     }
 
-    /// Explicitly drop a named test schema in the default test database.
+    /// Explicitly drop a named test schema in the given test database.
     ///
     /// # Errors
     /// Rejects schema names outside the `test_` ASCII-alphanumeric prefix or
@@ -119,7 +160,12 @@ impl TestPostgresSchema {
             return Err(format!("refusing to drop non-test schema {schema_name:?}"));
         }
         let drop_sql = format!("DROP SCHEMA IF EXISTS \"{schema_name}\" CASCADE");
-        run_pg_batch(base_url, drop_sql)
+        let result = run_pg_batch(base_url, drop_sql);
+        if let Err(ref error) = result {
+            eprintln!("TestPostgresSchema drop_named_schema failed for {schema_name}: {error}");
+        }
+        release_schema_lock(base_url, schema_name);
+        result
     }
 }
 
@@ -127,7 +173,13 @@ impl Drop for TestPostgresSchema {
     fn drop(&mut self) {
         if self.drop_on_drop {
             let drop_sql = format!("DROP SCHEMA IF EXISTS \"{}\" CASCADE", self.schema_name);
-            let _ = run_pg_batch(&self.base_url, drop_sql);
+            if let Err(error) = run_pg_batch(&self.base_url, drop_sql) {
+                eprintln!(
+                    "TestPostgresSchema drop failed for {}: {error}",
+                    self.schema_name
+                );
+            }
+            release_schema_lock(&self.base_url, &self.schema_name);
         }
     }
 }
@@ -138,20 +190,586 @@ fn with_search_path(base_url: &str, schema_name: &str) -> String {
 }
 
 fn run_pg_batch(url: &str, sql: String) -> Result<(), String> {
-    let config = parse_postgres_url(url).map_err(|error| error.to_string())?;
+    let mut config = parse_postgres_url(url).map_err(|error| error.to_string())?;
+    config.connect_timeout(PG_TEST_CONNECT_TIMEOUT);
     let handle = thread::Builder::new()
         .name("test-pg-schema".to_owned())
         .spawn(move || -> Result<(), String> {
             let mut client: Client = config
                 .connect(NoTls)
-                .map_err(|error| format!("PostgreSQL connect failed: {error}"))?;
+                .map_err(|error| redact_pg_error("test schema connect", &error))?;
             client
                 .batch_execute(&sql)
-                .map_err(|error| format!("PostgreSQL batch_execute failed: {error}"))?;
+                .map_err(|error| redact_pg_error("test schema batch_execute", &error))?;
             Ok(())
         })
-        .map_err(|error| format!("failed to spawn test-pg-schema thread: {error}"))?;
+        .map_err(|error| format!("failed to spawn test-pg-schema thread: {}", error.kind()))?;
     handle
         .join()
         .map_err(|_| "test-pg-schema thread panicked".to_owned())?
+}
+
+fn lock_worker_sender() -> Result<mpsc::SyncSender<LockCommand>, String> {
+    let slot = LOCK_WORKER.get_or_init(|| Mutex::new(None));
+    let mut guard = slot
+        .lock()
+        .map_err(|_| "test schema lock worker mutex poisoned".to_owned())?;
+    if let Some(sender) = guard.as_ref() {
+        return Ok(sender.clone());
+    }
+    let (tx, rx) = mpsc::sync_channel::<LockCommand>(LOCK_CHANNEL_CAPACITY);
+    thread::Builder::new()
+        .name("heterarchy-test-schema-locks".to_owned())
+        .spawn(move || run_lock_worker(&rx))
+        .map_err(|error| {
+            format!(
+                "failed to spawn heterarchy-test-schema-locks thread: {}",
+                error.kind()
+            )
+        })?;
+    *guard = Some(tx.clone());
+    Ok(tx)
+}
+
+fn acquire_schema_lock(base_url: &str, schema_name: &str) -> Result<(), String> {
+    let sender = lock_worker_sender()?;
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    sender
+        .send(LockCommand::Acquire {
+            base_url: base_url.to_owned(),
+            schema_name: schema_name.to_owned(),
+            reply: reply_tx,
+        })
+        .map_err(|_| "test schema lock worker channel disconnected".to_owned())?;
+    reply_rx
+        .recv()
+        .map_err(|_| "test schema lock worker reply disconnected".to_owned())?
+}
+
+fn release_schema_lock(base_url: &str, schema_name: &str) {
+    let Ok(sender) = lock_worker_sender() else {
+        return;
+    };
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    if sender
+        .send(LockCommand::Release {
+            base_url: base_url.to_owned(),
+            schema_name: schema_name.to_owned(),
+            reply: reply_tx,
+        })
+        .is_ok()
+    {
+        let _ = reply_rx.recv();
+    }
+}
+
+fn run_lock_worker(rx: &mpsc::Receiver<LockCommand>) {
+    let mut sessions: HashMap<String, LockSessionState> = HashMap::new();
+    while let Ok(command) = rx.recv() {
+        match command {
+            LockCommand::Acquire {
+                base_url,
+                schema_name,
+                reply,
+            } => {
+                let state = sessions.entry(base_url.clone()).or_default();
+                let outcome = handle_lock_acquire(state, &base_url, schema_name);
+                let _ = reply.send(outcome);
+            }
+            LockCommand::Release {
+                base_url,
+                schema_name,
+                reply,
+            } => {
+                if let Some(state) = sessions.get_mut(&base_url) {
+                    handle_lock_release(state, &base_url, &schema_name);
+                }
+                let _ = reply.send(());
+            }
+        }
+    }
+}
+
+fn handle_lock_acquire(
+    state: &mut LockSessionState,
+    base_url: &str,
+    schema_name: String,
+) -> Result<(), String> {
+    if state.client.as_ref().is_none_or(Client::is_closed) {
+        state.client = Some(connect_and_reacquire_locks(
+            base_url,
+            &state.active_schemas,
+        )?);
+    }
+    let Some(client) = state.client.as_mut() else {
+        return Err("test schema lock connection unavailable".to_owned());
+    };
+    let locked = if let Ok(locked) = query_try_advisory_lock(client, &schema_name) {
+        locked
+    } else {
+        state.client = None;
+        let mut fresh = connect_and_reacquire_locks(base_url, &state.active_schemas)?;
+        let outcome = query_try_advisory_lock(&mut fresh, &schema_name)
+            .map_err(|error| redact_pg_error("test schema advisory lock", &error))?;
+        state.client = Some(fresh);
+        outcome
+    };
+    if !locked {
+        return Err(format!(
+            "test schema advisory lock already held for {schema_name}"
+        ));
+    }
+    state.active_schemas.insert(schema_name);
+    Ok(())
+}
+
+fn handle_lock_release(state: &mut LockSessionState, base_url: &str, schema_name: &str) {
+    if !state.active_schemas.remove(schema_name) {
+        return;
+    }
+    let mut reset_client = false;
+    if let Some(client) = state.client.as_mut() {
+        if client.is_closed() {
+            reset_client = true;
+        } else if let Err(error) = client.query_one(
+            "SELECT pg_advisory_unlock(hashtextextended($1, 0))",
+            &[&schema_name],
+        ) {
+            eprintln!(
+                "TestPostgresSchema advisory unlock failed for {schema_name}: {}",
+                redact_pg_error("test schema advisory unlock", &error)
+            );
+            if client.is_closed() {
+                reset_client = true;
+            }
+        }
+    }
+    if reset_client {
+        state.client = None;
+        if !state.active_schemas.is_empty() {
+            match connect_and_reacquire_locks(base_url, &state.active_schemas) {
+                Ok(fresh) => state.client = Some(fresh),
+                Err(error) => {
+                    eprintln!("TestPostgresSchema lock reconnect failed: {error}");
+                }
+            }
+        }
+    }
+}
+
+fn query_try_advisory_lock(
+    client: &mut Client,
+    schema_name: &str,
+) -> Result<bool, postgres::Error> {
+    let row = client.query_one(
+        "SELECT pg_try_advisory_lock(hashtextextended($1, 0))",
+        &[&schema_name],
+    )?;
+    Ok(row.get(0))
+}
+
+fn connect_and_reacquire_locks(
+    base_url: &str,
+    active_schemas: &BTreeSet<String>,
+) -> Result<Client, String> {
+    let mut config = parse_postgres_url(base_url).map_err(|error| error.to_string())?;
+    config.connect_timeout(PG_TEST_CONNECT_TIMEOUT);
+    let mut client = config
+        .connect(NoTls)
+        .map_err(|error| redact_pg_error("test schema lock connect", &error))?;
+    for schema_name in active_schemas {
+        match query_try_advisory_lock(&mut client, schema_name) {
+            Ok(true) => {}
+            Ok(false) => {
+                eprintln!("TestPostgresSchema lock re-acquire contended for {schema_name}");
+            }
+            Err(error) => {
+                return Err(redact_pg_error("test schema lock reacquire", &error));
+            }
+        }
+    }
+    Ok(client)
+}
+
+fn ensure_startup_sweep_once() {
+    STARTUP_SWEEP.get_or_init(|| {
+        let base_url = TestPostgresSchema::base_database_url();
+        let _ = sweep_stale_test_schemas(&base_url, current_unix_ms(), STALE_SWEEP_DROP_CAP);
+    });
+}
+
+fn current_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| {
+            u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
+fn is_eligible_stale_test_schema(nspname: &str, now_ms: u64) -> bool {
+    if nspname.len() != TEST_SCHEMA_NAME_LEN {
+        return false;
+    }
+    let Some(hex) = nspname.strip_prefix("test_") else {
+        return false;
+    };
+    if !hex
+        .bytes()
+        .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return false;
+    }
+    let Ok(uuid) = Uuid::try_parse(hex) else {
+        return false;
+    };
+    if uuid.get_version_num() != 7 {
+        return false;
+    }
+    let ts_ms = u64::try_from(uuid.as_u128() >> 80).unwrap_or(u64::MAX);
+    if ts_ms > now_ms {
+        return false;
+    }
+    now_ms - ts_ms > STALE_SCHEMA_MIN_AGE_MS
+}
+
+fn sweep_stale_test_schemas(base_url: &str, now_ms: u64, drop_cap: usize) -> usize {
+    if drop_cap == 0 {
+        return 0;
+    }
+    let Ok(mut config) = parse_postgres_url(base_url) else {
+        return 0;
+    };
+    config.connect_timeout(PG_TEST_CONNECT_TIMEOUT);
+    let Ok(handle) = thread::Builder::new()
+        .name("test-pg-schema-sweep".to_owned())
+        .spawn(move || -> usize {
+            let mut client = match config.connect(NoTls) {
+                Ok(client) => client,
+                Err(error) => {
+                    eprintln!(
+                        "TestPostgresSchema startup sweep connect failed: {}",
+                        redact_pg_error("sweep_connect", &error)
+                    );
+                    return 0;
+                }
+            };
+            let rows = match client.query(
+                "SELECT nspname FROM pg_catalog.pg_namespace WHERE nspname LIKE 'test_%' ORDER BY nspname",
+                &[],
+            ) {
+                Ok(rows) => rows,
+                Err(error) => {
+                    eprintln!(
+                        "TestPostgresSchema startup sweep query failed: {}",
+                        redact_pg_error("sweep_list_schemas", &error)
+                    );
+                    return 0;
+                }
+            };
+
+            let mut dropped = 0_usize;
+            for row in rows {
+                if dropped >= drop_cap {
+                    break;
+                }
+                let nspname: String = row.get(0);
+                if !is_eligible_stale_test_schema(&nspname, now_ms) {
+                    continue;
+                }
+                let locked = match query_try_advisory_lock(&mut client, &nspname) {
+                    Ok(locked) => locked,
+                    Err(error) => {
+                        eprintln!(
+                            "TestPostgresSchema startup sweep advisory lock failed for {nspname}: {}",
+                            redact_pg_error("sweep_advisory_lock", &error)
+                        );
+                        if client.is_closed() {
+                            break;
+                        }
+                        continue;
+                    }
+                };
+                if !locked {
+                    continue;
+                }
+
+                let drop_sql = format!("DROP SCHEMA \"{nspname}\" CASCADE");
+                match client.batch_execute(&drop_sql) {
+                    Ok(()) => {
+                        dropped += 1;
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "TestPostgresSchema startup sweep drop failed for {nspname}: {}",
+                            redact_pg_error("sweep_drop_schema", &error)
+                        );
+                    }
+                }
+                if let Err(error) = client.query_one(
+                    "SELECT pg_advisory_unlock(hashtextextended($1, 0))",
+                    &[&nspname],
+                ) {
+                    eprintln!(
+                        "TestPostgresSchema startup sweep advisory unlock failed for {nspname}: {}",
+                        redact_pg_error("sweep_advisory_unlock", &error)
+                    );
+                    if client.is_closed() {
+                        break;
+                    }
+                }
+            }
+            dropped
+        })
+    else {
+        return 0;
+    };
+    handle.join().unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct RawSchemaCleanup {
+        base_url: String,
+        schema_name: String,
+    }
+
+    impl RawSchemaCleanup {
+        fn create(base_url: &str, schema_name: String) -> Result<Self, String> {
+            run_pg_batch(base_url, format!("CREATE SCHEMA \"{schema_name}\""))?;
+            Ok(Self {
+                base_url: base_url.to_owned(),
+                schema_name,
+            })
+        }
+
+        fn name(&self) -> &str {
+            &self.schema_name
+        }
+    }
+
+    impl Drop for RawSchemaCleanup {
+        fn drop(&mut self) {
+            let _ = run_pg_batch(
+                &self.base_url,
+                format!("DROP SCHEMA IF EXISTS \"{}\" CASCADE", self.schema_name),
+            );
+        }
+    }
+
+    struct IndependentAdvisoryLock {
+        release_tx: Option<mpsc::SyncSender<()>>,
+        handle: Option<thread::JoinHandle<()>>,
+    }
+
+    impl IndependentAdvisoryLock {
+        fn acquire(base_url: &str, schema_name: &str) -> Result<Self, String> {
+            let mut config = parse_postgres_url(base_url).map_err(|error| error.to_string())?;
+            config.connect_timeout(PG_TEST_CONNECT_TIMEOUT);
+            let name = schema_name.to_owned();
+            let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+            let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+            let handle = thread::Builder::new()
+                .name("test-independent-schema-lock".to_owned())
+                .spawn(move || {
+                    let mut client = match config.connect(NoTls) {
+                        Ok(client) => client,
+                        Err(error) => {
+                            let _ = ready_tx.send(Err(redact_pg_error("connect", &error)));
+                            return;
+                        }
+                    };
+                    match query_try_advisory_lock(&mut client, &name) {
+                        Ok(true) => {
+                            let _ = ready_tx.send(Ok(()));
+                        }
+                        Ok(false) => {
+                            let _ = ready_tx.send(Err(format!("lock already held for {name}")));
+                            return;
+                        }
+                        Err(error) => {
+                            let _ = ready_tx.send(Err(redact_pg_error("lock", &error)));
+                            return;
+                        }
+                    }
+                    let _ = release_rx.recv();
+                    let _ = client.query_one(
+                        "SELECT pg_advisory_unlock(hashtextextended($1, 0))",
+                        &[&name],
+                    );
+                })
+                .map_err(|error| format!("spawn independent lock failed: {}", error.kind()))?;
+            ready_rx
+                .recv()
+                .map_err(|_| "independent lock thread disconnected".to_owned())??;
+            Ok(Self {
+                release_tx: Some(release_tx),
+                handle: Some(handle),
+            })
+        }
+    }
+
+    impl Drop for IndependentAdvisoryLock {
+        fn drop(&mut self) {
+            if let Some(tx) = self.release_tx.take() {
+                let _ = tx.send(());
+            }
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn schema_exists(base_url: &str, schema_name: &str) -> Result<bool, String> {
+        let mut config = parse_postgres_url(base_url).map_err(|error| error.to_string())?;
+        config.connect_timeout(PG_TEST_CONNECT_TIMEOUT);
+        let target = schema_name.to_owned();
+        thread::Builder::new()
+            .name("test-schema-exists".to_owned())
+            .spawn(move || -> Result<bool, String> {
+                let mut client = config
+                    .connect(NoTls)
+                    .map_err(|error| redact_pg_error("exists_connect", &error))?;
+                let row = client
+                    .query_one(
+                        "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = $1)",
+                        &[&target],
+                    )
+                    .map_err(|error| redact_pg_error("exists_query", &error))?;
+                Ok(row.get(0))
+            })
+            .map_err(|error| format!("spawn schema_exists failed: {}", error.kind()))?
+            .join()
+            .map_err(|_| "schema_exists thread panicked".to_owned())?
+    }
+
+    fn uuid_v7_with_timestamp_ms(ts_ms: u64) -> Uuid {
+        let low_mask = (1_u128 << 80) - 1;
+        let base = Uuid::now_v7().as_u128() & low_mask;
+        let stamped = ((u128::from(ts_ms) & ((1_u128 << 48) - 1)) << 80) | base;
+        Uuid::from_u128(stamped)
+    }
+
+    fn uuid_v4_from_entropy() -> Uuid {
+        let mut bits = Uuid::now_v7().as_u128();
+        // Clear version nibble (bits 76..80) and set version 4 (0b0100).
+        bits = (bits & !(0xF_u128 << 76)) | (0x4_u128 << 76);
+        Uuid::from_u128(bits)
+    }
+
+    #[test]
+    fn advisory_lock_guards_live_schemas_and_sweep_drops_only_unlocked_stale_uuid_v7()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let base_url = TestPostgresSchema::base_database_url();
+        ensure_startup_sweep_once();
+
+        // 1. Live TestPostgresSchema holds its session advisory lock until Drop,
+        //    and create_in redacts credentials on failure.
+        let bad_err = TestPostgresSchema::create_in(
+            "postgresql://user:SUPER_SECRET_PW@127.0.0.1:1/db?connect_timeout=1",
+        );
+        assert!(bad_err.is_err());
+        if let Err(rendered) = bad_err {
+            assert!(!rendered.contains("SUPER_SECRET_PW"), "leaked: {rendered}");
+            assert!(!rendered.contains("127.0.0.1"), "leaked: {rendered}");
+        }
+
+        let live_schema = TestPostgresSchema::create()?;
+        let live_name = live_schema.schema_name().to_owned();
+        assert!(
+            IndependentAdvisoryLock::acquire(&base_url, &live_name).is_err(),
+            "second connection must observe live advisory lock held by TestPostgresSchema"
+        );
+        drop(live_schema);
+        assert!(!schema_exists(&base_url, &live_name)?);
+        let relocked_after_drop = IndependentAdvisoryLock::acquire(&base_url, &live_name)?;
+        drop(relocked_after_drop);
+
+        // 2. Sweep boundary matrix:
+        //    Use low epoch timestamps for stale UUIDv7 fixtures so they sort ahead
+        //    of any historical `test_019...` schemas under `ORDER BY nspname` + cap 50.
+        let now_ms = current_unix_ms();
+        let stale_unlocked = RawSchemaCleanup::create(
+            &base_url,
+            format!("test_{}", uuid_v7_with_timestamp_ms(10_000).simple()),
+        )?;
+        let stale_locked = RawSchemaCleanup::create(
+            &base_url,
+            format!("test_{}", uuid_v7_with_timestamp_ms(20_000).simple()),
+        )?;
+        let held_lock = IndependentAdvisoryLock::acquire(&base_url, stale_locked.name())?;
+
+        let fresh_unlocked = RawSchemaCleanup::create(
+            &base_url,
+            format!(
+                "test_{}",
+                uuid_v7_with_timestamp_ms(now_ms.saturating_sub(60_000)).simple()
+            ),
+        )?;
+        let boundary_1h_unlocked = RawSchemaCleanup::create(
+            &base_url,
+            format!(
+                "test_{}",
+                uuid_v7_with_timestamp_ms(now_ms.saturating_sub(STALE_SCHEMA_MIN_AGE_MS)).simple()
+            ),
+        )?;
+        let future_unlocked = RawSchemaCleanup::create(
+            &base_url,
+            format!(
+                "test_{}",
+                uuid_v7_with_timestamp_ms(now_ms.saturating_add(600_000)).simple()
+            ),
+        )?;
+        let non_v7_uuid = RawSchemaCleanup::create(
+            &base_url,
+            format!("test_{}", uuid_v4_from_entropy().simple()),
+        )?;
+        let suffix = &Uuid::now_v7().simple().to_string()[..8];
+        let non_matching_name =
+            RawSchemaCleanup::create(&base_url, format!("test_custom_{suffix}"))?;
+
+        let dropped = sweep_stale_test_schemas(&base_url, now_ms, STALE_SWEEP_DROP_CAP);
+        assert!(dropped >= 1, "expected at least stale_unlocked to be swept");
+        assert!(
+            dropped <= STALE_SWEEP_DROP_CAP,
+            "sweep must respect cap {STALE_SWEEP_DROP_CAP}, dropped {dropped}"
+        );
+
+        assert!(
+            !schema_exists(&base_url, stale_unlocked.name())?,
+            "unlocked >1h-old UUIDv7 test schema must be dropped by sweep"
+        );
+        assert!(
+            schema_exists(&base_url, stale_locked.name())?,
+            "advisory-locked >1h-old UUIDv7 test schema must survive sweep"
+        );
+        assert!(
+            schema_exists(&base_url, fresh_unlocked.name())?,
+            "unlocked <1h-old UUIDv7 test schema must survive sweep"
+        );
+        assert!(
+            schema_exists(&base_url, boundary_1h_unlocked.name())?,
+            "unlocked ==1h-old UUIDv7 test schema must survive sweep"
+        );
+        assert!(
+            schema_exists(&base_url, future_unlocked.name())?,
+            "future-timestamp UUIDv7 test schema must survive sweep"
+        );
+        assert!(
+            schema_exists(&base_url, non_v7_uuid.name())?,
+            "37-char non-v7 UUID test schema must not be touched"
+        );
+        assert!(
+            schema_exists(&base_url, non_matching_name.name())?,
+            "non-UUID test_* schema must not be touched"
+        );
+        assert!(
+            schema_exists(&base_url, "public")?,
+            "public schema must never be touched"
+        );
+
+        drop(held_lock);
+        Ok(())
+    }
 }
