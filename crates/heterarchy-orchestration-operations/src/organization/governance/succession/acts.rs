@@ -37,6 +37,14 @@ const INSERT_JUDGMENT_SQL: &str = crate::static_sql::StaticSql::dml(
     "INSERT INTO ops_org_successor_judgments(statement_turn_id,criterion,selection_id,organization_id,verdict_turn_id,verifier_participation_id,judgment,evidence,recorded_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
 )
 .as_str();
+const INSERT_ROUND_STATEMENT_SQL: &str = crate::static_sql::StaticSql::dml(
+    "INSERT INTO ops_org_orchestrator_statements(selection_id,participation_id,organization_id,turn_id,state,invalid_reason,decline_reason,goal,plan,risks,handover,citations,recorded_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+)
+.as_str();
+const INSERT_ROUND_JUDGMENT_SQL: &str = crate::static_sql::StaticSql::dml(
+    "INSERT INTO ops_org_orchestrator_judgments(statement_turn_id,criterion,selection_id,organization_id,verdict_turn_id,verifier_participation_id,judgment,evidence,recorded_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+)
+.as_str();
 
 /// The stored turn a handle names, while it is still DISPATCHED to the
 /// handle's run with the handle's token.
@@ -58,15 +66,16 @@ fn still_dispatched(
     .then_some(row))
 }
 
-/// The stored turn of `kind` a handle names, while it is still DISPATCHED
-/// to the handle's run and its phase still runs; a late one is cancelled.
+/// The stored turn of one of `kinds` a handle names, while it is still
+/// DISPATCHED to the handle's run and its phase still runs; a late one is
+/// cancelled.
 pub(in crate::organization::governance) fn live_dispatched(
     tx: &Transaction<'_>,
     turn: DispatchedTurn,
-    kind: TurnSubjectKind,
+    kinds: &[TurnSubjectKind],
     now_ms: i64,
 ) -> Result<Option<TurnRow>, OrganizationError> {
-    if turn.subject_kind != kind {
+    if !kinds.contains(&turn.subject_kind) {
         return Err(OrganizationError::InvalidInput("governance turn kind"));
     }
     let Some(row) = still_dispatched(tx, turn)? else {
@@ -87,11 +96,15 @@ pub(in crate::organization::governance) fn live_dispatched(
     Ok(Some(row))
 }
 
-/// The selection of a successor turn.
+/// The selection (or round) of a statement or verifier turn.
 fn selection_of(turn: &TurnRow) -> Result<Uuid, OperationsError> {
     match turn.scope {
-        TurnScope::Selection(selection_id) => Ok(selection_id),
-        TurnScope::Motion(_) => Err(OperationsError::Corrupt("organization governance turn")),
+        TurnScope::Selection(selection_id) | TurnScope::OrchestratorSelection(selection_id) => {
+            Ok(selection_id)
+        }
+        TurnScope::Motion(_) | TurnScope::OrchestratorMotion(_) => {
+            Err(OperationsError::Corrupt("organization governance turn"))
+        }
     }
 }
 
@@ -101,7 +114,8 @@ pub(in crate::organization::governance) fn turn_text_digest(text: &str) -> [u8; 
     Sha256::digest(text.as_bytes()).into()
 }
 
-/// The cited ids of this Team's missions and obligations.
+/// The cited ids of the missions and obligations of the Team the turn
+/// carries: a member's Team, or the Team an Orchestrator candidate leads.
 fn citable(
     tx: &Transaction<'_>,
     turn: &TurnRow,
@@ -179,8 +193,13 @@ fn insert_statement(
             .collect::<Vec<_>>()
             .join(",")
     });
+    let sql = if turn.subject_kind == TurnSubjectKind::OrchestratorStatement {
+        INSERT_ROUND_STATEMENT_SQL
+    } else {
+        INSERT_STATEMENT_SQL
+    };
     tx.execute(
-        INSERT_STATEMENT_SQL,
+        sql,
         params![
             selection_of(turn)?.as_bytes(),
             turn.actor.participation_id.into_uuid().as_bytes(),
@@ -210,7 +229,11 @@ pub(super) fn record_statement(
     reply: &str,
     now_ms: i64,
 ) -> Result<TurnRecorded, OrganizationError> {
-    let Some(row) = live_dispatched(tx, turn, TurnSubjectKind::SuccessorStatement, now_ms)? else {
+    let kinds = [
+        TurnSubjectKind::SuccessorStatement,
+        TurnSubjectKind::OrchestratorStatement,
+    ];
+    let Some(row) = live_dispatched(tx, turn, &kinds, now_ms)? else {
         return Ok(TurnRecorded::Dropped);
     };
     let digest = turn_text_digest(reply);
@@ -268,8 +291,17 @@ pub(super) fn record_verdict(
     reply: &str,
     now_ms: i64,
 ) -> Result<TurnRecorded, OrganizationError> {
-    let Some(row) = live_dispatched(tx, turn, TurnSubjectKind::SuccessorVerdict, now_ms)? else {
+    let kinds = [
+        TurnSubjectKind::SuccessorVerdict,
+        TurnSubjectKind::OrchestratorVerdict,
+    ];
+    let Some(row) = live_dispatched(tx, turn, &kinds, now_ms)? else {
         return Ok(TurnRecorded::Dropped);
+    };
+    let sql = if row.subject_kind == TurnSubjectKind::OrchestratorVerdict {
+        INSERT_ROUND_JUDGMENT_SQL
+    } else {
+        INSERT_JUDGMENT_SQL
     };
     let selection_id = selection_of(&row)?;
     let digest = turn_text_digest(reply);
@@ -282,7 +314,7 @@ pub(super) fn record_verdict(
     };
     for observation in judge_criteria(reports) {
         tx.execute(
-            INSERT_JUDGMENT_SQL,
+            sql,
             params![
                 row.subject_id.as_bytes(),
                 Criterion::from_policy(observation.criterion).as_str(),

@@ -26,7 +26,7 @@ const PENDING_SIGNALS_SQL: &str = crate::static_sql::StaticSql::dml(
 )
 .as_str();
 const PROCEEDINGS_SQL: &str = crate::static_sql::StaticSql::dml(
-    "SELECT origin,signal_id,owner_grounds,phase,opinions_deadline_ms,ballots_deadline_ms,ballots_started_at_ms,void_cause FROM ops_org_proceedings WHERE motion_id=?1",
+    "SELECT origin,signal_id,owner_grounds,phase,opinions_deadline_ms,ballots_deadline_ms,ballots_started_at_ms,void_cause FROM ops_org_proceedings WHERE subject_id=?1 AND scope='TEAM_RECALL'",
 )
 .as_str();
 const OPINIONS_SQL: &str = crate::static_sql::StaticSql::dml(
@@ -34,7 +34,7 @@ const OPINIONS_SQL: &str = crate::static_sql::StaticSql::dml(
 )
 .as_str();
 const BALLOT_ACTS_SQL: &str = crate::static_sql::StaticSql::dml(
-    "SELECT a.participation_id,p.agent_profile_id,a.turn_id,a.kind,a.reason,a.invalid_code,a.recorded_at_ms FROM ops_org_proceeding_ballot_acts AS a JOIN ops_workspace_participations AS p ON p.workspace_id=a.organization_id AND p.participation_id=a.participation_id WHERE a.subject_id=?1 ORDER BY a.participation_id",
+    "SELECT a.participation_id,p.agent_profile_id,a.turn_id,a.kind,a.reason,a.invalid_code,a.recorded_at_ms FROM ops_org_proceeding_ballot_acts AS a JOIN ops_workspace_participations AS p ON p.workspace_id=a.organization_id AND p.participation_id=a.participation_id WHERE a.subject_id=?1 ORDER BY a.recorded_at_ms,a.participation_id",
 )
 .as_str();
 const EXCLUSIONS_SQL: &str = crate::static_sql::StaticSql::dml(
@@ -46,14 +46,19 @@ const REVIEW_SQL: &str = crate::static_sql::StaticSql::dml(
 )
 .as_str();
 
-fn participant(row: &Row<'_>, at: usize) -> Result<MotionParticipant, OperationsError> {
+pub(in crate::organization::governance) fn participant(
+    row: &Row<'_>,
+    at: usize,
+) -> Result<MotionParticipant, OperationsError> {
     Ok(MotionParticipant {
         participation_id: decode_participation(row.get(at)?)?,
         profile_id: decode_profile(row.get(at + 1)?)?,
     })
 }
 
-fn optional_uuid(raw: Option<Vec<u8>>) -> Result<Option<Uuid>, OperationsError> {
+pub(in crate::organization::governance) fn optional_uuid(
+    raw: Option<Vec<u8>>,
+) -> Result<Option<Uuid>, OperationsError> {
     raw.map(decode_uuid).transpose()
 }
 
@@ -80,7 +85,7 @@ fn decode_signal(row: &Row<'_>) -> Result<RecallSignalView, OperationsError> {
     })
 }
 
-fn list<T>(
+pub(in crate::organization::governance) fn list<T>(
     connection: &Connection,
     sql: &str,
     params: &[&dyn crate::pg_db::ToPgParam],

@@ -54,6 +54,8 @@ pub(super) enum OrganizationOperation {
     RecordBallot,
     CloseMotion,
     ResolveOwnerDecision,
+    OpenOrchestratorRecall,
+    ResolveOrchestratorDecision,
 }
 
 impl OrganizationOperation {
@@ -79,6 +81,8 @@ impl OrganizationOperation {
             Self::RecordBallot => "RECORD_BALLOT",
             Self::CloseMotion => "CLOSE_MOTION",
             Self::ResolveOwnerDecision => "RESOLVE_OWNER_DECISION",
+            Self::OpenOrchestratorRecall => "OPEN_ORCHESTRATOR_RECALL",
+            Self::ResolveOrchestratorDecision => "RESOLVE_ORCHESTRATOR_DECISION",
         }
     }
 
@@ -107,6 +111,8 @@ impl OrganizationOperation {
             "RECORD_BALLOT" => Ok(Self::RecordBallot),
             "CLOSE_MOTION" => Ok(Self::CloseMotion),
             "RESOLVE_OWNER_DECISION" => Ok(Self::ResolveOwnerDecision),
+            "OPEN_ORCHESTRATOR_RECALL" => Ok(Self::OpenOrchestratorRecall),
+            "RESOLVE_ORCHESTRATOR_DECISION" => Ok(Self::ResolveOrchestratorDecision),
             _ => Err(OperationsError::Corrupt("organization request operation")),
         }
     }

@@ -1287,6 +1287,7 @@ impl OrganizationGovernancePolicy {
     }
 }
 
+pub mod orchestrator;
 pub mod recall;
 pub mod succession;
 

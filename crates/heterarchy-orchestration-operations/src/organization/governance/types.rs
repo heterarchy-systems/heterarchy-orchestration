@@ -274,4 +274,16 @@ pub enum OrganizationGovernanceRejection {
     OwnerDecisionNotOpen,
     #[error("this owner decision kind is not resolved by the owner")]
     OwnerDecisionNotResolvable,
+    #[error("stale orchestrator seat revision")]
+    StaleSeatRevision,
+    #[error("the organization has no active team leader")]
+    NoTeamLeader,
+    #[error("a replacement of the orchestrator is pending")]
+    ReplacementPending,
+    #[error("an orchestrator vote, selection or decision is open")]
+    OrchestratorGovernanceOpen,
+    #[error("the participation is not a listed candidate")]
+    NotAListedCandidate,
+    #[error("the candidate is no longer a valid option")]
+    StaleOption,
 }

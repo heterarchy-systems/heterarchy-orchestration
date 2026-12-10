@@ -301,7 +301,9 @@ fn retirement_voids_the_open_selection_and_supersedes_the_owner_decision() -> Te
 
 /// Members 1-6; the Orchestrator verifies two successors and both are
 /// recalled. Returns the second recall's close, when the owner is asked.
-fn two_picks_recalled(fx: &mut Fixture) -> Result<i64, Box<dyn Error>> {
+pub(in crate::organization::governance) fn two_picks_recalled(
+    fx: &mut Fixture,
+) -> Result<i64, Box<dyn Error>> {
     fx.seat(1, 1)?;
     work(
         fx,

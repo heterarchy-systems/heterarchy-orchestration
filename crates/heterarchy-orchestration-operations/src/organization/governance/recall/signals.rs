@@ -1,5 +1,6 @@
 //! Recall signals: the epoch-bounded scan of DECIDED dispositions for a
-//! poor mission result, and the per-Team signal step that dismisses,
+//! poor mission result (and, in the same transaction, the Organization's
+//! Orchestrator signals), and the per-Team signal step that dismisses,
 //! covers, opens a recall for or escalates a PENDING signal.
 
 use std::collections::HashSet;
@@ -21,6 +22,7 @@ use super::super::super::types::{
 };
 use super::super::GovernanceContext;
 use super::super::motions::{RecallOpening, freeze_electorate, insert_recall};
+use super::super::orchestrator::signals as orchestrator_signals;
 use super::super::projection::count;
 use super::super::succession::OwnerDecisionKind;
 use super::super::succession::owner::{self, open_decision_id};
@@ -163,6 +165,9 @@ pub(super) fn scan(tx: &Transaction<'_>, now_ms: i64) -> Result<u64, OperationsE
             recorded += 1;
         }
     }
+    // The Organization-level scan reads the same marks: it runs before
+    // they advance.
+    recorded += orchestrator_signals::scan(tx, now_ms)?;
     tx.execute(ADVANCE_MARKS_SQL, params![])?;
     Ok(recorded)
 }
@@ -254,7 +259,7 @@ fn record(
     Ok(true)
 }
 
-fn obligations(
+pub(in crate::organization::governance) fn obligations(
     tx: &Transaction<'_>,
     plan_id: Uuid,
     revision: u64,

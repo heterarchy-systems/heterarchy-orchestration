@@ -802,7 +802,7 @@ mod tests {
             dest,
         )?;
         let report = first_report.ok_or("expected initial legacy sqlite import report")?;
-        assert_eq!(report.table_count, 173);
+        assert_eq!(report.table_count, 183);
         assert_eq!(report.total_rows, 3);
         assert_eq!(report.per_table_rows.get("ops_catalog_identity"), Some(&1));
         assert_eq!(report.per_table_rows.get("ops_imports"), Some(&1));

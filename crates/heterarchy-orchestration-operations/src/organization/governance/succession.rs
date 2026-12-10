@@ -24,7 +24,7 @@
 //! `resolve_owner_decision`, the only operator request here.
 
 pub(super) mod acts;
-mod decide;
+pub(super) mod decide;
 pub(super) mod open;
 pub(super) mod owner;
 pub(super) mod projection;
@@ -34,7 +34,7 @@ mod selection;
 pub(super) mod tests;
 pub(super) mod turns;
 mod types;
-mod work;
+pub(super) mod work;
 
 use forge_domain::TimestampMillis;
 use uuid::Uuid;

@@ -55,10 +55,18 @@ const INSERT_EXCLUSION_SQL: &str = crate::static_sql::StaticSql::dml(
     "INSERT INTO ops_org_proceeding_exclusions(subject_id,participation_id,organization_id,reason) VALUES(?1,?2,?3,?4)",
 )
 .as_str();
-/// A member's recorded responses in the Organization, newest first: ballot
-/// acts, opinions, and statements whose turn COMPLETED.
-const RESPONSES_SQL: &str = crate::static_sql::StaticSql::dml(
-    "SELECT r.recorded_at_ms,r.kind,r.invalid_code FROM (SELECT a.recorded_at_ms AS recorded_at_ms,a.kind AS kind,a.invalid_code AS invalid_code FROM ops_org_proceeding_ballot_acts AS a WHERE a.organization_id=?1 AND a.participation_id=?2 UNION ALL SELECT o.recorded_at_ms AS recorded_at_ms,'OPINION' AS kind,NULL AS invalid_code FROM ops_org_proceeding_opinions AS o WHERE o.organization_id=?1 AND o.participation_id=?2 UNION ALL SELECT st.recorded_at_ms AS recorded_at_ms,'STATEMENT' AS kind,NULL AS invalid_code FROM ops_org_successor_statements AS st JOIN ops_org_governance_turns AS g ON g.turn_id=st.turn_id WHERE st.organization_id=?1 AND st.participation_id=?2 AND g.state='COMPLETED') AS r ORDER BY r.recorded_at_ms DESC,r.kind LIMIT 16",
+/// A member's recorded Team-level responses in the Organization, newest
+/// first: `TEAM_RECALL` ballot acts and opinions, and Team successor
+/// statements whose turn COMPLETED.
+const TEAM_RESPONSES_SQL: &str = crate::static_sql::StaticSql::dml(
+    "SELECT r.recorded_at_ms,r.kind,r.invalid_code FROM (SELECT a.recorded_at_ms AS recorded_at_ms,a.kind AS kind,a.invalid_code AS invalid_code FROM ops_org_proceeding_ballot_acts AS a JOIN ops_org_proceedings AS p ON p.subject_id=a.subject_id AND p.scope='TEAM_RECALL' WHERE a.organization_id=?1 AND a.participation_id=?2 UNION ALL SELECT o.recorded_at_ms AS recorded_at_ms,'OPINION' AS kind,NULL AS invalid_code FROM ops_org_proceeding_opinions AS o JOIN ops_org_proceedings AS p ON p.subject_id=o.subject_id AND p.scope='TEAM_RECALL' WHERE o.organization_id=?1 AND o.participation_id=?2 UNION ALL SELECT st.recorded_at_ms AS recorded_at_ms,'STATEMENT' AS kind,NULL AS invalid_code FROM ops_org_successor_statements AS st JOIN ops_org_governance_turns AS g ON g.turn_id=st.turn_id WHERE st.organization_id=?1 AND st.participation_id=?2 AND g.state='COMPLETED') AS r ORDER BY r.recorded_at_ms DESC,r.kind LIMIT 16",
+)
+.as_str();
+/// A leader's recorded Organization-level responses, newest first:
+/// `ORCHESTRATOR` ballot acts and opinions, and Orchestrator-selection
+/// statements whose turn COMPLETED.
+const ORCHESTRATOR_RESPONSES_SQL: &str = crate::static_sql::StaticSql::dml(
+    "SELECT r.recorded_at_ms,r.kind,r.invalid_code FROM (SELECT a.recorded_at_ms AS recorded_at_ms,a.kind AS kind,a.invalid_code AS invalid_code FROM ops_org_proceeding_ballot_acts AS a JOIN ops_org_proceedings AS p ON p.subject_id=a.subject_id AND p.scope='ORCHESTRATOR' WHERE a.organization_id=?1 AND a.participation_id=?2 UNION ALL SELECT o.recorded_at_ms AS recorded_at_ms,'OPINION' AS kind,NULL AS invalid_code FROM ops_org_proceeding_opinions AS o JOIN ops_org_proceedings AS p ON p.subject_id=o.subject_id AND p.scope='ORCHESTRATOR' WHERE o.organization_id=?1 AND o.participation_id=?2 UNION ALL SELECT st.recorded_at_ms AS recorded_at_ms,'STATEMENT' AS kind,NULL AS invalid_code FROM ops_org_orchestrator_statements AS st JOIN ops_org_governance_turns AS g ON g.turn_id=st.turn_id WHERE st.organization_id=?1 AND st.participation_id=?2 AND g.state='COMPLETED') AS r ORDER BY r.recorded_at_ms DESC,r.kind LIMIT 16",
 )
 .as_str();
 const INSERT_ROSTER_SQL: &str = crate::static_sql::StaticSql::dml(
@@ -288,7 +296,12 @@ pub(super) fn freeze_electorate(
         .count();
     let mut unresponsive = Vec::new();
     for entry in roster.iter().filter(|entry| entry.eligibility.votes()) {
-        if member_unresponsive(context.tx, context.organization_id, entry.participation_id)? {
+        if member_unresponsive(
+            context.tx,
+            context.organization_id,
+            entry.participation_id,
+            StandingScope::Team,
+        )? {
             unresponsive.push(entry.participation_id);
         }
     }
@@ -440,14 +453,28 @@ fn insert_roster_entry(
     Ok(())
 }
 
-/// The unresponsive rule over the member's recorded responses in the
-/// Organization.
-fn member_unresponsive(
+/// The scope whose responses an unresponsive standing reads: acts of one
+/// scope never count in the other.
+#[derive(Clone, Copy)]
+pub(in crate::organization::governance) enum StandingScope {
+    /// Team recalls and Team successor selections.
+    Team,
+    /// Orchestrator votes and Orchestrator selections.
+    Organization,
+}
+
+/// The unresponsive rule over the member's recorded responses in one scope.
+pub(in crate::organization::governance) fn member_unresponsive(
     connection: &Connection,
     organization_id: OrganizationId,
     participation_id: WorkspaceParticipationId,
+    scope: StandingScope,
 ) -> Result<bool, OperationsError> {
-    let mut statement = connection.prepare(RESPONSES_SQL)?;
+    let sql = match scope {
+        StandingScope::Team => TEAM_RESPONSES_SQL,
+        StandingScope::Organization => ORCHESTRATOR_RESPONSES_SQL,
+    };
+    let mut statement = connection.prepare(sql)?;
     let rows = statement
         .query_map(
             params![

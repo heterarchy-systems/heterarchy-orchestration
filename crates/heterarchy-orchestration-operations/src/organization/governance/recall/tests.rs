@@ -1038,7 +1038,8 @@ fn a_recall_and_a_selection_never_stand_side_by_side() -> TestResult {
 }
 
 #[test]
-fn proceedings_tie_their_scope_to_a_motion_and_the_orchestrator_scope_takes_no_act() -> TestResult {
+fn proceedings_tie_their_scope_to_a_motion_and_the_orchestrator_scope_takes_only_its_electors_acts()
+-> TestResult {
     let mut fx = Fixture::open(&[1, 2, 3, 4, 5])?;
     fx.seat(1, 1)?;
     fx.open_recall(1, TENURED)?;
@@ -1079,7 +1080,7 @@ fn proceedings_tie_their_scope_to_a_motion_and_the_orchestrator_scope_takes_no_a
             TENURED + 20
         ],
     )?;
-    // Until slice 6 adds its branch, nothing is recorded under it.
+    // Under the Orchestrator scope only an elector of its OPEN vote acts.
     let member = fx.pid(2)?.into_uuid();
     let opinion = fx.refused(
         "INSERT INTO ops_org_proceeding_opinions(subject_id,participation_id,organization_id,turn_id,opinion,recorded_at_ms) VALUES(?1,?2,?3,?4,'Replace them.',?5)",

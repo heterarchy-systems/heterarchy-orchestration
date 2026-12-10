@@ -5,7 +5,7 @@
 //! motion.
 
 mod guards;
-mod rounds;
+pub(in crate::organization::governance) mod rounds;
 mod turns;
 
 use std::collections::BTreeMap;
@@ -136,7 +136,7 @@ pub(super) fn decide(
         .map(|decision| decision.map(|decision| decision.outcome))
 }
 
-pub(super) fn dispatch(turn_id: Uuid) -> TurnDispatch {
+pub(in crate::organization::governance) fn dispatch(turn_id: Uuid) -> TurnDispatch {
     TurnDispatch {
         profile_revision: 1,
         engine: "codex".to_owned(),
@@ -211,7 +211,7 @@ pub(super) fn statement_text(token: &str, missions_only: bool) -> String {
     }))
 }
 
-pub(super) fn decline_text(token: &str) -> String {
+pub(in crate::organization::governance) fn decline_text(token: &str) -> String {
     fenced(&json!({
         "token": token,
         "stand": false,
@@ -221,7 +221,7 @@ pub(super) fn decline_text(token: &str) -> String {
 
 /// A verifier reply: every criterion met with evidence except `unmet`
 /// (judged unmet) and `bare` (met without evidence).
-pub(super) fn verdict_text(
+pub(in crate::organization::governance) fn verdict_text(
     token: &str,
     unmet: Option<SuccessorCriterion>,
     bare: Option<SuccessorCriterion>,

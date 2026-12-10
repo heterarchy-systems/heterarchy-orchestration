@@ -119,7 +119,7 @@ impl Criterion {
             SuccessorCriterion::Handover => Self::Handover,
         }
     }
-    pub(super) const fn policy(self) -> SuccessorCriterion {
+    pub(in crate::organization::governance) const fn policy(self) -> SuccessorCriterion {
         match self {
             Self::Goal => SuccessorCriterion::Goal,
             Self::Plan => SuccessorCriterion::Plan,
@@ -144,7 +144,7 @@ impl Judgment {
         }
     }
 
-    pub(super) const fn policy(self) -> CriterionJudgment {
+    pub(in crate::organization::governance) const fn policy(self) -> CriterionJudgment {
         match self {
             Self::Met => CriterionJudgment::Met,
             Self::Unmet => CriterionJudgment::Unmet,
@@ -155,12 +155,17 @@ impl Judgment {
 
 label_enum!(
     /// What a governance turn acts on: the successor kinds a selection,
-    /// the recall kinds a motion.
+    /// the recall kinds a motion, the Orchestrator kinds the Orchestrator's
+    /// vote or selection round.
     TurnSubjectKind {
         SuccessorStatement => "SUCCESSOR_STATEMENT",
         SuccessorVerdict => "SUCCESSOR_VERDICT",
         RecallOpinion => "RECALL_OPINION",
         RecallBallot => "RECALL_BALLOT",
+        OrchestratorOpinion => "ORCHESTRATOR_OPINION",
+        OrchestratorBallot => "ORCHESTRATOR_BALLOT",
+        OrchestratorStatement => "ORCHESTRATOR_STATEMENT",
+        OrchestratorVerdict => "ORCHESTRATOR_VERDICT",
     }
 );
 
@@ -169,27 +174,36 @@ impl TurnSubjectKind {
     #[must_use]
     pub const fn timeout_ms(self) -> u64 {
         match self {
-            Self::SuccessorStatement | Self::SuccessorVerdict => TURN_TIMEOUT_MS,
-            Self::RecallOpinion => OPINION_TURN_TIMEOUT_MS,
-            Self::RecallBallot => BALLOT_TURN_TIMEOUT_MS,
+            Self::SuccessorStatement
+            | Self::SuccessorVerdict
+            | Self::OrchestratorStatement
+            | Self::OrchestratorVerdict => TURN_TIMEOUT_MS,
+            Self::RecallOpinion | Self::OrchestratorOpinion => OPINION_TURN_TIMEOUT_MS,
+            Self::RecallBallot | Self::OrchestratorBallot => BALLOT_TURN_TIMEOUT_MS,
         }
     }
 }
 
-/// The governance subject a turn belongs to: a successor selection or a
-/// recall motion. Claim, skip, release, failure, expiry and the sweeps are
-/// shared; the phase a turn needs is read from its scope.
+/// The governance subject a turn belongs to: a successor selection, a
+/// recall motion, the Orchestrator's vote or one of its selection rounds.
+/// Claim, skip, release, failure, expiry and the sweeps are shared; the
+/// phase a turn needs is read from its scope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TurnScope {
     Selection(Uuid),
     Motion(Uuid),
+    OrchestratorMotion(Uuid),
+    OrchestratorSelection(Uuid),
 }
 
 impl TurnScope {
     #[must_use]
     pub const fn id(self) -> Uuid {
         match self {
-            Self::Selection(id) | Self::Motion(id) => id,
+            Self::Selection(id)
+            | Self::Motion(id)
+            | Self::OrchestratorMotion(id)
+            | Self::OrchestratorSelection(id) => id,
         }
     }
 }
@@ -312,8 +326,9 @@ pub struct PendingTurn {
     pub team_id: Uuid,
     pub scope: TurnScope,
     pub subject_kind: TurnSubjectKind,
-    /// The selection for a statement turn; the statement's turn id for a
-    /// verifier turn; the motion for a recall turn.
+    /// The selection (or round) for a statement turn; the statement's turn
+    /// id for a verifier turn; the motion (or vote) for an opinion or
+    /// ballot turn.
     pub subject_id: Uuid,
     pub actor: MotionParticipant,
     pub attempt: u64,

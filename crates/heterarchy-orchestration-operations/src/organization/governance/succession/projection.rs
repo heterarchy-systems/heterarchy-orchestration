@@ -118,7 +118,7 @@ pub(in crate::organization::governance) fn selection_summaries(
 }
 
 /// A participation and its profile from two adjacent nullable columns.
-fn participant(
+pub(in crate::organization::governance) fn participant(
     row: &Row<'_>,
     index: usize,
     label: &'static str,
@@ -149,7 +149,9 @@ fn decode_member(row: &Row<'_>) -> Result<SuccessorSelectionMember, OperationsEr
     })
 }
 
-fn decode_statement(row: &Row<'_>) -> Result<SuccessorStatementView, OperationsError> {
+pub(in crate::organization::governance) fn decode_statement(
+    row: &Row<'_>,
+) -> Result<SuccessorStatementView, OperationsError> {
     let label = "organization successor statement";
     let sections = [
         row.get::<_, Option<String>>(6)?,
@@ -201,7 +203,9 @@ pub(super) fn statement_by_turn(
         .transpose()
 }
 
-fn decode_turn(row: &Row<'_>) -> Result<SuccessorTurnView, OperationsError> {
+pub(in crate::organization::governance) fn decode_turn(
+    row: &Row<'_>,
+) -> Result<SuccessorTurnView, OperationsError> {
     let label = "organization governance turn";
     Ok(SuccessorTurnView {
         turn_id: decode_uuid(row.get(0)?)?,
@@ -225,7 +229,6 @@ fn decode_turn(row: &Row<'_>) -> Result<SuccessorTurnView, OperationsError> {
     })
 }
 
-/// Rows of one query over the selection, decoded.
 /// Every governance turn of a recall motion, in creation order.
 pub(in crate::organization::governance) fn motion_turns(
     connection: &Connection,
@@ -234,7 +237,8 @@ pub(in crate::organization::governance) fn motion_turns(
     rows(connection, SELECT_MOTION_TURNS_SQL, motion_id, decode_turn)
 }
 
-fn rows<T>(
+/// Rows of one query keyed by one id, decoded.
+pub(in crate::organization::governance) fn rows<T>(
     connection: &Connection,
     sql: &str,
     selection_id: Uuid,
@@ -248,7 +252,9 @@ fn rows<T>(
         .collect()
 }
 
-fn decode_judgment(row: &Row<'_>) -> Result<(Uuid, SuccessorJudgmentView), OperationsError> {
+pub(in crate::organization::governance) fn decode_judgment(
+    row: &Row<'_>,
+) -> Result<(Uuid, SuccessorJudgmentView), OperationsError> {
     Ok((
         decode_uuid(row.get(0)?)?,
         SuccessorJudgmentView {

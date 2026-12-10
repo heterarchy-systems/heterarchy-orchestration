@@ -94,13 +94,24 @@ struct FinalStanding {
     work: SuccessorWork,
 }
 
-fn accepted(connection: &Connection, statement_turn: Uuid) -> Result<bool, OperationsError> {
-    let mut statement = connection.prepare(JUDGMENTS_SQL)?;
+/// One statement's verdict from the judgments `judgments_sql` reads for
+/// its turn (those a COMPLETED verdict turn recorded): `None` without any,
+/// else whether all four criteria are MET. Shared by the Team and the
+/// Orchestrator selections.
+pub(in crate::organization::governance) fn judged(
+    connection: &Connection,
+    judgments_sql: &str,
+    statement_turn: Uuid,
+) -> Result<Option<bool>, OperationsError> {
+    let mut statement = connection.prepare(judgments_sql)?;
     let rows = statement
         .query_map(params![statement_turn.as_bytes()], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?
         .collect::<Result<Vec<_>, _>>()?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
     let judgments = rows
         .iter()
         .map(|(criterion, judgment)| {
@@ -110,7 +121,22 @@ fn accepted(connection: &Connection, statement_turn: Uuid) -> Result<bool, Opera
             ))
         })
         .collect::<Result<Vec<_>, OperationsError>>()?;
-    Ok(statement_accepted(judgments))
+    Ok(Some(statement_accepted(judgments)))
+}
+
+/// A recorded statement as it counts: an act counts once its turn
+/// finished with it, so a VALID statement only from a COMPLETED turn.
+/// Shared by the Team and the Orchestrator selections.
+pub(in crate::organization::governance) fn counted_statement(
+    state: Option<&str>,
+    turn_state: Option<&str>,
+) -> Result<Option<StatementState>, OperationsError> {
+    Ok(state
+        .map(StatementState::decode)
+        .transpose()?
+        .filter(|statement| {
+            *statement != StatementState::Valid || turn_state == Some(TurnState::Completed.as_str())
+        }))
 }
 
 fn standings(
@@ -144,16 +170,7 @@ fn standings(
         let work =
             SuccessorWork::from_sums(accepted_count?, high?, accepted_weight?, assigned_weight?)
                 .map_err(invariant(label))?;
-        // An act counts once its turn finished with it: a VALID statement
-        // only from a COMPLETED turn.
-        let statement = state
-            .as_deref()
-            .map(StatementState::decode)
-            .transpose()?
-            .filter(|statement| {
-                *statement != StatementState::Valid
-                    || turn_state.as_deref() == Some(TurnState::Completed.as_str())
-            });
+        let statement = counted_statement(state.as_deref(), turn_state.as_deref())?;
         let standing = match (joined == 1, disqualified.is_some(), statement, turn) {
             (false, ..) => MemberStanding::NotJoined,
             (true, true, ..) => MemberStanding::NotQualified,
@@ -161,7 +178,7 @@ fn standings(
             (true, false, Some(StatementState::Declined), _) => MemberStanding::Declined,
             (true, false, Some(StatementState::Invalid), _) => MemberStanding::Invalid,
             (true, false, Some(StatementState::Valid), Some(turn)) => {
-                if accepted(connection, decode_uuid(turn)?)? {
+                if judged(connection, JUDGMENTS_SQL, decode_uuid(turn)?)?.unwrap_or(false) {
                     MemberStanding::Accepted
                 } else {
                     MemberStanding::NotAccepted

@@ -16,9 +16,9 @@ use crate::{OperationsError, WorkspaceParticipationId};
 use super::super::super::invariant;
 use super::super::super::mission::{decode_participation, decode_profile, decode_uuid};
 use super::super::super::types::OrganizationId;
+use super::super::orchestrator::verifier_baseline;
 use super::super::projection::count;
 use super::super::types::MotionParticipant;
-use super::owner::reinstated_at;
 
 const TEAM_SQL: &str = crate::static_sql::StaticSql::dml(
     "SELECT ot.state,l.state,l.basis,l.revision,COALESCE(m.incumbent_participation_id,rv.leader_participation_id),r.orchestrator_participation_id,(SELECT COUNT(*) FROM ops_team_members AS j WHERE j.workspace_id=ot.workspace_id AND j.team_id=ot.team_id AND j.state='JOINED') FROM ops_teams AS ot JOIN ops_org_team_leadership AS l ON l.organization_id=ot.workspace_id AND l.team_id=ot.team_id JOIN ops_org_registry AS r ON r.organization_id=l.organization_id LEFT JOIN ops_org_motions AS m ON l.basis='RECALLED' AND m.motion_id=l.basis_ref LEFT JOIN ops_org_recall_reviews AS rv ON l.basis='RECALLED' AND rv.decision_id=l.basis_ref WHERE ot.workspace_id=?1 AND ot.team_id=?2",
@@ -39,10 +39,12 @@ const WORK_SQL: &str = crate::static_sql::StaticSql::dml(
     "SELECT o.weight,CASE WHEN (SELECT v.verdict FROM ops_org_mission_verdicts AS v WHERE v.plan_id=o.plan_id AND v.revision=o.revision AND v.obligation_id=o.obligation_id ORDER BY v.sequence DESC LIMIT 1)='ACCEPTED' THEN 1 ELSE 0 END FROM ops_org_mission_dispositions AS d JOIN ops_org_mission_obligations AS o ON o.plan_id=d.plan_id AND o.revision=d.plan_revision WHERE d.organization_id=?1 AND d.team_id=?2 AND d.kind='DECIDED' AND d.recorded_at_ms>=?4 AND o.assignee_participation_id=?3 AND NOT EXISTS(SELECT 1 FROM ops_org_mission_obligations AS x WHERE x.plan_id=d.plan_id AND x.revision=d.plan_revision AND x.weight>?5)",
 )
 .as_str();
-/// Selections this verifier passed, closed after `?3`, whose seated leader
-/// a RECALLED vote or the owner's REPLACE of a recall review removed.
+/// Selections this verifier passed, opened at or after `?3`, whose seated
+/// leader a RECALLED vote or the owner's REPLACE of a recall review
+/// removed: one row per fact, by the time it became a fact, then
+/// selection.
 const MISTAKES_SQL: &str = crate::static_sql::StaticSql::dml(
-    "SELECT COUNT(*) FROM ops_org_successor_selections AS s WHERE s.organization_id=?1 AND s.verifier_participation_id=?2 AND s.outcome='SELECTED' AND s.closed_at_ms>?3 AND (EXISTS(SELECT 1 FROM ops_org_motions AS m WHERE m.organization_id=s.organization_id AND m.team_id=s.team_id AND m.kind='RECALL' AND m.outcome='RECALLED' AND m.incumbent_participation_id=s.selected_participation_id AND m.leadership_revision_at_open=s.leadership_revision_after) OR EXISTS(SELECT 1 FROM ops_org_recall_reviews AS rv JOIN ops_org_owner_decisions AS d ON d.decision_id=rv.decision_id WHERE d.organization_id=s.organization_id AND d.team_id=s.team_id AND d.state='RESOLVED' AND d.resolution='REPLACE' AND rv.leader_participation_id=s.selected_participation_id AND rv.leadership_revision=s.leadership_revision_after))",
+    "SELECT x.selection_id,x.team_id,x.leader,p.agent_profile_id,x.opened_at_ms,x.fact,x.fact_id,x.fact_at_ms FROM (SELECT s.selection_id AS selection_id,s.team_id AS team_id,s.selected_participation_id AS leader,s.opened_at_ms AS opened_at_ms,'RECALLED' AS fact,m.motion_id AS fact_id,m.closed_at_ms AS fact_at_ms FROM ops_org_successor_selections AS s JOIN ops_org_motions AS m ON m.organization_id=s.organization_id AND m.team_id=s.team_id AND m.kind='RECALL' AND m.outcome='RECALLED' AND m.incumbent_participation_id=s.selected_participation_id AND m.leadership_revision_at_open=s.leadership_revision_after WHERE s.organization_id=?1 AND s.verifier_participation_id=?2 AND s.outcome='SELECTED' AND s.opened_at_ms>=?3 UNION ALL SELECT s.selection_id AS selection_id,s.team_id AS team_id,s.selected_participation_id AS leader,s.opened_at_ms AS opened_at_ms,'REPLACED' AS fact,d.decision_id AS fact_id,d.closed_at_ms AS fact_at_ms FROM ops_org_successor_selections AS s JOIN ops_org_recall_reviews AS rv ON rv.leader_participation_id=s.selected_participation_id AND rv.leadership_revision=s.leadership_revision_after JOIN ops_org_owner_decisions AS d ON d.decision_id=rv.decision_id AND d.organization_id=s.organization_id AND d.team_id=s.team_id AND d.state='RESOLVED' AND d.resolution='REPLACE' WHERE s.organization_id=?1 AND s.verifier_participation_id=?2 AND s.outcome='SELECTED' AND s.opened_at_ms>=?3) AS x JOIN ops_workspace_participations AS p ON p.workspace_id=?1 AND p.participation_id=x.leader ORDER BY x.fact_at_ms,x.selection_id",
 )
 .as_str();
 const OTHER_LEADERS_SQL: &str = crate::static_sql::StaticSql::dml(
@@ -155,7 +157,7 @@ pub(super) struct MemberWork {
     pub(super) qualification: Result<(), SuccessorDisqualification>,
 }
 
-fn work(
+pub(in crate::organization::governance) fn work(
     connection: &Connection,
     organization_id: OrganizationId,
     team_id: Uuid,
@@ -230,22 +232,73 @@ pub(super) fn members(
         .collect()
 }
 
-fn mistakes(
+/// One verifier mistake: a selection the verifier passed whose seated
+/// leader was later removed.
+pub(in crate::organization::governance) struct Mistake {
+    pub(in crate::organization::governance) selection_id: Uuid,
+    pub(in crate::organization::governance) team_id: Uuid,
+    pub(in crate::organization::governance) leader: MotionParticipant,
+    pub(in crate::organization::governance) selection_opened_at_ms: i64,
+    /// `RECALLED` or `REPLACED`.
+    pub(in crate::organization::governance) fact: String,
+    pub(in crate::organization::governance) fact_id: Uuid,
+    pub(in crate::organization::governance) fact_at_ms: i64,
+}
+
+/// The verifier's mistakes in selections opened at or after
+/// `opened_since_ms`, by fact time then selection; a selection counts
+/// once.
+pub(in crate::organization::governance) fn mistakes(
     connection: &Connection,
     organization_id: OrganizationId,
     participation_id: WorkspaceParticipationId,
-    closed_after_ms: i64,
-) -> Result<u64, OperationsError> {
-    let mistakes: i64 = connection.query_row(
-        MISTAKES_SQL,
-        params![
-            organization_id.into_uuid().as_bytes(),
-            participation_id.into_uuid().as_bytes(),
-            closed_after_ms
-        ],
-        |row| row.get(0),
-    )?;
-    u64::try_from(mistakes).map_err(|_| OperationsError::Corrupt("organization verifier mistakes"))
+    opened_since_ms: i64,
+) -> Result<Vec<Mistake>, OperationsError> {
+    let mut statement = connection.prepare(MISTAKES_SQL)?;
+    let rows = statement
+        .query_map(
+            params![
+                organization_id.into_uuid().as_bytes(),
+                participation_id.into_uuid().as_bytes(),
+                opened_since_ms
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, Vec<u8>>(0)?,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                    row.get::<_, Vec<u8>>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, Vec<u8>>(6)?,
+                    row.get::<_, i64>(7)?,
+                ))
+            },
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut mistakes: Vec<Mistake> = Vec::with_capacity(rows.len());
+    for (selection, team, leader, profile, opened, fact, fact_id, fact_at_ms) in rows {
+        let selection_id = decode_uuid(selection)?;
+        if mistakes
+            .iter()
+            .any(|mistake| mistake.selection_id == selection_id)
+        {
+            continue;
+        }
+        mistakes.push(Mistake {
+            selection_id,
+            team_id: decode_uuid(team)?,
+            leader: MotionParticipant {
+                participation_id: decode_participation(leader)?,
+                profile_id: decode_profile(profile)?,
+            },
+            selection_opened_at_ms: opened,
+            fact,
+            fact_id: decode_uuid(fact_id)?,
+            fact_at_ms,
+        });
+    }
+    Ok(mistakes)
 }
 
 fn retired(connection: &Connection, profile_id: AgentProfileId) -> Result<bool, OperationsError> {
@@ -261,29 +314,35 @@ fn retired(connection: &Connection, profile_id: AgentProfileId) -> Result<bool, 
     Ok(retired > 0)
 }
 
-fn standing(
+/// The verifier standing of a participation, counting its mistakes in
+/// selections opened at or after `opened_since_ms`.
+pub(in crate::organization::governance) fn standing(
     connection: &Connection,
     organization_id: OrganizationId,
     participation_id: WorkspaceParticipationId,
     profile_id: AgentProfileId,
-    closed_after_ms: i64,
+    opened_since_ms: i64,
 ) -> Result<VerifierStanding, OperationsError> {
+    let count = mistakes(
+        connection,
+        organization_id,
+        participation_id,
+        opened_since_ms,
+    )?
+    .len();
     Ok(VerifierStanding {
         participation_id: participation_id.into_uuid().as_u128(),
-        mistakes: mistakes(
-            connection,
-            organization_id,
-            participation_id,
-            closed_after_ms,
-        )?,
+        mistakes: u64::try_from(count)
+            .map_err(|_| OperationsError::Corrupt("organization verifier mistakes"))?,
         retired: retired(connection, profile_id)?,
     })
 }
 
 /// The verifier of a new selection of `team_id` through the pure policy
 /// choice; `None` when no verifier is available. The Orchestrator's
-/// mistakes count only from selections closed after the owner last
-/// reinstated it.
+/// mistakes count only from selections opened at or after its seat's
+/// verifier baseline (seat start, the owner's last reinstatement within
+/// the seat, or the seat's last retention).
 pub(super) fn verifier(
     connection: &Connection,
     organization_id: OrganizationId,
@@ -316,7 +375,7 @@ pub(super) fn verifier(
                 organization_id,
                 participation_id,
                 decode_profile(profile)?,
-                -1,
+                i64::MIN,
             )?,
             work: work(
                 connection,
@@ -336,14 +395,14 @@ pub(super) fn verifier(
         ],
         |row| row.get::<_, Vec<u8>>(0),
     )?)?;
-    let reinstated = reinstated_at(connection, organization_id)?.unwrap_or(-1);
+    let baseline = verifier_baseline(connection, organization_id)?;
     let chosen = choose_verifier(
         standing(
             connection,
             organization_id,
             orchestrator,
             orchestrator_profile,
-            reinstated,
+            baseline,
         )?,
         &candidates,
     );

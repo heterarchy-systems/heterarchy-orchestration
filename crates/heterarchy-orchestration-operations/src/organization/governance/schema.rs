@@ -2,7 +2,8 @@
 //! and immutable ballots (the motion tables also keep the legacy closed
 //! successor elections readable), the successor selection tables
 //! (`succession::schema`), the agent-performed recall tables
-//! (`recall::schema`), and the guards that make the RECALLED and
+//! (`recall::schema`), the Orchestrator replacement tables
+//! (`orchestrator::schema`), and the guards that make the RECALLED and
 //! SUCCESSOR leadership bases writable only as the effect of a matching
 //! closed recall or selection and every leadership update the next revision
 //! of an allowed transition.
@@ -15,6 +16,7 @@ use crate::OperationsError;
 use crate::pg_db::Transaction;
 use crate::static_sql::StaticSql;
 
+use super::orchestrator::schema as orchestrator;
 use super::recall::schema as recall;
 use super::succession::schema as succession;
 
@@ -217,29 +219,35 @@ const MOTION_TRIGGERS: &[SchemaObject] = &[
 
 /// The parts of [`OBJECTS`], in order: every table in foreign-key order,
 /// then the indexes, then the triggers.
-const PARTS: [&[SchemaObject]; 9] = [
+const PARTS: [&[SchemaObject]; 12] = [
     MOTION_TABLES,
     succession::TABLES,
     recall::TABLES,
+    orchestrator::TABLES,
     MOTION_INDEXES,
     succession::INDEXES,
     recall::INDEXES,
+    orchestrator::INDEXES,
     MOTION_TRIGGERS,
     succession::TRIGGERS,
     recall::TRIGGERS,
+    orchestrator::TRIGGERS,
 ];
 
 const OBJECT_COUNT: usize = MOTION_TABLES.len()
     + succession::TABLES.len()
     + recall::TABLES.len()
+    + orchestrator::TABLES.len()
     + MOTION_INDEXES.len()
     + succession::INDEXES.len()
     + recall::INDEXES.len()
+    + orchestrator::INDEXES.len()
     + MOTION_TRIGGERS.len()
     + succession::TRIGGERS.len()
-    + recall::TRIGGERS.len();
+    + recall::TRIGGERS.len()
+    + orchestrator::TRIGGERS.len();
 
-const fn concat(parts: [&[SchemaObject]; 9]) -> [SchemaObject; OBJECT_COUNT] {
+const fn concat(parts: [&[SchemaObject]; 12]) -> [SchemaObject; OBJECT_COUNT] {
     let mut objects = [("", "", ""); OBJECT_COUNT];
     let mut next = 0;
     let mut part = 0;
@@ -290,6 +298,7 @@ pub(in crate::organization) fn ensure_pg_sidecar_tables(
         .iter()
         .chain(succession::SIDECAR)
         .chain(recall::SIDECAR)
+        .chain(orchestrator::SIDECAR)
     {
         transaction.execute_batch(sql)?;
     }

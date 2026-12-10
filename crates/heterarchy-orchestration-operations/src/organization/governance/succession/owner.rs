@@ -52,7 +52,7 @@ const KEPT_SQL: &str = crate::static_sql::StaticSql::dml(
 )
 .as_str();
 const REINSTATED_SQL: &str = crate::static_sql::StaticSql::dml(
-    "SELECT MAX(closed_at_ms) FROM ops_org_owner_decisions WHERE organization_id=?1 AND kind='VERIFIER_UNAVAILABLE' AND state='RESOLVED' AND resolution='REINSTATE_VERIFIER'",
+    "SELECT MAX(closed_at_ms) FROM ops_org_owner_decisions WHERE organization_id=?1 AND kind='VERIFIER_UNAVAILABLE' AND state='RESOLVED' AND resolution='REINSTATE_VERIFIER' AND closed_at_ms>=?2",
 )
 .as_str();
 const RESOLVE_SQL: &str = crate::static_sql::StaticSql::dml(
@@ -128,14 +128,16 @@ pub(super) fn kept(
 }
 
 /// When the owner last reinstated the Orchestrator as verifier anywhere in
-/// the Organization.
-pub(super) fn reinstated_at(
+/// the Organization since `seat_start_ms`: a reinstatement belongs to the
+/// seat it was given in.
+pub(in crate::organization::governance) fn reinstated_at(
     connection: &Connection,
     organization_id: OrganizationId,
+    seat_start_ms: i64,
 ) -> Result<Option<i64>, OperationsError> {
     Ok(connection.query_row(
         REINSTATED_SQL,
-        params![organization_id.into_uuid().as_bytes()],
+        params![organization_id.into_uuid().as_bytes(), seat_start_ms],
         |row| row.get(0),
     )?)
 }

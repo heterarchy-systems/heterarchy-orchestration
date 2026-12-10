@@ -297,13 +297,39 @@ pub enum SuccessorRanking {
 /// The highest difficulty-weighted rate wins; an exactly equal rate is
 /// decided by the higher density (Σ accepted weight / accepted count).
 /// Candidates equal on both are tied and leave the Team leaderless, and so
-/// does an empty set. No vote or fallback score.
+/// does an empty set. No vote or fallback score. This is the first tier of
+/// `successor_rank_tiers`.
 ///
 /// # Errors
 /// Rejects an oversized or duplicate candidate set.
 pub fn rank_successor_candidates(
     candidates: &[SuccessorCandidate],
 ) -> Result<SuccessorRanking, OrganizationGovernanceError> {
+    let Some(first) = successor_rank_tiers(candidates)?.into_iter().next() else {
+        return Ok(SuccessorRanking::Leaderless(
+            MeritLeaderlessReason::NoEligibleCandidate,
+        ));
+    };
+    Ok(match first.as_slice() {
+        [candidate_id] => SuccessorRanking::Selected {
+            candidate_id: *candidate_id,
+        },
+        _ => SuccessorRanking::Leaderless(MeritLeaderlessReason::ExactTie {
+            candidate_ids: first,
+        }),
+    })
+}
+
+/// The full merit order of a candidate set, best first: each tier holds
+/// the candidates equal on rate and density, by identity. The first tier
+/// is what `rank_successor_candidates` decides on; the later ones order
+/// the rest for an owner appointment or a seating that drops a candidate.
+///
+/// # Errors
+/// Rejects an oversized or duplicate candidate set.
+pub fn successor_rank_tiers(
+    candidates: &[SuccessorCandidate],
+) -> Result<Vec<Vec<u128>>, OrganizationGovernanceError> {
     if candidates.len() > MAX_GOVERNANCE_COHORT_ITEMS {
         return Err(OrganizationGovernanceError::TooManyCandidates);
     }
@@ -311,31 +337,26 @@ pub fn rank_successor_candidates(
     if unique.len() != candidates.len() {
         return Err(OrganizationGovernanceError::DuplicateCandidate);
     }
-    let Some(best) = candidates.iter().reduce(|best, next| {
-        if next.merit_cmp(best).is_gt() {
-            next
-        } else {
-            best
+    let mut ordered: Vec<&SuccessorCandidate> = candidates.iter().collect();
+    ordered.sort_by(|left, right| {
+        right
+            .merit_cmp(left)
+            .then_with(|| left.candidate_id.cmp(&right.candidate_id))
+    });
+    let mut tiers: Vec<Vec<u128>> = Vec::new();
+    let mut head: Option<&SuccessorCandidate> = None;
+    for candidate in ordered {
+        match (head, tiers.last_mut()) {
+            (Some(first), Some(tier)) if candidate.merit_cmp(first).is_eq() => {
+                tier.push(candidate.candidate_id);
+            }
+            _ => {
+                tiers.push(vec![candidate.candidate_id]);
+                head = Some(candidate);
+            }
         }
-    }) else {
-        return Ok(SuccessorRanking::Leaderless(
-            MeritLeaderlessReason::NoEligibleCandidate,
-        ));
-    };
-    let mut leaders: Vec<u128> = candidates
-        .iter()
-        .filter(|candidate| candidate.merit_cmp(best).is_eq())
-        .map(|candidate| candidate.candidate_id)
-        .collect();
-    leaders.sort_unstable();
-    Ok(match leaders.as_slice() {
-        [candidate_id] => SuccessorRanking::Selected {
-            candidate_id: *candidate_id,
-        },
-        _ => SuccessorRanking::Leaderless(MeritLeaderlessReason::ExactTie {
-            candidate_ids: leaders,
-        }),
-    })
+    }
+    Ok(tiers)
 }
 
 /// The four fixed sections of a standing candidate's statement.
@@ -553,7 +574,10 @@ pub struct VerifierStanding {
 }
 
 impl VerifierStanding {
-    const fn may_verify(self) -> bool {
+    /// Not retired and fewer than `VERIFIER_MISTAKES_BEFORE_REPLACEMENT`
+    /// mistakes.
+    #[must_use]
+    pub const fn may_verify(self) -> bool {
         !self.retired && self.mistakes < VERIFIER_MISTAKES_BEFORE_REPLACEMENT
     }
 }
@@ -564,6 +588,15 @@ pub struct VerifierCandidate {
     pub standing: VerifierStanding,
     /// The leader's cumulative work in the Team it leads.
     pub work: SuccessorWork,
+}
+
+impl VerifierCandidate {
+    /// Whether the verifier ordering may choose it: standing and evaluable
+    /// work.
+    #[must_use]
+    pub const fn may_verify(self) -> bool {
+        self.standing.may_verify() && self.work.evaluable()
+    }
 }
 
 /// The verifier of a selection: the Orchestrator unless its profile is
@@ -580,9 +613,16 @@ pub fn choose_verifier(
     if orchestrator.may_verify() {
         return Some(orchestrator.participation_id);
     }
-    replacements
-        .iter()
-        .filter(|candidate| candidate.standing.may_verify() && candidate.work.evaluable())
+    choose_pool_verifier(replacements)
+}
+
+/// The leader of `pool` the verifier ordering chooses: among those that
+/// may verify, the highest difficulty-weighted rate, an equal rate to the
+/// lowest participation id.
+#[must_use]
+pub fn choose_pool_verifier(pool: &[VerifierCandidate]) -> Option<u128> {
+    pool.iter()
+        .filter(|candidate| candidate.may_verify())
         .min_by(|left, right| {
             compare_rates(right.work.rate(), left.work.rate()).then(
                 left.standing

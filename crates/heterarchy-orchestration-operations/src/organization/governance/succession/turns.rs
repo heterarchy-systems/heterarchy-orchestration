@@ -3,8 +3,9 @@
 //! one whose run never started, and the LOST sweeps (boot, and overdue
 //! turns), all in short transactions; the runner call itself happens
 //! between them, and `acts` records its result. A turn belongs to a
-//! successor selection or a recall motion (`TurnScope`); everything but
-//! the phase check and the planning is shared by both.
+//! successor selection, a recall motion, or the Orchestrator's vote or
+//! selection round (`TurnScope`); everything but the phase check and the
+//! planning is shared by all of them.
 
 use heterarchy_orchestration_policy::organization_governance::succession::{
     MAX_TURN_ATTEMPTS, MAX_TURNS_IN_FLIGHT, TURN_LOST_GRACE_MS, TURN_RELEASE_BACKOFF_MS,
@@ -17,6 +18,8 @@ use crate::pg_db::{Connection, OptionalExtension, Transaction, params};
 
 use super::super::super::mission::{decode_participation, decode_profile, decode_uuid};
 use super::super::super::types::{OrganizationError, OrganizationId};
+use super::super::orchestrator::projection::statement_by_turn as round_statement_by_turn;
+use super::super::orchestrator::selection::round_phase_live;
 use super::super::projection::count;
 use super::super::recall::recall_phase_live;
 use super::super::types::MotionParticipant;
@@ -28,7 +31,7 @@ use super::types::{
 };
 
 const TURN_SQL: &str = crate::static_sql::StaticSql::dml(
-    "SELECT g.organization_id,g.team_id,g.selection_id,g.subject_kind,g.subject_id,g.actor_participation_id,g.actor_profile_id,g.attempt,g.state,g.token,g.run_id,g.profile_revision,g.engine,g.model,g.prompt_digest,g.last_released_at_ms,g.motion_id FROM ops_org_governance_turns AS g WHERE g.turn_id=?1",
+    "SELECT g.organization_id,g.team_id,g.selection_id,g.subject_kind,g.subject_id,g.actor_participation_id,g.actor_profile_id,g.attempt,g.state,g.token,g.run_id,g.profile_revision,g.engine,g.model,g.prompt_digest,g.last_released_at_ms,g.motion_id,(SELECT st.selection_id FROM ops_org_orchestrator_statements AS st WHERE g.subject_kind='ORCHESTRATOR_VERDICT' AND st.turn_id=g.subject_id) FROM ops_org_governance_turns AS g WHERE g.turn_id=?1",
 )
 .as_str();
 const IN_FLIGHT_SQL: &str = crate::static_sql::StaticSql::dml(
@@ -44,11 +47,11 @@ const FINISH_SQL: &str = crate::static_sql::StaticSql::dml(
 )
 .as_str();
 const DISPATCHED_KIND_RUNS_SQL: &str = crate::static_sql::StaticSql::dml(
-    "SELECT run_id FROM ops_org_governance_turns WHERE (selection_id=?1 OR motion_id=?1) AND subject_kind=?2 AND state='DISPATCHED' ORDER BY turn_id",
+    "SELECT run_id FROM ops_org_governance_turns WHERE (selection_id=?1 OR motion_id=?1 OR (selection_id IS NULL AND motion_id IS NULL AND (subject_id=?1 OR (subject_kind='ORCHESTRATOR_VERDICT' AND subject_id IN(SELECT st.turn_id FROM ops_org_orchestrator_statements AS st WHERE st.selection_id=?1))))) AND subject_kind=?2 AND state='DISPATCHED' ORDER BY turn_id",
 )
 .as_str();
 const DISPATCHED_RUNS_SQL: &str = crate::static_sql::StaticSql::dml(
-    "SELECT run_id FROM ops_org_governance_turns WHERE (selection_id=?1 OR motion_id=?1) AND state='DISPATCHED' ORDER BY turn_id",
+    "SELECT run_id FROM ops_org_governance_turns WHERE (selection_id=?1 OR motion_id=?1 OR (selection_id IS NULL AND motion_id IS NULL AND (subject_id=?1 OR (subject_kind='ORCHESTRATOR_VERDICT' AND subject_id IN(SELECT st.turn_id FROM ops_org_orchestrator_statements AS st WHERE st.selection_id=?1))))) AND state='DISPATCHED' ORDER BY turn_id",
 )
 .as_str();
 const RELEASE_SQL: &str = crate::static_sql::StaticSql::dml(
@@ -56,21 +59,23 @@ const RELEASE_SQL: &str = crate::static_sql::StaticSql::dml(
 )
 .as_str();
 /// DISPATCHED turns past their kind's timeout and the grace: `?1` is the
-/// cutoff of opinion turns, `?2` of ballot turns, `?3` of successor turns.
+/// cutoff of opinion turns, `?2` of ballot turns, `?3` of statement and
+/// verifier turns; every kind is listed, so an unknown one is never
+/// overdue.
 const OVERDUE_SQL: &str = crate::static_sql::StaticSql::dml(
-    "SELECT turn_id,run_id FROM ops_org_governance_turns WHERE state='DISPATCHED' AND dispatched_at_ms<=CASE subject_kind WHEN 'RECALL_OPINION' THEN ?1 WHEN 'RECALL_BALLOT' THEN ?2 ELSE ?3 END ORDER BY turn_id",
+    "SELECT turn_id,run_id FROM ops_org_governance_turns WHERE state='DISPATCHED' AND dispatched_at_ms<=CASE WHEN subject_kind IN('RECALL_OPINION','ORCHESTRATOR_OPINION') THEN ?1 WHEN subject_kind IN('RECALL_BALLOT','ORCHESTRATOR_BALLOT') THEN ?2 WHEN subject_kind IN('SUCCESSOR_STATEMENT','SUCCESSOR_VERDICT','ORCHESTRATOR_STATEMENT','ORCHESTRATOR_VERDICT') THEN ?3 END ORDER BY turn_id",
 )
 .as_str();
 const LOSE_OVERDUE_SQL: &str = crate::static_sql::StaticSql::dml(
-    "UPDATE ops_org_governance_turns SET state='LOST',finished_at_ms=MAX(created_at_ms,?4) WHERE state='DISPATCHED' AND dispatched_at_ms<=CASE subject_kind WHEN 'RECALL_OPINION' THEN ?1 WHEN 'RECALL_BALLOT' THEN ?2 ELSE ?3 END",
+    "UPDATE ops_org_governance_turns SET state='LOST',finished_at_ms=MAX(created_at_ms,?4) WHERE state='DISPATCHED' AND dispatched_at_ms<=CASE WHEN subject_kind IN('RECALL_OPINION','ORCHESTRATOR_OPINION') THEN ?1 WHEN subject_kind IN('RECALL_BALLOT','ORCHESTRATOR_BALLOT') THEN ?2 WHEN subject_kind IN('SUCCESSOR_STATEMENT','SUCCESSOR_VERDICT','ORCHESTRATOR_STATEMENT','ORCHESTRATOR_VERDICT') THEN ?3 END",
 )
 .as_str();
 const CANCEL_WAITING_KIND_SQL: &str = crate::static_sql::StaticSql::dml(
-    "UPDATE ops_org_governance_turns SET state='CANCELLED',finished_at_ms=MAX(created_at_ms,?3) WHERE (selection_id=?1 OR motion_id=?1) AND subject_kind=?2 AND state IN('PENDING','DISPATCHED')",
+    "UPDATE ops_org_governance_turns SET state='CANCELLED',finished_at_ms=MAX(created_at_ms,?3) WHERE (selection_id=?1 OR motion_id=?1 OR (selection_id IS NULL AND motion_id IS NULL AND (subject_id=?1 OR (subject_kind='ORCHESTRATOR_VERDICT' AND subject_id IN(SELECT st.turn_id FROM ops_org_orchestrator_statements AS st WHERE st.selection_id=?1))))) AND subject_kind=?2 AND state IN('PENDING','DISPATCHED')",
 )
 .as_str();
 const CANCEL_WAITING_ALL_SQL: &str = crate::static_sql::StaticSql::dml(
-    "UPDATE ops_org_governance_turns SET state='CANCELLED',finished_at_ms=MAX(created_at_ms,?2) WHERE (selection_id=?1 OR motion_id=?1) AND state IN('PENDING','DISPATCHED')",
+    "UPDATE ops_org_governance_turns SET state='CANCELLED',finished_at_ms=MAX(created_at_ms,?2) WHERE (selection_id=?1 OR motion_id=?1 OR (selection_id IS NULL AND motion_id IS NULL AND (subject_id=?1 OR (subject_kind='ORCHESTRATOR_VERDICT' AND subject_id IN(SELECT st.turn_id FROM ops_org_orchestrator_statements AS st WHERE st.selection_id=?1))))) AND state IN('PENDING','DISPATCHED')",
 )
 .as_str();
 const DISPATCHED_SQL: &str = crate::static_sql::StaticSql::dml(
@@ -141,8 +146,10 @@ fn decode_turn_row(turn_id: Uuid, row: &crate::pg_db::Row<'_>) -> Result<TurnRow
     let organization = decode_uuid(row.get(0)?)?;
     let selection: Option<Vec<u8>> = row.get(2)?;
     let motion: Option<Vec<u8>> = row.get(16)?;
+    let round: Option<Vec<u8>> = row.get(17)?;
     let run: Option<Vec<u8>> = row.get(10)?;
     let subject_kind = TurnSubjectKind::decode(&row.get::<_, String>(3)?)?;
+    let subject_id = decode_uuid(row.get(4)?)?;
     let scope = match (subject_kind, selection, motion) {
         (
             TurnSubjectKind::SuccessorStatement | TurnSubjectKind::SuccessorVerdict,
@@ -152,6 +159,17 @@ fn decode_turn_row(turn_id: Uuid, row: &crate::pg_db::Row<'_>) -> Result<TurnRow
         (TurnSubjectKind::RecallOpinion | TurnSubjectKind::RecallBallot, None, Some(motion)) => {
             TurnScope::Motion(decode_uuid(motion)?)
         }
+        (
+            TurnSubjectKind::OrchestratorOpinion | TurnSubjectKind::OrchestratorBallot,
+            None,
+            None,
+        ) => TurnScope::OrchestratorMotion(subject_id),
+        (TurnSubjectKind::OrchestratorStatement, None, None) => {
+            TurnScope::OrchestratorSelection(subject_id)
+        }
+        (TurnSubjectKind::OrchestratorVerdict, None, None) => TurnScope::OrchestratorSelection(
+            decode_uuid(round.ok_or(OperationsError::Corrupt(LABEL))?)?,
+        ),
         _ => return Err(OperationsError::Corrupt(LABEL)),
     };
     Ok(TurnRow {
@@ -161,7 +179,7 @@ fn decode_turn_row(turn_id: Uuid, row: &crate::pg_db::Row<'_>) -> Result<TurnRow
         team_id: decode_uuid(row.get(1)?)?,
         scope,
         subject_kind,
-        subject_id: decode_uuid(row.get(4)?)?,
+        subject_id,
         actor: MotionParticipant {
             participation_id: decode_participation(row.get(5)?)?,
             profile_id: decode_profile(row.get(6)?)?,
@@ -200,8 +218,11 @@ pub(in crate::organization::governance) fn live_phase(
     now_ms: i64,
 ) -> Result<bool, OperationsError> {
     let selection_id = match turn.scope {
-        TurnScope::Motion(motion_id) => {
+        TurnScope::Motion(motion_id) | TurnScope::OrchestratorMotion(motion_id) => {
             return recall_phase_live(connection, motion_id, turn.subject_kind, now_ms);
+        }
+        TurnScope::OrchestratorSelection(round_id) => {
+            return round_phase_live(connection, round_id, turn.subject_kind, now_ms);
         }
         TurnScope::Selection(selection_id) => selection_id,
     };
@@ -216,9 +237,7 @@ pub(in crate::organization::governance) fn live_phase(
             SelectionPhase::Verification,
             selection.verification_deadline_ms,
         ),
-        TurnSubjectKind::RecallOpinion | TurnSubjectKind::RecallBallot => {
-            return Err(OperationsError::Corrupt(LABEL));
-        }
+        _ => return Err(OperationsError::Corrupt(LABEL)),
     };
     Ok(selection.selection_id == selection_id && selection.phase == phase && now_ms < deadline)
 }
@@ -299,7 +318,10 @@ pub(in crate::organization::governance) fn next_attempt(
             Some(attempt + 1)
         }
         Some((attempt, TurnState::Malformed))
-            if kind == TurnSubjectKind::RecallBallot && attempt < MAX_TURN_ATTEMPTS =>
+            if matches!(
+                kind,
+                TurnSubjectKind::RecallBallot | TurnSubjectKind::OrchestratorBallot
+            ) && attempt < MAX_TURN_ATTEMPTS =>
         {
             Some(attempt + 1)
         }
@@ -343,6 +365,7 @@ pub(in crate::organization::governance) fn insert_turn(
     let (selection_id, motion_id) = match scope {
         TurnScope::Selection(id) => (Some(id), None),
         TurnScope::Motion(id) => (None, Some(id)),
+        TurnScope::OrchestratorMotion(_) | TurnScope::OrchestratorSelection(_) => (None, None),
     };
     let turn_id = Uuid::new_v5(
         &scope.id(),
@@ -611,10 +634,17 @@ fn handle(connection: &Connection, turn: TurnRow) -> Result<DispatchedTurn, Oper
     let statement = match turn.subject_kind {
         TurnSubjectKind::SuccessorStatement
         | TurnSubjectKind::RecallOpinion
-        | TurnSubjectKind::RecallBallot => None,
-        TurnSubjectKind::SuccessorVerdict => {
-            let statement = statement_by_turn(connection, turn.subject_id)?
-                .ok_or(OperationsError::Corrupt(LABEL))?;
+        | TurnSubjectKind::RecallBallot
+        | TurnSubjectKind::OrchestratorOpinion
+        | TurnSubjectKind::OrchestratorBallot
+        | TurnSubjectKind::OrchestratorStatement => None,
+        TurnSubjectKind::SuccessorVerdict | TurnSubjectKind::OrchestratorVerdict => {
+            let statement = if turn.subject_kind == TurnSubjectKind::SuccessorVerdict {
+                statement_by_turn(connection, turn.subject_id)?
+            } else {
+                round_statement_by_turn(connection, turn.subject_id)?
+            }
+            .ok_or(OperationsError::Corrupt(LABEL))?;
             Some(StatementUnderReview {
                 candidate: statement.candidate,
                 sections: statement.sections.ok_or(OperationsError::Corrupt(LABEL))?,

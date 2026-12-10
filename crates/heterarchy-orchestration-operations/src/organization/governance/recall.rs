@@ -6,11 +6,11 @@
 //! clock sampled once after the lock; no transaction outlives a runner
 //! call. System identities are `UUIDv5` and never enter the request log.
 
-mod proceedings;
+pub(super) mod proceedings;
 pub(super) mod projection;
 pub(super) mod review;
 pub(super) mod schema;
-mod signals;
+pub(super) mod signals;
 #[cfg(test)]
 mod tests;
 mod types;

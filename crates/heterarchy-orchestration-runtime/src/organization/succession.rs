@@ -411,7 +411,12 @@ fn recall_prompt_inputs(
                 })
                 .collect::<Result<_, RuntimeError>>()?,
         },
-        TurnSubjectKind::SuccessorStatement | TurnSubjectKind::SuccessorVerdict => {
+        TurnSubjectKind::SuccessorStatement
+        | TurnSubjectKind::SuccessorVerdict
+        | TurnSubjectKind::OrchestratorOpinion
+        | TurnSubjectKind::OrchestratorBallot
+        | TurnSubjectKind::OrchestratorStatement
+        | TurnSubjectKind::OrchestratorVerdict => {
             return Err(corrupt_turn());
         }
     }))
@@ -589,6 +594,10 @@ impl OrchestrationRuntime {
             TurnScope::Motion(_) => {
                 recall_prompt_inputs(&catalog, &profiles, pending, seat.name.clone())
             }
+            // No Organization-level turn is planned by this driver.
+            TurnScope::OrchestratorMotion(_) | TurnScope::OrchestratorSelection(_) => {
+                Err(corrupt_turn())
+            }
         };
         let inputs = match inputs? {
             Ok(inputs) => inputs,
@@ -646,16 +655,16 @@ impl OrchestrationRuntime {
         let mut catalog = self.catalog()?;
         split_organization_result(match result {
             TurnRunResult::Reply(reply) => match turn.subject_kind() {
-                TurnSubjectKind::SuccessorStatement => {
+                TurnSubjectKind::SuccessorStatement | TurnSubjectKind::OrchestratorStatement => {
                     catalog.record_successor_statement_result(turn, &reply, clock(now))
                 }
-                TurnSubjectKind::SuccessorVerdict => {
+                TurnSubjectKind::SuccessorVerdict | TurnSubjectKind::OrchestratorVerdict => {
                     catalog.record_successor_verdict_result(turn, &reply, clock(now))
                 }
-                TurnSubjectKind::RecallOpinion => {
+                TurnSubjectKind::RecallOpinion | TurnSubjectKind::OrchestratorOpinion => {
                     catalog.record_recall_opinion_result(turn, &reply, clock(now))
                 }
-                TurnSubjectKind::RecallBallot => {
+                TurnSubjectKind::RecallBallot | TurnSubjectKind::OrchestratorBallot => {
                     catalog.record_recall_ballot_result(turn, &reply, clock(now))
                 }
             },

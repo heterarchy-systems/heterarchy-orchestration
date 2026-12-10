@@ -1,6 +1,8 @@
 //! Team governance: recall of an active Team Leader performed by the
-//! Team's agents (`recall`), and the merit-based successor selection of a
-//! recalled or vacated Team (`succession`).
+//! Team's agents (`recall`), the merit-based successor selection of a
+//! recalled or vacated Team (`succession`), and the replacement of the
+//! Organization's Orchestrator by the leaders' vote and a merit selection
+//! among them (`orchestrator`).
 //!
 //! A recall motion freezes its roster, eligibility, electorate, quorum and
 //! minimum yes votes at open through the pure policy functions
@@ -62,6 +64,7 @@ macro_rules! immutable_triggers {
 }
 
 mod motions;
+mod orchestrator;
 mod projection;
 mod recall;
 pub(super) mod schema;
@@ -92,6 +95,24 @@ use super::types::{OrganizationError, OrganizationId, OrganizationTeamView};
 pub use heterarchy_orchestration_policy::organization_governance::recall as recall_policy;
 /// The successor qualification thresholds, for reads that show them.
 pub use heterarchy_orchestration_policy::organization_governance::succession as successor_policy;
+pub use orchestrator::{
+    AppointmentCandidate, Candidacy, ElectorStanding, ElectorView, EndedSeatView, FixedRole,
+    MAX_ORCHESTRATOR_HISTORY, MemberEligibility, MemberResult, MistakeFact,
+    OpenOrchestratorRecallRequest, OrchestratorAppointmentFacts, OrchestratorDecided,
+    OrchestratorDecisionCause, OrchestratorDecisionKind, OrchestratorDecisionReceipt,
+    OrchestratorDecisionSummary, OrchestratorDecisionView, OrchestratorHistory,
+    OrchestratorLeaderView, OrchestratorMotionOutcome, OrchestratorMotionSummary,
+    OrchestratorMotionView, OrchestratorNotSelectedReason, OrchestratorOpened,
+    OrchestratorPolicyView, OrchestratorProceedingsView, OrchestratorRecallReceipt,
+    OrchestratorResolution, OrchestratorReviewFacts, OrchestratorSeatView, OrchestratorSeated,
+    OrchestratorSelectionMember, OrchestratorSelectionSummary, OrchestratorSelectionView,
+    OrchestratorSignalCloseReason, OrchestratorSignalFacts, OrchestratorSignalKind,
+    OrchestratorSignalState, OrchestratorSignalView, OrchestratorStalledFacts,
+    OrchestratorStanding, OrchestratorStep, OrchestratorSubjectKind, OrchestratorVoidReason,
+    OrganizationOrchestratorGovernance, PoorDirectResultFacts, ReplacementCauseKind,
+    ReplacementClosedByKind, ReplacementState, ReplacementView, ResolveOrchestratorDecisionRequest,
+    RetentionSource, RetentionView, SeatBasis, VerifierMistakeView, VerifierPool,
+};
 pub use recall::{
     LeaderRelease, PoorMissionResultFacts, RecallActKind, RecallBallotActView, RecallDecision,
     RecallExclusionReason, RecallExclusionView, RecallInvalidCode, RecallOpinionView, RecallOrigin,

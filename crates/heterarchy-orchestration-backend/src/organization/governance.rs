@@ -89,6 +89,12 @@ const fn code(rejection: OrganizationGovernanceRejection) -> &'static str {
         R::OwnerDecisionNotFound => "OWNER_DECISION_NOT_FOUND",
         R::OwnerDecisionNotOpen => "OWNER_DECISION_NOT_OPEN",
         R::OwnerDecisionNotResolvable => "OWNER_DECISION_NOT_RESOLVABLE",
+        R::StaleSeatRevision => "STALE_SEAT_REVISION",
+        R::NoTeamLeader => "NO_TEAM_LEADER",
+        R::ReplacementPending => "REPLACEMENT_PENDING",
+        R::OrchestratorGovernanceOpen => "ORCHESTRATOR_GOVERNANCE_OPEN",
+        R::NotAListedCandidate => "NOT_A_LISTED_CANDIDATE",
+        R::StaleOption => "STALE_OPTION",
     }
 }
 
@@ -109,6 +115,14 @@ const fn message(rejection: OrganizationGovernanceRejection) -> &'static str {
         R::OwnerDecisionNotResolvable => {
             "This resolution does not answer this kind of owner decision."
         }
+        R::StaleSeatRevision => "The Orchestrator seat changed since the expected revision.",
+        R::NoTeamLeader => "The Organization has no active Team Leader.",
+        R::ReplacementPending => "The Orchestrator is already being replaced.",
+        R::OrchestratorGovernanceOpen => {
+            "A vote, selection or owner decision on the Orchestrator is already open."
+        }
+        R::NotAListedCandidate => "The participation is not a candidate this decision lists.",
+        R::StaleOption => "The candidate is no longer a valid option.",
     }
 }
 
