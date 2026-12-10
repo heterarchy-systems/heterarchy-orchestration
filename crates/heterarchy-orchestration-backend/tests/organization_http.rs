@@ -1,6 +1,7 @@
 //! Native Organization HTTP contract: Organization and Team routes (wire
-//! shape, always-present keys, enum casing, failure codes) and a `DagRun`
-//! staffed by a profile-only Organization Team in a foreign run Workspace.
+//! shape, always-present keys, enum casing, failure codes), the Workspace
+//! read and archive of project-first, and a `DagRun` staffed by a
+//! profile-only Organization Team in the Workspace it is linked to.
 
 #[path = "organization_http/harness.rs"]
 mod harness;
@@ -8,7 +9,10 @@ mod harness;
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
-use harness::{TestHost, TestResult, create_test_profile, send_json_request};
+use forge_domain::WorkspaceId;
+use harness::{
+    TestHost, TestResult, create_test_profile, register_test_workspace_scope, send_json_request,
+};
 use heterarchy_orchestration_operations::organization::{OrganizationId, OrganizationStaffingRole};
 use heterarchy_orchestration_runtime::organization::OrganizationTeamDagRunStaffingSnapshot;
 use heterarchy_orchestration_sessions::CliEngine;
@@ -19,6 +23,26 @@ use uuid::Uuid;
 const RUN_DEADLINE: Duration = Duration::from_secs(30);
 const POLL_INTERVAL: Duration = Duration::from_millis(40);
 const MODEL: &str = "gemini-4-hydrogen";
+
+/// Closed `Organization` keys of the gateway `OrganizationSchema`.
+const ORGANIZATION_KEYS: [&str; 9] = [
+    "organizationId",
+    "displayName",
+    "purpose",
+    "state",
+    "revision",
+    "orchestrator",
+    "createdAtMs",
+    "updatedAtMs",
+    "workspaceId",
+];
+const ORCHESTRATOR_KEYS: [&str; 3] = ["profileId", "participationId", "displayName"];
+const IDLE_ACTIVITY: [(&str, u64); 4] = [
+    ("runningRuns", 0),
+    ("openMissions", 0),
+    ("openGovernance", 0),
+    ("dispatchedTurns", 0),
+];
 
 const ORG_DAG_MOCK_CLI_PY: &str = r#"import json
 import os
@@ -80,6 +104,39 @@ fn assert_rejected(status: StatusCode, body: &Value, expected: StatusCode, code:
     assert_eq!(body["retryable"], json!(false));
 }
 
+fn assert_keys(value: &Value, keys: &[&str]) {
+    let object = value.as_object().map(serde_json::Map::len);
+    assert_eq!(object, Some(keys.len()), "unexpected keys: {value}");
+    for key in keys {
+        assert!(value.get(*key).is_some(), "missing {key}: {value}");
+    }
+}
+
+/// Exactly the gateway's closed `Organization` shape.
+fn assert_organization_wire(organization: &Value) {
+    assert_keys(organization, &ORGANIZATION_KEYS);
+    assert_keys(&organization["orchestrator"], &ORCHESTRATOR_KEYS);
+}
+
+fn activity(counts: [(&str, u64); 4]) -> Value {
+    Value::Object(
+        counts
+            .into_iter()
+            .map(|(key, count)| (key.to_owned(), json!(count)))
+            .collect(),
+    )
+}
+
+/// `base` under a fresh `requestId` with `changes` applied.
+fn variant(base: &Value, changes: &[(&str, Value)]) -> Value {
+    let mut body = base.clone();
+    body["requestId"] = json!(Uuid::now_v7());
+    for (key, value) in changes {
+        body[*key] = value.clone();
+    }
+    body
+}
+
 fn profiles(host: &TestHost, label: &str, count: usize) -> TestResult<Vec<Uuid>> {
     (0..count)
         .map(|index| {
@@ -94,11 +151,14 @@ fn profiles(host: &TestHost, label: &str, count: usize) -> TestResult<Vec<Uuid>>
         .collect()
 }
 
+/// Create an Organization in a freshly registered Workspace scope and return
+/// that Workspace.
 async fn create_organization(
     host: &TestHost,
     organization_id: Uuid,
     orchestrator: Uuid,
-) -> TestResult<Value> {
+) -> TestResult<Uuid> {
+    let workspace_id = register_test_workspace_scope(&host.runtime)?;
     let (status, body) = post(
         host,
         "/internal/v1/organizations/create",
@@ -107,12 +167,14 @@ async fn create_organization(
             "organizationId": organization_id,
             "displayName": "Platform Org",
             "purpose": "Own the platform roadmap",
-            "orchestratorProfileId": orchestrator
+            "orchestratorProfileId": orchestrator,
+            "workspaceId": workspace_id
         }),
     )
     .await?;
     assert_eq!(status, StatusCode::CREATED, "unexpected body: {body}");
-    Ok(body)
+    assert_eq!(body["organization"]["workspaceId"], json!(workspace_id));
+    Ok(workspace_id)
 }
 
 fn team_body(team_id: Uuid, members: &[(Uuid, Option<&str>)]) -> Value {
@@ -129,22 +191,84 @@ fn team_body(team_id: Uuid, members: &[(Uuid, Option<&str>)]) -> Value {
     })
 }
 
+#[allow(clippy::too_many_lines)]
 async fn assert_organization_create_contract(
     host: &TestHost,
     organization_id: Uuid,
     orchestrator: Uuid,
 ) -> TestResult {
+    const CREATE: &str = "/internal/v1/organizations/create";
+    let workspace_id = register_test_workspace_scope(&host.runtime)?;
     let create_body = json!({
         "requestId": Uuid::now_v7(),
         "organizationId": organization_id,
         "displayName": "Platform Org",
         "purpose": "",
-        "orchestratorProfileId": orchestrator
+        "orchestratorProfileId": orchestrator,
+        "workspaceId": workspace_id
     });
-    let (status, created) = post(host, "/internal/v1/organizations/create", &create_body).await?;
+
+    // `workspaceId` is required and the body stays closed.
+    let mut missing = variant(&create_body, &[]);
+    missing
+        .as_object_mut()
+        .ok_or("create body")?
+        .remove("workspaceId");
+    let (status, body) = post(host, CREATE, &missing).await?;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "unexpected body: {body}"
+    );
+    let unknown_key = variant(&create_body, &[("projectId", json!(workspace_id))]);
+    let (status, body) = post(host, CREATE, &unknown_key).await?;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "unexpected body: {body}"
+    );
+    let uppercase = variant(
+        &create_body,
+        &[(
+            "workspaceId",
+            json!(workspace_id.to_string().to_uppercase()),
+        )],
+    );
+    let (status, body) = post(host, CREATE, &uppercase).await?;
+    assert_rejected(status, &body, StatusCode::BAD_REQUEST, "INVALID_IDENTITY");
+
+    // Check order: id use, then workspace checks, then the profile.
+    let unregistered = variant(
+        &create_body,
+        &[
+            ("workspaceId", json!(Uuid::now_v7())),
+            ("orchestratorProfileId", json!(Uuid::now_v7())),
+        ],
+    );
+    let (status, body) = post(host, CREATE, &unregistered).await?;
+    assert_rejected(
+        status,
+        &body,
+        StatusCode::CONFLICT,
+        "WORKSPACE_SCOPE_NOT_ACTIVE",
+    );
+    let self_scoped = variant(&create_body, &[("organizationId", json!(workspace_id))]);
+    let (status, body) = post(host, CREATE, &self_scoped).await?;
+    assert_rejected(
+        status,
+        &body,
+        StatusCode::CONFLICT,
+        "ORGANIZATION_SCOPE_CONFLICT",
+    );
+
+    let (status, created) = post(host, CREATE, &create_body).await?;
     assert_eq!(status, StatusCode::CREATED, "unexpected body: {created}");
+    println!("OrganizationCreateRequest example: {create_body}");
     println!("OrganizationCreateResponse example: {created}");
+    assert_keys(&created, &["organization", "replayed"]);
     let organization = &created["organization"];
+    assert_organization_wire(organization);
+    assert_eq!(organization["workspaceId"], json!(workspace_id));
     assert_eq!(created["replayed"], json!(false));
     assert_eq!(organization["state"], json!("ACTIVE"));
     assert_eq!(organization["revision"], json!(1));
@@ -158,36 +282,63 @@ async fn assert_organization_create_contract(
         json!("orch agent 0")
     );
 
-    let (status, replay) = post(host, "/internal/v1/organizations/create", &create_body).await?;
+    let (status, replay) = post(host, CREATE, &create_body).await?;
     assert!(status.is_success());
     assert_eq!(replay["replayed"], json!(true));
     assert_eq!(replay["organization"], *organization);
 
-    let mut reused = create_body.clone();
-    reused["displayName"] = json!("Renamed");
-    let (status, body) = post(host, "/internal/v1/organizations/create", &reused).await?;
-    assert_rejected(status, &body, StatusCode::CONFLICT, "REQUEST_ID_REUSED");
+    // The request digest covers `workspaceId` as well as the other fields.
+    for (key, value) in [
+        ("displayName", json!("Renamed")),
+        ("workspaceId", json!(Uuid::now_v7())),
+    ] {
+        let mut reused = create_body.clone();
+        reused[key] = value;
+        let (status, body) = post(host, CREATE, &reused).await?;
+        assert_rejected(status, &body, StatusCode::CONFLICT, "REQUEST_ID_REUSED");
+    }
 
-    let mut occupied = create_body.clone();
-    occupied["requestId"] = json!(Uuid::now_v7());
-    let (status, body) = post(host, "/internal/v1/organizations/create", &occupied).await?;
+    // An id already in use outranks an unregistered workspace.
+    let occupied = variant(&create_body, &[("workspaceId", json!(Uuid::now_v7()))]);
+    let (status, body) = post(host, CREATE, &occupied).await?;
     assert_rejected(
         status,
         &body,
         StatusCode::CONFLICT,
         "ORGANIZATION_SCOPE_CONFLICT",
     );
+    // An occupied workspace outranks an unknown profile.
+    let occupied_workspace = variant(
+        &create_body,
+        &[
+            ("organizationId", json!(Uuid::now_v7())),
+            ("orchestratorProfileId", json!(Uuid::now_v7())),
+        ],
+    );
+    let (status, body) = post(host, CREATE, &occupied_workspace).await?;
+    assert_rejected(
+        status,
+        &body,
+        StatusCode::CONFLICT,
+        "WORKSPACE_HAS_ORGANIZATION",
+    );
 
-    let mut unknown_profile = create_body.clone();
-    unknown_profile["requestId"] = json!(Uuid::now_v7());
-    unknown_profile["organizationId"] = json!(Uuid::now_v7());
-    unknown_profile["orchestratorProfileId"] = json!(Uuid::now_v7());
-    let (status, body) = post(host, "/internal/v1/organizations/create", &unknown_profile).await?;
+    let unknown_profile = variant(
+        &create_body,
+        &[
+            ("organizationId", json!(Uuid::now_v7())),
+            ("orchestratorProfileId", json!(Uuid::now_v7())),
+            (
+                "workspaceId",
+                json!(register_test_workspace_scope(&host.runtime)?),
+            ),
+        ],
+    );
+    let (status, body) = post(host, CREATE, &unknown_profile).await?;
     assert_rejected(status, &body, StatusCode::NOT_FOUND, "PROFILE_NOT_FOUND");
 
-    let mut malformed = create_body;
-    malformed["organizationId"] = json!("NOT-A-UUID");
-    let (status, body) = post(host, "/internal/v1/organizations/create", &malformed).await?;
+    let malformed = variant(&create_body, &[("organizationId", json!("NOT-A-UUID"))]);
+    let (status, body) = post(host, CREATE, &malformed).await?;
     assert_rejected(status, &body, StatusCode::BAD_REQUEST, "INVALID_IDENTITY");
 
     let (status, listed) = get(host, "/internal/v1/organizations").await?;
@@ -420,6 +571,308 @@ async fn organization_routes_project_contract_shapes_and_failure_codes() -> Test
     host.shutdown().await
 }
 
+fn workspace_read_path(workspace_id: impl std::fmt::Display) -> String {
+    format!("/internal/v1/workspaces/{workspace_id}/organization")
+}
+
+/// A pre-project-first Organization: registered, ACTIVE and never linked.
+fn seed_unlinked_organization(
+    host: &TestHost,
+    organization_id: Uuid,
+    orchestrator: Uuid,
+) -> TestResult {
+    let bytes = |id: Uuid| format!("'\\x{}'::bytea", id.simple());
+    let (organization, participation) = (bytes(organization_id), bytes(Uuid::now_v7()));
+    host.pg_schema.exec_sql(&format!(
+        "INSERT INTO ops_workspace_participations(workspace_id,agent_profile_id,participation_id,created_at_ms,revision) VALUES({organization},{},{participation},1000,1);
+         INSERT INTO ops_org_registry(organization_id,display_name,purpose,state,orchestrator_participation_id,revision,create_request_id,created_at_ms,updated_at_ms) VALUES({organization},'Legacy Org','Pre-P1','ACTIVE',{participation},1,{},1000,1000);",
+        bytes(orchestrator),
+        bytes(Uuid::now_v7()),
+    ))?;
+    Ok(())
+}
+
+/// B2 answers 200 for every Workspace and names only its ACTIVE linked
+/// Organization with the four activity counts.
+async fn assert_workspace_read_contract(
+    host: &TestHost,
+    orchestrator: Uuid,
+    members: &[Uuid],
+) -> TestResult {
+    for workspace_id in [
+        Uuid::now_v7(),
+        register_test_workspace_scope(&host.runtime)?,
+    ] {
+        let (status, read) = get(host, &workspace_read_path(workspace_id)).await?;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {read}");
+        assert_eq!(
+            read,
+            json!({ "workspaceId": workspace_id, "organization": null, "activity": null })
+        );
+    }
+    let (status, body) = get(host, &workspace_read_path("NOT-A-UUID")).await?;
+    assert_rejected(status, &body, StatusCode::BAD_REQUEST, "INVALID_IDENTITY");
+
+    let organization_id = Uuid::now_v7();
+    let workspace_id = create_organization(host, organization_id, orchestrator).await?;
+    let (status, read) = get(host, &workspace_read_path(workspace_id)).await?;
+    assert_eq!(status, StatusCode::OK, "unexpected body: {read}");
+    println!("WorkspaceOrganizationResponse example: {read}");
+    assert_keys(&read, &["workspaceId", "organization", "activity"]);
+    assert_eq!(read["workspaceId"], json!(workspace_id));
+    assert_organization_wire(&read["organization"]);
+    assert_eq!(
+        read["organization"]["organizationId"],
+        json!(organization_id)
+    );
+    assert_eq!(read["organization"]["workspaceId"], json!(workspace_id));
+    assert_eq!(read["organization"]["state"], json!("ACTIVE"));
+    assert_eq!(read["activity"], activity(IDLE_ACTIVITY));
+
+    // An OPEN Mission makes the Organization busy: the read counts it and
+    // archive refuses, naming only the non-zero category.
+    let team_id = Uuid::now_v7();
+    let (status, body) = post(
+        host,
+        &format!("/internal/v1/organizations/{organization_id}/teams/create"),
+        &team_body(team_id, &[(members[0], None), (members[1], None)]),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "unexpected body: {body}");
+    let (status, body) = post(
+        host,
+        &format!("/internal/v1/organizations/{organization_id}/teams/{team_id}/missions/create"),
+        &json!({ "requestId": Uuid::now_v7(), "missionId": Uuid::now_v7(), "purpose": "Deliver the core capability" }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "unexpected body: {body}");
+    let (status, read) = get(host, &workspace_read_path(workspace_id)).await?;
+    assert_eq!(status, StatusCode::OK, "unexpected body: {read}");
+    let mut busy = IDLE_ACTIVITY;
+    busy[1].1 = 1;
+    assert_eq!(read["activity"], activity(busy));
+    let (status, body) = post(
+        host,
+        &format!("/internal/v1/organizations/{organization_id}/archive"),
+        &json!({ "requestId": Uuid::now_v7() }),
+    )
+    .await?;
+    println!("OrganizationArchive busy response example: {body}");
+    assert_rejected(status, &body, StatusCode::CONFLICT, "ORGANIZATION_BUSY");
+    let message = body["message"].as_str().ok_or("busy message")?;
+    assert!(
+        message.contains("openMissions=1"),
+        "unexpected message: {message}"
+    );
+    for idle in ["runningRuns", "openGovernance", "dispatchedTurns"] {
+        assert!(!message.contains(idle), "unexpected message: {message}");
+    }
+    let (status, read) = get(host, &workspace_read_path(workspace_id)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(read["organization"]["state"], json!("ACTIVE"));
+    Ok(())
+}
+
+/// B3 archives an idle Organization without moving its revision, replays,
+/// refuses a second archive, and frees the Workspace for a new Organization;
+/// the archived Organization keeps serving reads and refuses mutations.
+#[allow(clippy::too_many_lines)]
+async fn assert_archive_contract(
+    host: &TestHost,
+    orchestrator: Uuid,
+    members: &[Uuid],
+) -> TestResult {
+    let organization_id = Uuid::now_v7();
+    let workspace_id = create_organization(host, organization_id, orchestrator).await?;
+    let (_, read) = get(host, &workspace_read_path(workspace_id)).await?;
+    let before = read["organization"].clone();
+    let archive_path = format!("/internal/v1/organizations/{organization_id}/archive");
+
+    let (status, body) = post(
+        host,
+        &format!("/internal/v1/organizations/{}/archive", Uuid::now_v7()),
+        &json!({ "requestId": Uuid::now_v7() }),
+    )
+    .await?;
+    assert_rejected(
+        status,
+        &body,
+        StatusCode::NOT_FOUND,
+        "ORGANIZATION_NOT_FOUND",
+    );
+    for (path, request) in [
+        (
+            "/internal/v1/organizations/NOT-A-UUID/archive".to_owned(),
+            json!(Uuid::now_v7()),
+        ),
+        (archive_path.clone(), json!("NOT-A-UUID")),
+    ] {
+        let (status, body) = post(host, &path, &json!({ "requestId": request })).await?;
+        assert_rejected(status, &body, StatusCode::BAD_REQUEST, "INVALID_IDENTITY");
+    }
+    let (status, body) = post(
+        host,
+        &archive_path,
+        &json!({ "requestId": Uuid::now_v7(), "force": true }),
+    )
+    .await?;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "unexpected body: {body}"
+    );
+
+    let archive_body = json!({ "requestId": Uuid::now_v7() });
+    let (status, archived) = post(host, &archive_path, &archive_body).await?;
+    assert_eq!(status, StatusCode::OK, "unexpected body: {archived}");
+    println!("OrganizationArchiveRequest example: {archive_body}");
+    println!("OrganizationArchiveResponse example: {archived}");
+    assert_keys(&archived, &["organization", "replayed"]);
+    assert_eq!(archived["replayed"], json!(false));
+    let organization = &archived["organization"];
+    assert_organization_wire(organization);
+    assert_eq!(organization["state"], json!("ARCHIVED"));
+    // Archive changes the state only: the seat revision and link stay.
+    for unchanged in [
+        "organizationId",
+        "revision",
+        "orchestrator",
+        "createdAtMs",
+        "workspaceId",
+    ] {
+        assert_eq!(
+            organization[unchanged], before[unchanged],
+            "{unchanged} moved"
+        );
+    }
+
+    let (status, replay) = post(host, &archive_path, &archive_body).await?;
+    assert_eq!(status, StatusCode::OK, "unexpected body: {replay}");
+    assert_eq!(replay["replayed"], json!(true));
+    assert_eq!(replay["organization"], *organization);
+    let (status, body) = post(host, &archive_path, &json!({ "requestId": Uuid::now_v7() })).await?;
+    assert_rejected(status, &body, StatusCode::CONFLICT, "ORGANIZATION_ARCHIVED");
+
+    // Reads keep serving the archived Organization; mutations refuse it.
+    let (status, read) = get(host, &workspace_read_path(workspace_id)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        read,
+        json!({ "workspaceId": workspace_id, "organization": null, "activity": null })
+    );
+    let (status, ledger) = get(
+        host,
+        &format!("/internal/v1/organizations/{organization_id}/ledger"),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "unexpected body: {ledger}");
+    assert_eq!(ledger["organization"], *organization);
+    let (status, body) = post(
+        host,
+        &format!("/internal/v1/organizations/{organization_id}/teams/create"),
+        &team_body(Uuid::now_v7(), &[(members[0], None), (members[1], None)]),
+    )
+    .await?;
+    assert_rejected(
+        status,
+        &body,
+        StatusCode::NOT_FOUND,
+        "ORGANIZATION_NOT_FOUND",
+    );
+
+    // The Workspace takes a fresh ACTIVE Organization; the archived one stays.
+    let replacement = Uuid::now_v7();
+    let (status, body) = post(
+        host,
+        "/internal/v1/organizations/create",
+        &json!({
+            "requestId": Uuid::now_v7(),
+            "organizationId": replacement,
+            "displayName": "Replacement Org",
+            "purpose": "Live again in the same project",
+            "orchestratorProfileId": orchestrator,
+            "workspaceId": workspace_id
+        }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "unexpected body: {body}");
+    let (_, read) = get(host, &workspace_read_path(workspace_id)).await?;
+    assert_eq!(read["organization"]["organizationId"], json!(replacement));
+    Ok(())
+}
+
+/// A pre-project-first Organization carries `workspaceId: null`, keeps its
+/// reads, refuses mutations, and accepts archive as its only mutation.
+async fn assert_unlinked_organization_contract(
+    host: &TestHost,
+    orchestrator: Uuid,
+    members: &[Uuid],
+) -> TestResult {
+    let unlinked = Uuid::now_v7();
+    seed_unlinked_organization(host, unlinked, orchestrator)?;
+    let (status, listed) = get(host, "/internal/v1/organizations").await?;
+    assert_eq!(status, StatusCode::OK, "unexpected body: {listed}");
+    let listed = listed["organizations"]
+        .as_array()
+        .ok_or("missing organizations")?;
+    let legacy = listed
+        .iter()
+        .find(|organization| organization["organizationId"] == json!(unlinked))
+        .ok_or("unlinked Organization missing from the list")?;
+    assert_organization_wire(legacy);
+    assert!(legacy["workspaceId"].is_null(), "unexpected: {legacy}");
+    assert!(
+        listed
+            .iter()
+            .filter(|organization| organization["organizationId"] != json!(unlinked))
+            .all(|organization| organization["workspaceId"].is_string()),
+        "a linked Organization lost its workspaceId"
+    );
+
+    let (status, ledger) = get(
+        host,
+        &format!("/internal/v1/organizations/{unlinked}/ledger"),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "unexpected body: {ledger}");
+    assert_eq!(ledger["organization"], *legacy);
+    let (status, body) = post(
+        host,
+        &format!("/internal/v1/organizations/{unlinked}/teams/create"),
+        &team_body(Uuid::now_v7(), &[(members[0], None), (members[1], None)]),
+    )
+    .await?;
+    assert_rejected(
+        status,
+        &body,
+        StatusCode::NOT_FOUND,
+        "ORGANIZATION_NOT_FOUND",
+    );
+
+    let (status, archived) = post(
+        host,
+        &format!("/internal/v1/organizations/{unlinked}/archive"),
+        &json!({ "requestId": Uuid::now_v7() }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "unexpected body: {archived}");
+    assert_eq!(archived["organization"]["state"], json!("ARCHIVED"));
+    assert!(archived["organization"]["workspaceId"].is_null());
+    Ok(())
+}
+
+#[tokio::test]
+async fn workspace_read_archive_and_unlinked_organizations_answer_the_project_first_contract()
+-> TestResult {
+    let host = TestHost::start("organization-project-first", ORG_DAG_MOCK_CLI_PY).await?;
+    let orchestrator = profiles(&host, "orch", 1)?[0];
+    let members = profiles(&host, "member", 2)?;
+    assert_workspace_read_contract(&host, orchestrator, &members).await?;
+    assert_archive_contract(&host, orchestrator, &members).await?;
+    assert_unlinked_organization_contract(&host, orchestrator, &members).await?;
+    host.shutdown().await
+}
+
 async fn wait_for_settled(
     host: &TestHost,
     workspace_id: Uuid,
@@ -488,12 +941,13 @@ fn assert_org_staffed_roster(launched: &Value, orchestrator: Uuid, members: &[Uu
 }
 
 #[tokio::test]
-async fn organization_team_staffs_dag_run_in_foreign_workspace_without_work_credit() -> TestResult {
+async fn organization_team_staffs_dag_run_in_its_linked_workspace_without_work_credit() -> TestResult
+{
     let host = TestHost::start("organization-dag", ORG_DAG_MOCK_CLI_PY).await?;
     let orchestrator = profiles(&host, "orch", 1)?[0];
     let members = profiles(&host, "member", 2)?;
     let organization_id = Uuid::now_v7();
-    create_organization(&host, organization_id, orchestrator).await?;
+    let run_workspace = create_organization(&host, organization_id, orchestrator).await?;
     let team_id = Uuid::now_v7();
     let (status, body) = post(
         &host,
@@ -503,7 +957,6 @@ async fn organization_team_staffs_dag_run_in_foreign_workspace_without_work_cred
     .await?;
     assert_eq!(status, StatusCode::CREATED, "unexpected body: {body}");
 
-    let run_workspace = Uuid::now_v7();
     let launch_path = format!("/v1/workspaces/{run_workspace}/dag-runs/launch");
     let worktree = host.worktree.to_string_lossy().into_owned();
 
@@ -520,20 +973,40 @@ async fn organization_team_staffs_dag_run_in_foreign_workspace_without_work_cred
         "INVALID_INPUT",
     );
 
-    // A run Workspace that is itself a different Organization is rejected.
-    let other_organization = Uuid::now_v7();
-    create_organization(&host, other_organization, orchestrator).await?;
+    // An ACTIVE Organization linked to another Workspace is refused before
+    // any run exists, so nothing (not even an ABORTED run) is left behind.
+    let other_workspace = create_organization(&host, Uuid::now_v7(), orchestrator).await?;
+    let mismatched = launch_body(&worktree, Uuid::now_v7(), team_id, Some(organization_id));
     let (status, body) = post(
         &host,
-        &format!("/v1/workspaces/{other_organization}/dag-runs/launch"),
-        &launch_body(&worktree, Uuid::now_v7(), team_id, Some(organization_id)),
+        &format!("/v1/workspaces/{other_workspace}/dag-runs/launch"),
+        &mismatched,
+    )
+    .await?;
+    println!("DAG launch mismatch request example: {mismatched}");
+    println!("DAG launch mismatch response example: {body}");
+    assert_rejected(
+        status,
+        &body,
+        StatusCode::CONFLICT,
+        "ORGANIZATION_PROJECT_MISMATCH",
+    );
+    let (status, listed) =
+        get(&host, &format!("/v1/workspaces/{other_workspace}/dag-runs")).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(listed["runs"], json!([]), "a mismatched launch left a run");
+    // An Organization without authority is not found, whatever the Workspace.
+    let (status, body) = post(
+        &host,
+        &launch_path,
+        &launch_body(&worktree, Uuid::now_v7(), team_id, Some(Uuid::now_v7())),
     )
     .await?;
     assert_rejected(
         status,
         &body,
-        StatusCode::CONFLICT,
-        "ORGANIZATION_SCOPE_CONFLICT",
+        StatusCode::NOT_FOUND,
+        "ORGANIZATION_NOT_FOUND",
     );
 
     let request_id = Uuid::now_v7();
@@ -557,9 +1030,12 @@ async fn organization_team_staffs_dag_run_in_foreign_workspace_without_work_cred
 
     let (status, listed) = get(&host, &format!("/v1/workspaces/{run_workspace}/dag-runs")).await?;
     assert_eq!(status, StatusCode::OK);
-    let listed_run = listed["runs"]
-        .as_array()
-        .and_then(|runs| runs.iter().find(|run| run["dagRunId"] == json!(dag_run_id)))
+    let listed_runs = listed["runs"].as_array().ok_or("missing runs")?;
+    // The refused launches into this Workspace created nothing.
+    assert_eq!(listed_runs.len(), 1, "unexpected runs: {listed}");
+    let listed_run = listed_runs
+        .iter()
+        .find(|run| run["dagRunId"] == json!(dag_run_id))
         .ok_or("missing listed run")?;
     assert_eq!(listed_run["organizationId"], json!(organization_id));
 
@@ -603,7 +1079,7 @@ async fn organization_staffed_launch_roster_is_exactly_the_team() -> TestResult 
     let orchestrator = profiles(&host, "orch", 1)?[0];
     let members = profiles(&host, "member", 3)?;
     let organization_id = Uuid::now_v7();
-    create_organization(&host, organization_id, orchestrator).await?;
+    let run_workspace = create_organization(&host, organization_id, orchestrator).await?;
     let team_id = Uuid::now_v7();
     let (status, body) = post(
         &host,
@@ -616,7 +1092,6 @@ async fn organization_staffed_launch_roster_is_exactly_the_team() -> TestResult 
     .await?;
     assert_eq!(status, StatusCode::CREATED, "unexpected body: {body}");
 
-    let run_workspace = Uuid::now_v7();
     let launch_path = format!("/v1/workspaces/{run_workspace}/dag-runs/launch");
     let runs_path = format!("/v1/workspaces/{run_workspace}/dag-runs");
     let worktree = host.worktree.to_string_lossy().into_owned();
@@ -652,9 +1127,13 @@ async fn organization_staffed_launch_roster_is_exactly_the_team() -> TestResult 
     // The staffing binding records the roster resolved for this request; its
     // participants are exactly the run's Coordinator and Workers.
     let organization = OrganizationId::from_uuid(organization_id)?;
-    let OrganizationTeamDagRunStaffingSnapshot::Ready(staffing) = host
-        .runtime
-        .resolve_organization_team_dag_run_staffing(organization, team_id, request_id)?
+    let OrganizationTeamDagRunStaffingSnapshot::Ready(staffing) =
+        host.runtime.resolve_organization_team_dag_run_staffing(
+            organization,
+            WorkspaceId::from_uuid(run_workspace),
+            team_id,
+            request_id,
+        )?
     else {
         return Err("organization team staffing not ready".into());
     };

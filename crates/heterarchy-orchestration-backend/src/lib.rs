@@ -2647,6 +2647,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn start_authorities_uses_explicit_env_and_data_dir_pepper_without_keychain()
     -> Result<(), Box<dyn std::error::Error>> {
         use std::os::unix::fs::{PermissionsExt, symlink};

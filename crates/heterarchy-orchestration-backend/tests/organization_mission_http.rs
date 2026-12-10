@@ -13,7 +13,9 @@ mod harness;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use harness::{TestHost, TestResult, create_test_profile, send_json_request};
+use harness::{
+    TestHost, TestResult, create_test_profile, register_test_workspace_scope, send_json_request,
+};
 use heterarchy_orchestration_sessions::CliEngine;
 use hyper::StatusCode;
 use serde_json::{Value, json};
@@ -127,6 +129,7 @@ impl Org {
             .map(|index| profile(&format!("member-{index}")))
             .collect::<TestResult<Vec<_>>>()?;
         let id = Uuid::now_v7();
+        let workspace_id = register_test_workspace_scope(&host.runtime)?;
         let (status, created) = Self::send(
             &host,
             "POST",
@@ -136,7 +139,8 @@ impl Org {
                 "organizationId": id,
                 "displayName": "Merit Org",
                 "purpose": "Select leaders by merit",
-                "orchestratorProfileId": orchestrator
+                "orchestratorProfileId": orchestrator,
+                "workspaceId": workspace_id
             })),
         )
         .await?;

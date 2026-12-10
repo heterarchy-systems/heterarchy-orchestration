@@ -274,7 +274,7 @@ pub struct OrganizationRecallSignalWire {
     pub decision_id: Option<Uuid>,
     /// `RECALLED` | `RETAINED` | `KEPT` | `REPLACED` |
     /// `COVERED_BY_OPEN_RECALL` | `COVERED_BY_RETENTION` |
-    /// `LEADERSHIP_CHANGED` | `TEAM_RETIRED`.
+    /// `LEADERSHIP_CHANGED` | `TEAM_RETIRED` | `ORGANIZATION_ARCHIVED`.
     pub close_reason: Option<String>,
     pub retry_after_ms: Option<i64>,
     pub closed_at_ms: Option<i64>,

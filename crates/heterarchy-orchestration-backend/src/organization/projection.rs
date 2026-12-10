@@ -2,16 +2,17 @@
 
 use heterarchy_orchestration_operations::organization::{
     MAX_ORGANIZATION_AGENTS, MAX_ORGANIZATION_TEAM_MEMBERS, MAX_ORGANIZATION_TEAMS,
-    OrganizationCapacity, OrganizationLedger, OrganizationRecord, OrganizationTeamLeadership,
-    OrganizationTeamReceipt, OrganizationTeamView,
+    OrganizationActivity, OrganizationCapacity, OrganizationLedger, OrganizationRecord,
+    OrganizationTeamLeadership, OrganizationTeamReceipt, OrganizationTeamView,
+    WorkspaceOrganizationRead,
 };
 use heterarchy_orchestration_runtime::{OrchestrationRuntime, RuntimeError};
 
 use crate::teams::scoped::{resolve_member_profile_names, team_member_wire, team_wire};
 use crate::wire::organization::{
-    OrganizationCapacityWire, OrganizationLedgerResponse, OrganizationOrchestratorWire,
-    OrganizationTeamLeadershipWire, OrganizationTeamResponse, OrganizationTeamWire,
-    OrganizationWire,
+    OrganizationActivityWire, OrganizationCapacityWire, OrganizationLedgerResponse,
+    OrganizationOrchestratorWire, OrganizationTeamLeadershipWire, OrganizationTeamResponse,
+    OrganizationTeamWire, OrganizationWire, WorkspaceOrganizationResponse,
 };
 
 pub(super) fn organization_wire(
@@ -35,6 +36,33 @@ pub(super) fn organization_wire(
         },
         created_at_ms: organization.created_at_ms(),
         updated_at_ms: organization.updated_at_ms(),
+        workspace_id: organization
+            .workspace_id()
+            .map(forge_domain::WorkspaceId::into_uuid),
+    })
+}
+
+const fn activity_wire(activity: OrganizationActivity) -> OrganizationActivityWire {
+    OrganizationActivityWire {
+        running_runs: activity.running_runs,
+        open_missions: activity.open_missions,
+        open_governance: activity.open_governance,
+        dispatched_turns: activity.dispatched_turns,
+    }
+}
+
+pub(super) fn workspace_organization_response(
+    runtime: &OrchestrationRuntime,
+    read: &WorkspaceOrganizationRead,
+) -> Result<WorkspaceOrganizationResponse, RuntimeError> {
+    Ok(WorkspaceOrganizationResponse {
+        workspace_id: read.workspace_id.into_uuid(),
+        organization: read
+            .organization
+            .as_ref()
+            .map(|organization| organization_wire(runtime, organization))
+            .transpose()?,
+        activity: read.activity.map(activity_wire),
     })
 }
 

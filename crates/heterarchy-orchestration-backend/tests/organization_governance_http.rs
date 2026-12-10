@@ -26,7 +26,9 @@ use std::net::SocketAddr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use forge_domain::TimestampMillis;
-use harness::{TestHost, TestResult, create_test_profile, send_json_request};
+use harness::{
+    TestHost, TestResult, create_test_profile, register_test_workspace_scope, send_json_request,
+};
 use heterarchy_orchestration_operations::organization::mission::{
     EvaluateMissionDisposition, MissionCandidateResponse, MissionEvidenceKind,
     MissionObligationInput, MissionVerdictInput, OrganizationMissionCommand,
@@ -262,11 +264,13 @@ impl Governed {
         let base = now_ms()? - 3 * 3_600_000;
         let organization = OrganizationId::from_uuid(Uuid::now_v7())?;
         let orchestrator_profile = governed_profile(&host.runtime, "orchestrator", AGY)?;
+        let workspace_id = register_test_workspace_scope(&host.runtime)?;
         let created = host
             .runtime
             .create_organization(&CreateOrganizationCommand {
                 request_id: Uuid::now_v7(),
                 organization_id: organization,
+                workspace_id: forge_domain::WorkspaceId::from_uuid(workspace_id),
                 display_name: "Governed Org".to_owned(),
                 purpose: "Recall and elect leaders".to_owned(),
                 orchestrator_profile_id: orchestrator_profile,

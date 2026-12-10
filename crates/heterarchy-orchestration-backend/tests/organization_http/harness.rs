@@ -19,7 +19,9 @@ use heterarchy_orchestration_auth::{
 use heterarchy_orchestration_backend::{
     BackendError, DagRunHostOptions, serve_with_runtime_and_dag_run_options,
 };
-use heterarchy_orchestration_operations::BrokerClusterConfig;
+use heterarchy_orchestration_operations::{
+    BrokerClusterConfig, ScopeRegistrationCommand, WorkspaceProjectScope,
+};
 use heterarchy_orchestration_runtime::access::OperatorPolicy;
 use heterarchy_orchestration_runtime::execution_supervisor::{
     CommandOverride, LocalProcessRunnerConfig,
@@ -207,7 +209,7 @@ pub(crate) struct TestHost {
     _scratch: NonSsdTempDir,
     pub(crate) worktree: PathBuf,
     _broker: FakeSingleNodeBroker,
-    _pg_schema: heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema,
+    pub(crate) pg_schema: heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema,
     token_runtime: McpTokenRuntime,
     pub(crate) runtime: Arc<OrchestrationRuntime>,
     pub(crate) address: SocketAddr,
@@ -300,7 +302,7 @@ impl TestHost {
             _scratch: scratch,
             worktree,
             _broker: broker,
-            _pg_schema: pg_schema,
+            pg_schema,
             token_runtime,
             runtime,
             address,
@@ -410,4 +412,24 @@ pub(crate) fn create_test_profile(
         Some(pref),
     )?;
     Ok(summary.profile.profile_id)
+}
+
+/// Register a fresh ACTIVE Workspace scope, the only place a native
+/// Organization may be created.
+pub(crate) fn register_test_workspace_scope(runtime: &OrchestrationRuntime) -> TestResult<Uuid> {
+    let workspace_id = Uuid::now_v7();
+    let scope = WorkspaceProjectScope::new(
+        workspace_id,
+        Uuid::now_v7(),
+        1,
+        1,
+        format!("file:///workspace-{workspace_id}"),
+    )?;
+    runtime.register_workspace_scope(&ScopeRegistrationCommand::new(
+        Uuid::now_v7(),
+        0,
+        scope,
+        1_000,
+    )?)?;
+    Ok(workspace_id)
 }

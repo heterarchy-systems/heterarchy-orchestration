@@ -12,7 +12,9 @@ use heterarchy_orchestration_operations::organization::{
     AddOrganizationTeamMemberCommand, CreateOrganizationCommand, CreateOrganizationTeamCommand,
     OrganizationTeamMemberInput, OrganizationTeamView, RemoveOrganizationTeamMemberCommand,
 };
-use heterarchy_orchestration_operations::{BrokerClusterConfig, DagRunState};
+use heterarchy_orchestration_operations::{
+    BrokerClusterConfig, DagRunState, ScopeRegistrationCommand, WorkspaceProjectScope,
+};
 use heterarchy_orchestration_runtime::access::OperatorPolicy;
 use heterarchy_orchestration_runtime::{AgentProfileCreateCommand, OrchestrationRuntime};
 use heterarchy_orchestration_sessions::ExecutionPreference;
@@ -128,6 +130,7 @@ fn profile(runtime: &OrchestrationRuntime, name: &str) -> TestResult<AgentProfil
 
 fn launch_request(
     request_id: Uuid,
+    organization: OrganizationId,
     team_id: Uuid,
     worktree: &FsPath,
 ) -> TestResult<LaunchAutonomousDagRunRequest> {
@@ -140,8 +143,28 @@ fn launch_request(
         "coordinatorEffect": "high",
         "defaultWorktreePath": worktree,
         "approvalMode": "workspace-write",
+        "organizationId": organization.into_uuid(),
         "teamId": team_id
     }))?)
+}
+
+/// Register the ACTIVE Workspace scope an Organization is linked to.
+fn register_workspace_scope(runtime: &OrchestrationRuntime) -> TestResult<WorkspaceId> {
+    let workspace_id = Uuid::now_v7();
+    let scope = WorkspaceProjectScope::new(
+        workspace_id,
+        Uuid::now_v7(),
+        1,
+        1,
+        format!("file:///workspace-{workspace_id}"),
+    )?;
+    runtime.register_workspace_scope(&ScopeRegistrationCommand::new(
+        Uuid::now_v7(),
+        0,
+        scope,
+        1_000,
+    )?)?;
+    Ok(WorkspaceId::from_uuid(workspace_id))
 }
 
 /// Route errors are not `std::error::Error`; keep their debug form.
@@ -218,9 +241,11 @@ async fn failed_organization_bind_aborts_the_run_and_no_replay_answers_success()
         profile(&runtime, "org-launch-member-2")?,
     ];
     let organization = OrganizationId::from_uuid(Uuid::now_v7())?;
+    let workspace_id = register_workspace_scope(&runtime)?;
     runtime.create_organization(&CreateOrganizationCommand {
         request_id: Uuid::now_v7(),
         organization_id: organization,
+        workspace_id,
         display_name: "Platform Org".to_owned(),
         purpose: "Own the platform roadmap".to_owned(),
         orchestrator_profile_id: orchestrator,
@@ -247,15 +272,13 @@ async fn failed_organization_bind_aborts_the_run_and_no_replay_answers_success()
         .team;
 
     let state = BackendState::new(runtime, Arc::new(RealtimeHub::new()));
-    // The run Workspace is the Organization itself and the body names only
-    // `teamId`: the Organization staffing the run is the effective one.
-    let workspace_id = organization.scope();
+    // The run Workspace is the one the Organization is linked to.
     let request_id = Uuid::now_v7();
     let Ok(validated) = api(validate_launch_request(
         &state,
         workspace_id,
         request_id,
-        launch_request(request_id, team_id, &worktree)?,
+        launch_request(request_id, organization, team_id, &worktree)?,
     )
     .await)?
     else {
@@ -285,7 +308,12 @@ async fn failed_organization_bind_aborts_the_run_and_no_replay_answers_success()
             State(state.clone()),
             Path(workspace_id.into_uuid().to_string()),
             Extension(principal),
-            Json(launch_request(request_id, team_id, &worktree)?),
+            Json(launch_request(
+                request_id,
+                organization,
+                team_id,
+                &worktree,
+            )?),
         )
         .await)?;
         expect_rejected(reply, StatusCode::CONFLICT, "ORG_STAFFING_BIND_INCOMPLETE")?;

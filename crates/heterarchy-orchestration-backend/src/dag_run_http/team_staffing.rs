@@ -168,6 +168,29 @@ pub(super) async fn resolve_team_staffing<T>(
     ))
 }
 
+/// 404 for a staffing Organization that does not exist, is archived or is not
+/// linked to any Workspace (it has no governance authority).
+pub(super) fn organization_not_found_rejection<T>() -> DagRunReply<T> {
+    DagRunReply::DomainRejected(
+        StatusCode::NOT_FOUND,
+        DagRunErrorResponse::permanent(
+            "ORGANIZATION_NOT_FOUND",
+            "native Organization does not exist or is not active",
+        ),
+    )
+}
+
+/// 409 for an ACTIVE staffing Organization linked to another Workspace.
+pub(super) fn organization_project_mismatch_rejection<T>() -> DagRunReply<T> {
+    DagRunReply::DomainRejected(
+        StatusCode::CONFLICT,
+        DagRunErrorResponse::permanent(
+            "ORGANIZATION_PROJECT_MISMATCH",
+            "native Organization is not linked to the run Workspace",
+        ),
+    )
+}
+
 /// Staff a launch from a native Organization Team. Every joined member is a
 /// staffing candidate; the coordinator is the ACTIVE Team Leader, otherwise
 /// the Orchestrator.
@@ -178,20 +201,23 @@ pub(super) async fn resolve_organization_team_staffing<T>(
     request_id: Uuid,
 ) -> TeamStaffingResult<T> {
     let team_id = inputs.team_id;
+    let run_workspace_id = inputs.workspace_id;
     let snapshot = state
         .run_catalog(move |runtime| {
-            runtime.resolve_organization_team_dag_run_staffing(organization_id, team_id, request_id)
+            runtime.resolve_organization_team_dag_run_staffing(
+                organization_id,
+                run_workspace_id,
+                team_id,
+                request_id,
+            )
         })
         .await?;
     let staffing = match snapshot {
         OrganizationTeamDagRunStaffingSnapshot::OrganizationNotFound => {
-            return Ok(Err(DagRunReply::DomainRejected(
-                StatusCode::NOT_FOUND,
-                DagRunErrorResponse::permanent(
-                    "ORGANIZATION_NOT_FOUND",
-                    "native Organization does not exist or is not active",
-                ),
-            )));
+            return Ok(Err(organization_not_found_rejection()));
+        }
+        OrganizationTeamDagRunStaffingSnapshot::ProjectMismatch => {
+            return Ok(Err(organization_project_mismatch_rejection()));
         }
         OrganizationTeamDagRunStaffingSnapshot::TeamNotFound => return Err(ApiError::NotFound),
         OrganizationTeamDagRunStaffingSnapshot::TeamNotActive => {

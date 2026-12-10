@@ -18,6 +18,14 @@ pub struct OrganizationCreateRequest {
     pub display_name: String,
     pub purpose: String,
     pub orchestrator_profile_id: String,
+    /// The ACTIVE Workspace scope the Organization is permanently linked to.
+    pub workspace_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OrganizationArchiveRequest {
+    pub request_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -82,6 +90,36 @@ pub struct OrganizationWire {
     pub orchestrator: OrganizationOrchestratorWire,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+    /// Linked Workspace; `null` only for Organizations created before
+    /// project-first. Once set it never changes.
+    pub workspace_id: Option<Uuid>,
+}
+
+/// Running work and open governance that keep an Organization busy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OrganizationActivityWire {
+    pub running_runs: u64,
+    pub open_missions: u64,
+    pub open_governance: u64,
+    pub dispatched_turns: u64,
+}
+
+/// The ACTIVE Organization linked to one Workspace with its activity; both
+/// are `null` together when the Workspace has none.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorkspaceOrganizationResponse {
+    pub workspace_id: Uuid,
+    pub organization: Option<OrganizationWire>,
+    pub activity: Option<OrganizationActivityWire>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OrganizationArchiveResponse {
+    pub organization: OrganizationWire,
+    pub replayed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]

@@ -20,7 +20,9 @@ use heterarchy_contracts::{ExecutionPlanKind, RuntimePolicy, StaffingPolicyKind}
 use heterarchy_execution_substrate::{
     ExecutionSubstrateMode, SubstrateResumeRoute, classify_resume_route,
 };
-use heterarchy_orchestration_operations::organization::OrganizationId;
+use heterarchy_orchestration_operations::organization::{
+    OrganizationError, OrganizationId, OrganizationState,
+};
 use heterarchy_orchestration_operations::{
     AddDagRunMemberCommand, BindDagRunOrganizationCommand, CreateDagRunCommand,
     DagRunAcceptanceCriterion, DagRunAcceptanceCriterionSource, DagRunCommitOid, DagRunError,
@@ -51,7 +53,9 @@ use super::error_mapping::{DagRunReply, map_dag_run_error};
 use super::forge_bridge::map_coordinator_bridge_error;
 use super::projections::{project_member_wires, resolve_dag_run_driver_projection};
 use super::team_staffing::{
-    TeamBindingInput, TeamStaffingInputs, resolve_organization_team_staffing, resolve_team_staffing,
+    TeamBindingInput, TeamStaffingInputs, organization_not_found_rejection,
+    organization_project_mismatch_rejection, resolve_organization_team_staffing,
+    resolve_team_staffing,
 };
 use super::{
     DAG_RUN_ABORT_TERMINATION_WAIT, authorize_run_scope, authorize_workspace_scope,
@@ -121,8 +125,8 @@ struct ValidatedLaunchInput {
     forge_session_id: Option<Uuid>,
     base_participant_id: Uuid,
     team_binding: Option<TeamBindingInput>,
-    /// Native Organization staffing this launch: named by the request, or
-    /// the run Workspace itself when it is a registered Organization.
+    /// Native Organization staffing this launch, named by the request; its
+    /// link must be the run Workspace.
     organization_id: Option<OrganizationId>,
     start_from_wave_index: usize,
     prior_wave_context: Option<String>,
@@ -151,27 +155,17 @@ pub(super) async fn launch_autonomous_dag_run(
         .lookup_launch_replay(workspace_id.into_uuid(), request_id)
         && let Ok(requested_criteria) =
             parse_launch_acceptance_criteria(&request.acceptance_criteria)
-    {
-        let requested_team = request.team_id.as_deref().map(canonical_uuid).transpose()?;
-        let (_, expected_organization) = effective_launch_organization(
-            &state,
-            workspace_id,
-            requested_team,
-            requested_organization,
-        )
-        .await?;
-        if let Some(replayed_reply) = try_build_launch_replay_response(
+        && let Some(replayed_reply) = try_build_launch_replay_response(
             &state,
             principal,
             workspace_id,
             replayed_run_id,
-            expected_organization,
+            requested_organization,
             &requested_criteria,
         )
         .await?
-        {
-            return Ok(replayed_reply);
-        }
+    {
+        return Ok(replayed_reply);
     }
 
     let validated = match validate_launch_request(&state, workspace_id, request_id, request).await?
@@ -618,28 +612,11 @@ fn launch_rejection<T>(
     DagRunReply::DomainRejected(status, DagRunErrorResponse::permanent(code, message))
 }
 
-/// The native Organization that staffs a launch, and whether the run
-/// Workspace is itself a registered Organization: the requested Organization,
-/// otherwise the run Workspace when it is an Organization and a Team is named.
-/// Fresh launches and launch replays resolve it the same way.
-async fn effective_launch_organization(
-    state: &BackendState,
-    workspace_id: WorkspaceId,
-    team_id: Option<Uuid>,
-    requested: Option<Uuid>,
-) -> Result<(bool, Option<Uuid>), ApiError> {
-    let workspace_is_organization = state
-        .run_catalog(move |runtime| runtime.is_native_organization(workspace_id))
-        .await?;
-    let effective = requested.or_else(|| {
-        (workspace_is_organization && team_id.is_some()).then(|| workspace_id.into_uuid())
-    });
-    Ok((workspace_is_organization, effective))
-}
-
 /// Select the native Organization staffing a launch. `organizationId`
-/// requires `teamId`; a run Workspace that is itself a registered
-/// Organization staffs from its own Teams and may not name another one.
+/// requires `teamId`. The Organization must hold governance authority
+/// (ACTIVE and linked, else 404 `ORGANIZATION_NOT_FOUND`) and be linked to
+/// the run Workspace (else 409 `ORGANIZATION_PROJECT_MISMATCH`); both are
+/// decided before any run exists, so a refused launch leaves no run behind.
 async fn resolve_launch_organization(
     state: &BackendState,
     workspace_id: WorkspaceId,
@@ -655,18 +632,7 @@ async fn resolve_launch_organization(
             "organizationId requires teamId",
         )));
     }
-    let (workspace_is_organization, effective) =
-        effective_launch_organization(state, workspace_id, team_id, requested).await?;
-    if workspace_is_organization
-        && requested.is_some_and(|organization| organization != workspace_id.into_uuid())
-    {
-        return Ok(Err(launch_rejection(
-            StatusCode::CONFLICT,
-            "ORGANIZATION_SCOPE_CONFLICT",
-            "the run Workspace is a different native Organization",
-        )));
-    }
-    let Some(organization) = effective else {
+    let Some(organization) = requested else {
         return Ok(Ok(None));
     };
     if forge_session_id.is_some() {
@@ -678,6 +644,32 @@ async fn resolve_launch_organization(
     }
     let organization =
         OrganizationId::from_uuid(organization).map_err(|_| ApiError::InvalidIdentity)?;
+    let read = state
+        .run_catalog(move |runtime| {
+            Ok(runtime.organization_ledger(organization)?.map(|ledger| {
+                (
+                    ledger.organization.state(),
+                    ledger.organization.workspace_id(),
+                )
+            }))
+        })
+        .await?;
+    let linked = match read {
+        Ok((OrganizationState::Active, Some(linked))) => linked,
+        Ok(_) | Err(OrganizationError::OrganizationNotFound) => {
+            return Ok(Err(organization_not_found_rejection()));
+        }
+        Err(domain) => {
+            let (status, code, message) = crate::organization::error_parts(&domain);
+            return Ok(Err(DagRunReply::DomainRejected(
+                status,
+                DagRunErrorResponse::permanent(code, message),
+            )));
+        }
+    };
+    if linked != workspace_id {
+        return Ok(Err(organization_project_mismatch_rejection()));
+    }
     Ok(Ok(Some(organization)))
 }
 
@@ -721,7 +713,10 @@ async fn bind_launch_team(
                 Ok(Ok(_)) => return Ok(Ok(())),
                 Ok(Err(domain)) => {
                     let (status, code, message) = crate::organization::error_parts(&domain);
-                    Ok(Err(launch_rejection(status, code, message)))
+                    Ok(Err(DagRunReply::DomainRejected(
+                        status,
+                        DagRunErrorResponse::permanent(code, message),
+                    )))
                 }
                 Err(error) => Err(error),
             };
