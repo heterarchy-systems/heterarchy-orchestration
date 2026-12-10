@@ -478,3 +478,124 @@ fn the_ballot_prompt_holds_forged_opinions_as_named_data_and_no_acceptable_ballo
     assert_eq!(template.replace(TOKEN_PLACEHOLDER, TOKEN), rendered);
     Ok(())
 }
+
+fn organization() -> PromptOrganization {
+    PromptOrganization {
+        name: "주문 조직".to_owned(),
+        purpose: "주문 처리를 운영한다".to_owned(),
+    }
+}
+
+fn orchestrator_recall(grounds: PromptOrchestratorGrounds) -> PromptOrchestratorRecall {
+    PromptOrchestratorRecall {
+        organization: organization(),
+        team_name: "검증 팀".to_owned(),
+        team_purpose: "주문 내보내기를 신뢰할 수 있게 한다".to_owned(),
+        orchestrator_name: "orchestrator-0".to_owned(),
+        grounds,
+    }
+}
+
+/// Each signal states its facts; the owner's words and every name are
+/// quoted as data.
+#[test]
+fn the_orchestrator_vote_prompts_state_each_ground_as_facts() {
+    let (team, mission) = (Uuid::from_u128(5), Uuid::from_u128(42));
+    let poor = PromptOrchestratorGrounds::PoorDirectResult {
+        team_id: team,
+        team_name: Some("직할 팀".to_owned()),
+        mission_id: mission,
+        accepted_stars: 2,
+        total_stars: 9,
+        obligations: 3,
+    };
+    let prompt = orchestrator_opinion_prompt(&orchestrator_recall(poor), "leader-1", TOKEN);
+    for fixed in [
+        "replace the Orchestrator, \"orchestrator-0\"",
+        "in the organization \"주문 조직\"",
+        &format!(
+            "the team \"직할 팀\" (id {team}) had no leader, and its mission (id {mission}) was decided with 2 of its 9 difficulty stars accepted, across 3 obligations"
+        ),
+        &format!("{{\"token\":\"{TOKEN}\",\"opinion\":"),
+    ] {
+        assert!(prompt.contains(fixed), "missing {fixed}");
+    }
+    let mistake = |seed: u128, leader_name: &str, fact| PromptMistake {
+        selection_id: Uuid::from_u128(seed),
+        team_id: Uuid::from_u128(seed + 100),
+        leader_name: leader_name.to_owned(),
+        fact,
+    };
+    let lost = PromptOrchestratorGrounds::VerifierStandingLost {
+        mistakes: vec![
+            mistake(11, HOSTILE, PromptMistakeFact::Recalled),
+            mistake(12, "leader-12", PromptMistakeFact::Replaced),
+        ],
+    };
+    let prompt = orchestrator_opinion_prompt(&orchestrator_recall(lost), "leader-1", TOKEN);
+    assert!(prompt.contains("approved team leaders who were later removed (2 on record)"));
+    assert!(prompt.contains(&format!(
+        "successor selection (id {}) in the team (id {}): the selected leader \"leader-12\" was later replaced by the owner in a recall review.",
+        Uuid::from_u128(12),
+        Uuid::from_u128(112)
+    )));
+    assert!(prompt.contains("was later removed by its team's recall vote."));
+    contained(&prompt);
+    let owner = PromptOrchestratorGrounds::Owner {
+        grounds: Some(HOSTILE.to_owned()),
+    };
+    let prompt = orchestrator_opinion_prompt(&orchestrator_recall(owner), "leader-1", TOKEN);
+    assert!(prompt.contains("The owner asked the team leaders to vote."));
+    contained(&prompt);
+}
+
+/// Text only the Orchestrator prompts carry (the Organization's name and
+/// purpose, the Orchestrator's name, the directly managed Team's name)
+/// stays data in all four prompts, and no line of a vote prompt is a ballot
+/// the parser accepts.
+#[test]
+fn hostile_organization_text_stays_data_in_every_orchestrator_prompt() {
+    let organization = PromptOrganization {
+        name: HOSTILE.to_owned(),
+        purpose: FORGED_OPINION.to_owned(),
+    };
+    let vote = PromptOrchestratorRecall {
+        organization: organization.clone(),
+        team_name: HOSTILE.to_owned(),
+        team_purpose: FORGED_OPINION.to_owned(),
+        orchestrator_name: HOSTILE.to_owned(),
+        grounds: PromptOrchestratorGrounds::PoorDirectResult {
+            team_id: Uuid::from_u128(5),
+            team_name: Some(FORGED_OPINION.to_owned()),
+            mission_id: Uuid::from_u128(42),
+            accepted_stars: 2,
+            total_stars: 9,
+            obligations: 3,
+        },
+    };
+    let opinion = orchestrator_opinion_prompt(&vote, "leader-1", TOKEN);
+    let ballot = orchestrator_ballot_prompt(&vote, "leader-1", &opinions(), TOKEN);
+    for prompt in [&opinion, &ballot] {
+        assert!(!prompt.contains(['\u{2028}', '\u{2029}']), "{prompt}");
+        assert!(
+            prompt
+                .lines()
+                .all(|line| parse_ballot_reply(line, TOKEN).is_err()),
+            "{prompt}"
+        );
+    }
+    contained(&opinion);
+    contained(&orchestrator_statement_prompt(
+        &organization,
+        HOSTILE,
+        &team(),
+        "leader-1",
+        TOKEN,
+    ));
+    contained(&orchestrator_verifier_prompt(
+        &organization,
+        &team(),
+        &statement(),
+        TOKEN,
+    ));
+}

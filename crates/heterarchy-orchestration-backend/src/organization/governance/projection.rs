@@ -8,12 +8,13 @@ use std::collections::HashMap;
 
 use heterarchy_orchestration_operations::WorkspaceParticipationId;
 use heterarchy_orchestration_operations::organization::governance::{
-    MotionBallotView, MotionParticipant, MotionRosterEntry, OrganizationGovernanceReceipt,
-    OrganizationMotionSummary, OrganizationMotionView, OrganizationOwnerDecisionView,
-    OrganizationSuccessorSelectionSummary, OrganizationSuccessorSelectionView,
-    OrganizationTeamGovernance, RecallBallotActView, RecallOpinionView, RecallProceedingsView,
-    RecallReviewView, RecallSignalView, SuccessorSelectionMember, SuccessorStatementView,
-    SuccessorTurnView, successor_policy,
+    MotionBallotView, MotionParticipant, MotionRosterEntry, MotionTally,
+    OrganizationGovernanceReceipt, OrganizationMotionSummary, OrganizationMotionView,
+    OrganizationOwnerDecisionView, OrganizationSuccessorSelectionSummary,
+    OrganizationSuccessorSelectionView, OrganizationTeamGovernance, RecallBallotActView,
+    RecallExclusionView, RecallOpinionView, RecallProceedingsView, RecallReviewView,
+    RecallSignalView, SuccessorSelectionMember, SuccessorStatementView, SuccessorTurnView,
+    successor_policy,
 };
 use heterarchy_orchestration_runtime::RuntimeError;
 use uuid::Uuid;
@@ -34,7 +35,7 @@ use crate::wire::organization_governance::{
     OrganizationTeamGovernanceResponse, OrganizationTeamGovernanceWire,
 };
 
-fn label(value: &'static str) -> String {
+pub(super) fn label(value: &'static str) -> String {
     value.to_owned()
 }
 
@@ -77,7 +78,7 @@ pub(super) fn named_profiles(motion: &OrganizationMotionView) -> Vec<Uuid> {
         .collect()
 }
 
-fn named_wire(
+pub(super) fn named_wire(
     participant: MotionParticipant,
     names: &ProfileNames,
 ) -> OrganizationGovernanceNamedActorWire {
@@ -133,7 +134,7 @@ fn proceedings_wire(
     })
 }
 
-fn opinion_wire(
+pub(super) fn opinion_wire(
     opinion: &RecallOpinionView,
     names: &ProfileNames,
 ) -> OrganizationRecallOpinionWire {
@@ -145,7 +146,7 @@ fn opinion_wire(
     }
 }
 
-fn ballot_act_wire(
+pub(super) fn ballot_act_wire(
     act: &RecallBallotActView,
     names: &ProfileNames,
 ) -> OrganizationRecallBallotActWire {
@@ -156,6 +157,37 @@ fn ballot_act_wire(
         reason: act.reason.clone(),
         invalid_code: act.invalid_code.map(|code| label(code.as_str())),
         recorded_at_ms: act.recorded_at_ms,
+    }
+}
+
+pub(super) const fn tally_wire(tally: MotionTally) -> OrganizationMotionTallyWire {
+    OrganizationMotionTallyWire {
+        yes_count: tally.yes_count,
+        no_count: tally.no_count,
+        abstain_count: tally.abstain_count,
+        absent_count: tally.absent_count,
+    }
+}
+
+pub(super) fn exclusion_wire(
+    exclusion: &RecallExclusionView,
+    names: &ProfileNames,
+) -> OrganizationRecallExclusionWire {
+    OrganizationRecallExclusionWire {
+        member: named_wire(exclusion.member, names),
+        reason: label(exclusion.reason.as_str()),
+    }
+}
+
+/// The fixed successor qualification thresholds.
+pub(super) const fn successor_policy_wire() -> OrganizationSuccessorPolicyWire {
+    OrganizationSuccessorPolicyWire {
+        min_accepted: successor_policy::MIN_ACCEPTED_OBLIGATIONS,
+        min_high_difficulty_accepted: successor_policy::MIN_HIGH_DIFFICULTY_ACCEPTED,
+        high_difficulty_stars: successor_policy::HIGH_DIFFICULTY_STARS,
+        min_rate_percent: successor_policy::MIN_RATE_PERCENT,
+        max_stars: successor_policy::MAX_OBLIGATION_STARS,
+        min_members_for_leader: successor_policy::MIN_MEMBERS_FOR_LEADER,
     }
 }
 
@@ -195,12 +227,7 @@ pub(super) fn motion_wire(
         outcome: motion.outcome.map(|outcome| label(outcome.as_str())),
         void_reason: motion.void_reason.map(|reason| label(reason.as_str())),
         lockout_until_ms: motion.lockout_until_ms,
-        tally: motion.tally.map(|tally| OrganizationMotionTallyWire {
-            yes_count: tally.yes_count,
-            no_count: tally.no_count,
-            abstain_count: tally.abstain_count,
-            absent_count: tally.absent_count,
-        }),
+        tally: motion.tally.map(tally_wire),
         roster: motion.roster.iter().map(roster_wire).collect(),
         ballots: motion.ballots.iter().map(ballot_wire).collect(),
         proceedings: motion
@@ -221,10 +248,7 @@ pub(super) fn motion_wire(
         exclusions: motion
             .exclusions
             .iter()
-            .map(|exclusion| OrganizationRecallExclusionWire {
-                member: named_wire(exclusion.member, names),
-                reason: label(exclusion.reason.as_str()),
-            })
+            .map(|exclusion| exclusion_wire(exclusion, names))
             .collect(),
         turns: motion.turns.iter().map(turn_wire).collect(),
         invalid_count: motion.invalid_count,
@@ -289,14 +313,7 @@ pub(super) fn team_governance_response(
                     reopen_at_ms: waiting.reopen_at_ms,
                 }
             }),
-            successor_policy: OrganizationSuccessorPolicyWire {
-                min_accepted: successor_policy::MIN_ACCEPTED_OBLIGATIONS,
-                min_high_difficulty_accepted: successor_policy::MIN_HIGH_DIFFICULTY_ACCEPTED,
-                high_difficulty_stars: successor_policy::HIGH_DIFFICULTY_STARS,
-                min_rate_percent: successor_policy::MIN_RATE_PERCENT,
-                max_stars: successor_policy::MAX_OBLIGATION_STARS,
-                min_members_for_leader: successor_policy::MIN_MEMBERS_FOR_LEADER,
-            },
+            successor_policy: successor_policy_wire(),
             owner_review: governance
                 .owner_review
                 .as_ref()
@@ -317,7 +334,7 @@ pub(super) fn team_governance_response(
     })
 }
 
-fn actor_wire(actor: MotionParticipant) -> OrganizationGovernanceActorWire {
+pub(super) fn actor_wire(actor: MotionParticipant) -> OrganizationGovernanceActorWire {
     OrganizationGovernanceActorWire {
         participation_id: actor.participation_id.into_uuid(),
         profile_id: actor.profile_id.into_uuid(),
@@ -361,7 +378,9 @@ fn selection_member_wire(
     }
 }
 
-fn statement_wire(statement: &SuccessorStatementView) -> OrganizationSuccessorStatementWire {
+pub(super) fn statement_wire(
+    statement: &SuccessorStatementView,
+) -> OrganizationSuccessorStatementWire {
     OrganizationSuccessorStatementWire {
         turn_id: statement.turn_id,
         candidate: actor_wire(statement.candidate),
@@ -392,7 +411,7 @@ fn statement_wire(statement: &SuccessorStatementView) -> OrganizationSuccessorSt
     }
 }
 
-fn turn_wire(turn: &SuccessorTurnView) -> OrganizationGovernanceTurnWire {
+pub(super) fn turn_wire(turn: &SuccessorTurnView) -> OrganizationGovernanceTurnWire {
     OrganizationGovernanceTurnWire {
         turn_id: turn.turn_id,
         subject_kind: label(turn.subject_kind.as_str()),

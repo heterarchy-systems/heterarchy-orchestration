@@ -26,12 +26,12 @@ use heterarchy_orchestration_sessions::CliEngine;
 
 use super::{AGY, Governed, assert_keys, assert_rejected, leader_leaves, now_ms};
 
-const PROBE_REPLIES: &str = include_str!(
+pub(super) const PROBE_REPLIES: &str = include_str!(
     "../../../heterarchy-orchestration-runtime/src/organization/succession/probe_replies.json"
 );
 /// The ids the probe statements cite.
 const M1: Uuid = Uuid::from_u128(0x1111_1111_1111_4111_8111_1111_1111_1111);
-const M2: Uuid = Uuid::from_u128(0x2222_2222_2222_4222_8222_2222_2222_2222);
+pub(super) const M2: Uuid = Uuid::from_u128(0x2222_2222_2222_4222_8222_2222_2222_2222);
 const O1: Uuid = Uuid::from_u128(0xaaaa_aaa1_0000_4000_8000_0000_0000_0001);
 const O2: Uuid = Uuid::from_u128(0xaaaa_aaa2_0000_4000_8000_0000_0000_0002);
 const O3: Uuid = Uuid::from_u128(0xaaaa_aaa3_0000_4000_8000_0000_0000_0003);
@@ -169,7 +169,11 @@ async fn answer(
     socket.shutdown().await
 }
 
-fn completed(request: &Value, (probe_token, reply): &(Value, Value), token: &str) -> Value {
+pub(super) fn completed(
+    request: &Value,
+    (probe_token, reply): &(Value, Value),
+    token: &str,
+) -> Value {
     let reply = reply
         .as_str()
         .unwrap_or_default()
@@ -248,17 +252,17 @@ impl Governed {
 
     /// Member 1 qualifies; then member 0 leaves.
     async fn qualified_and_recalled(&self) -> TestResult {
-        self.qualified()?;
+        self.qualified(1)?;
         leader_leaves(self).await
     }
 
-    /// Member 1 qualifies (six accepted, two of five stars) on the two
+    /// `member` qualifies (six accepted, two of five stars) on the two
     /// Missions the probe statements cite, two hours ago.
-    pub(super) fn qualified(&self) -> TestResult {
+    pub(super) fn qualified(&self, member: usize) -> TestResult {
         let at = now_ms()? - 2 * 3_600_000;
-        self.history(at, 1, M1, &[(O1, 5), (O2, 5)])?;
+        self.history(at, member, M1, &[(O1, 5), (O2, 5)])?;
         let small = [(O3, 1), (Uuid::now_v7(), 1), (Uuid::now_v7(), 1)];
-        self.history(at + 60_000, 1, M2, &small)
+        self.history(at + 60_000, member, M2, &small)
     }
 
     /// Advance until the first selection is CLOSED; returns its full read.

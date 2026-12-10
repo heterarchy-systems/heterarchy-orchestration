@@ -8,6 +8,7 @@
 
 mod governance;
 mod mission;
+mod orchestrator;
 mod staffing;
 pub mod succession;
 
@@ -26,6 +27,7 @@ use uuid::Uuid;
 
 use crate::{OrchestrationRuntime, RuntimeError};
 
+pub use orchestrator::{OrchestratorAdvanced, OrchestratorDriverStep, OrchestratorDriverStepped};
 pub use staffing::{OrganizationTeamDagRunStaffing, OrganizationTeamDagRunStaffingSnapshot};
 
 /// Domain outcome of one Organization operation. Infrastructure failures are

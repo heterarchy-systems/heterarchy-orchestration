@@ -1,7 +1,8 @@
 //! Organization Team governance internal HTTP routes: the owner's recall
 //! request, the reads of a Team's governance and of one motion with its
 //! agents' proceedings, `advance`, and the system-run successor selection
-//! (`succession`).
+//! (`succession`). The Organization-level replacement of the Orchestrator
+//! has its own routes (`orchestrator`).
 //!
 //! Local operator only. `recalls/open` maps one body onto one Operations
 //! command executed in a single transaction with the trusted server clock;
@@ -14,6 +15,7 @@
 //! fail with `INVALID_IDENTITY`, unknown enum labels with `INVALID_INPUT`,
 //! both before any catalog work.
 
+mod orchestrator;
 mod projection;
 mod succession;
 
@@ -58,6 +60,7 @@ pub(super) fn routes() -> Router<BackendState> {
         .route(&path("/advance"), post(advance))
         .route(&path("/motions/{motion_id}"), get(read))
         .merge(succession::routes())
+        .merge(orchestrator::routes())
 }
 
 /// Status, code and message of one governance rejection.

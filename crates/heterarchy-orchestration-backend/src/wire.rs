@@ -22,6 +22,7 @@ pub mod operations_import;
 pub mod organization;
 pub mod organization_governance;
 pub mod organization_mission;
+pub mod organization_orchestrator;
 pub mod participation;
 pub mod reviewer_participation;
 pub mod reviewer_qualification_rule;

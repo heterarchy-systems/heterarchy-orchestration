@@ -15,6 +15,8 @@
     reason = "shared harness; this file does not need the worktree"
 )]
 mod harness;
+#[path = "organization_governance_http/orchestrator.rs"]
+mod orchestrator;
 #[path = "organization_governance_http/recall.rs"]
 mod recall;
 #[path = "organization_governance_http/succession.rs"]
@@ -204,6 +206,47 @@ fn governed_profile(
     Ok(AgentProfileId::from_uuid(id)?)
 }
 
+/// Team `name` of `profiles` formed at `at`: its id, its members in
+/// profile order and its revision.
+fn form_team(
+    runtime: &OrchestrationRuntime,
+    organization: OrganizationId,
+    name: &str,
+    profiles: &[AgentProfileId],
+    at: i64,
+) -> TestResult<(Uuid, Vec<WorkspaceParticipationId>, u64)> {
+    let team = Uuid::now_v7();
+    let formed = runtime.create_organization_team(&CreateOrganizationTeamCommand {
+        request_id: Uuid::now_v7(),
+        organization_id: organization,
+        team_id: team,
+        name: name.to_owned(),
+        purpose: "Deliver the core slice".to_owned(),
+        max_members: 4,
+        members: profiles
+            .iter()
+            .map(|profile_id| OrganizationTeamMemberInput {
+                profile_id: *profile_id,
+                role: None,
+            })
+            .collect(),
+        observed_at: TimestampMillis::new(at)?,
+    })??;
+    let members = profiles
+        .iter()
+        .map(|profile_id| {
+            formed
+                .team
+                .members()
+                .iter()
+                .find(|member| member.profile_id() == Some(profile_id.into_uuid()))
+                .map(heterarchy_orchestration_operations::TeamMemberRecord::participation_id)
+                .ok_or_else(|| "member".into())
+        })
+        .collect::<TestResult<Vec<_>>>()?;
+    Ok((team, members, formed.team.team().revision()))
+}
+
 impl Governed {
     async fn start(runner: Option<SocketAddr>) -> TestResult<Self> {
         Self::start_with(runner, [AGY; 4]).await
@@ -236,37 +279,8 @@ impl Governed {
                 governed_profile(&host.runtime, &format!("member-{index}"), *preference)
             })
             .collect::<TestResult<Vec<_>>>()?;
-        let team = Uuid::now_v7();
-        let formed = host
-            .runtime
-            .create_organization_team(&CreateOrganizationTeamCommand {
-                request_id: Uuid::now_v7(),
-                organization_id: organization,
-                team_id: team,
-                name: "Core".to_owned(),
-                purpose: "Deliver the core slice".to_owned(),
-                max_members: 4,
-                members: profiles
-                    .iter()
-                    .map(|profile_id| OrganizationTeamMemberInput {
-                        profile_id: *profile_id,
-                        role: None,
-                    })
-                    .collect(),
-                observed_at: TimestampMillis::new(base)?,
-            })??;
-        let members = profiles
-            .iter()
-            .map(|profile_id| {
-                formed
-                    .team
-                    .members()
-                    .iter()
-                    .find(|member| member.profile_id() == Some(profile_id.into_uuid()))
-                    .map(heterarchy_orchestration_operations::TeamMemberRecord::participation_id)
-                    .ok_or_else(|| "member".into())
-            })
-            .collect::<TestResult<Vec<_>>>()?;
+        let (team, members, team_revision) =
+            form_team(&host.runtime, organization, "Core", &profiles, base)?;
         let governed = Self {
             orchestrator: created.organization.orchestrator_participation_id(),
             orchestrator_profile,
@@ -275,7 +289,7 @@ impl Governed {
             team,
             members,
             member_profiles: profiles,
-            team_revision: formed.team.team().revision(),
+            team_revision,
         };
         governed.seat(base)?;
         Ok(governed)

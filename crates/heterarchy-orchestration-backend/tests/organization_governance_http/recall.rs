@@ -29,7 +29,7 @@ use super::{Governed, assert_keys, assert_motion, now_ms};
 
 const SETTLE_DEADLINE: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(250);
-const PROCEEDINGS_KEYS: [&str; 8] = [
+pub(super) const PROCEEDINGS_KEYS: [&str; 8] = [
     "origin",
     "signal",
     "ownerGrounds",
@@ -65,9 +65,9 @@ const FACTS_KEYS: [&str; 9] = [
     "planStartedAtMs",
     "decidedAtMs",
 ];
-const NAMED_KEYS: [&str; 3] = ["participationId", "profileId", "displayName"];
-const OPINION_KEYS: [&str; 4] = ["author", "turnId", "opinion", "recordedAtMs"];
-const BALLOT_ACT_KEYS: [&str; 6] = [
+pub(super) const NAMED_KEYS: [&str; 3] = ["participationId", "profileId", "displayName"];
+pub(super) const OPINION_KEYS: [&str; 4] = ["author", "turnId", "opinion", "recordedAtMs"];
+pub(super) const BALLOT_ACT_KEYS: [&str; 6] = [
     "voter",
     "turnId",
     "kind",
@@ -279,7 +279,7 @@ fn assert_signal(signal: &Value) {
     assert_keys(&signal["facts"], &FACTS_KEYS);
 }
 
-fn turns_of<'a>(motion: &'a Value, kind: &str, actor: &Value) -> Vec<&'a Value> {
+pub(super) fn turns_of<'a>(motion: &'a Value, kind: &str, actor: &Value) -> Vec<&'a Value> {
     motion["turns"]
         .as_array()
         .into_iter()
@@ -379,7 +379,7 @@ fn assert_recalled(
 async fn a_poor_mission_result_runs_a_recall_to_recalled_and_a_selection_follows() -> TestResult {
     let stub = RecallStub::start(Vote::Yes, None).await?;
     let governed = Governed::start(Some(stub.addr)).await?;
-    governed.qualified()?;
+    governed.qualified(1)?;
     // The first scan writes the signal epoch: nothing before it is grounds.
     let idle = governed.advance().await?;
     assert_eq!(
@@ -457,7 +457,7 @@ async fn a_poor_mission_result_runs_a_recall_to_recalled_and_a_selection_follows
 async fn a_retained_leader_with_another_poor_result_goes_to_the_owner() -> TestResult {
     let stub = RecallStub::start(Vote::No, None).await?;
     let governed = Governed::start(Some(stub.addr)).await?;
-    governed.qualified()?;
+    governed.qualified(1)?;
     governed.advance().await?;
     governed.poor_mission(3)?;
     let opened = governed.advance().await?;

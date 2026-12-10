@@ -14,8 +14,11 @@
 //! The claim needs the prompt digest before the store hands out the token,
 //! so the digest (SHA-256, `governance_prompt_digest`) covers the prompt
 //! rendered with `TOKEN_PLACEHOLDER`. A run that never started releases
-//! its turn instead of using an attempt.
+//! its turn instead of using an attempt. The same executor runs the four
+//! Organization-level turn kinds of the Orchestrator's replacement, whose
+//! prompt inputs `orchestrator_turns` reads.
 
+mod orchestrator_turns;
 mod prompts;
 mod recall_prompts;
 mod runner;
@@ -27,9 +30,10 @@ use std::path::Path;
 
 use forge_domain::TimestampMillis;
 use heterarchy_orchestration_operations::organization::governance::{
-    ClaimOutcome, DispatchedTurn, MotionOutcome, OwnerDecisionReceipt, PendingTurn, RecallOrigin,
-    RecallSignalStep, ResolveOwnerDecisionRequest, SelectionOutcome, SuccessorStep, TurnDispatch,
-    TurnFailure, TurnRecorded, TurnScope, TurnSubjectKind, governance_prompt_digest,
+    ClaimOutcome, DispatchedTurn, MotionOutcome, OwnerDecisionReceipt, PendingTurn,
+    RecallOpinionView, RecallOrigin, RecallSignalStep, ResolveOwnerDecisionRequest,
+    SelectionOutcome, SuccessorStatementView, SuccessorStep, TurnDispatch, TurnFailure,
+    TurnRecorded, TurnScope, TurnSubjectKind, governance_prompt_digest,
 };
 use heterarchy_orchestration_operations::organization::{
     OrganizationError, OrganizationId, OrganizationTeamStaffingRead,
@@ -55,11 +59,14 @@ use crate::execution_supervisor::{
 use crate::{OrchestrationRuntime, RuntimeError};
 
 pub use prompts::{
-    PROMPT_MISSIONS, PromptMission, PromptObligation, PromptStatement, PromptTeam,
-    TOKEN_PLACEHOLDER, statement_prompt, verifier_prompt,
+    PROMPT_MISSIONS, PromptMission, PromptObligation, PromptOrganization, PromptStatement,
+    PromptTeam, TOKEN_PLACEHOLDER, orchestrator_statement_prompt, orchestrator_verifier_prompt,
+    statement_prompt, verifier_prompt,
 };
 pub use recall_prompts::{
-    PromptGrounds, PromptOpinion, PromptRecall, ballot_prompt, opinion_prompt,
+    PromptGrounds, PromptMistake, PromptMistakeFact, PromptOpinion, PromptOrchestratorGrounds,
+    PromptOrchestratorRecall, PromptRecall, ballot_prompt, opinion_prompt,
+    orchestrator_ballot_prompt, orchestrator_opinion_prompt,
 };
 pub use runner::{
     TurnRunResult, cancel_governance_run, governance_run_id, run_governance_turn, turn_run_result,
@@ -219,6 +226,26 @@ enum PromptInputs {
         member: String,
         opinions: Vec<PromptOpinion>,
     },
+    OrchestratorStatement {
+        organization: PromptOrganization,
+        orchestrator: String,
+        team: PromptTeam,
+        member: String,
+    },
+    OrchestratorVerdict {
+        organization: PromptOrganization,
+        team: PromptTeam,
+        statement: PromptStatement,
+    },
+    OrchestratorOpinion {
+        recall: PromptOrchestratorRecall,
+        member: String,
+    },
+    OrchestratorBallot {
+        recall: PromptOrchestratorRecall,
+        member: String,
+        opinions: Vec<PromptOpinion>,
+    },
 }
 
 impl PromptInputs {
@@ -232,6 +259,25 @@ impl PromptInputs {
                 member,
                 opinions,
             } => ballot_prompt(recall, member, opinions, token),
+            Self::OrchestratorStatement {
+                organization,
+                orchestrator,
+                team,
+                member,
+            } => orchestrator_statement_prompt(organization, orchestrator, team, member, token),
+            Self::OrchestratorVerdict {
+                organization,
+                team,
+                statement,
+            } => orchestrator_verifier_prompt(organization, team, statement, token),
+            Self::OrchestratorOpinion { recall, member } => {
+                orchestrator_opinion_prompt(recall, member, token)
+            }
+            Self::OrchestratorBallot {
+                recall,
+                member,
+                opinions,
+            } => orchestrator_ballot_prompt(recall, member, opinions, token),
         }
     }
 }
@@ -270,6 +316,19 @@ fn prompt_team(
     team_id: Uuid,
 ) -> Result<PromptTeam, OrganizationError> {
     let (name, purpose) = team_identity(catalog, organization_id, team_id)?;
+    Ok(PromptTeam {
+        name,
+        purpose,
+        missions: team_record(catalog, organization_id, team_id)?,
+    })
+}
+
+/// The Team's newest missions with their obligations, newest first.
+fn team_record(
+    catalog: &OperationsCatalog,
+    organization_id: OrganizationId,
+    team_id: Uuid,
+) -> Result<Vec<PromptMission>, OrganizationError> {
     let listed = catalog.organization_team_missions(organization_id, team_id)?;
     let mut missions = Vec::new();
     for summary in listed.missions.iter().take(PROMPT_MISSIONS) {
@@ -294,11 +353,40 @@ fn prompt_team(
             obligations,
         });
     }
-    Ok(PromptTeam {
-        name,
-        purpose,
-        missions,
+    Ok(missions)
+}
+
+/// A candidate's VALID statement as a verifier sees it, under the
+/// candidate's name.
+fn prompt_statement(
+    profiles: &AgentProfileCatalog,
+    statement: SuccessorStatementView,
+) -> Result<PromptStatement, RuntimeError> {
+    let sections = statement.sections.ok_or_else(corrupt_turn)?;
+    Ok(PromptStatement {
+        candidate_name: profile_name(profiles, statement.candidate.profile_id.into_uuid())?,
+        goal: sections.goal,
+        plan: sections.plan,
+        risks: sections.risks,
+        handover: sections.handover,
+        citations: sections.citations,
     })
+}
+
+/// Every recorded opinion under its author's name, which the system adds.
+fn prompt_opinions(
+    profiles: &AgentProfileCatalog,
+    opinions: Vec<RecallOpinionView>,
+) -> Result<Vec<PromptOpinion>, RuntimeError> {
+    opinions
+        .into_iter()
+        .map(|opinion| {
+            Ok(PromptOpinion {
+                author_name: profile_name(profiles, opinion.author.profile_id.into_uuid())?,
+                opinion: opinion.opinion,
+            })
+        })
+        .collect()
 }
 
 fn prompt_inputs(
@@ -332,17 +420,9 @@ fn prompt_inputs(
         .into_iter()
         .find(|statement| statement.turn_id == pending.subject_id)
         .ok_or_else(corrupt)?;
-    let sections = statement.sections.ok_or_else(corrupt)?;
     Ok(Ok(PromptInputs::Verdict {
         team,
-        statement: PromptStatement {
-            candidate_name: profile_name(profiles, statement.candidate.profile_id.into_uuid())?,
-            goal: sections.goal,
-            plan: sections.plan,
-            risks: sections.risks,
-            handover: sections.handover,
-            citations: sections.citations,
-        },
+        statement: prompt_statement(profiles, statement)?,
     }))
 }
 
@@ -400,16 +480,7 @@ fn recall_prompt_inputs(
         TurnSubjectKind::RecallBallot => PromptInputs::Ballot {
             recall,
             member,
-            opinions: motion
-                .opinions
-                .into_iter()
-                .map(|opinion| {
-                    Ok(PromptOpinion {
-                        author_name: profile_name(profiles, opinion.author.profile_id.into_uuid())?,
-                        opinion: opinion.opinion,
-                    })
-                })
-                .collect::<Result<_, RuntimeError>>()?,
+            opinions: prompt_opinions(profiles, motion.opinions)?,
         },
         TurnSubjectKind::SuccessorStatement
         | TurnSubjectKind::SuccessorVerdict
@@ -594,9 +665,8 @@ impl OrchestrationRuntime {
             TurnScope::Motion(_) => {
                 recall_prompt_inputs(&catalog, &profiles, pending, seat.name.clone())
             }
-            // No Organization-level turn is planned by this driver.
             TurnScope::OrchestratorMotion(_) | TurnScope::OrchestratorSelection(_) => {
-                Err(corrupt_turn())
+                orchestrator_turns::prompt_inputs(&catalog, &profiles, pending, seat.name.clone())
             }
         };
         let inputs = match inputs? {
