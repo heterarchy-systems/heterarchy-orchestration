@@ -64,6 +64,7 @@ macro_rules! immutable_triggers {
 }
 
 mod motions;
+mod open_owner_decisions;
 mod orchestrator;
 mod projection;
 mod recall;
@@ -95,6 +96,9 @@ use super::types::{OrganizationError, OrganizationId, OrganizationTeamView};
 pub use heterarchy_orchestration_policy::organization_governance::recall as recall_policy;
 /// The successor qualification thresholds, for reads that show them.
 pub use heterarchy_orchestration_policy::organization_governance::succession as successor_policy;
+pub use open_owner_decisions::{
+    MAX_OPEN_OWNER_DECISIONS_PER_READ, OpenOwnerDecisionDetail, OpenOwnerDecisionRead,
+};
 pub use orchestrator::{
     AppointmentCandidate, Candidacy, ElectorStanding, ElectorView, EndedSeatView, FixedRole,
     MAX_ORCHESTRATOR_HISTORY, MemberEligibility, MemberResult, MistakeFact,
@@ -225,6 +229,19 @@ impl OperationsCatalog {
             .ok_or(rejected(OrganizationGovernanceRejection::MotionNotFound))?;
         super::commit_read(transaction)?;
         Ok(motion)
+    }
+
+    /// Every OPEN Team and Orchestrator owner decision across ACTIVE
+    /// workspace-linked Organizations, oldest first.
+    ///
+    /// # Errors
+    /// `Bounds` above [`MAX_OPEN_OWNER_DECISIONS_PER_READ`], corrupt store
+    /// rows, and storage failures.
+    pub fn open_owner_decisions(&self) -> Result<Vec<OpenOwnerDecisionRead>, OperationsError> {
+        let transaction = self.connection.unchecked_transaction()?;
+        let decisions = open_owner_decisions::list(&transaction)?;
+        super::commit_read(transaction)?;
+        Ok(decisions)
     }
 }
 

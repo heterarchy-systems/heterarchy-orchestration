@@ -12,7 +12,8 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::organization::OrganizationTeamLeadershipWire;
+use super::organization::{OrganizationTeamLeadershipWire, OrganizationWire};
+use super::organization_orchestrator::OrchestratorDecisionWire;
 
 /// `POST …/governance/recalls/open`: the owner asks the Team's agents to
 /// vote on a recall.
@@ -418,6 +419,7 @@ pub struct OrganizationOwnerDecisionWire {
     /// `KEEP` | `REPLACE` for a recall review.
     pub resolution: Option<String>,
     pub closed_at_ms: Option<i64>,
+    pub allowed_resolutions: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -561,4 +563,24 @@ pub struct OrganizationSuccessorSelectionSummaryWire {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OrganizationSuccessorSelectionReadResponse {
     pub selection: OrganizationSuccessorSelectionWire,
+}
+
+/// One OPEN governance owner decision across all ACTIVE linked Organizations.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OpenOwnerDecisionItemWire {
+    pub organization: OrganizationWire,
+    pub team_id: Option<Uuid>,
+    pub team_name: Option<String>,
+    pub team_decision: Option<OrganizationOwnerDecisionWire>,
+    pub review: Option<OrganizationRecallReviewWire>,
+    pub leader: Option<OrganizationGovernanceNamedActorWire>,
+    pub orchestrator_decision: Option<OrchestratorDecisionWire>,
+}
+
+/// `GET /internal/v1/organizations/owner-decisions/open`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OpenOwnerDecisionsResponse {
+    pub decisions: Vec<OpenOwnerDecisionItemWire>,
 }

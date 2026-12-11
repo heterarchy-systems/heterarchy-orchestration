@@ -28,8 +28,8 @@ use axum::{
 use forge_domain::AuthenticatedPrincipal;
 use heterarchy_orchestration_operations::organization::OrganizationId;
 use heterarchy_orchestration_operations::organization::governance::{
-    OrganizationGovernanceCommand, OrganizationGovernanceRejection, OrganizationGovernanceRequest,
-    OrganizationMotionView,
+    OpenOwnerDecisionDetail, OpenOwnerDecisionRead, OrganizationGovernanceCommand,
+    OrganizationGovernanceRejection, OrganizationGovernanceRequest, OrganizationMotionView,
 };
 use heterarchy_orchestration_runtime::organization::succession::{
     GovernanceDecided, GovernanceOpened,
@@ -42,10 +42,10 @@ use super::{OrganizationReply, observed_at, organization_path, project, reply};
 use crate::org_governance_driver::advance_tracked;
 use crate::teams::scoped::resolve_profile_names;
 use crate::wire::organization_governance::{
-    OrganizationGovernanceAdvanceRequest, OrganizationGovernanceAdvanceResponse,
-    OrganizationGovernanceAdvanceWire, OrganizationGovernanceDecidedWire,
-    OrganizationGovernanceOpenedWire, OrganizationGovernanceResponse,
-    OrganizationMotionReadResponse, OrganizationRecallOpenRequest,
+    OpenOwnerDecisionItemWire, OpenOwnerDecisionsResponse, OrganizationGovernanceAdvanceRequest,
+    OrganizationGovernanceAdvanceResponse, OrganizationGovernanceAdvanceWire,
+    OrganizationGovernanceDecidedWire, OrganizationGovernanceOpenedWire,
+    OrganizationGovernanceResponse, OrganizationMotionReadResponse, OrganizationRecallOpenRequest,
     OrganizationTeamGovernanceResponse,
 };
 use crate::{ApiError, BackendState, canonical_uuid};
@@ -55,6 +55,10 @@ const PREFIX: &str = "/internal/v1/organizations/{organization_id}/teams/{team_i
 pub(super) fn routes() -> Router<BackendState> {
     let path = |suffix: &str| format!("{PREFIX}{suffix}");
     Router::new()
+        .route(
+            "/internal/v1/organizations/owner-decisions/open",
+            get(open_owner_decisions),
+        )
         .route(PREFIX, get(team_governance))
         .route(&path("/recalls/open"), post(open_recall))
         .route(&path("/advance"), post(advance))
@@ -312,4 +316,72 @@ async fn advance(
         })
         .await?;
     Ok(reply(StatusCode::OK, outcome))
+}
+
+fn open_owner_decisions_response(
+    runtime: &OrchestrationRuntime,
+    reads: &[OpenOwnerDecisionRead],
+) -> Result<OpenOwnerDecisionsResponse, RuntimeError> {
+    let mut profile_ids = Vec::new();
+    for item in reads {
+        match &item.detail {
+            OpenOwnerDecisionDetail::Team { leader, .. } => {
+                if let Some(leader) = leader {
+                    profile_ids.push(leader.profile_id.into_uuid());
+                }
+            }
+            OpenOwnerDecisionDetail::Orchestrator { decision } => {
+                orchestrator::projection::decision_profiles(decision, &mut profile_ids);
+            }
+        }
+    }
+    let names = resolve_profile_names(runtime, profile_ids)?;
+    let mut decisions = Vec::with_capacity(reads.len());
+    for item in reads {
+        let organization = super::projection::organization_wire(runtime, &item.organization)?;
+        let wire = match &item.detail {
+            OpenOwnerDecisionDetail::Team {
+                team_id,
+                team_name,
+                decision,
+                review,
+                leader,
+            } => OpenOwnerDecisionItemWire {
+                organization,
+                team_id: Some(*team_id),
+                team_name: Some(team_name.clone()),
+                team_decision: Some(projection::owner_decision_wire(decision)),
+                review: review.as_deref().map(projection::review_wire).transpose()?,
+                leader: leader.map(|actor| projection::named_wire(actor, &names)),
+                orchestrator_decision: None,
+            },
+            OpenOwnerDecisionDetail::Orchestrator { decision } => OpenOwnerDecisionItemWire {
+                organization,
+                team_id: None,
+                team_name: None,
+                team_decision: None,
+                review: None,
+                leader: None,
+                orchestrator_decision: Some(orchestrator::projection::decision_wire(
+                    decision, &names,
+                )?),
+            },
+        };
+        decisions.push(wire);
+    }
+    Ok(OpenOwnerDecisionsResponse { decisions })
+}
+
+async fn open_owner_decisions(
+    State(state): State<BackendState>,
+    Extension(principal): Extension<AuthenticatedPrincipal>,
+) -> Result<Json<OpenOwnerDecisionsResponse>, ApiError> {
+    let response = state
+        .run_catalog(move |runtime| {
+            runtime.require_operator(principal)?;
+            let decisions = runtime.open_owner_decisions()?;
+            open_owner_decisions_response(runtime, &decisions)
+        })
+        .await?;
+    Ok(Json(response))
 }

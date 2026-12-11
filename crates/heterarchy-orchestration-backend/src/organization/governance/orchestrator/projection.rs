@@ -84,7 +84,10 @@ pub(super) fn selection_profiles(selection: &OrchestratorSelectionView, profiles
 }
 
 /// The Agent Profiles a decision names.
-pub(super) fn decision_profiles(decision: &OrchestratorDecisionView, profiles: &mut Vec<Uuid>) {
+pub(in crate::organization::governance) fn decision_profiles(
+    decision: &OrchestratorDecisionView,
+    profiles: &mut Vec<Uuid>,
+) {
     profiles.extend(
         decision
             .appointed
@@ -323,7 +326,7 @@ pub(super) fn selection_wire(
     })
 }
 
-pub(super) fn decision_wire(
+pub(in crate::organization::governance) fn decision_wire(
     decision: &OrchestratorDecisionView,
     names: &ProfileNames,
 ) -> Result<OrchestratorDecisionWire, RuntimeError> {

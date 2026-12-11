@@ -312,6 +312,17 @@ impl TestHost {
         })
     }
 
+    pub(crate) fn issue_non_operator_bearer(&self, label: &str) -> TestResult<String> {
+        let issued = self
+            .token_runtime
+            .client()
+            .issue(McpTokenIssueRequest::new(
+                McpTokenLabel::new(label.to_owned())?,
+                TimestampMillis::new(2_000)?,
+            ))?;
+        Ok(format!("Bearer {}", issued.reveal().as_str()))
+    }
+
     pub(crate) async fn shutdown(self) -> TestResult {
         self.cancellation.cancel();
         self.server.await??;

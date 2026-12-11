@@ -13,7 +13,7 @@
 //! exposed. Malformed identities fail with `INVALID_IDENTITY`, unknown
 //! enum labels with `INVALID_INPUT`, both before any catalog work.
 
-mod projection;
+pub(super) mod projection;
 
 use axum::{
     Json, Router,

@@ -233,6 +233,21 @@ impl OwnerDecisionKind {
     /// The kinds the successor selection opens and supersedes.
     pub(in crate::organization::governance) const SUCCESSOR: [Self; 2] =
         [Self::SuccessorSelectionStalled, Self::VerifierUnavailable];
+
+    /// The resolutions the owner may give a decision of this kind.
+    #[must_use]
+    pub const fn allowed(self) -> [OwnerResolution; 2] {
+        match self {
+            Self::SuccessorSelectionStalled => {
+                [OwnerResolution::Retry, OwnerResolution::KeepOrchestrator]
+            }
+            Self::VerifierUnavailable => [
+                OwnerResolution::ReinstateVerifier,
+                OwnerResolution::KeepOrchestrator,
+            ],
+            Self::RecallReview => [OwnerResolution::Keep, OwnerResolution::Replace],
+        }
+    }
 }
 
 label_enum!(OwnerDecisionState {
@@ -256,17 +271,9 @@ label_enum!(
 
 impl OwnerResolution {
     /// Whether the owner may answer a decision of `kind` with this.
-    pub(super) const fn answers(self, kind: OwnerDecisionKind) -> bool {
-        matches!(
-            (kind, self),
-            (
-                OwnerDecisionKind::SuccessorSelectionStalled,
-                Self::Retry | Self::KeepOrchestrator
-            ) | (
-                OwnerDecisionKind::VerifierUnavailable,
-                Self::ReinstateVerifier | Self::KeepOrchestrator
-            ) | (OwnerDecisionKind::RecallReview, Self::Keep | Self::Replace)
-        )
+    #[must_use]
+    pub(super) fn answers(self, kind: OwnerDecisionKind) -> bool {
+        kind.allowed().contains(&self)
     }
 }
 

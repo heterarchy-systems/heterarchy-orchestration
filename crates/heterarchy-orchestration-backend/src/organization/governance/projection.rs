@@ -280,7 +280,9 @@ pub(super) fn governance_response(
     })
 }
 
-fn review_wire(review: &RecallReviewView) -> Result<OrganizationRecallReviewWire, RuntimeError> {
+pub(super) fn review_wire(
+    review: &RecallReviewView,
+) -> Result<OrganizationRecallReviewWire, RuntimeError> {
     Ok(OrganizationRecallReviewWire {
         decision_id: review.decision_id,
         cause: label(review.cause.as_str()),
@@ -355,6 +357,12 @@ pub(super) fn owner_decision_wire(
             .resolution
             .map(|resolution| label(resolution.as_str())),
         closed_at_ms: decision.closed_at_ms,
+        allowed_resolutions: decision
+            .kind
+            .allowed()
+            .iter()
+            .map(|resolution| label(resolution.as_str()))
+            .collect(),
     }
 }
 

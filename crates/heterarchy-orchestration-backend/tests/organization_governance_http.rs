@@ -15,6 +15,8 @@
     reason = "shared harness; this file does not need the worktree"
 )]
 mod harness;
+#[path = "organization_governance_http/open_decisions.rs"]
+mod open_decisions;
 #[path = "organization_governance_http/orchestrator.rs"]
 mod orchestrator;
 #[path = "organization_governance_http/recall.rs"]
@@ -130,6 +132,17 @@ const LEADERSHIP_KEYS: [&str; 6] = [
     "revision",
     "basis",
     "updatedAtMs",
+];
+const TEAM_OWNER_DECISION_KEYS: [&str; 9] = [
+    "decisionId",
+    "kind",
+    "state",
+    "leadershipRevisionAtOpen",
+    "openingSelectionId",
+    "openedAtMs",
+    "resolution",
+    "closedAtMs",
+    "allowedResolutions",
 ];
 
 fn now_ms() -> TestResult<i64> {

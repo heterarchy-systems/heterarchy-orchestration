@@ -7,13 +7,13 @@ use forge_domain::TimestampMillis;
 use heterarchy_orchestration_operations::OperationsError;
 use heterarchy_orchestration_operations::organization::OrganizationId;
 use heterarchy_orchestration_operations::organization::governance::{
-    OrganizationGovernanceReceipt, OrganizationGovernanceRequest, OrganizationMotionView,
-    OrganizationSuccessorSelectionView, OrganizationTeamGovernance,
+    OpenOwnerDecisionRead, OrganizationGovernanceReceipt, OrganizationGovernanceRequest,
+    OrganizationMotionView, OrganizationSuccessorSelectionView, OrganizationTeamGovernance,
 };
 use uuid::Uuid;
 
 use super::{OrganizationOutcome, split_organization_result};
-use crate::OrchestrationRuntime;
+use crate::{OrchestrationRuntime, RuntimeError};
 
 impl OrchestrationRuntime {
     /// Execute or replay one local-operator governance command. `now` is the
@@ -86,5 +86,14 @@ impl OrchestrationRuntime {
             team_id,
             selection_id,
         ))
+    }
+
+    /// Every OPEN Team and Orchestrator owner decision across ACTIVE
+    /// workspace-linked Organizations, oldest first.
+    ///
+    /// # Errors
+    /// Bounds, corrupt store rows, or infrastructure failures.
+    pub fn open_owner_decisions(&self) -> Result<Vec<OpenOwnerDecisionRead>, RuntimeError> {
+        Ok(self.catalog()?.open_owner_decisions()?)
     }
 }

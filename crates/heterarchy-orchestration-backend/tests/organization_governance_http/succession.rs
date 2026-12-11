@@ -24,7 +24,9 @@ use uuid::Uuid;
 use super::harness::TestResult;
 use heterarchy_orchestration_sessions::CliEngine;
 
-use super::{AGY, Governed, assert_keys, assert_rejected, leader_leaves, now_ms};
+use super::{
+    AGY, Governed, TEAM_OWNER_DECISION_KEYS, assert_keys, assert_rejected, leader_leaves, now_ms,
+};
 
 pub(super) const PROBE_REPLIES: &str = include_str!(
     "../../../heterarchy-orchestration-runtime/src/organization/succession/probe_replies.json"
@@ -415,12 +417,20 @@ async fn the_owner_resolves_an_open_decision_once() -> TestResult {
     governed.qualified_and_recalled().await?;
     let advanced = governed.advance().await?;
     let decision = &advanced["governance"]["governance"]["ownerDecision"];
+    assert_keys(decision, &TEAM_OWNER_DECISION_KEYS);
     assert_eq!(
         decision["kind"],
         json!("VERIFIER_UNAVAILABLE"),
         "{advanced}"
     );
     assert_eq!(decision["state"], json!("OPEN"));
+    assert_eq!(
+        decision["allowedResolutions"],
+        json!(["REINSTATE_VERIFIER", "KEEP_ORCHESTRATOR"])
+    );
+    let (read_status, team_read) = governed.send("GET", &governed.path(""), None).await?;
+    assert_eq!(read_status, StatusCode::OK, "{team_read}");
+    assert_eq!(team_read["governance"]["ownerDecision"], *decision);
     let id = decision["decisionId"].as_str().ok_or("decision id")?;
     let path = governed.path(&format!("/owner-decisions/{id}/resolve"));
     let resolve =
@@ -441,8 +451,13 @@ async fn the_owner_resolves_an_open_decision_once() -> TestResult {
         .await?;
     assert_eq!(status, StatusCode::OK, "{kept}");
     assert_keys(&kept, &["decision", "replayed"]);
+    assert_keys(&kept["decision"], &TEAM_OWNER_DECISION_KEYS);
     assert_eq!(kept["decision"]["state"], json!("RESOLVED"));
     assert_eq!(kept["decision"]["resolution"], json!("KEEP_ORCHESTRATOR"));
+    assert_eq!(
+        kept["decision"]["allowedResolutions"],
+        json!(["REINSTATE_VERIFIER", "KEEP_ORCHESTRATOR"])
+    );
     assert_eq!(kept["replayed"], json!(false));
     let (status, replay) = governed
         .send("POST", &path, Some(&resolve(request, "KEEP_ORCHESTRATOR")))

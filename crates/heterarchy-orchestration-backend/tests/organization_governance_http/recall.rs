@@ -25,7 +25,7 @@ use uuid::Uuid;
 
 use super::harness::TestResult;
 use super::succession::{between, read_body};
-use super::{Governed, assert_keys, assert_motion, now_ms};
+use super::{Governed, TEAM_OWNER_DECISION_KEYS, assert_keys, assert_motion, now_ms};
 
 const SETTLE_DEADLINE: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(250);
@@ -75,7 +75,7 @@ pub(super) const BALLOT_ACT_KEYS: [&str; 6] = [
     "invalidCode",
     "recordedAtMs",
 ];
-const REVIEW_KEYS: [&str; 7] = [
+pub(super) const REVIEW_KEYS: [&str; 7] = [
     "decisionId",
     "cause",
     "leaderParticipationId",
@@ -274,7 +274,7 @@ impl Governed {
     }
 }
 
-fn assert_signal(signal: &Value) {
+pub(super) fn assert_signal(signal: &Value) {
     assert_keys(signal, &SIGNAL_KEYS);
     assert_keys(&signal["facts"], &FACTS_KEYS);
 }
@@ -478,9 +478,14 @@ async fn a_retained_leader_with_another_poor_result_goes_to_the_owner() -> TestR
     let opened = &escalated["advance"]["opened"];
     assert_eq!(opened["kind"], json!("OWNER_DECISION"), "{escalated}");
     let governance = &escalated["governance"]["governance"];
+    assert_keys(&governance["ownerDecision"], &TEAM_OWNER_DECISION_KEYS);
     assert_eq!(governance["ownerDecision"]["decisionId"], opened["id"]);
     assert_eq!(governance["ownerDecision"]["kind"], json!("RECALL_REVIEW"));
     assert_eq!(governance["ownerDecision"]["state"], json!("OPEN"));
+    assert_eq!(
+        governance["ownerDecision"]["allowedResolutions"],
+        json!(["KEEP", "REPLACE"])
+    );
     let review = &governance["ownerReview"];
     assert_keys(review, &REVIEW_KEYS);
     assert_signal(&review["signal"]);
@@ -498,7 +503,12 @@ async fn a_retained_leader_with_another_poor_result_goes_to_the_owner() -> TestR
     let body = json!({ "requestId": Uuid::now_v7(), "resolution": "REPLACE" });
     let (status, resolved) = governed.send("POST", &path, Some(&body)).await?;
     assert_eq!(status, StatusCode::OK, "{resolved}");
+    assert_keys(&resolved["decision"], &TEAM_OWNER_DECISION_KEYS);
     assert_eq!(resolved["decision"]["resolution"], json!("REPLACE"));
+    assert_eq!(
+        resolved["decision"]["allowedResolutions"],
+        json!(["KEEP", "REPLACE"])
+    );
 
     let next = governed.advance().await?;
     assert_eq!(

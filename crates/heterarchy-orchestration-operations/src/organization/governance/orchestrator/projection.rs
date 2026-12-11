@@ -135,7 +135,7 @@ fn size(value: usize) -> u64 {
     u64::try_from(value).unwrap_or(u64::MAX)
 }
 
-fn profile_of(
+pub(in crate::organization::governance) fn profile_of(
     connection: &Connection,
     organization_id: Uuid,
     participation: Uuid,
@@ -628,7 +628,7 @@ fn participant_at(
 }
 
 /// One owner decision with the facts of its kind.
-pub(super) fn decision_view(
+pub(in crate::organization::governance) fn decision_view(
     connection: &Connection,
     organization_id: OrganizationId,
     decision_id: Uuid,

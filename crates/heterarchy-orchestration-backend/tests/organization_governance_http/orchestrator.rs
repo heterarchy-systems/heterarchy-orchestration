@@ -264,7 +264,7 @@ fn assert_selection(selection: &Value) {
     assert_each(&selection["members"], &MEMBER_KEYS);
 }
 
-fn assert_decision(decision: &Value) {
+pub(super) fn assert_decision(decision: &Value) {
     assert_keys(decision, &DECISION_KEYS);
     if !decision["review"].is_null() {
         assert_keys(&decision["review"], &REVIEW_KEYS);

@@ -4,6 +4,10 @@
 //! profile-only Organization Team in the Workspace it is linked to.
 
 #[path = "organization_http/harness.rs"]
+#[expect(
+    dead_code,
+    reason = "shared harness; this file does not issue non-operator tokens"
+)]
 mod harness;
 
 use std::collections::BTreeSet;
