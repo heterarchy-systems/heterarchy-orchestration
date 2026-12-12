@@ -79,11 +79,11 @@ async fn http_get(
     Ok((StatusCode::from_u16(code)?, body.to_owned()))
 }
 
-fn fixture_with_17th_model_and_deep_effect() -> String {
+fn fixture_with_extra_model(version: &str) -> String {
     let mut toml = BUNDLED_MODEL_CATALOG_TOML
         .replace(
-            "catalog_version = \"2026.12.1\"",
-            "catalog_version = \"2026.12.2\"",
+            &format!("catalog_version = \"{version}\""),
+            "catalog_version = \"test-reload\"",
         )
         .replace(
             "  \"claude-haiku-5-5\",\n]",
@@ -195,7 +195,7 @@ fn canonical_model_catalog_satisfies_contract_invariants_and_rejects_unknown_fie
     let catalog = ModelCatalogHttpResponse::canonical();
     assert_eq!(catalog.schema_version, 1);
     assert!(!catalog.catalog_version.trim().is_empty());
-    assert_eq!(catalog.models.len(), 16);
+    assert!(!catalog.models.is_empty());
     assert_eq!(
         catalog.effect_titles.keys().collect::<Vec<_>>(),
         catalog.effect_runner_efforts.keys().collect::<Vec<_>>()
@@ -258,7 +258,7 @@ fn assert_initial_http_catalog_payload(
 ) -> TestResult {
     let parsed: Value = serde_json::from_str(ok_body)?;
     assert_eq!(parsed["schemaVersion"], 1);
-    assert_eq!(parsed["catalogVersion"], "2026.12.1");
+    assert_eq!(parsed["catalogVersion"], expected.catalog_version);
     assert_eq!(parsed["defaultModelId"], "gpt-6.2-astra");
     assert_eq!(parsed["defaultDiscussionAssistantModelId"], "gpt-6.1-terra");
     assert_eq!(parsed["discussionSeatDefaults"]["a"], "gpt-6.2-sol");
@@ -269,7 +269,10 @@ fn assert_initial_http_catalog_payload(
     assert_eq!(parsed["discussionSeatDefaults"]["b"], "gpt-6.1-terra");
     assert_eq!(parsed["effectRunnerEfforts"]["xhigh"], "xhigh");
     assert_eq!(parsed["effectRunnerEfforts"]["extra"], "extra");
-    assert_eq!(parsed["models"].as_array().map(Vec::len), Some(16));
+    assert_eq!(
+        parsed["models"].as_array().map(Vec::len),
+        Some(expected.models.len())
+    );
     assert_eq!(parsed["models"][0]["id"], "gpt-6.2-sol");
     assert_eq!(parsed["models"][0]["provider"], "codex");
     assert_eq!(parsed["models"][0]["supportsFastMode"], true);
@@ -329,9 +332,10 @@ async fn http_endpoint_requires_bearer_auth_serves_catalog_and_hot_reloads_with_
     let token = issued.reveal().as_str();
     let (ok_status, ok_body) = http_get(addr, "/v1/model-catalog", Some(token)).await?;
     assert_eq!(ok_status, StatusCode::OK);
+    let initial = store.active();
     assert_initial_http_catalog_payload(
         &ok_body,
-        &ModelCatalogHttpResponse::from_catalog(&store.active()),
+        &ModelCatalogHttpResponse::from_catalog(&initial),
     )?;
 
     // Corrupt models.toml on disk -> GET returns 503 MODEL_CATALOG_UNAVAILABLE while store keeps LKG.
@@ -345,23 +349,29 @@ async fn http_endpoint_requires_bearer_auth_serves_catalog_and_hot_reloads_with_
     assert_eq!(err_json["code"], "MODEL_CATALOG_UNAVAILABLE");
     assert_eq!(err_json["retryable"], true);
     let err_message = err_json["message"].as_str().unwrap_or_default();
-    assert!(err_message.contains("2026.12.1"));
+    assert!(err_message.contains(&initial.catalog_version));
     assert!(!err_message.contains("DO_NOT_LEAK_TOKEN"));
     assert!(!err_message.contains(&catalog_path.display().to_string()));
-    assert_eq!(store.active().models.len(), 16);
+    assert_eq!(store.active().models.len(), initial.models.len());
 
-    // Repair models.toml with 17th model + custom effect `deep -> xhigh` -> GET returns 200 with 17 models.
-    fs::write(&catalog_path, fixture_with_17th_model_and_deep_effect())?;
+    // Repair the catalog with one more model and a custom effect mapped to xhigh.
+    fs::write(
+        &catalog_path,
+        fixture_with_extra_model(&initial.catalog_version),
+    )?;
     let (reloaded_status, reloaded_body) = http_get(addr, "/v1/model-catalog", Some(token)).await?;
     assert_eq!(reloaded_status, StatusCode::OK);
     let reloaded_json: Value = serde_json::from_str(&reloaded_body)?;
-    assert_eq!(reloaded_json["catalogVersion"], "2026.12.2");
-    assert_eq!(reloaded_json["models"].as_array().map(Vec::len), Some(17));
+    assert_eq!(reloaded_json["catalogVersion"], "test-reload");
+    assert_eq!(
+        reloaded_json["models"].as_array().map(Vec::len),
+        Some(initial.models.len() + 1)
+    );
     assert_eq!(reloaded_json["effectTitles"]["deep"], "Deep");
     assert_eq!(reloaded_json["effectRunnerEfforts"]["deep"], "xhigh");
 
     let active_after = store.active();
-    assert_eq!(active_after.models.len(), 17);
+    assert_eq!(active_after.models.len(), initial.models.len() + 1);
     assert!(is_allowed_discussion_assistant_model_in(
         &active_after,
         RunnerProvider::Agy,

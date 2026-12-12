@@ -35,11 +35,11 @@ impl Drop for TempDir {
     }
 }
 
-fn fixture_with_17th_model_and_deep_effect() -> String {
+fn fixture_with_extra_model(version: &str) -> String {
     let mut toml = BUNDLED_MODEL_CATALOG_TOML
         .replace(
-            "catalog_version = \"2026.12.1\"",
-            "catalog_version = \"2026.12.2\"",
+            &format!("catalog_version = \"{version}\""),
+            "catalog_version = \"test-reload\"",
         )
         .replace(
             "  \"claude-haiku-5-5\",\n]",
@@ -81,7 +81,7 @@ verifier = "deep"
 fn bundled_models_toml_parses_and_derives_multi_effect_bases() -> TestResult {
     let catalog = parse_and_validate_model_catalog(BUNDLED_MODEL_CATALOG_TOML)?;
     assert_eq!(catalog.schema_version, MODEL_CATALOG_SCHEMA_VERSION);
-    assert_eq!(catalog.catalog_version, "2026.12.1");
+    assert_eq!(catalog.catalog_version, "2026.12.2");
     assert_eq!(catalog.default_model_id, "gpt-6.2-astra");
     assert_eq!(
         catalog.default_discussion_assistant_model_id,
@@ -90,7 +90,7 @@ fn bundled_models_toml_parses_and_derives_multi_effect_bases() -> TestResult {
     assert_eq!(catalog.discussion_assistant_model_ids.len(), 6);
     assert_eq!(catalog.effect_titles.len(), 9);
     assert_eq!(catalog.effect_runner_efforts.len(), 9);
-    assert_eq!(catalog.models.len(), 16);
+    assert_eq!(catalog.models.len(), 17);
     assert_eq!(catalog.canonical_multi_effect_base_ids.len(), 10);
     assert!(
         catalog
@@ -178,15 +178,13 @@ fn startup_from_source_fails_closed_without_bundled_fallback() -> TestResult {
 }
 
 #[test]
-fn hot_reload_keeps_lkg_on_invalid_edit_and_activates_17th_model_with_custom_effect() -> TestResult
-{
+fn hot_reload_keeps_lkg_on_invalid_edit_and_activates_new_model_with_custom_effect() -> TestResult {
     let dir = TempDir::create("model-catalog-hot-reload")?;
     let path = dir.path().join("models.toml");
     fs::write(&path, BUNDLED_MODEL_CATALOG_TOML)?;
 
     let store = ModelCatalogStore::from_source(CatalogSource::EnvPath(path.clone()))?;
-    assert_eq!(store.active().models.len(), 16);
-    assert_eq!(store.active().catalog_version, "2026.12.1");
+    let initial = store.active();
 
     // 1. Corrupt file on disk -> refresh fails, redacts raw contents/paths, preserves LKG.
     let broken_body = "schema_version = 1\nnot_a_field = \"RAW_SECRET_PAYLOAD_999\"\n";
@@ -194,31 +192,31 @@ fn hot_reload_keeps_lkg_on_invalid_edit_and_activates_17th_model_with_custom_eff
     let Err(failure) = store.refresh_blocking() else {
         return Err("expected reload failure for invalid TOML".into());
     };
-    assert_eq!(failure.lkg_catalog_version, "2026.12.1");
+    assert_eq!(failure.lkg_catalog_version, initial.catalog_version);
     let http_msg = failure.redacted_http_message();
     assert!(http_msg.len() <= MAX_MODEL_CATALOG_HTTP_ERROR_BYTES);
-    assert!(http_msg.contains("2026.12.1"));
+    assert!(http_msg.contains(&initial.catalog_version));
     assert!(!http_msg.contains("RAW_SECRET_PAYLOAD_999"));
     assert!(!http_msg.contains(&path.display().to_string()));
-    assert_eq!(store.active().models.len(), 16);
+    assert_eq!(store.active().models.len(), initial.models.len());
 
     // Repeating refresh on unchanged broken FileKey returns cached error without altering LKG.
     assert!(store.refresh_blocking().is_err());
-    assert_eq!(store.active().models.len(), 16);
+    assert_eq!(store.active().models.len(), initial.models.len());
 
-    // 2. Replace with valid 17-model TOML + custom `[effects.deep] -> runner_effort = "xhigh"`.
-    let updated_toml = fixture_with_17th_model_and_deep_effect();
+    // 2. Replace with valid expanded TOML + custom `[effects.deep] -> runner_effort = "xhigh"`.
+    let updated_toml = fixture_with_extra_model(&initial.catalog_version);
     fs::write(&path, updated_toml)?;
     let reloaded = store
         .refresh_blocking()
         .map_err(|err| format!("expected reload recovery: {}", err.redacted_http_message()))?;
-    assert_eq!(reloaded.catalog_version, "2026.12.2");
-    assert_eq!(reloaded.models.len(), 17);
-    assert_eq!(store.active().catalog_version, "2026.12.2");
+    assert_eq!(reloaded.catalog_version, "test-reload");
+    assert_eq!(reloaded.models.len(), initial.models.len() + 1);
+    assert_eq!(store.active().catalog_version, "test-reload");
     assert_eq!(reloaded.resolve_runner_effort("deep"), "xhigh");
     assert_eq!(reloaded.resolve_runner_effort("DEEP"), "xhigh");
 
-    // 3. Specialist recruitment selects the new 17th model for Verifier (top cross-provider score)
+    // 3. Specialist recruitment selects the new model for Verifier (top cross-provider score)
     //    with its recommended catalog effect `"deep"`.
     let available = BTreeSet::from([CliEngine::Codex, CliEngine::Agy, CliEngine::Claude]);
     let used_models = BTreeSet::from(["gpt-6.2-astra".to_owned()]);
@@ -291,19 +289,19 @@ fn rejects_symlink_and_fifo_catalog_paths_without_blocking_and_preserves_lkg() -
     let active_path = dir.path().join("models.toml");
     fs::write(&active_path, BUNDLED_MODEL_CATALOG_TOML)?;
     let store = ModelCatalogStore::from_source(CatalogSource::EnvPath(active_path.clone()))?;
-    assert_eq!(store.active().catalog_version, "2026.12.1");
+    let initial = store.active();
 
     // Swap active file to symlink -> refresh rejects and preserves LKG.
     fs::remove_file(&active_path)?;
     symlink(&real_path, &active_path)?;
     assert!(store.refresh_blocking().is_err());
-    assert_eq!(store.active().catalog_version, "2026.12.1");
+    assert_eq!(store.active().catalog_version, initial.catalog_version);
 
     // Swap active file to FIFO -> refresh rejects immediately without blocking and preserves LKG.
     fs::remove_file(&active_path)?;
     let swap_fifo = Command::new("mkfifo").arg(&active_path).status()?;
     assert!(swap_fifo.success(), "mkfifo swap failed in temp dir");
     assert!(store.refresh_blocking().is_err());
-    assert_eq!(store.active().catalog_version, "2026.12.1");
+    assert_eq!(store.active().catalog_version, initial.catalog_version);
     Ok(())
 }

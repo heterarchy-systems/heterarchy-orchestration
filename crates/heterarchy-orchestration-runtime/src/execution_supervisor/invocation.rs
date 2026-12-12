@@ -448,7 +448,8 @@ fn validate_reasoning_tier(tier: &str) -> Result<&str, ExecutionSupervisorError>
 }
 
 fn normalize_codex_reasoning_tier(tier: &str) -> &str {
-    if tier.eq_ignore_ascii_case("ultra") || tier.eq_ignore_ascii_case("extra") {
+    // Only "extra" is a legacy alias. Codex resolves native modes such as Ultra.
+    if tier.eq_ignore_ascii_case("extra") {
         "xhigh"
     } else {
         tier

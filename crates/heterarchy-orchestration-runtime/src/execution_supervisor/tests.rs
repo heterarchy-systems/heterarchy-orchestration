@@ -1537,10 +1537,11 @@ fn full_access_permissions_are_independent_of_reasoning_effort_on_both_engines()
     let context = CliExecutionContext::new().with_prompt(malicious_prompt)?;
     for (attempt_offset, reasoning, expected_codex_tier, expected_agy_tier) in [
         (30_u32, "high", "model_reasoning_effort=\"high\"", "high"),
-        (31_u32, "ultra", "model_reasoning_effort=\"xhigh\"", "high"),
+        (31_u32, "ultra", "model_reasoning_effort=\"ultra\"", "high"),
     ] {
         let codex_full = SnapshotFixtureBuilder::new(attempt_offset)
             .engine(CliEngine::Codex)
+            .model_override("gpt-6.3-astra")
             .reasoning(Some(reasoning))
             .permissions(true, true, true)
             .build()?;
@@ -1554,7 +1555,7 @@ fn full_access_permissions_are_independent_of_reasoning_effort_on_both_engines()
                 OsString::from("--skip-git-repo-check"),
                 OsString::from("--ephemeral"),
                 OsString::from("-m"),
-                OsString::from(dict::MODEL_CODEX),
+                OsString::from("gpt-6.3-astra"),
                 OsString::from("-c"),
                 OsString::from(expected_codex_tier),
                 OsString::from("-c"),

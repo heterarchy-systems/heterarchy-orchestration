@@ -6,7 +6,7 @@
 # closed CLI set: minimal, low, medium, high, xhigh, max, extra, ultra, flash.
 
 schema_version = 1
-catalog_version = "2026.12.1"
+catalog_version = "2026.12.2"
 default_model_id = "gpt-6.2-astra"
 default_discussion_assistant_model_id = "gpt-6.1-terra"
 discussion_assistant_model_ids = [
@@ -79,6 +79,27 @@ supports_fast_mode = true
 strength_label = "총괄·작업 분해"
 effects = ["low", "medium", "high", "xhigh", "ultra"]
 default_effect = "high"
+
+[models.role_affinity]
+coordinator = 100
+leader_candidate = 95
+worker = 84
+verifier = 84
+
+[models.recommended_effects]
+coordinator = "high"
+leader_candidate = "high"
+worker = "high"
+verifier = "xhigh"
+
+[[models]]
+id = "gpt-6.3-astra"
+provider = "codex"
+display_name = "GPT-6.3 Astra"
+supports_fast_mode = true
+strength_label = "총괄·작업 분해"
+effects = ["low", "medium", "high", "xhigh", "max", "ultra"]
+default_effect = "medium"
 
 [models.role_affinity]
 coordinator = 100
