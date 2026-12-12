@@ -391,6 +391,21 @@ pub struct ProgressUpdateParams<'a> {
     pub now_ms: i64,
 }
 
+/// Fields needed for a board row. Reading these never loads transcripts or completion histories.
+pub struct BoardDiscussion {
+    pub session_id: String,
+    pub title: String,
+    pub goal: String,
+    pub status: DiscussionStatus,
+    pub started_at_ms: i64,
+    pub updated_at_ms: i64,
+    pub round_counter: u32,
+    pub max_rounds: u32,
+    pub pause_reason: Option<String>,
+    pub unavailable_message: Option<String>,
+    pub pending_extension: Option<DiscussionPendingExtensionWire>,
+}
+
 pub struct DiscussionStore {
     conn: Connection,
 }
@@ -746,6 +761,56 @@ impl DiscussionStore {
         session_id: &str,
     ) -> Result<Option<StoredDiscussionRecord>, DiscussionStoreError> {
         load_record_in_conn(&self.conn, session_id)
+    }
+
+    /// Limit finished history separately so an old open question can never fall off the list.
+    pub(crate) fn board_discussions(
+        &self,
+        workspace_id: &str,
+        active_lookahead: i64,
+        history_limit: i64,
+    ) -> Result<Vec<BoardDiscussion>, DiscussionStoreError> {
+        let mut statement = self.conn.prepare(
+            "WITH scoped AS (
+                 SELECT session_id, title, goal, status, started_at_ms, updated_at_ms,
+                        round_counter, max_rounds, pause_reason, unavailable_message,
+                        pending_extension_json,
+                        (status IN ('completed', 'partial') AND pending_extension_json IS NULL
+                         AND COALESCE(BTRIM(pause_reason), '') = '') AS finished
+                   FROM discussion_sessions WHERE workspace_id = ?1
+             ), visible AS (
+                 (SELECT * FROM scoped WHERE NOT finished LIMIT ?2)
+                 UNION ALL
+                 (SELECT * FROM scoped WHERE finished ORDER BY updated_at_ms DESC, session_id LIMIT ?3)
+             )
+             SELECT session_id, title, goal, status, started_at_ms, updated_at_ms,
+                    round_counter, max_rounds, pause_reason, unavailable_message,
+                    pending_extension_json FROM visible",
+        )?;
+        statement
+            .query_map(
+                params![workspace_id, active_lookahead, history_limit],
+                |row| {
+                    let pending: Option<String> = row.get(10)?;
+                    Ok(BoardDiscussion {
+                        session_id: row.get(0)?,
+                        title: row.get(1)?,
+                        goal: row.get(2)?,
+                        status: str_to_status(&row.get::<_, String>(3)?)?,
+                        started_at_ms: row.get(4)?,
+                        updated_at_ms: row.get(5)?,
+                        round_counter: u32_from_i64(row.get(6)?)?,
+                        max_rounds: u32_from_i64(row.get(7)?)?,
+                        pause_reason: row.get(8)?,
+                        unavailable_message: row.get(9)?,
+                        pending_extension: pending
+                            .as_deref()
+                            .map(serde_json::from_str)
+                            .transpose()?,
+                    })
+                },
+            )?
+            .collect()
     }
 
     #[allow(clippy::too_many_lines)]

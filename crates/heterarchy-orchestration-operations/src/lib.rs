@@ -62,6 +62,7 @@ mod registration;
 mod registration_profile;
 mod replacement_registration;
 mod session_replacement;
+pub mod situation_board;
 mod sqlite_codecs;
 mod sqlite_import;
 pub(crate) mod static_sql;

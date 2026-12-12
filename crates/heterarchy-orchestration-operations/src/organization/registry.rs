@@ -273,21 +273,17 @@ pub(super) fn organization_activity(
     })
 }
 
-pub(super) fn workspace_organization(
+pub(crate) fn load_active_workspace_organization(
     connection: &Connection,
     workspace_id: WorkspaceId,
-) -> Result<WorkspaceOrganizationRead, OperationsError> {
+) -> Result<Option<OrganizationRecord>, OperationsError> {
     let mut statement = connection.prepare(SELECT_ACTIVE_WORKSPACE_ORGANIZATIONS_SQL)?;
     let rows = statement
         .query_map(params![workspace_id.into_uuid().as_bytes()], read_raw_row)?
         .collect::<Result<Vec<_>, _>>()?;
     drop(statement);
     match rows.as_slice() {
-        [] => Ok(WorkspaceOrganizationRead {
-            workspace_id,
-            organization: None,
-            activity: None,
-        }),
+        [] => Ok(None),
         [_] => {
             let Some(raw) = rows.into_iter().next() else {
                 return Err(OperationsError::Corrupt("workspace organization row"));
@@ -299,17 +295,31 @@ pub(super) fn workspace_organization(
             {
                 return Err(OperationsError::Corrupt("workspace organization link"));
             }
-            let activity = organization_activity(connection, organization.organization_id())?;
-            Ok(WorkspaceOrganizationRead {
-                workspace_id,
-                organization: Some(organization),
-                activity: Some(activity),
-            })
+            Ok(Some(organization))
         }
         [_, _, ..] => Err(OperationsError::Corrupt(
             "multiple active organizations for workspace",
         )),
     }
+}
+
+pub(super) fn workspace_organization(
+    connection: &Connection,
+    workspace_id: WorkspaceId,
+) -> Result<WorkspaceOrganizationRead, OperationsError> {
+    let Some(organization) = load_active_workspace_organization(connection, workspace_id)? else {
+        return Ok(WorkspaceOrganizationRead {
+            workspace_id,
+            organization: None,
+            activity: None,
+        });
+    };
+    let activity = organization_activity(connection, organization.organization_id())?;
+    Ok(WorkspaceOrganizationRead {
+        workspace_id,
+        organization: Some(organization),
+        activity: Some(activity),
+    })
 }
 
 fn ensure_linkable_workspace(

@@ -618,34 +618,61 @@ impl DiscussionManager {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_owned);
-        let orphans: HashMap<String, RunFence> = {
-            let coord = self
-                .coordinator
-                .lock()
-                .map_err(|_| DiscussionError::Unavailable)?;
-            coord
-                .active
-                .iter()
-                .filter_map(|(sid, slot)| match slot {
-                    SessionSlot::Orphaned { fence } => Some((sid.clone(), fence.clone())),
-                    _ => None,
-                })
-                .collect()
-        };
+        let orphans = self.orphan_fences()?;
         self.with_store(move |store| {
             let mut sessions = store.list_sessions(ws.as_deref())?;
             for summary in &mut sessions {
-                if let Some(fence) = orphans.get(&summary.session_id)
-                    && let Some(record) = store.get_session(&summary.session_id)?
-                    && record.run_generation == fence.generation
-                    && record.response.status == DiscussionStatus::Running
-                {
-                    summary.status = interrupted_status(&record.response);
-                }
+                reconcile_summary_status(
+                    store,
+                    &orphans,
+                    &summary.session_id,
+                    &mut summary.status,
+                )?;
             }
             Ok(sessions)
         })
         .await
+    }
+
+    /// Read a bounded board projection, independent of the ordinary recent-session page.
+    ///
+    /// # Errors
+    /// Returns an error on a failed store read or unrepresentable limit.
+    pub async fn board_discussions(
+        &self,
+        workspace_id: String,
+        active_cap: usize,
+        history_limit: usize,
+    ) -> Result<Vec<super::store::BoardDiscussion>, DiscussionError> {
+        let orphans = self.orphan_fences()?;
+        // An orphaned running session may become terminal after we check its generation.
+        // Keep one extra active row beyond that allowance to detect overflow.
+        let lookahead = active_cap.saturating_add(orphans.len()).saturating_add(1);
+        let active = i64::try_from(lookahead).map_err(|_| DiscussionError::Unavailable)?;
+        let history = i64::try_from(history_limit).map_err(|_| DiscussionError::Unavailable)?;
+        self.with_store(move |store| {
+            let mut rows = store.board_discussions(&workspace_id, active, history)?;
+            for row in &mut rows {
+                reconcile_summary_status(store, &orphans, &row.session_id, &mut row.status)?;
+            }
+            Ok(rows)
+        })
+        .await
+    }
+
+    fn orphan_fences(&self) -> Result<HashMap<String, RunFence>, DiscussionError> {
+        let coord = self
+            .coordinator
+            .lock()
+            .map_err(|_| DiscussionError::Unavailable)?;
+        Ok(coord
+            .active
+            .iter()
+            .filter_map(|(sid, slot)| match slot {
+                SessionSlot::Orphaned { fence } => Some((sid.clone(), fence.clone())),
+                _ => None,
+            })
+            .collect())
     }
 
     /// List one paginated slice of completed discussion epochs.
@@ -5412,6 +5439,22 @@ impl DiscussionManager {
         .await
         .map_err(|_| DiscussionError::Unavailable)?
     }
+}
+
+fn reconcile_summary_status(
+    store: &DiscussionStore,
+    orphans: &HashMap<String, RunFence>,
+    session_id: &str,
+    status: &mut DiscussionStatus,
+) -> Result<(), DiscussionError> {
+    if let Some(fence) = orphans.get(session_id)
+        && let Some(record) = store.get_session(session_id)?
+        && record.run_generation == fence.generation
+        && record.response.status == DiscussionStatus::Running
+    {
+        *status = interrupted_status(&record.response);
+    }
+    Ok(())
 }
 
 fn interrupted_status(response: &DiscussionSessionResponse) -> DiscussionStatus {

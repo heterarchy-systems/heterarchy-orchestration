@@ -26,6 +26,7 @@ pub mod organization_orchestrator;
 pub mod participation;
 pub mod reviewer_participation;
 pub mod reviewer_qualification_rule;
+pub mod situation_board;
 pub mod team_commands;
 pub mod team_expansion;
 pub mod team_expansion_v3;

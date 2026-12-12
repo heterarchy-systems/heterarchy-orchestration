@@ -12,8 +12,7 @@ mod orchestrator;
 mod staffing;
 pub mod succession;
 
-use forge_domain::WorkspaceId;
-use heterarchy_orchestration_operations::OperationsCatalog;
+use forge_domain::{TimestampMillis, WorkspaceId};
 use heterarchy_orchestration_operations::organization::{
     AddOrganizationTeamMemberCommand, ArchiveOrganizationCommand, CreateOrganizationCommand,
     CreateOrganizationTeamCommand, OrganizationArchiveReceipt, OrganizationCreateReceipt,
@@ -21,6 +20,8 @@ use heterarchy_orchestration_operations::organization::{
     OrganizationTeamReceipt, RemoveOrganizationTeamMemberCommand, RetireOrganizationTeamCommand,
     WorkspaceOrganizationRead,
 };
+use heterarchy_orchestration_operations::situation_board::WorkspaceSituationBoardRead;
+use heterarchy_orchestration_operations::{OperationsCatalog, OperationsError};
 use heterarchy_orchestration_policy::organization_governance::is_model_excluded_in_set;
 use heterarchy_orchestration_sessions::{
     AgentProfileCatalog, AgentProfileId, AgentProfileLifecycleState, ExecutionPreference,
@@ -114,6 +115,23 @@ impl OrchestrationRuntime {
         workspace_id: WorkspaceId,
     ) -> Result<WorkspaceOrganizationRead, RuntimeError> {
         Ok(self.catalog()?.workspace_organization(workspace_id)?)
+    }
+
+    /// Single-snapshot Situation Board catalog read for `workspace_id`.
+    ///
+    /// # Errors
+    /// Infrastructure, corruption, or active-item bound failures.
+    pub fn workspace_situation_board(
+        &self,
+        workspace_id: WorkspaceId,
+        now_ms: TimestampMillis,
+    ) -> Result<WorkspaceSituationBoardRead, RuntimeError> {
+        self.catalog()?
+            .read_workspace_situation_board(workspace_id, now_ms)
+            .map_err(|error| match error {
+                error @ OperationsError::Bounds(_) => RuntimeError::persistence(error),
+                other => RuntimeError::from(other),
+            })
     }
 
     /// Archive an idle native Organization.

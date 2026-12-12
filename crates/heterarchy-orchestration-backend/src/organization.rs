@@ -7,6 +7,7 @@
 mod governance;
 mod mission;
 mod projection;
+mod situation_board;
 
 use std::borrow::Cow;
 
@@ -72,6 +73,7 @@ pub(crate) fn routes() -> Router<BackendState> {
         )
         .merge(mission::routes())
         .merge(governance::routes())
+        .merge(situation_board::routes())
 }
 
 /// Status, code and message of one Organization domain rejection. Only

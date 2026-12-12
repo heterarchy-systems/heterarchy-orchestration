@@ -68,6 +68,7 @@ use crate::pg_db::Transaction;
 use crate::{OperationsCatalog, OperationsError};
 
 pub(crate) use authority::{ensure_team_read_scope, is_registered_organization};
+pub(crate) use registry::load_active_workspace_organization;
 pub(crate) use staffing::EXISTS_ORGANIZATION_STAFFING_SQL;
 pub use staffing::{
     BindDagRunOrganizationStaffingCommand, DagRunOrganizationStaffingRecord, DagRunTeamRef,
