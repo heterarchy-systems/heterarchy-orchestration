@@ -37,6 +37,9 @@ pub(super) fn map_dag_run_error<T>(error: DagRunError) -> Result<DagRunReply<T>,
             (StatusCode::CONFLICT, "SYBIL_LINEAGE_VIOLATION")
         }
         DagRunError::VerifierMustInherit => (StatusCode::CONFLICT, "VERIFIER_MUST_INHERIT"),
+        DagRunError::ReadOnlyRoleMustInherit { .. } => {
+            (StatusCode::CONFLICT, "READ_ONLY_ROLE_MUST_INHERIT")
+        }
         DagRunError::SpawnDepthExceeded { .. } => (StatusCode::CONFLICT, "SPAWN_DEPTH_EXCEEDED"),
         DagRunError::MaxMembersExceeded { .. } => (StatusCode::CONFLICT, "MAX_MEMBERS_EXCEEDED"),
         DagRunError::ExcludedModelForbidden { .. } => {

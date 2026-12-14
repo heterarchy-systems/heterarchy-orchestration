@@ -284,7 +284,11 @@ pub(in crate::execution_supervisor) fn validate_worktree_dir_with_forbidden(
             path.to_path_buf(),
         ));
     }
-    if path_or_ancestor_reaches_forbidden_root(path, forbidden_segments) {
+    let is_canonical_isolated_ssd_worktree =
+        heterarchy_orchestration_operations::is_canonical_ssd_worker_worktree_path(path);
+    if !is_canonical_isolated_ssd_worktree
+        && path_or_ancestor_reaches_forbidden_root(path, forbidden_segments)
+    {
         return Err(ExecutionSupervisorError::ForbiddenSsdBuildWorktree(
             path.to_path_buf(),
         ));
@@ -300,7 +304,9 @@ pub(in crate::execution_supervisor) fn validate_worktree_dir_with_forbidden(
         ));
     }
     let canonical = fs::canonicalize(path)?;
-    if has_forbidden_root_components(&canonical, forbidden_segments) {
+    if !heterarchy_orchestration_operations::is_canonical_ssd_worker_worktree_path(&canonical)
+        && has_forbidden_root_components(&canonical, forbidden_segments)
+    {
         return Err(ExecutionSupervisorError::ForbiddenSsdBuildWorktree(
             path.to_path_buf(),
         ));

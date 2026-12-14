@@ -2515,12 +2515,17 @@ impl DiscussionStore {
         if exists.is_none() {
             return Ok(None);
         }
+        let dag_blueprint_json = resp
+            .dag_blueprint
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
         tx.execute(
             r"
             INSERT INTO discussion_plan_history (
                 session_id, plan_id, plan_title, plan_prompt, recommended_mode,
-                moderator_model, cited_paths_json, generated_at_ms, launches_json
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '[]')
+                moderator_model, cited_paths_json, generated_at_ms, launches_json, dag_blueprint_json
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '[]', ?9)
             ",
             params![
                 &resp.session_id,
@@ -2531,6 +2536,7 @@ impl DiscussionStore {
                 &resp.moderator_model,
                 serde_json::to_string(&resp.cited_paths)?,
                 resp.generated_at_ms,
+                dag_blueprint_json,
             ],
         )?;
         tx.execute(
@@ -2557,6 +2563,67 @@ impl DiscussionStore {
             .ok_or(DiscussionStoreError::CorruptDatabase)?;
         tx.commit()?;
         Ok(Some(record))
+    }
+
+    /// Rehydrate one persisted [`DiscussionPlanHandoffResponse`] including its typed `dagBlueprint`.
+    #[cfg(test)]
+    pub(crate) fn load_plan_handoff_response(
+        &self,
+        session_id: &str,
+        plan_id: &str,
+    ) -> Result<Option<DiscussionPlanHandoffResponse>, DiscussionStoreError> {
+        struct StoredPlanHandoffRow {
+            plan_title: String,
+            plan_prompt: String,
+            recommended_mode: String,
+            moderator_model: String,
+            cited_json: String,
+            blueprint_json: Option<String>,
+            generated_at_ms: i64,
+        }
+        let row: Option<StoredPlanHandoffRow> = self
+            .conn
+            .query_row(
+                r"
+                SELECT plan_title, plan_prompt, recommended_mode, moderator_model,
+                       cited_paths_json, dag_blueprint_json, generated_at_ms
+                FROM discussion_plan_history
+                WHERE session_id = ?1 AND plan_id = ?2
+                ",
+                params![session_id, plan_id],
+                |r| {
+                    Ok(StoredPlanHandoffRow {
+                        plan_title: r.get(0)?,
+                        plan_prompt: r.get(1)?,
+                        recommended_mode: r.get(2)?,
+                        moderator_model: r.get(3)?,
+                        cited_json: r.get(4)?,
+                        blueprint_json: r.get(5)?,
+                        generated_at_ms: r.get(6)?,
+                    })
+                },
+            )
+            .optional()?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let cited_paths: Vec<String> = serde_json::from_str(&row.cited_json)?;
+        let dag_blueprint = row
+            .blueprint_json
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()?;
+        Ok(Some(DiscussionPlanHandoffResponse {
+            plan_id: Some(plan_id.to_owned()),
+            session_id: session_id.to_owned(),
+            moderator_model: row.moderator_model,
+            plan_title: row.plan_title,
+            plan_prompt: row.plan_prompt,
+            recommended_mode: row.recommended_mode,
+            cited_paths,
+            dag_blueprint,
+            generated_at_ms: row.generated_at_ms,
+        }))
     }
 
     pub(crate) fn submit_intervention<F>(

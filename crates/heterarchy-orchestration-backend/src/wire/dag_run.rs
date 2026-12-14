@@ -32,6 +32,7 @@ use crate::wire::autonomy_loop::{
 use crate::{ApiError, RuntimeError, canonical_uuid};
 
 mod autonomous;
+mod convergence;
 mod dispatch;
 mod forge_bridge;
 
@@ -40,6 +41,10 @@ pub use autonomous::{
     DagRunDriverControlResponse, LaunchAcceptanceCriterionWire, LaunchAutonomousDagRunRequest,
     LaunchAutonomousDagRunResponse, LaunchDagRunAgentSlotWire, PauseAutonomousDagRunRequest,
     ResumeAutonomousDagRunRequest,
+};
+pub use convergence::{
+    ConvergenceLoopSpecWire, ConvergenceRoundRecordWire, DagRunConvergenceProjectionResponse,
+    EdgeDispatchedPromptReceiptWire, HandoffAcceptanceCriterionWire, StructuredHandoffPacketWire,
 };
 pub use dispatch::{
     CommittedExecutionSnapshotWire, DispatchDagRunTurnRequest, DispatchDagRunTurnResponse,
@@ -962,6 +967,9 @@ pub(crate) fn parse_dag_run_role_kind(raw: &str) -> Result<DagRunRoleKind, ApiEr
         "helper" | "HELPER" => Ok(DagRunRoleKind::Helper),
         "verifier" | "VERIFIER" => Ok(DagRunRoleKind::Verifier),
         "monitor" | "MONITOR" => Ok(DagRunRoleKind::Monitor),
+        "researcher" | "RESEARCHER" => Ok(DagRunRoleKind::Researcher),
+        "reviewer" | "REVIEWER" => Ok(DagRunRoleKind::Reviewer),
+        "synthesizer" | "SYNTHESIZER" => Ok(DagRunRoleKind::Synthesizer),
         _ => Err(ApiError::Runtime(RuntimeError::InvalidInput)),
     }
 }

@@ -87,12 +87,30 @@ pub(super) fn map_coordinator_bridge_error<T>(
 /// 3. Run `DagRunRuntimeDispatcher` with a clean-exit hook that captures the member's
 ///    Forge Git snapshot (`dag_run_member_capture`) into `last_output_commit_oid` /
 ///    `last_output_tree_blake3`.
-#[allow(clippy::too_many_lines)]
 pub(crate) async fn dispatch_turn_with_forge_session_raw(
+    state: &BackendState,
+    principal: AuthenticatedPrincipal,
+    dispatch_request: DagRunDispatchTurnRequest,
+    session_id: Uuid,
+) -> Result<Result<DagRunDispatchedTurnOutcome, DagRunReply<DispatchDagRunTurnResponse>>, ApiError>
+{
+    dispatch_turn_with_forge_session_raw_with_failover(
+        state,
+        principal,
+        dispatch_request,
+        session_id,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) async fn dispatch_turn_with_forge_session_raw_with_failover(
     state: &BackendState,
     principal: AuthenticatedPrincipal,
     mut dispatch_request: DagRunDispatchTurnRequest,
     session_id: Uuid,
+    auto_failover: Option<heterarchy_orchestration_runtime::AutoFailoverPolicy>,
 ) -> Result<Result<DagRunDispatchedTurnOutcome, DagRunReply<DispatchDagRunTurnResponse>>, ApiError>
 {
     let workspace_id = dispatch_request.workspace_id;
@@ -187,9 +205,10 @@ pub(crate) async fn dispatch_turn_with_forge_session_raw(
 
     let slots = Arc::clone(&state.forge_query_slots);
     let dispatched = state
-        .run_dag_run_dispatch_with_clean_exit_hook(
+        .run_dag_run_dispatch_with_options(
             principal,
             dispatch_request,
+            auto_failover,
             move |req, _snapshot| {
                 let authority = authority.clone();
                 let slots = slots;

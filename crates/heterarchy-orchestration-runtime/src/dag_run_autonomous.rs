@@ -26,13 +26,17 @@ pub use event_and_assessment::{
 };
 pub use model_catalog::{
     BUNDLED_MODEL_CATALOG_TOML, BenchmarkModelSpec, CatalogSource,
-    DEFAULT_RELATIVE_MODEL_CATALOG_PATH, DagRunProfileSlotSpec, DiscussionSeatDefaults, FileKey,
-    MAX_MODEL_CATALOG_BYTES, MAX_MODEL_CATALOG_HTTP_ERROR_BYTES, MODEL_CATALOG_PATH_ENV,
-    MODEL_CATALOG_SCHEMA_VERSION, ModelAffinityRole, ModelCatalog, ModelCatalogError,
-    ModelCatalogRefreshFailure, ModelCatalogStore, ModelRecommendedEffects, ModelRoleAffinity,
-    PickBestAllowedModelParams, RecruitedMemberRole, ResolveRecruitedMemberModelParams,
-    ResolvedDagRunProfile, ResolvedRecruitedModel, SUPPORTED_RUNNER_EFFORTS, active_model_catalog,
-    canonicalize_benchmark_model_id, canonicalize_benchmark_model_id_in, default_benchmark_model,
+    DEFAULT_MAX_AUTO_SWITCHES_PER_TURN, DEFAULT_MAX_SWITCH_COOLDOWN_SECONDS,
+    DEFAULT_RELATIVE_MODEL_CATALOG_PATH, DEFAULT_SWITCH_COOLDOWN_SECONDS, DagRunProfileSlotSpec,
+    DiscussionSeatDefaults, FileKey, MAX_ALLOWED_AUTO_SWITCHES_PER_TURN,
+    MAX_ALLOWED_SWITCH_COOLDOWN_SECONDS, MAX_MODEL_CATALOG_BYTES,
+    MAX_MODEL_CATALOG_HTTP_ERROR_BYTES, MODEL_CATALOG_PATH_ENV, MODEL_CATALOG_SCHEMA_VERSION,
+    ModelAffinityRole, ModelCatalog, ModelCatalogError, ModelCatalogRefreshFailure,
+    ModelCatalogStore, ModelRecommendedEffects, ModelRoleAffinity, PickBestAllowedModelParams,
+    RecruitedMemberRole, ResolveRecruitedMemberModelParams, ResolvedDagRunProfile,
+    ResolvedRecruitedModel, SUPPORTED_RUNNER_EFFORTS, TaskLaneKind, TaskLaneRoleOverrides,
+    TaskLaneRoutingSpec, active_model_catalog, canonicalize_benchmark_model_id,
+    canonicalize_benchmark_model_id_in, collect_fallback_chain_specs_in, default_benchmark_model,
     default_benchmark_model_in, detect_available_cli_providers, disabled_cli_provider_model_ids,
     find_benchmark_model, find_benchmark_model_in, init_process_model_catalog,
     is_coordinator_model_monoculture, is_coordinator_model_monoculture_in,
@@ -43,7 +47,8 @@ pub use model_catalog::{
     pick_best_allowed_model_for_role, pick_best_allowed_model_for_role_in,
     process_model_catalog_is_file_backed, refresh_model_catalog_blocking, resolve_catalog_source,
     resolve_or_create_dag_run_profiles, resolve_recruited_member_model,
-    resolve_recruited_member_model_in, select_diverse_role_specialist,
+    resolve_recruited_member_model_in, resolve_task_lane_model, resolve_task_lane_model_in,
+    select_diverse_role_specialist,
 };
 pub use output_extract::{
     extract_clean_dag_run_turn_output, extract_clean_response_from_cli_events,
@@ -126,6 +131,7 @@ mod tests {
             available_providers: &available,
             existing_roster_names: &["coordinator".to_owned()],
             allow_fallback: true,
+            task_lane: None,
         });
         assert_eq!(plan.clean_summary, "Plan summary.");
         assert_eq!(plan.members.len(), 3);
@@ -135,6 +141,70 @@ mod tests {
         assert!(plan.members[0].brief.contains("shared.rs"));
         assert!(!plan.members[1].brief.contains("shared.rs"));
         assert!(plan.members[1].brief.contains("b.rs"));
+    }
+
+    #[test]
+    fn task_lane_routing_selects_lane_specialist_models_and_effects_respecting_exclusions() {
+        let available = BTreeSet::from([CliEngine::Codex, CliEngine::Agy, CliEngine::Claude]);
+        let lane_plan = plan_autonomous_recruitment(&PlanAutonomousRecruitmentParams {
+            coordinator_response: r#"Lane plan summary.
+```dag-recruit
+{
+  "members": [
+    { "rosterName": "researcher-1", "role": "researcher", "model": "", "effect": "", "brief": "Map UI state." },
+    { "rosterName": "worker-1", "role": "worker", "model": "", "effect": "", "brief": "OWNED_FILES: `src/view.tsx`\nBuild UI." },
+    { "rosterName": "reviewer-1", "role": "reviewer", "model": "", "effect": "", "brief": "Audit UI diff." },
+    { "rosterName": "verifier-1", "role": "verifier", "model": "", "effect": "", "brief": "Verify UI checks." },
+    { "rosterName": "synthesizer-1", "role": "synthesizer", "model": "", "effect": "", "brief": "Package UI notes." }
+  ]
+}
+```"#,
+            original_prompt: "Build UI studio",
+            max_members: 8,
+            excluded_models: &[],
+            coordinator_model_id: "gpt-6.2-astra",
+            coordinator_provider: CliEngine::Codex,
+            coordinator_effect: "high",
+            available_providers: &available,
+            existing_roster_names: &["coordinator".to_owned()],
+            allow_fallback: true,
+            task_lane: Some(TaskLaneKind::VisualUi),
+        });
+        assert_eq!(lane_plan.members.len(), 5);
+        assert_eq!(lane_plan.members[0].role, RecruitedMemberRole::Researcher);
+        assert_eq!(lane_plan.members[0].model_id, "gemini-4-carbon");
+        assert_eq!(lane_plan.members[0].effect, "high");
+        assert_eq!(lane_plan.members[1].role, RecruitedMemberRole::Worker);
+        assert_eq!(lane_plan.members[1].model_id, "claude-sonnet-5-5");
+        assert_eq!(lane_plan.members[1].effect, "high");
+        assert_eq!(lane_plan.members[2].role, RecruitedMemberRole::Reviewer);
+        assert_eq!(lane_plan.members[2].model_id, "claude-opus-5-5");
+        assert_eq!(lane_plan.members[2].effect, "high");
+        assert_eq!(lane_plan.members[3].role, RecruitedMemberRole::Synthesizer);
+        assert_eq!(lane_plan.members[3].model_id, "claude-sonnet-5-5");
+        assert_eq!(lane_plan.members[3].effect, "high");
+        assert!(!lane_plan.members[3].allow_subagents);
+        assert_eq!(lane_plan.members[4].role, RecruitedMemberRole::Verifier);
+        assert_eq!(lane_plan.members[4].model_id, "gpt-6.1-sol");
+        assert_eq!(lane_plan.members[4].effect, "xhigh");
+
+        // Excluding lane worker primary model falls back cleanly along lane fallback chain.
+        let excluded_plan = plan_autonomous_recruitment(&PlanAutonomousRecruitmentParams {
+            coordinator_response: "### @worker-1\nUpdate `src/view.tsx`",
+            original_prompt: "Build UI studio",
+            max_members: 4,
+            excluded_models: &["claude-sonnet-5-5".to_owned()],
+            coordinator_model_id: "gemini-4-neon",
+            coordinator_provider: CliEngine::Agy,
+            coordinator_effect: "high",
+            available_providers: &available,
+            existing_roster_names: &["coordinator".to_owned()],
+            allow_fallback: true,
+            task_lane: Some(TaskLaneKind::VisualUi),
+        });
+        assert_eq!(excluded_plan.members.len(), 2);
+        assert_eq!(excluded_plan.members[0].model_id, "gemini-4-neon");
+        assert_eq!(excluded_plan.members[1].model_id, "gpt-6.1-sol");
     }
 
     #[test]
@@ -151,6 +221,7 @@ mod tests {
             available_providers: &available,
             existing_roster_names: &["coordinator".to_owned()],
             allow_fallback: true,
+            task_lane: None,
         });
         assert!(readonly.members.is_empty());
         assert!(!readonly.used_fallback);
@@ -166,6 +237,7 @@ mod tests {
             available_providers: &available,
             existing_roster_names: &["coordinator".to_owned()],
             allow_fallback: true,
+            task_lane: None,
         });
         assert!(fallback.used_fallback);
         assert_eq!(fallback.members.len(), 3);

@@ -10,6 +10,9 @@ use uuid::Uuid;
 
 use crate::discussion_harness::DiscussionTurnTimeouts;
 
+use super::blueprint::{
+    DagBlueprintHandoffWire, synthesize_fallback_dag_blueprint, validate_dag_blueprint,
+};
 use super::engine::{DiscussionError, ensure_provider_enabled};
 use super::prompt::{
     build_adr_draft_prompt, build_compaction_prompt, build_plan_handoff_prompt,
@@ -80,6 +83,13 @@ pub(super) fn build_plan_handoff_response(
     } else {
         parsed_cited
     };
+    let dag_blueprint = Some(parse_or_synthesize_dag_blueprint(
+        reply,
+        session,
+        &plan_title,
+        &plan_prompt,
+        &final_cited,
+    ));
 
     DiscussionPlanHandoffResponse {
         plan_id: None,
@@ -89,7 +99,65 @@ pub(super) fn build_plan_handoff_response(
         plan_prompt,
         recommended_mode,
         cited_paths: final_cited,
+        dag_blueprint,
         generated_at_ms: current_millis(),
+    }
+}
+
+fn extract_blueprint_map(reply: &str) -> Option<serde_json::Map<String, Value>> {
+    for keys in [
+        &["planPrompt", "planTitle"][..],
+        &["plan_prompt", "plan_title"][..],
+        &["slices", "recommendedRoster"][..],
+    ] {
+        let Some(candidate) = extract_json_object_with_keys(reply, keys) else {
+            continue;
+        };
+        let Some(obj) = candidate.as_object() else {
+            continue;
+        };
+        if let Some(raw_blueprint) = obj.get("dagBlueprint").or_else(|| obj.get("dag_blueprint")) {
+            return raw_blueprint.as_object().cloned();
+        }
+        if obj.contains_key("slices") {
+            return Some(obj.clone());
+        }
+    }
+    None
+}
+
+fn parse_or_synthesize_dag_blueprint(
+    reply: &str,
+    session: &DiscussionSessionResponse,
+    plan_title: &str,
+    plan_prompt: &str,
+    cited_paths: &[String],
+) -> DagBlueprintHandoffWire {
+    let fallback =
+        synthesize_fallback_dag_blueprint(session, plan_title, plan_prompt, cited_paths, None);
+    let Some(mut blueprint_obj) = extract_blueprint_map(reply) else {
+        return fallback;
+    };
+    let missing_roster = match blueprint_obj.get("recommendedRoster") {
+        None | Some(Value::Null) => true,
+        Some(Value::Array(items)) => items.is_empty(),
+        _ => false,
+    };
+    if missing_roster
+        && !blueprint_obj.contains_key("recommended_roster")
+        && let Ok(roster_val) = serde_json::to_value(&fallback.recommended_roster)
+    {
+        blueprint_obj.insert("recommendedRoster".to_owned(), roster_val);
+    }
+    let Ok(parsed) =
+        serde_json::from_value::<DagBlueprintHandoffWire>(Value::Object(blueprint_obj))
+    else {
+        return fallback;
+    };
+    if validate_dag_blueprint(&parsed).is_ok() {
+        parsed
+    } else {
+        fallback
     }
 }
 

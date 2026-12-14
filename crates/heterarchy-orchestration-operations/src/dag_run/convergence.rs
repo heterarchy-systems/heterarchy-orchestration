@@ -307,7 +307,11 @@ fn is_readonly_coordinator_only_baseline_settlement(
         && members.iter().all(|member| {
             matches!(
                 member.role_kind(),
-                DagRunRoleKind::Coordinator | DagRunRoleKind::Monitor
+                DagRunRoleKind::Coordinator
+                    | DagRunRoleKind::Monitor
+                    | DagRunRoleKind::Researcher
+                    | DagRunRoleKind::Reviewer
+                    | DagRunRoleKind::Synthesizer
             )
         }))
 }

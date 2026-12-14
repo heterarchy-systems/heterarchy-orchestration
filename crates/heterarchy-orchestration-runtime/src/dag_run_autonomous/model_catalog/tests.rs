@@ -81,7 +81,15 @@ verifier = "deep"
 fn bundled_models_toml_parses_and_derives_multi_effect_bases() -> TestResult {
     let catalog = parse_and_validate_model_catalog(BUNDLED_MODEL_CATALOG_TOML)?;
     assert_eq!(catalog.schema_version, MODEL_CATALOG_SCHEMA_VERSION);
-    assert_eq!(catalog.catalog_version, "2026.12.2");
+    assert_eq!(catalog.catalog_version, "2026.12.3");
+    for model in &catalog.models {
+        assert_eq!(
+            model.effects.iter().any(|effect| effect == "max"),
+            model.provider == CliEngine::Claude,
+            "{} exposes the wrong Max policy",
+            model.id
+        );
+    }
     assert_eq!(catalog.default_model_id, "gpt-6.2-astra");
     assert_eq!(
         catalog.default_discussion_assistant_model_id,
@@ -304,4 +312,197 @@ fn rejects_symlink_and_fifo_catalog_paths_without_blocking_and_preserves_lkg() -
     assert!(store.refresh_blocking().is_err());
     assert_eq!(store.active().catalog_version, initial.catalog_version);
     Ok(())
+}
+
+#[test]
+fn six_role_affinities_task_lanes_and_fallback_chain_validation_contracts() -> TestResult {
+    let catalog = parse_and_validate_model_catalog(BUNDLED_MODEL_CATALOG_TOML)?;
+    assert_eq!(catalog.default_switch_cooldown_seconds, 120);
+    assert_eq!(catalog.max_switch_cooldown_seconds, 900);
+    assert_eq!(catalog.max_auto_switches_per_turn, 3);
+
+    // Every bundled model exposes 6-role affinities/effects and valid acyclic fallback targets.
+    for model in &catalog.models {
+        for role in [
+            ModelAffinityRole::Coordinator,
+            ModelAffinityRole::LeaderCandidate,
+            ModelAffinityRole::Worker,
+            ModelAffinityRole::Verifier,
+            ModelAffinityRole::Researcher,
+            ModelAffinityRole::Reviewer,
+            ModelAffinityRole::Synthesizer,
+        ] {
+            assert!(model.role_affinity.score(role) <= 100);
+            let rec = model.recommended_effects.for_role(role);
+            assert!(
+                model.effects.iter().any(|effect| effect == rec),
+                "{} recommended effect {rec} for {role:?} missing from effects",
+                model.id
+            );
+        }
+        for fallback in &model.fallback_chain {
+            assert!(
+                catalog
+                    .models
+                    .iter()
+                    .any(|candidate| candidate.id == *fallback),
+                "{} references unknown fallback {fallback}",
+                model.id
+            );
+        }
+    }
+
+    // All 5 canonical task lanes resolve cleanly and obey governance exclusion + provider failover.
+    let all_providers = BTreeSet::from([CliEngine::Codex, CliEngine::Agy, CliEngine::Claude]);
+    for lane in [
+        TaskLaneKind::DeepArchitecture,
+        TaskLaneKind::VisualUi,
+        TaskLaneKind::QuickFix,
+        TaskLaneKind::SecurityAudit,
+        TaskLaneKind::ResearchSynthesis,
+    ] {
+        assert!(
+            catalog.lanes.contains_key(lane.as_str()),
+            "bundled catalog missing lane {lane:?}"
+        );
+        let empty_excluded: &[&str] = &[];
+        let picked = resolve_task_lane_model_in(
+            &catalog,
+            lane,
+            ModelAffinityRole::Worker,
+            empty_excluded,
+            &all_providers,
+        )
+        .ok_or_else(|| format!("lane {lane:?} failed to resolve worker model"))?;
+        assert!(all_providers.contains(&picked.provider));
+
+        // Excluding the primary resolved model forces failover to another non-excluded model.
+        let excluded = vec![picked.model_id.clone()];
+        let fallback_pick = resolve_task_lane_model_in(
+            &catalog,
+            lane,
+            ModelAffinityRole::Worker,
+            &excluded,
+            &all_providers,
+        )
+        .ok_or_else(|| format!("lane {lane:?} failed to fail over when primary excluded"))?;
+        assert_ne!(fallback_pick.model_id, picked.model_id);
+    }
+
+    // Minimal TOML fixtures omitting researcher/reviewer/synthesizer derive deterministic defaults.
+    let minimal =
+        parse_and_validate_model_catalog(&fixture_with_extra_model(&catalog.catalog_version))?;
+    let extra = minimal
+        .models
+        .iter()
+        .find(|model| model.id == "gemini-5-xenon")
+        .ok_or("extra model missing")?;
+    assert_eq!(extra.role_affinity.researcher, 92_u8.midpoint(100));
+    assert_eq!(extra.role_affinity.reviewer, 100);
+    assert_eq!(extra.role_affinity.synthesizer, 92);
+    assert_eq!(extra.recommended_effects.researcher, "high");
+    assert_eq!(extra.recommended_effects.reviewer, "deep");
+    assert_eq!(extra.recommended_effects.synthesizer, "high");
+    Ok(())
+}
+
+#[test]
+fn fallback_chain_validation_rejects_unknown_models_self_loops_and_cycles() {
+    // S1 fail-closed validation rejects unknown fallback models, self-loops, 2-cycles, and 3-cycles.
+    let unknown_fallback = BUNDLED_MODEL_CATALOG_TOML.replacen(
+        "fallback_chain = [",
+        "fallback_chain = [\"nonexistent-fallback\", ",
+        1,
+    );
+    assert!(
+        parse_and_validate_model_catalog(&unknown_fallback).is_err(),
+        "unknown model in fallback_chain must fail closed"
+    );
+
+    let self_loop = BUNDLED_MODEL_CATALOG_TOML.replacen(
+        "fallback_chain = [",
+        "fallback_chain = [\"gpt-6.2-sol\", ",
+        1,
+    );
+    assert!(
+        parse_and_validate_model_catalog(&self_loop).is_err(),
+        "self-referential fallback_chain must fail closed"
+    );
+
+    let two_cycle_toml = r#"
+schema_version = 1
+catalog_version = "cycle-test"
+default_model_id = "model-a"
+default_discussion_assistant_model_id = "model-a"
+discussion_assistant_model_ids = ["model-a"]
+
+[discussion_seat_defaults]
+a = "model-a"
+moderator = "model-a"
+b = "model-b"
+
+[effects.high]
+title = "High"
+runner_effort = "high"
+
+[[models]]
+id = "model-a"
+provider = "codex"
+display_name = "Model A"
+supports_fast_mode = false
+strength_label = "A"
+effects = ["high"]
+default_effect = "high"
+fallback_chain = ["model-b"]
+
+[models.role_affinity]
+coordinator = 90
+leader_candidate = 90
+worker = 90
+verifier = 90
+
+[models.recommended_effects]
+coordinator = "high"
+leader_candidate = "high"
+worker = "high"
+verifier = "high"
+
+[[models]]
+id = "model-b"
+provider = "agy"
+display_name = "Model B"
+supports_fast_mode = false
+strength_label = "B"
+effects = ["high"]
+default_effect = "high"
+fallback_chain = ["model-a"]
+
+[models.role_affinity]
+coordinator = 85
+leader_candidate = 85
+worker = 85
+verifier = 85
+
+[models.recommended_effects]
+coordinator = "high"
+leader_candidate = "high"
+worker = "high"
+verifier = "high"
+"#;
+    assert!(
+        parse_and_validate_model_catalog(two_cycle_toml).is_err(),
+        "2-node fallback_chain cycle must fail closed"
+    );
+
+    let three_cycle_toml = format!(
+        "{}\n[[models]]\nid = \"model-c\"\nprovider = \"claude\"\ndisplay_name = \"Model C\"\nsupports_fast_mode = false\nstrength_label = \"C\"\neffects = [\"high\"]\ndefault_effect = \"high\"\nfallback_chain = [\"model-a\"]\n\n[models.role_affinity]\ncoordinator = 80\nleader_candidate = 80\nworker = 80\nverifier = 80\n\n[models.recommended_effects]\ncoordinator = \"high\"\nleader_candidate = \"high\"\nworker = \"high\"\nverifier = \"high\"\n",
+        two_cycle_toml.replace(
+            "fallback_chain = [\"model-a\"]",
+            "fallback_chain = [\"model-c\"]"
+        )
+    );
+    assert!(
+        parse_and_validate_model_catalog(&three_cycle_toml).is_err(),
+        "3-node fallback_chain cycle must fail closed"
+    );
 }

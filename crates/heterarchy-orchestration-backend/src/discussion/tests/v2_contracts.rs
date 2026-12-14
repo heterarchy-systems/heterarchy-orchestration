@@ -1537,7 +1537,7 @@ async fn plan_handoff_stream_emits_started_live_event_done_and_preserves_sync_co
 
     assert_plan_handoff_sse_sequence(addr, &token, sid).await?;
 
-    // Existing synchronous POST /plan-handoff keeps exact 8-field shape (including persisted planId).
+    // Existing synchronous POST /plan-handoff keeps backward-compatible planPrompt + typed G1 dagBlueprint.
     let (sync_status, sync_body) = http_json(
         addr,
         "POST",
@@ -1547,7 +1547,8 @@ async fn plan_handoff_stream_emits_started_live_event_done_and_preserves_sync_co
     )
     .await?;
     assert_eq!(sync_status, StatusCode::OK);
-    assert_eq!(sync_body.as_object().map(serde_json::Map::len), Some(8));
+    assert_eq!(sync_body.as_object().map(serde_json::Map::len), Some(9));
+    assert!(sync_body["dagBlueprint"].is_object());
     assert!(
         sync_body["planId"]
             .as_str()
@@ -1605,7 +1606,13 @@ async fn assert_plan_handoff_sse_sequence(
     assert_eq!(live["event"]["reasoningSummary"], "추론 요약");
 
     let done = &frames[2].1;
-    assert_eq!(done.as_object().map(serde_json::Map::len), Some(8));
+    assert_eq!(done.as_object().map(serde_json::Map::len), Some(9));
+    assert!(done["dagBlueprint"]["slices"].is_array());
+    assert!(
+        done["dagBlueprint"]["recommendedRoster"]
+            .as_array()
+            .is_some_and(|r| r.len() >= 6)
+    );
     assert!(done["planId"].as_str().is_some_and(|id| !id.is_empty()));
     assert_eq!(done["sessionId"], sid);
     assert_eq!(done["moderatorModel"], "gpt-6.2-astra");

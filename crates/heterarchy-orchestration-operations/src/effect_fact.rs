@@ -1,6 +1,7 @@
 //! Durable consumer cursor and read-only projection for Forge-owned effect facts.
 mod dag_settlement;
 mod input_validation;
+mod memory_admission;
 
 pub use dag_settlement::{
     DagSettledFact, DagSettledProjectionRow, DagSettlementGovernanceLink, NodeLifecycleAuthority,
@@ -8,6 +9,11 @@ pub use dag_settlement::{
 };
 pub(crate) use dag_settlement::{
     create_schema as create_dag_settlement_schema, schema_objects as dag_settlement_schema_objects,
+};
+pub use memory_admission::{
+    MAX_CANDIDATES_PER_SETTLEMENT, MemoryAdmissionDisposition, MemoryAdmissionValidationError,
+    MemorySettlementProvenance, SettlementMemoryAdmissionBatch, SettlementMemoryAdmissionCandidate,
+    is_valid_candidate_slug, validate_vault_relative_target_path,
 };
 
 use crate::pg_db::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};

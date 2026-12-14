@@ -327,3 +327,83 @@ async fn failed_organization_bind_aborts_the_run_and_no_replay_answers_success()
     std::fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[test]
+fn manual_agent_slots_reject_write_files_for_read_only_six_roles_and_disable_synthesizer_subagents()
+-> TestResult {
+    let catalog = active_model_catalog();
+    let resolver = CliExecutableResolver::new()
+        .with_codex_binary("/usr/local/bin/codex")
+        .with_agy_binary("/usr/local/bin/agy")
+        .with_claude_binary("/usr/local/bin/claude");
+
+    for role in ["RESEARCHER", "REVIEWER", "SYNTHESIZER"] {
+        let slot: LaunchDagRunAgentSlotWire = serde_json::from_value(json!({
+            "role": role,
+            "provider": "codex",
+            "modelId": "gpt-6.2-astra",
+            "effect": "high",
+            "objective": "Audit architecture",
+            "allowSubagents": true,
+            "writeFiles": ["src/lib.rs"]
+        }))?;
+        let outcome = api(parse_manual_agent_slots(&catalog, &resolver, &[slot], &[]))?;
+        let Err(reply) = outcome else {
+            return Err(format!("expected {role} with writeFiles to be rejected").into());
+        };
+        expect_rejected(
+            reply,
+            StatusCode::CONFLICT,
+            "READ_ONLY_ROLE_WRITE_FORBIDDEN",
+        )?;
+    }
+
+    // Valid read-only slots without writeFiles succeed, with Synthesizer forcing allow_subagents = false.
+    let valid_slots: Vec<LaunchDagRunAgentSlotWire> = serde_json::from_value(json!([
+        {
+            "role": "RESEARCHER",
+            "provider": "agy",
+            "modelId": "gemini-4-neon",
+            "effect": "high",
+            "objective": "Gather evidence",
+            "allowSubagents": true
+        },
+        {
+            "role": "REVIEWER",
+            "provider": "codex",
+            "modelId": "gpt-6.2-sol",
+            "effect": "xhigh",
+            "objective": "Audit diff digest",
+            "allowSubagents": true
+        },
+        {
+            "role": "SYNTHESIZER",
+            "provider": "claude",
+            "modelId": "claude-opus-5-5",
+            "effect": "high",
+            "objective": "Package final summary",
+            "allowSubagents": true
+        }
+    ]))?;
+    let Ok((_, parsed)) = api(parse_manual_agent_slots(
+        &catalog,
+        &resolver,
+        &valid_slots,
+        &[],
+    ))?
+    else {
+        return Err("expected valid read-only 6-role slots to succeed".into());
+    };
+    assert_eq!(parsed.len(), 3);
+    assert_eq!(parsed[0].role_kind, DagRunRoleKind::Researcher);
+    assert!(parsed[0].allow_subagents);
+    assert!(parsed[0].write_files.is_empty());
+    assert_eq!(parsed[1].role_kind, DagRunRoleKind::Reviewer);
+    assert!(parsed[1].allow_subagents);
+    assert_eq!(parsed[2].role_kind, DagRunRoleKind::Synthesizer);
+    assert!(
+        !parsed[2].allow_subagents,
+        "Synthesizer must force allow_subagents = false"
+    );
+    Ok(())
+}

@@ -331,7 +331,11 @@ fn load_credit_eligible_members(
 const fn credit_budget_for_role(role: DagRunRoleKind) -> Option<WorkCreditBudget> {
     match role {
         DagRunRoleKind::Worker | DagRunRoleKind::Helper => Some(WorkCreditBudget::Three),
-        DagRunRoleKind::Coordinator | DagRunRoleKind::Verifier => Some(WorkCreditBudget::One),
+        DagRunRoleKind::Coordinator
+        | DagRunRoleKind::Verifier
+        | DagRunRoleKind::Researcher
+        | DagRunRoleKind::Reviewer
+        | DagRunRoleKind::Synthesizer => Some(WorkCreditBudget::One),
         DagRunRoleKind::Monitor => None,
     }
 }

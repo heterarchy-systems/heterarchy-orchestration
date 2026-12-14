@@ -14,19 +14,21 @@ use std::sync::{Arc, Mutex};
 
 use heterarchy_contracts::{OrchestrationRunStatus, RuntimePolicy};
 use heterarchy_dag_engine::{
-    BatchPassVerdict, BatchVerificationPort, DagNodeSpec, DagPlan, DagPlanError,
-    DagRunLifecycleController, HandoffCommitPort, HandoffCommitReply, HandoffIntentKey,
-    HandoffIntentRecord, HumanReviewReason, InMemoryHandoffIntentJournal, NodeAttemptDecision,
-    NodeCandidate, ReplanTransitionOutcome, VerificationFailure, WriteConflictPolicy,
+    BatchPassVerdict, BatchVerificationPort, ConvergenceLoopController, ConvergenceRoundTransition,
+    DagNodeSpec, DagPlan, DagPlanError, DagRunLifecycleController, HandoffCommitPort,
+    HandoffCommitReply, HandoffIntentKey, HandoffIntentRecord, HumanReviewReason,
+    InMemoryHandoffIntentJournal, NodeAttemptDecision, NodeCandidate, ReplanTransitionOutcome,
+    ReviewerVerdictKind, VerificationFailure, VerifierOutcomeKind, WriteConflictPolicy,
     execute_handoff_intent, verify_wave_with_fallback,
 };
 use heterarchy_execution_substrate::QuiescenceTracker;
 use heterarchy_orchestration_operations::{DagRunCommitOid, DagRunRoleKind};
 use heterarchy_orchestration_runtime::dag_run_autonomous::{
     CoordinatorSynthesisDisposition, MISSING_DAG_RECRUIT_FOLLOWUP, PlanAutonomousRecruitmentParams,
-    classify_verifier_assessment, contains_no_recruitment_needed,
-    extract_coordinator_acceptance_directives, plan_autonomous_recruitment,
+    active_model_catalog, classify_verifier_assessment, contains_no_recruitment_needed,
+    extract_coordinator_acceptance_directives, plan_autonomous_recruitment_in,
 };
+use heterarchy_orchestration_runtime::dag_run_dispatcher::TurnHandoffDispatchHint;
 use thiserror::Error;
 use tokio::task::JoinSet;
 use uuid::Uuid;
@@ -36,11 +38,15 @@ use super::context::{
 };
 
 mod acceptance;
+mod convergence;
 
 pub(crate) use acceptance::BASELINE_EVENT_HEADER;
 use acceptance::{
     AcceptanceRoster, HandoffInputs, apply_coordinator_directives, capture_acceptance_baseline,
     finish_with_acceptance_gate,
+};
+use convergence::{
+    build_round_completion_envelope, compute_round_tree_and_diff_hex, run_reviewer_fast_fail_gate,
 };
 
 #[derive(Debug, Error)]
@@ -105,6 +111,7 @@ struct WaveVerifierState {
     defective_roster_names: BTreeSet<String>,
     failure_summary: String,
     verified_tree_blake3: [u8; 32],
+    verifier_outputs: Vec<String>,
 }
 
 struct DriverWaveVerificationPort {
@@ -113,6 +120,8 @@ struct DriverWaveVerificationPort {
     verifiers: Vec<DriverMemberSlot>,
     authors_by_node_id: BTreeMap<Uuid, DriverMemberSlot>,
     all_author_names: Vec<String>,
+    round_ordinal: u32,
+    candidate_tree_hint: Option<String>,
     state: Arc<Mutex<WaveVerifierState>>,
 }
 
@@ -138,6 +147,8 @@ impl DriverWaveVerificationPort {
             verifiers,
             authors_by_node_id,
             all_author_names,
+            round_ordinal: 1,
+            candidate_tree_hint: None,
             state: Arc::new(Mutex::new(WaveVerifierState {
                 verified_tree_blake3: baseline_tree_blake3,
                 ..WaveVerifierState::default()
@@ -145,10 +156,27 @@ impl DriverWaveVerificationPort {
         }
     }
 
+    fn with_convergence_context(
+        mut self,
+        round_ordinal: u32,
+        candidate_tree_hint: Option<String>,
+    ) -> Self {
+        self.round_ordinal = round_ordinal.max(1);
+        self.candidate_tree_hint = candidate_tree_hint;
+        self
+    }
+
     fn approved_verifiers(&self) -> Vec<ApprovedVerifierInput> {
         self.state
             .lock()
             .map(|guard| guard.approved_verifiers.clone())
+            .unwrap_or_default()
+    }
+
+    fn verifier_outputs(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .map(|guard| guard.verifier_outputs.clone())
             .unwrap_or_default()
     }
 }
@@ -176,6 +204,8 @@ impl BatchVerificationPort for DriverWaveVerificationPort {
         let verifiers = self.verifiers.clone();
         let authors_by_node_id = self.authors_by_node_id.clone();
         let all_author_names = self.all_author_names.clone();
+        let round_ordinal = self.round_ordinal;
+        let candidate_tree_hint = self.candidate_tree_hint.clone();
         let state = Arc::clone(&self.state);
         let candidates_owned = candidates.to_vec();
 
@@ -198,6 +228,8 @@ impl BatchVerificationPort for DriverWaveVerificationPort {
                     &authors_by_node_id,
                     &all_author_names,
                     &candidates_owned,
+                    round_ordinal,
+                    candidate_tree_hint.as_deref(),
                     &state,
                 )
                 .await;
@@ -235,6 +267,7 @@ impl BatchVerificationPort for DriverWaveVerificationPort {
     }
 }
 
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn evaluate_optimistic_wave_verifiers(
     ctx: &DagRunDriverContext,
     quiescence: &QuiescenceTracker,
@@ -242,20 +275,46 @@ async fn evaluate_optimistic_wave_verifiers(
     authors_by_node_id: &BTreeMap<Uuid, DriverMemberSlot>,
     all_author_names: &[String],
     candidates_owned: &[NodeCandidate],
+    round_ordinal: u32,
+    candidate_tree_hint: Option<&str>,
     state: &Arc<Mutex<WaveVerifierState>>,
 ) -> Result<BatchPassVerdict, DriverPortError> {
     let mut approved = Vec::new();
     let mut defective_names = BTreeSet::new();
     let mut defect_summaries = Vec::new();
+    let mut verifier_outputs = Vec::new();
 
     if !verifiers.is_empty() {
         let mut join_set = JoinSet::new();
         for verifier in verifiers {
             let ctx = ctx.clone();
             let quiescence = quiescence.clone();
+            let tree_hint = candidate_tree_hint.map(str::to_owned);
             join_set.spawn(async move {
                 let _guard = quiescence.track_in_flight_turn();
-                if !ctx.is_member_wake_queued(verifier.member_id).await {
+                ctx.set_next_turn_handoff_hint(
+                    verifier.member_id,
+                    TurnHandoffDispatchHint {
+                        round_ordinal,
+                        attempt_ordinal: 1,
+                        write_files: Vec::new(),
+                        rejection_feedback: Vec::new(),
+                    },
+                );
+                if let Some(hex) = tree_hint.as_deref() {
+                    let header = format!("@{}", verifier.roster_name);
+                    let _ = ctx
+                        .post_event_chunks(
+                            None,
+                            &header,
+                            &format!(
+                                "Verify round {round_ordinal} wave candidates against acceptance criteria.\nCandidate Tree BLAKE3: {hex}"
+                            ),
+                            "\n",
+                            None,
+                        )
+                        .await;
+                } else if !ctx.is_member_wake_queued(verifier.member_id).await {
                     let header = format!("@{}", verifier.roster_name);
                     let _ = ctx
                         .post_event_chunks(
@@ -284,6 +343,7 @@ async fn evaluate_optimistic_wave_verifiers(
                 continue;
             }
             completed_verifiers += 1;
+            verifier_outputs.push(turn.clean_output.clone());
             let assessment = classify_verifier_assessment(
                 &turn.clean_output,
                 all_author_names,
@@ -334,6 +394,7 @@ async fn evaluate_optimistic_wave_verifiers(
         guard.defective_roster_names = defective_names;
         guard.failure_summary.clone_from(&summary);
         guard.verified_tree_blake3 = verified_tree;
+        guard.verifier_outputs = verifier_outputs;
     }
 
     if passed {
@@ -369,6 +430,38 @@ pub(crate) fn build_dag_plan_for_members(
     } else {
         Vec::new()
     };
+    let researcher_ids: Vec<Uuid> = members
+        .iter()
+        .filter(|slot| slot.role == DagRunRoleKind::Researcher)
+        .map(|slot| slot.member_id)
+        .collect();
+    let author_ids: Vec<Uuid> = members
+        .iter()
+        .filter(|slot| matches!(slot.role, DagRunRoleKind::Worker | DagRunRoleKind::Helper))
+        .map(|slot| slot.member_id)
+        .collect();
+    let reviewer_ids: Vec<Uuid> = members
+        .iter()
+        .filter(|slot| slot.role == DagRunRoleKind::Reviewer)
+        .map(|slot| slot.member_id)
+        .collect();
+
+    let mut worker_deps = coordinator_ids.clone();
+    worker_deps.extend(researcher_ids.iter().copied());
+
+    let reviewer_deps: Vec<Uuid> = if author_ids.is_empty() {
+        worker_deps.clone()
+    } else {
+        author_ids.clone()
+    };
+
+    let synthesizer_deps: Vec<Uuid> = if !reviewer_ids.is_empty() {
+        reviewer_ids.clone()
+    } else if !author_ids.is_empty() {
+        author_ids.clone()
+    } else {
+        worker_deps.clone()
+    };
 
     let mut specs = Vec::new();
     for slot in members {
@@ -382,12 +475,39 @@ pub(crate) fn build_dag_plan_for_members(
                     max_attempts: None,
                 });
             }
-            DagRunRoleKind::Worker | DagRunRoleKind::Helper => {
+            DagRunRoleKind::Researcher => {
                 specs.push(DagNodeSpec {
                     node_id: slot.member_id,
                     label: slot.roster_name.clone(),
                     dependencies: coordinator_ids.clone(),
+                    write_paths: Vec::new(),
+                    max_attempts: None,
+                });
+            }
+            DagRunRoleKind::Worker | DagRunRoleKind::Helper => {
+                specs.push(DagNodeSpec {
+                    node_id: slot.member_id,
+                    label: slot.roster_name.clone(),
+                    dependencies: worker_deps.clone(),
                     write_paths: slot.write_files.clone(),
+                    max_attempts: None,
+                });
+            }
+            DagRunRoleKind::Reviewer => {
+                specs.push(DagNodeSpec {
+                    node_id: slot.member_id,
+                    label: slot.roster_name.clone(),
+                    dependencies: reviewer_deps.clone(),
+                    write_paths: Vec::new(),
+                    max_attempts: None,
+                });
+            }
+            DagRunRoleKind::Synthesizer => {
+                specs.push(DagNodeSpec {
+                    node_id: slot.member_id,
+                    label: slot.roster_name.clone(),
+                    dependencies: synthesizer_deps.clone(),
+                    write_paths: Vec::new(),
                     max_attempts: None,
                 });
             }
@@ -408,7 +528,7 @@ pub(crate) async fn run_autonomous_graph_lifecycle(
     ctx: DagRunDriverContext,
     coordinator: DriverMemberSlot,
 ) -> Option<CoordinatorSynthesisDisposition> {
-    let Ok(mut lifecycle) = DagRunLifecycleController::new(RuntimePolicy::default()) else {
+    let Ok(mut lifecycle) = DagRunLifecycleController::new(runtime_policy_for_context(&ctx)) else {
         return Some(CoordinatorSynthesisDisposition::HoldUnresolved);
     };
 
@@ -499,7 +619,7 @@ pub(crate) async fn run_manual_graph_lifecycle(
     start_from_wave_index: usize,
     reused_roster_names: &[String],
 ) -> Option<CoordinatorSynthesisDisposition> {
-    let Ok(mut lifecycle) = DagRunLifecycleController::new(RuntimePolicy::default()) else {
+    let Ok(mut lifecycle) = DagRunLifecycleController::new(runtime_policy_for_context(&ctx)) else {
         return Some(CoordinatorSynthesisDisposition::HoldUnresolved);
     };
     let normalized_reused: BTreeSet<String> = reused_roster_names
@@ -547,6 +667,21 @@ async fn run_dag_plan_and_handoff(
         .map(|slot| format!("@{}", slot.roster_name))
         .collect::<Vec<_>>()
         .join(" ");
+    let reviewers: Vec<DriverMemberSlot> = all_members
+        .iter()
+        .filter(|slot| slot.role == DagRunRoleKind::Reviewer)
+        .cloned()
+        .collect();
+    let reviewer_mentions = reviewers
+        .iter()
+        .map(|slot| format!("@{}", slot.roster_name))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let reviewer_gate_active = ctx
+        .convergence_loop
+        .is_some_and(|spec| spec.require_reviewer_gate)
+        && !reviewers.is_empty();
+    let mut reviewer_gate_executed = false;
     let roster = AcceptanceRoster::new(
         all_members,
         &members_by_id,
@@ -597,11 +732,18 @@ async fn run_dag_plan_and_handoff(
         if active_slots.is_empty() {
             continue;
         }
-        if baseline_pending
+        if reviewer_gate_active
+            && reviewer_gate_executed
             && active_slots
                 .iter()
-                .any(|slot| matches!(slot.role, DagRunRoleKind::Worker | DagRunRoleKind::Helper))
+                .all(|slot| slot.role == DagRunRoleKind::Reviewer)
         {
+            continue;
+        }
+        let wave_has_authors = active_slots
+            .iter()
+            .any(|slot| matches!(slot.role, DagRunRoleKind::Worker | DagRunRoleKind::Helper));
+        if baseline_pending && wave_has_authors {
             baseline_pending = false;
             if let Some(verifier) = verifiers.first() {
                 baseline = capture_acceptance_baseline(ctx, lifecycle.quiescence(), verifier).await;
@@ -611,10 +753,24 @@ async fn run_dag_plan_and_handoff(
             }
         }
 
+        let use_inline_reviewers = reviewer_gate_active && wave_has_authors;
+        if use_inline_reviewers {
+            reviewer_gate_executed = true;
+        }
         let wave = WaveRound {
             label: format!("Wave {}", planned_wave.wave_index),
             node_order: &planned_wave.node_ids,
             members_by_id: &members_by_id,
+            reviewers: if use_inline_reviewers {
+                &reviewers
+            } else {
+                &[]
+            },
+            reviewer_mentions: if use_inline_reviewers {
+                &reviewer_mentions
+            } else {
+                ""
+            },
             verifiers: &verifiers,
             verifier_mentions: &verifier_mentions,
             relay_author_reports,
@@ -711,6 +867,8 @@ struct WaveRound<'a> {
     label: String,
     node_order: &'a [Uuid],
     members_by_id: &'a BTreeMap<Uuid, DriverMemberSlot>,
+    reviewers: &'a [DriverMemberSlot],
+    reviewer_mentions: &'a str,
     verifiers: &'a [DriverMemberSlot],
     verifier_mentions: &'a str,
     relay_author_reports: bool,
@@ -725,6 +883,16 @@ enum WaveRoundOutcome {
     Stopped(Option<CoordinatorSynthesisDisposition>),
 }
 
+fn runtime_policy_for_context(ctx: &DagRunDriverContext) -> RuntimePolicy {
+    let mut policy = RuntimePolicy::default();
+    if let Some(spec) = ctx.convergence_loop {
+        let cap = spec.max_rounds.max(1);
+        policy.max_attempts_per_node = policy.max_attempts_per_node.max(cap);
+        policy.max_replans_per_run = policy.max_replans_per_run.max(cap);
+    }
+    policy
+}
+
 /// Admit, dispatch, and verify `active_slots`, replanning only failing or rejected nodes under
 /// the lifecycle's attempt and replan budgets until every node is accepted.
 #[allow(clippy::too_many_lines)]
@@ -736,16 +904,47 @@ async fn drive_wave_until_accepted(
     dag_revision: &mut u64,
 ) -> WaveRoundOutcome {
     let mut wave_accepted_candidates: BTreeMap<Uuid, NodeCandidate> = BTreeMap::new();
+    let mut author_outputs: BTreeMap<Uuid, String> = BTreeMap::new();
     let mut approved_verifiers = None;
+    let convergence_enabled = ctx.convergence_loop.is_some()
+        && active_slots
+            .iter()
+            .any(|slot| matches!(slot.role, DagRunRoleKind::Worker | DagRunRoleKind::Helper));
+    let mut convergence = if convergence_enabled {
+        let starting_ordinal = ctx.next_convergence_round_ordinal();
+        ctx.convergence_loop.map(|spec| {
+            ConvergenceLoopController::with_starting_round_ordinal(spec, starting_ordinal)
+        })
+    } else {
+        None
+    };
+    let required_criteria_ids = if convergence_enabled {
+        ctx.load_declared_acceptance_criterion_ids().await
+    } else {
+        Vec::new()
+    };
+    let mut pending_rejection_feedback: Vec<String> = Vec::new();
     loop {
         if ctx.is_cancelled() {
             return WaveRoundOutcome::Stopped(None);
         }
+        let round_ordinal = convergence
+            .as_ref()
+            .map_or(1, ConvergenceLoopController::next_round_ordinal);
         let mut admitted_attempts: BTreeMap<Uuid, u32> = BTreeMap::new();
         for slot in &active_slots {
             match lifecycle.admit_node_attempt(slot.member_id) {
                 NodeAttemptDecision::Admitted { attempt_ordinal } => {
                     admitted_attempts.insert(slot.member_id, attempt_ordinal);
+                    ctx.set_next_turn_handoff_hint(
+                        slot.member_id,
+                        TurnHandoffDispatchHint {
+                            round_ordinal,
+                            attempt_ordinal,
+                            write_files: slot.write_files.clone(),
+                            rejection_feedback: pending_rejection_feedback.clone(),
+                        },
+                    );
                 }
                 NodeAttemptDecision::EscalatedToHumanReview { reason, .. } => {
                     escalate_graph_human_review(ctx, &format_human_review_reason(reason)).await;
@@ -756,12 +955,17 @@ async fn drive_wave_until_accepted(
             }
         }
 
-        let (completed_authors, failed_nodes) = dispatch_dag_wave_nodes(
+        let relay_mentions = if wave.reviewers.is_empty() {
+            wave.verifier_mentions
+        } else {
+            wave.reviewer_mentions
+        };
+        let (completed_authors, completed_outputs, failed_nodes) = dispatch_dag_wave_nodes(
             ctx,
             lifecycle.quiescence(),
             &active_slots,
             &admitted_attempts,
-            wave.verifier_mentions,
+            relay_mentions,
             wave.relay_author_reports,
         )
         .await;
@@ -772,6 +976,7 @@ async fn drive_wave_until_accepted(
         for candidate in completed_authors {
             wave_accepted_candidates.insert(candidate.node_id, candidate);
         }
+        author_outputs.extend(completed_outputs);
 
         let mut retry_node_ids: BTreeSet<Uuid> = failed_nodes.into_iter().collect();
 
@@ -785,40 +990,202 @@ async fn drive_wave_until_accepted(
                 .iter()
                 .filter_map(|c| wave.members_by_id.get(&c.node_id).cloned())
                 .collect();
-            let port = DriverWaveVerificationPort::new(
-                ctx.clone(),
-                lifecycle.quiescence().clone(),
-                wave.verifiers.to_vec(),
-                &wave_authors,
-                ctx.baseline_tree_blake3,
-            );
-            let report = match verify_wave_with_fallback(
-                ctx.workspace_id,
-                &ctx.state.verification_queue,
-                &port,
-                &ordered_candidates,
-            )
-            .await
-            {
-                Ok(report) => report,
-                Err(err) => {
-                    escalate_graph_human_review(
-                        ctx,
-                        &format!("DAG wave verification port failed closed: {err}"),
-                    )
-                    .await;
-                    return WaveRoundOutcome::Stopped(Some(
-                        CoordinatorSynthesisDisposition::HoldUnresolved,
-                    ));
+
+            if let Some(controller) = convergence.as_mut() {
+                let all_author_names: Vec<String> = wave_authors
+                    .iter()
+                    .map(|slot| slot.roster_name.clone())
+                    .collect();
+                let worker_attempt = ordered_candidates
+                    .iter()
+                    .map(|c| c.attempt_ordinal)
+                    .max()
+                    .unwrap_or(1);
+                let (candidate_tree_hex, diff_digest_hex) =
+                    compute_round_tree_and_diff_hex(ctx, &ordered_candidates, &author_outputs)
+                        .await;
+                let reviewer_gate = run_reviewer_fast_fail_gate(
+                    ctx,
+                    lifecycle.quiescence(),
+                    wave.reviewers,
+                    &all_author_names,
+                    round_ordinal,
+                )
+                .await;
+                if ctx.is_cancelled() {
+                    return WaveRoundOutcome::Stopped(None);
                 }
-            };
-            if ctx.is_cancelled() {
-                return WaveRoundOutcome::Stopped(None);
-            }
-            approved_verifiers = Some(port.approved_verifiers());
-            for rejected in &report.rejected {
-                wave_accepted_candidates.remove(&rejected.candidate.node_id);
-                retry_node_ids.insert(rejected.candidate.node_id);
+
+                if reviewer_gate.verdict == ReviewerVerdictKind::Rejected {
+                    let summary = reviewer_gate
+                        .rejection_summary
+                        .as_deref()
+                        .unwrap_or("reviewer rejected wave candidate before verification");
+                    let transition = controller.evaluate_reviewer_fast_fail(
+                        worker_attempt,
+                        Some(candidate_tree_hex),
+                        diff_digest_hex,
+                        summary,
+                    );
+                    match transition {
+                        ConvergenceRoundTransition::EscalateHumanReview {
+                            round_record,
+                            reason,
+                            ..
+                        } => {
+                            ctx.record_convergence_round(&round_record).await;
+                            escalate_graph_human_review(ctx, &reason).await;
+                            return WaveRoundOutcome::Stopped(Some(
+                                CoordinatorSynthesisDisposition::HoldUnresolved,
+                            ));
+                        }
+                        ConvergenceRoundTransition::ReworkNextRound {
+                            round_record,
+                            rejection_feedback,
+                        } => {
+                            ctx.record_convergence_round(&round_record).await;
+                            pending_rejection_feedback = rejection_feedback;
+                            mark_defective_authors_for_retry(
+                                &wave_authors,
+                                &reviewer_gate.defective_names,
+                                &mut wave_accepted_candidates,
+                                &mut retry_node_ids,
+                            );
+                        }
+                        ConvergenceRoundTransition::Converged { round_record } => {
+                            ctx.record_convergence_round(&round_record).await;
+                        }
+                    }
+                } else {
+                    let port = DriverWaveVerificationPort::new(
+                        ctx.clone(),
+                        lifecycle.quiescence().clone(),
+                        wave.verifiers.to_vec(),
+                        &wave_authors,
+                        ctx.baseline_tree_blake3,
+                    )
+                    .with_convergence_context(round_ordinal, Some(candidate_tree_hex.clone()));
+                    let report = match verify_wave_with_fallback(
+                        ctx.workspace_id,
+                        &ctx.state.verification_queue,
+                        &port,
+                        &ordered_candidates,
+                    )
+                    .await
+                    {
+                        Ok(report) => report,
+                        Err(err) => {
+                            escalate_graph_human_review(
+                                ctx,
+                                &format!("DAG wave verification port failed closed: {err}"),
+                            )
+                            .await;
+                            return WaveRoundOutcome::Stopped(Some(
+                                CoordinatorSynthesisDisposition::HoldUnresolved,
+                            ));
+                        }
+                    };
+                    if ctx.is_cancelled() {
+                        return WaveRoundOutcome::Stopped(None);
+                    }
+
+                    let verifier_outputs = port.verifier_outputs();
+                    let envelope = build_round_completion_envelope(
+                        &verifier_outputs,
+                        &candidate_tree_hex,
+                        &required_criteria_ids,
+                    );
+                    let verifier_outcome = if report.rejected.is_empty() {
+                        VerifierOutcomeKind::Passed
+                    } else {
+                        VerifierOutcomeKind::Failed
+                    };
+                    let failure_summary = report
+                        .rejected
+                        .first()
+                        .map(|rejected| rejected.failure.summary.as_str());
+                    let transition = controller.evaluate_verifier_round(
+                        worker_attempt,
+                        reviewer_gate.verdict,
+                        verifier_outcome,
+                        Some(&envelope),
+                        Some(candidate_tree_hex),
+                        diff_digest_hex,
+                        failure_summary,
+                    );
+                    match transition {
+                        ConvergenceRoundTransition::Converged { round_record } => {
+                            ctx.record_convergence_round(&round_record).await;
+                            approved_verifiers = Some(port.approved_verifiers());
+                            pending_rejection_feedback.clear();
+                        }
+                        ConvergenceRoundTransition::EscalateHumanReview {
+                            round_record,
+                            reason,
+                            ..
+                        } => {
+                            ctx.record_convergence_round(&round_record).await;
+                            escalate_graph_human_review(ctx, &reason).await;
+                            return WaveRoundOutcome::Stopped(Some(
+                                CoordinatorSynthesisDisposition::HoldUnresolved,
+                            ));
+                        }
+                        ConvergenceRoundTransition::ReworkNextRound {
+                            round_record,
+                            rejection_feedback,
+                        } => {
+                            ctx.record_convergence_round(&round_record).await;
+                            pending_rejection_feedback = rejection_feedback;
+                            if report.rejected.is_empty() {
+                                for candidate in &ordered_candidates {
+                                    wave_accepted_candidates.remove(&candidate.node_id);
+                                    retry_node_ids.insert(candidate.node_id);
+                                }
+                            } else {
+                                for rejected in &report.rejected {
+                                    wave_accepted_candidates.remove(&rejected.candidate.node_id);
+                                    retry_node_ids.insert(rejected.candidate.node_id);
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                let port = DriverWaveVerificationPort::new(
+                    ctx.clone(),
+                    lifecycle.quiescence().clone(),
+                    wave.verifiers.to_vec(),
+                    &wave_authors,
+                    ctx.baseline_tree_blake3,
+                );
+                let report = match verify_wave_with_fallback(
+                    ctx.workspace_id,
+                    &ctx.state.verification_queue,
+                    &port,
+                    &ordered_candidates,
+                )
+                .await
+                {
+                    Ok(report) => report,
+                    Err(err) => {
+                        escalate_graph_human_review(
+                            ctx,
+                            &format!("DAG wave verification port failed closed: {err}"),
+                        )
+                        .await;
+                        return WaveRoundOutcome::Stopped(Some(
+                            CoordinatorSynthesisDisposition::HoldUnresolved,
+                        ));
+                    }
+                };
+                if ctx.is_cancelled() {
+                    return WaveRoundOutcome::Stopped(None);
+                }
+                approved_verifiers = Some(port.approved_verifiers());
+                for rejected in &report.rejected {
+                    wave_accepted_candidates.remove(&rejected.candidate.node_id);
+                    retry_node_ids.insert(rejected.candidate.node_id);
+                }
             }
         }
 
@@ -846,17 +1213,21 @@ async fn drive_wave_until_accepted(
                     .map(|slot| format!("@{}", slot.roster_name))
                     .collect::<Vec<_>>()
                     .join(" ");
-                let _ = ctx
-                    .post_event_chunks(
-                        None,
-                        &mentions,
-                        &format!(
-                            "{} replan #{replan_ordinal}: fix isolated node failure(s) while preserving accepted sibling work.",
-                            wave.label
-                        ),
-                        "\n",
-                        None,
+                let replan_body = if pending_rejection_feedback.is_empty() {
+                    format!(
+                        "{} replan #{replan_ordinal}: fix isolated node failure(s) while preserving accepted sibling work.",
+                        wave.label
                     )
+                } else {
+                    format!(
+                        "{} replan #{replan_ordinal} (round {} rework):\n{}",
+                        wave.label,
+                        round_ordinal.saturating_add(1),
+                        pending_rejection_feedback.join("\n")
+                    )
+                };
+                let _ = ctx
+                    .post_event_chunks(None, &mentions, &replan_body, "\n", None)
                     .await;
                 active_slots = retry_slots;
             }
@@ -870,20 +1241,42 @@ async fn drive_wave_until_accepted(
     }
 }
 
+fn mark_defective_authors_for_retry(
+    wave_authors: &[DriverMemberSlot],
+    defective_names: &BTreeSet<String>,
+    wave_accepted_candidates: &mut BTreeMap<Uuid, NodeCandidate>,
+    retry_node_ids: &mut BTreeSet<Uuid>,
+) {
+    let mut matched = false;
+    for author in wave_authors {
+        if defective_names.contains(&author.roster_name) {
+            wave_accepted_candidates.remove(&author.member_id);
+            retry_node_ids.insert(author.member_id);
+            matched = true;
+        }
+    }
+    if !matched {
+        for author in wave_authors {
+            wave_accepted_candidates.remove(&author.member_id);
+            retry_node_ids.insert(author.member_id);
+        }
+    }
+}
+
 async fn dispatch_dag_wave_nodes(
     ctx: &DagRunDriverContext,
     quiescence: &QuiescenceTracker,
     slots: &[DriverMemberSlot],
     admitted_attempts: &BTreeMap<Uuid, u32>,
-    verifier_mentions: &str,
+    relay_mentions: &str,
     relay_author_reports: bool,
-) -> (Vec<NodeCandidate>, Vec<Uuid>) {
+) -> (Vec<NodeCandidate>, BTreeMap<Uuid, String>, Vec<Uuid>) {
     let mut join_set = JoinSet::new();
     for slot in slots.iter().cloned() {
         let ctx = ctx.clone();
         let quiescence = quiescence.clone();
         let attempt_ordinal = admitted_attempts.get(&slot.member_id).copied().unwrap_or(1);
-        let verifier_header = verifier_mentions.to_owned();
+        let relay_header = relay_mentions.to_owned();
         join_set.spawn(async move {
             let _turn_guard = quiescence.track_in_flight_turn();
             let turn = ctx.dispatch_member_turn(&slot).await;
@@ -897,7 +1290,7 @@ async fn dispatch_dag_wave_nodes(
                 let _ = ctx
                     .post_event_chunks(
                         Some(slot.member_id),
-                        &verifier_header,
+                        &relay_header,
                         &turn.clean_output,
                         "\n",
                         None,
@@ -909,6 +1302,7 @@ async fn dispatch_dag_wave_nodes(
     }
 
     let mut completed_authors = Vec::new();
+    let mut completed_outputs = BTreeMap::new();
     let mut failed_nodes = Vec::new();
     while let Some(joined) = join_set.join_next().await {
         let Ok((slot, attempt_ordinal, turn)) = joined else {
@@ -921,6 +1315,7 @@ async fn dispatch_dag_wave_nodes(
         if matches!(slot.role, DagRunRoleKind::Worker | DagRunRoleKind::Helper) {
             let candidate_tree_blake3 =
                 compute_node_output_digest(slot.member_id, attempt_ordinal, &turn.clean_output);
+            completed_outputs.insert(slot.member_id, turn.clean_output);
             completed_authors.push(NodeCandidate {
                 node_id: slot.member_id,
                 attempt_ordinal,
@@ -929,7 +1324,7 @@ async fn dispatch_dag_wave_nodes(
             });
         }
     }
-    (completed_authors, failed_nodes)
+    (completed_authors, completed_outputs, failed_nodes)
 }
 
 async fn commit_graph_handoff_intent(
@@ -1069,19 +1464,28 @@ async fn plan_dag_recruitment_with_followup(
     let available_providers = ctx.available_cli_providers();
     let excluded_models = ctx.effective_excluded_models().await;
     let existing_names = vec![coordinator.roster_name.clone()];
+    let catalog = ctx
+        .state
+        .model_catalog_store
+        .as_ref()
+        .map_or_else(active_model_catalog, |store| store.active());
     let run_plan = |response: &str, allow_fallback: bool| {
-        plan_autonomous_recruitment(&PlanAutonomousRecruitmentParams {
-            coordinator_response: response,
-            original_prompt: &ctx.original_prompt,
-            max_members: ctx.max_members,
-            excluded_models: &excluded_models,
-            coordinator_model_id: &coordinator.model_id,
-            coordinator_provider: coordinator.provider,
-            coordinator_effect: &coordinator.effect,
-            available_providers: &available_providers,
-            existing_roster_names: &existing_names,
-            allow_fallback,
-        })
+        plan_autonomous_recruitment_in(
+            &catalog,
+            &PlanAutonomousRecruitmentParams {
+                coordinator_response: response,
+                original_prompt: &ctx.original_prompt,
+                max_members: ctx.max_members,
+                excluded_models: &excluded_models,
+                coordinator_model_id: &coordinator.model_id,
+                coordinator_provider: coordinator.provider,
+                coordinator_effect: &coordinator.effect,
+                available_providers: &available_providers,
+                existing_roster_names: &existing_names,
+                allow_fallback,
+                task_lane: ctx.task_lane,
+            },
+        )
     };
 
     let mut plan = run_plan(raw_coordinator_response, false);
@@ -1238,6 +1642,38 @@ mod tests {
             build_dag_plan_for_members(&[coord, bad_worker], true),
             Err(DagPlanError::InvalidWritePath { .. })
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn dag_plan_orders_six_role_pipeline_coordinator_researcher_workers_reviewer_synthesizer()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let coord = sample_slot(0x21, "coordinator", DagRunRoleKind::Coordinator, &[])?;
+        let res = sample_slot(0x22, "researcher-1", DagRunRoleKind::Researcher, &[])?;
+        let w1 = sample_slot(0x23, "worker-1", DagRunRoleKind::Worker, &["src/a.rs"])?;
+        let w2 = sample_slot(0x24, "worker-2", DagRunRoleKind::Worker, &["src/b.rs"])?;
+        let rev = sample_slot(0x25, "reviewer-1", DagRunRoleKind::Reviewer, &[])?;
+        let synth = sample_slot(0x26, "synthesizer-1", DagRunRoleKind::Synthesizer, &[])?;
+
+        let plan = build_dag_plan_for_members(
+            &[
+                synth.clone(),
+                rev.clone(),
+                w2.clone(),
+                res.clone(),
+                w1.clone(),
+                coord.clone(),
+            ],
+            true,
+        )?
+        .ok_or("expected non-empty six-role DAG plan")?;
+        let waves = plan.waves();
+        assert_eq!(waves.len(), 5);
+        assert_eq!(waves[0].node_ids, vec![coord.member_id]);
+        assert_eq!(waves[1].node_ids, vec![res.member_id]);
+        assert_eq!(waves[2].node_ids, vec![w1.member_id, w2.member_id]);
+        assert_eq!(waves[3].node_ids, vec![rev.member_id]);
+        assert_eq!(waves[4].node_ids, vec![synth.member_id]);
         Ok(())
     }
 }

@@ -144,6 +144,9 @@ fn assert_model_spec_invariants(
         model.recommended_effects.leader_candidate.as_str(),
         model.recommended_effects.worker.as_str(),
         model.recommended_effects.verifier.as_str(),
+        model.recommended_effects.researcher.as_str(),
+        model.recommended_effects.reviewer.as_str(),
+        model.recommended_effects.synthesizer.as_str(),
     ] {
         assert!(
             unique_effects.contains(effect),
@@ -170,6 +173,9 @@ fn assert_model_spec_invariants(
         model.role_affinity.leader_candidate,
         model.role_affinity.worker,
         model.role_affinity.verifier,
+        model.role_affinity.researcher,
+        model.role_affinity.reviewer,
+        model.role_affinity.synthesizer,
     ] {
         assert!(score <= 100);
     }
@@ -249,6 +255,51 @@ fn canonical_model_catalog_satisfies_contract_invariants_and_rejects_unknown_fie
         obj.insert("unexpectedField".to_owned(), Value::Bool(true));
     }
     assert!(serde_json::from_value::<ModelCatalogHttpResponse>(with_extra_field).is_err());
+
+    // All 5 task lanes and cooldown defaults are projected on the canonical catalog response.
+    assert_eq!(catalog.default_switch_cooldown_seconds, 120);
+    assert_eq!(catalog.max_switch_cooldown_seconds, 900);
+    assert_eq!(catalog.max_auto_switches_per_turn, 3);
+    for lane_id in [
+        "deep_architecture",
+        "visual_ui",
+        "quick_fix",
+        "security_audit",
+        "research_synthesis",
+    ] {
+        assert!(
+            catalog.lanes.contains_key(lane_id),
+            "canonical HTTP catalog missing lane {lane_id}"
+        );
+    }
+
+    // Legacy 4-role wire payload omitting RESEARCHER/REVIEWER/SYNTHESIZER, fallbackChain, and lanes
+    // deserializes cleanly with backward-compatible defaults.
+    let mut legacy = serde_json::to_value(&catalog)?;
+    if let Some(root) = legacy.as_object_mut() {
+        root.remove("lanes");
+        root.remove("defaultSwitchCooldownSeconds");
+        root.remove("maxSwitchCooldownSeconds");
+        root.remove("maxAutoSwitchesPerTurn");
+        if let Some(models) = root.get_mut("models").and_then(Value::as_array_mut) {
+            for model in models {
+                if let Some(obj) = model.as_object_mut() {
+                    obj.remove("fallbackChain");
+                    obj.remove("minSwitchCooldownSeconds");
+                    for field in ["roleAffinity", "recommendedEffects"] {
+                        if let Some(map) = obj.get_mut(field).and_then(Value::as_object_mut) {
+                            map.remove("RESEARCHER");
+                            map.remove("REVIEWER");
+                            map.remove("SYNTHESIZER");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let parsed_legacy: ModelCatalogHttpResponse = serde_json::from_value(legacy)?;
+    assert_eq!(parsed_legacy.models.len(), catalog.models.len());
+    assert!(parsed_legacy.lanes.is_empty());
     Ok(())
 }
 

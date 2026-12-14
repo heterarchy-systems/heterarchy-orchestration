@@ -29,9 +29,12 @@ use crate::{AgentProfileCreateCommand, OrchestrationRuntime, RuntimeError};
 use super::event_and_assessment::clamp_utf8_text;
 
 pub use schema::{
-    BenchmarkModelSpec, DiscussionSeatDefaults, MODEL_CATALOG_SCHEMA_VERSION, ModelAffinityRole,
+    BenchmarkModelSpec, DEFAULT_MAX_AUTO_SWITCHES_PER_TURN, DEFAULT_MAX_SWITCH_COOLDOWN_SECONDS,
+    DEFAULT_SWITCH_COOLDOWN_SECONDS, DiscussionSeatDefaults, MAX_ALLOWED_AUTO_SWITCHES_PER_TURN,
+    MAX_ALLOWED_SWITCH_COOLDOWN_SECONDS, MODEL_CATALOG_SCHEMA_VERSION, ModelAffinityRole,
     ModelCatalog, ModelCatalogError, ModelRecommendedEffects, ModelRoleAffinity,
-    RecruitedMemberRole, SUPPORTED_RUNNER_EFFORTS, parse_and_validate_model_catalog,
+    RecruitedMemberRole, SUPPORTED_RUNNER_EFFORTS, TaskLaneKind, TaskLaneRoleOverrides,
+    TaskLaneRoutingSpec, parse_and_validate_model_catalog,
 };
 pub use store::{
     BUNDLED_MODEL_CATALOG_TOML, CatalogSource, DEFAULT_RELATIVE_MODEL_CATALOG_PATH, FileKey,
@@ -460,13 +463,14 @@ fn build_candidate_model_pool<'a, S: AsRef<str>>(
 fn select_diverse_verifier<'a>(
     ranked: &[&'a BenchmarkModelSpec],
     best: &'a BenchmarkModelSpec,
+    affinity_role: ModelAffinityRole,
     used_model_ids: &BTreeSet<String>,
     used_providers: &BTreeSet<CliEngine>,
 ) -> &'a BenchmarkModelSpec {
-    let best_score = best.role_affinity.verifier;
+    let best_score = best.role_affinity.score(affinity_role);
     let cross_floor = best_score.saturating_sub(14).max(82);
     if let Some(&cross_provider) = ranked.iter().find(|model| {
-        model.role_affinity.verifier >= cross_floor
+        model.role_affinity.score(affinity_role) >= cross_floor
             && !used_providers.contains(&model.provider)
             && !used_model_ids.contains(model.id.as_str())
     }) {
@@ -477,7 +481,8 @@ fn select_diverse_verifier<'a>(
         .iter()
         .copied()
         .find(|model| {
-            model.role_affinity.verifier >= alt_floor && !used_model_ids.contains(model.id.as_str())
+            model.role_affinity.score(affinity_role) >= alt_floor
+                && !used_model_ids.contains(model.id.as_str())
         })
         .unwrap_or(best)
 }
@@ -485,15 +490,16 @@ fn select_diverse_verifier<'a>(
 fn select_diverse_worker<'a>(
     ranked: &[&'a BenchmarkModelSpec],
     best: &'a BenchmarkModelSpec,
+    affinity_role: ModelAffinityRole,
     role_ordinal: usize,
     used_model_ids: &BTreeSet<String>,
 ) -> &'a BenchmarkModelSpec {
-    let best_score = best.role_affinity.worker;
+    let best_score = best.role_affinity.score(affinity_role);
     let floor = best_score.saturating_sub(14).max(82);
     let specialist_pool: Vec<&'a BenchmarkModelSpec> = ranked
         .iter()
         .copied()
-        .filter(|model| model.role_affinity.worker >= floor)
+        .filter(|model| model.role_affinity.score(affinity_role) >= floor)
         .collect();
     if specialist_pool.len() <= 1 {
         return best;
@@ -519,15 +525,149 @@ pub fn select_diverse_role_specialist<'a>(
 ) -> Option<&'a BenchmarkModelSpec> {
     let best = *ranked.first()?;
     Some(match affinity_role {
-        ModelAffinityRole::Verifier => {
-            select_diverse_verifier(ranked, best, used_model_ids, used_providers)
+        ModelAffinityRole::Verifier | ModelAffinityRole::Reviewer => {
+            select_diverse_verifier(ranked, best, affinity_role, used_model_ids, used_providers)
         }
         ModelAffinityRole::Coordinator
         | ModelAffinityRole::LeaderCandidate
-        | ModelAffinityRole::Worker => {
-            select_diverse_worker(ranked, best, role_ordinal, used_model_ids)
+        | ModelAffinityRole::Worker
+        | ModelAffinityRole::Researcher
+        | ModelAffinityRole::Synthesizer => {
+            select_diverse_worker(ranked, best, affinity_role, role_ordinal, used_model_ids)
         }
     })
+}
+
+/// Resolve the recommended `(provider, model_id, effect)` for `(lane, role)` from `catalog`,
+/// respecting `excluded_models`, `available_providers`, lane `role_models`/`role_effects`,
+/// lane `fallback_chain`, model `fallback_chain`, and deterministic affinity fallback.
+#[must_use]
+pub fn resolve_task_lane_model_in<S: AsRef<str>>(
+    catalog: &ModelCatalog,
+    lane: TaskLaneKind,
+    role: ModelAffinityRole,
+    excluded_models: &[S],
+    available_providers: &BTreeSet<CliEngine>,
+) -> Option<ResolvedRecruitedModel> {
+    let lane_spec = catalog.lane(lane)?;
+    let preferred_model_id = lane_spec
+        .role_models
+        .for_role(role)
+        .unwrap_or(lane_spec.default_model_id.as_str());
+    let preferred_effect = lane_spec
+        .role_effects
+        .for_role(role)
+        .unwrap_or(lane_spec.default_effect.as_str());
+
+    let mut ordered_candidates: Vec<(&str, Option<&str>)> = Vec::new();
+    ordered_candidates.push((preferred_model_id, Some(preferred_effect)));
+    if preferred_model_id != lane_spec.default_model_id {
+        ordered_candidates.push((
+            lane_spec.default_model_id.as_str(),
+            Some(lane_spec.default_effect.as_str()),
+        ));
+    }
+    for fallback_id in &lane_spec.fallback_chain {
+        ordered_candidates.push((fallback_id.as_str(), None));
+    }
+    if let Some(primary) = find_benchmark_model_in(catalog, preferred_model_id, None) {
+        for fallback_id in &primary.fallback_chain {
+            ordered_candidates.push((fallback_id.as_str(), None));
+        }
+    }
+
+    let mut visited = BTreeSet::new();
+    for (candidate_id, explicit_effect) in ordered_candidates {
+        if !visited.insert(candidate_id.to_ascii_lowercase()) {
+            continue;
+        }
+        let Some(spec) = find_benchmark_model_in(catalog, candidate_id, None) else {
+            continue;
+        };
+        if is_retired_benchmark_model_id(&spec.id)
+            || is_excluded_benchmark_model_id_in(catalog, &spec.id, excluded_models)
+            || !is_provider_usable(spec.provider, available_providers)
+        {
+            continue;
+        }
+        let desired_effect =
+            explicit_effect.unwrap_or_else(|| spec.recommended_effects.for_role(role));
+        return Some(ResolvedRecruitedModel {
+            provider: spec.provider,
+            model_id: spec.id.clone(),
+            effect: spec.clamp_effect(desired_effect).to_owned(),
+        });
+    }
+
+    let mut ranked = build_candidate_model_pool(catalog, excluded_models, available_providers);
+    ranked.sort_by(|left, right| {
+        right
+            .role_affinity
+            .score(role)
+            .cmp(&left.role_affinity.score(role))
+    });
+    let chosen = *ranked.first()?;
+    let desired = chosen.recommended_effects.for_role(role);
+    Some(ResolvedRecruitedModel {
+        provider: chosen.provider,
+        model_id: chosen.id.clone(),
+        effect: chosen.clamp_effect(desired).to_owned(),
+    })
+}
+
+/// Resolve the recommended `(provider, model_id, effect)` for `(lane, role)` against the active
+/// runtime model catalog snapshot.
+#[must_use]
+pub fn resolve_task_lane_model<S: AsRef<str>>(
+    lane: TaskLaneKind,
+    role: ModelAffinityRole,
+    excluded_models: &[S],
+    available_providers: &BTreeSet<CliEngine>,
+) -> Option<ResolvedRecruitedModel> {
+    let catalog = active_model_catalog();
+    resolve_task_lane_model_in(&catalog, lane, role, excluded_models, available_providers)
+}
+
+/// Collect ordered, deduplicated fallback candidate specs reachable from `current_model_id`
+/// (and optional `task_lane`) in `catalog` using breadth-first traversal over acyclic chains.
+#[must_use]
+pub fn collect_fallback_chain_specs_in<'a>(
+    catalog: &'a ModelCatalog,
+    current_model_id: &str,
+    task_lane: Option<TaskLaneKind>,
+) -> Vec<&'a BenchmarkModelSpec> {
+    let canonical_current = canonicalize_benchmark_model_id_in(catalog, current_model_id, None);
+    let mut visited = BTreeSet::new();
+    visited.insert(canonical_current.to_ascii_lowercase());
+
+    let mut queue = std::collections::VecDeque::new();
+    if let Some(current_spec) = find_benchmark_model_in(catalog, &canonical_current, None) {
+        for next_id in &current_spec.fallback_chain {
+            queue.push_back(next_id.as_str());
+        }
+    }
+    if let Some(lane) = task_lane
+        && let Some(lane_spec) = catalog.lane(lane)
+    {
+        for next_id in &lane_spec.fallback_chain {
+            queue.push_back(next_id.as_str());
+        }
+    }
+
+    let mut ordered = Vec::new();
+    while let Some(candidate_id) = queue.pop_front() {
+        let Some(spec) = find_benchmark_model_in(catalog, candidate_id, None) else {
+            continue;
+        };
+        if !visited.insert(spec.id.to_ascii_lowercase()) {
+            continue;
+        }
+        ordered.push(spec);
+        for transitive in &spec.fallback_chain {
+            queue.push_back(transitive.as_str());
+        }
+    }
+    ordered
 }
 
 /// Returns `true` when 2+ recruited specs all cloned the coordinator's model despite 2+
@@ -731,6 +871,7 @@ pub struct ResolveRecruitedMemberModelParams<'a> {
     pub role: RecruitedMemberRole,
     pub role_ordinal: usize,
     pub ignore_cloned_coordinator_model: bool,
+    pub task_lane: Option<TaskLaneKind>,
     pub used_model_ids: &'a BTreeSet<String>,
     pub used_providers: &'a BTreeSet<CliEngine>,
     pub excluded_models: &'a [String],
@@ -741,7 +882,8 @@ pub struct ResolveRecruitedMemberModelParams<'a> {
 }
 
 /// Resolve a recruited specialist's canonical `(provider, model_id, effect)` from `catalog`
-/// respecting retired model migration, exclusions, provider availability, and monoculture breaking.
+/// respecting retired model migration, exclusions, provider availability, task-lane defaults,
+/// and monoculture breaking.
 #[must_use]
 pub fn resolve_recruited_member_model_in(
     catalog: &ModelCatalog,
@@ -758,7 +900,11 @@ pub fn resolve_recruited_member_model_in(
             && is_provider_usable(matched.provider, params.available_providers)
         {
             let affinity_role = params.role.affinity_role();
-            let fallback_effect = matched.recommended_effects.for_role(affinity_role);
+            let fallback_effect = params
+                .task_lane
+                .and_then(|lane| catalog.lane(lane))
+                .and_then(|spec| spec.role_effects.for_role(affinity_role))
+                .unwrap_or_else(|| matched.recommended_effects.for_role(affinity_role));
             let desired = if params.raw_effect.trim().is_empty() {
                 fallback_effect
             } else {
@@ -770,6 +916,17 @@ pub fn resolve_recruited_member_model_in(
                 effect: matched.clamp_effect(desired).to_owned(),
             };
         }
+    }
+    if let Some(lane) = params.task_lane
+        && let Some(lane_resolved) = resolve_task_lane_model_in(
+            catalog,
+            lane,
+            params.role.affinity_role(),
+            params.excluded_models,
+            params.available_providers,
+        )
+    {
+        return lane_resolved;
     }
     pick_best_allowed_model_for_role_in(
         catalog,

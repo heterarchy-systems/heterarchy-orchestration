@@ -4,12 +4,19 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use forge_domain::{ActivityId, AuthenticatedPrincipal, DirectTokenId, WorkspaceId};
 use heterarchy_contracts::{LeasePolicy, RuntimePolicy, StaffingPolicyKind};
-use heterarchy_dag_engine::NormalizedRelativePath;
+use heterarchy_dag_engine::{
+    CircuitTrippedKind, ConvergenceLoopSpec, ConvergenceRoundRecord, NormalizedRelativePath,
+    ReviewerVerdictKind, VerifierOutcomeKind,
+};
+use heterarchy_orchestration_operations::dag_run::{
+    DagRunCircuitTrippedKind, DagRunConvergenceRoundRecord, DagRunReviewerVerdict,
+    DagRunVerifierOutcome,
+};
 use heterarchy_orchestration_operations::{
     AddDagRunMemberCommand, DagRunCommitOid, DagRunEventAuthor, DagRunMemberIdentity,
     DagRunMemberState, DagRunRoleKind, DagRunState, DagRunWorkspaceMode, ExecutionPermissions,
@@ -18,19 +25,25 @@ use heterarchy_orchestration_operations::{
 };
 use heterarchy_orchestration_runtime::dag_run_autonomous::{
     DagRunProfileSlotSpec, MAX_EVENT_CHUNK_BYTES, MAX_EVENT_CHUNKS, MAX_RELAY_BODY_BYTES,
-    MAX_VERDICT_RATIONALE_BYTES, RecruitedDagRunMemberSpec, clamp_utf8_text,
-    detect_available_cli_providers, extract_clean_dag_run_turn_output,
+    MAX_VERDICT_RATIONALE_BYTES, RecruitedDagRunMemberSpec, TaskLaneKind, active_model_catalog,
+    clamp_utf8_text, detect_available_cli_providers, extract_clean_dag_run_turn_output,
     resolve_or_create_dag_run_profiles, split_event_body_into_chunks,
 };
+use heterarchy_orchestration_runtime::dag_run_dispatcher::TurnHandoffDispatchHint;
 use heterarchy_orchestration_runtime::execution_supervisor::SupervisionOutcome;
-use heterarchy_orchestration_runtime::{DagRunDispatchTurnRequest, DagRunTurnDisposition};
+use heterarchy_orchestration_runtime::{
+    AutoFailoverAttemptOutcome, AutoFailoverEscalationReason, AutoFailoverPolicy,
+    AutoModelFailoverCommand, DEFAULT_QUOTA_EXIT_CODE, DagRunDispatchTurnRequest,
+    DagRunTurnDisposition, MAX_AUTO_SWITCHES_PER_TURN, ModelAutoFailoverReceipt,
+    ProviderFailureKind, classify_provider_failure, read_bounded_runner_diagnostic_output,
+};
 use heterarchy_orchestration_sessions::{AgentProfileId, CliEngine};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::dag_run_driver::anchor::{capture_worktree_anchor_async, compute_tree_diff_digest};
-use crate::dag_run_http::forge_bridge::dispatch_turn_with_forge_session_raw;
+use crate::dag_run_http::forge_bridge::dispatch_turn_with_forge_session_raw_with_failover;
 use crate::dag_run_http::projections::{ParsedConvergenceInput, execute_converge_dag_run};
 use crate::execution_substrate::ExecutionBudgetTracker;
 use crate::realtime::RealtimeEventKind;
@@ -48,6 +61,11 @@ const VERIFIER_DIRECT_TOKEN_NAMESPACE: Uuid =
     Uuid::from_u128(0x9a4b_1c2d_3e4f_5a6b_8c7d_9e0f_1a2b_3c4e);
 const VERIFIER_OAUTH_GRANT_NAMESPACE: Uuid =
     Uuid::from_u128(0x9a4b_1c2d_3e4f_5a6b_8c7d_9e0f_1a2b_3c4f);
+
+enum TurnLoopAction {
+    Retry,
+    Finish(DriverTurnResult),
+}
 
 /// Live roster entry tracked by an in-process DAG-run driver.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,6 +141,13 @@ pub(crate) struct DagRunDriverContext {
     pub(crate) capture_baseline: Option<bool>,
     /// `[baseline]` result recovered from durable events when a run is resumed.
     pub(crate) recovered_baseline: Option<String>,
+    /// Optional task-lane routing hint (`G2`) forwarded to S1 automatic model failover.
+    pub(crate) task_lane: Option<TaskLaneKind>,
+    /// Optional `G4` bounded convergence loop specification (`Worker <-> Reviewer -> Verifier`).
+    pub(crate) convergence_loop: Option<ConvergenceLoopSpec>,
+    /// Run-scoped strictly monotonic next `round_ordinal` cursor (`>= 1`), shared across
+    /// waves, acceptance fix rounds, and pause/resume boundaries so persisted rounds never collide.
+    pub(crate) convergence_round_cursor: Arc<AtomicU32>,
 }
 
 impl DagRunDriverContext {
@@ -179,6 +204,75 @@ impl DagRunDriverContext {
             .current_resolver()
             .map(|resolver| detect_available_cli_providers(&resolver))
             .unwrap_or_default()
+    }
+
+    /// Attach structured handoff metadata (`G4`) to the next turn dispatched for `member_id`.
+    pub(crate) fn set_next_turn_handoff_hint(
+        &self,
+        member_id: Uuid,
+        hint: TurnHandoffDispatchHint,
+    ) {
+        self.state
+            .dag_run_dispatcher
+            .set_next_turn_handoff_hint(self.dag_run_id, member_id, hint);
+    }
+
+    /// Return the run-scoped strictly monotonic next `round_ordinal` (`>= 1`).
+    #[must_use]
+    pub(crate) fn next_convergence_round_ordinal(&self) -> u32 {
+        self.convergence_round_cursor.load(Ordering::Acquire).max(1)
+    }
+
+    /// Persist one `G4` convergence round record durably in the Operations ledger
+    /// and advance the run-scoped `round_ordinal` cursor monotonically.
+    pub(crate) async fn record_convergence_round(&self, round: &ConvergenceRoundRecord) {
+        self.convergence_round_cursor
+            .fetch_max(round.round_ordinal.saturating_add(1), Ordering::AcqRel);
+        let Ok(recorded_at_ms) = current_timestamp_millis() else {
+            return;
+        };
+        let op_record = map_convergence_round_to_operations(round);
+        let dispatcher = self.state.dag_run_dispatcher.clone();
+        let workspace_id = self.workspace_id;
+        let dag_run_id = self.dag_run_id;
+        let recorded = self
+            .state
+            .run_catalog(move |_runtime| {
+                Ok(dispatcher.record_convergence_round(
+                    workspace_id,
+                    dag_run_id,
+                    op_record,
+                    recorded_at_ms,
+                ))
+            })
+            .await;
+        if let Ok(Err(err)) = recorded {
+            warn!(
+                dag_run_id = %self.dag_run_id,
+                round_ordinal = round.round_ordinal,
+                error = %err,
+                "failed to persist convergence round record"
+            );
+        }
+    }
+
+    /// Load declared run-level acceptance criterion IDs for `S3` completion envelope gating.
+    pub(crate) async fn load_declared_acceptance_criterion_ids(&self) -> Vec<String> {
+        let workspace_id = self.workspace_id;
+        let dag_run_id = self.dag_run_id;
+        let loaded = self
+            .state
+            .run_catalog(move |runtime| {
+                runtime.list_dag_run_acceptance_criteria(workspace_id, dag_run_id)
+            })
+            .await;
+        match loaded {
+            Ok(Ok(items)) => items
+                .into_iter()
+                .map(|c| c.criterion_id().to_owned())
+                .collect(),
+            _ => Vec::new(),
+        }
     }
 
     /// Merge run-specific excluded models with Workspace model policy exclusions.
@@ -346,9 +440,12 @@ impl DagRunDriverContext {
         )?;
         let workspace_mode = match slot_req.role_kind {
             DagRunRoleKind::Worker | DagRunRoleKind::Helper => DagRunWorkspaceMode::Share,
-            DagRunRoleKind::Coordinator | DagRunRoleKind::Verifier | DagRunRoleKind::Monitor => {
-                DagRunWorkspaceMode::Inherit
-            }
+            DagRunRoleKind::Coordinator
+            | DagRunRoleKind::Verifier
+            | DagRunRoleKind::Monitor
+            | DagRunRoleKind::Researcher
+            | DagRunRoleKind::Reviewer
+            | DagRunRoleKind::Synthesizer => DagRunWorkspaceMode::Inherit,
         };
         let command = AddDagRunMemberCommand {
             member_id: slot_req.member_id,
@@ -389,7 +486,11 @@ impl DagRunDriverContext {
                 effect: resolved.effect.clone(),
                 objective: spec.brief.clone(),
                 allow_subagents: spec.allow_subagents,
-                write_files: extract_owned_files_from_brief(&spec.brief),
+                write_files: if member.role_kind().may_write_workspace() {
+                    extract_owned_files_from_brief(&spec.brief)
+                } else {
+                    Vec::new()
+                },
             })),
             Err(err) => {
                 warn!(
@@ -506,13 +607,15 @@ impl DagRunDriverContext {
             allow_subagents: member.allow_subagents,
         };
         let heartbeat_interval = self.lease_policy.heartbeat_duration();
+        let auto_failover = self.auto_failover_policy();
         let dispatch_fut = async {
             if let Some(forge_session_id) = self.forge_session_id {
-                match dispatch_turn_with_forge_session_raw(
+                match dispatch_turn_with_forge_session_raw_with_failover(
                     &self.state,
                     self.principal,
                     request,
                     forge_session_id,
+                    Some(auto_failover),
                 )
                 .await
                 {
@@ -523,7 +626,11 @@ impl DagRunDriverContext {
             } else {
                 match self
                     .state
-                    .run_dag_run_dispatch(self.principal, request)
+                    .run_dag_run_dispatch_with_failover(
+                        self.principal,
+                        request,
+                        Some(auto_failover),
+                    )
                     .await
                 {
                     Ok(Ok(outcome)) => Ok(outcome),
@@ -563,24 +670,17 @@ impl DagRunDriverContext {
         }
 
         let mut attempt_budget = ExecutionBudgetTracker::from_policy(&RuntimePolicy::default());
-        let max_retries = usize::try_from(attempt_budget.max_attempts_per_node().saturating_sub(1))
-            .unwrap_or(0)
-            .min(TRANSIENT_RETRY_BACKOFFS_MS.len());
+        let max_failover_switches = usize::try_from(MAX_AUTO_SWITCHES_PER_TURN).unwrap_or(3);
+        let mut failover_switches = 0usize;
         let mut retry_count = 0usize;
+        let max_total_iterations = usize::try_from(attempt_budget.max_attempts_per_node())
+            .unwrap_or(3)
+            .saturating_add(max_failover_switches.saturating_mul(2));
 
-        loop {
+        for _ in 0..max_total_iterations {
             if self.is_cancelled() {
                 return DriverTurnResult {
                     outcome: DriverTurnOutcome::Cancelled,
-                    clean_output: String::new(),
-                };
-            }
-            if attempt_budget
-                .record_node_attempt(member.member_id)
-                .is_err()
-            {
-                return DriverTurnResult {
-                    outcome: DriverTurnOutcome::Failed,
                     clean_output: String::new(),
                 };
             }
@@ -591,29 +691,8 @@ impl DagRunDriverContext {
                     clean_output: String::new(),
                 };
             }
-
-            match dispatched {
-                Ok(outcome) => {
-                    let is_transient_requeued = matches!(
-                        outcome.disposition,
-                        DagRunTurnDisposition::TransientFailed { ref member, .. }
-                            if member.member_state() == DagRunMemberState::WakeQueued
-                    );
-                    if is_transient_requeued && retry_count < max_retries {
-                        let backoff_ms = TRANSIENT_RETRY_BACKOFFS_MS[retry_count];
-                        retry_count += 1;
-                        if !wait_cancellable(&self.cancellation, Duration::from_millis(backoff_ms))
-                            .await
-                        {
-                            return DriverTurnResult {
-                                outcome: DriverTurnOutcome::Cancelled,
-                                clean_output: String::new(),
-                            };
-                        }
-                        continue;
-                    }
-                    return self.classify_dispatched_turn_outcome(&outcome);
-                }
+            let outcome = match dispatched {
+                Ok(outcome) => outcome,
                 Err(reason) => {
                     warn!(
                         dag_run_id = %self.dag_run_id,
@@ -627,7 +706,248 @@ impl DagRunDriverContext {
                         clean_output: String::new(),
                     };
                 }
+            };
+            if let TurnLoopAction::Finish(result) = self
+                .handle_turn_disposition(
+                    member,
+                    &outcome,
+                    &mut attempt_budget,
+                    &mut retry_count,
+                    &mut failover_switches,
+                    max_failover_switches,
+                )
+                .await
+            {
+                return result;
             }
+        }
+        DriverTurnResult {
+            outcome: DriverTurnOutcome::Failed,
+            clean_output: String::new(),
+        }
+    }
+
+    async fn handle_turn_disposition(
+        &self,
+        member: &DriverMemberSlot,
+        outcome: &heterarchy_orchestration_runtime::DagRunDispatchedTurnOutcome,
+        attempt_budget: &mut ExecutionBudgetTracker,
+        retry_count: &mut usize,
+        failover_switches: &mut usize,
+        max_failover_switches: usize,
+    ) -> TurnLoopAction {
+        let max_retries = usize::try_from(attempt_budget.max_attempts_per_node().saturating_sub(1))
+            .unwrap_or(0)
+            .min(TRANSIENT_RETRY_BACKOFFS_MS.len());
+        match &outcome.disposition {
+            DagRunTurnDisposition::AutoFailedOver {
+                member: switched,
+                receipt,
+                ..
+            } if switched.member_state() == DagRunMemberState::WakeQueued
+                && *failover_switches < max_failover_switches =>
+            {
+                *failover_switches += 1;
+                self.emit_auto_failover_receipt_event(receipt).await;
+                TurnLoopAction::Retry
+            }
+            DagRunTurnDisposition::SuspendedQuota { exit_code, .. }
+                if outcome.auto_failover_escalation.is_some() =>
+            {
+                if let Some(reason) = outcome.auto_failover_escalation {
+                    self.emit_auto_failover_escalation_event(&member.roster_name, reason)
+                        .await;
+                }
+                TurnLoopAction::Finish(self.classify_dispatched_turn_outcome(outcome))
+            }
+            DagRunTurnDisposition::SuspendedQuota { exit_code, .. }
+                if *failover_switches < max_failover_switches =>
+            {
+                if self
+                    .attempt_driver_quota_auto_failover(member, *exit_code, outcome)
+                    .await
+                {
+                    *failover_switches += 1;
+                    TurnLoopAction::Retry
+                } else {
+                    TurnLoopAction::Finish(self.classify_dispatched_turn_outcome(outcome))
+                }
+            }
+            DagRunTurnDisposition::TransientFailed { member: failed, .. }
+                if failed.member_state() == DagRunMemberState::WakeQueued =>
+            {
+                if *retry_count < max_retries
+                    && attempt_budget.record_node_attempt(member.member_id).is_ok()
+                {
+                    let backoff_ms = TRANSIENT_RETRY_BACKOFFS_MS[*retry_count];
+                    *retry_count += 1;
+                    if !wait_cancellable(&self.cancellation, Duration::from_millis(backoff_ms))
+                        .await
+                    {
+                        return TurnLoopAction::Finish(DriverTurnResult {
+                            outcome: DriverTurnOutcome::Cancelled,
+                            clean_output: String::new(),
+                        });
+                    }
+                    return TurnLoopAction::Retry;
+                }
+                TurnLoopAction::Finish(self.classify_dispatched_turn_outcome(outcome))
+            }
+            _ => TurnLoopAction::Finish(self.classify_dispatched_turn_outcome(outcome)),
+        }
+    }
+
+    async fn emit_auto_failover_receipt_event(&self, receipt: &ModelAutoFailoverReceipt) {
+        let body = format!(
+            "@{} auto-failed over from `{}:{}` to `{}:{}` (effect=`{}`, reason=`{:?}`, switch=#{}, preserved_seq={}, cooldown_until_ms={}).",
+            receipt.roster_name,
+            receipt.from_provider.as_str(),
+            receipt.from_model_id,
+            receipt.to_provider.as_str(),
+            receipt.to_model_id,
+            receipt.to_effect,
+            receipt.failure_kind,
+            receipt.switch_ordinal_for_turn,
+            receipt.preserved_committed_seen_seq,
+            receipt.cooldown_until_ms,
+        );
+        let _ = self
+            .post_event_chunks(None, "[model-auto-failover]", &body, "\n", None)
+            .await;
+    }
+
+    fn auto_failover_policy(&self) -> AutoFailoverPolicy {
+        let catalog_override = self
+            .state
+            .model_catalog_store
+            .as_ref()
+            .map(|store| store.active())
+            .or_else(|| Some(active_model_catalog()));
+        AutoFailoverPolicy {
+            catalog_override,
+            available_providers: self.available_cli_providers(),
+            task_lane: self.task_lane,
+            max_auto_switches_per_turn: None,
+        }
+    }
+
+    fn build_auto_failover_command(
+        &self,
+        member: &DriverMemberSlot,
+        exit_code: i32,
+        outcome: &heterarchy_orchestration_runtime::DagRunDispatchedTurnOutcome,
+    ) -> AutoModelFailoverCommand {
+        let observed_at_ms = current_timestamp_millis().unwrap_or_else(|_| {
+            outcome
+                .committed_snapshot
+                .committed_at_ms()
+                .saturating_add(1)
+        });
+        let captured = read_bounded_runner_diagnostic_output(
+            &self.state.process_runner,
+            outcome.committed_snapshot.snapshot_id(),
+            outcome.committed_snapshot.attempt_key(),
+        )
+        .filter(|text| !text.is_empty())
+        .unwrap_or_else(|| {
+            extract_clean_dag_run_turn_output(
+                &self.state.process_runner,
+                outcome.committed_snapshot.snapshot_id(),
+                outcome.committed_snapshot.attempt_key(),
+            )
+        });
+        let timed_out = matches!(outcome.supervision, SupervisionOutcome::TimedOut { .. });
+        let (failure_kind, retry_after_ms) = classify_provider_failure(
+            Some(exit_code),
+            DEFAULT_QUOTA_EXIT_CODE,
+            None,
+            (!captured.is_empty()).then_some(captured.as_str()),
+            timed_out,
+        )
+        .unwrap_or((ProviderFailureKind::QuotaExhausted, None));
+
+        let policy = self.auto_failover_policy();
+        AutoModelFailoverCommand {
+            workspace_id: self.workspace_id,
+            dag_run_id: self.dag_run_id,
+            member_id: member.member_id,
+            failure_kind,
+            retry_after_ms,
+            task_lane: policy.task_lane,
+            available_providers: policy.available_providers,
+            catalog_override: policy.catalog_override,
+            max_auto_switches_per_turn: policy.max_auto_switches_per_turn,
+            observed_at_ms,
+        }
+    }
+
+    async fn emit_auto_failover_escalation_event(
+        &self,
+        roster_name: &str,
+        reason: AutoFailoverEscalationReason,
+    ) {
+        let reason_text = match reason {
+            AutoFailoverEscalationReason::FallbackChainExhausted => {
+                "all fallback_chain candidates are excluded, unavailable, or in cooldown".to_owned()
+            }
+            AutoFailoverEscalationReason::FlappingCapReached { max_switches } => {
+                format!("reached anti-flapping cap max_auto_switches_per_turn={max_switches}")
+            }
+        };
+        let _ = self
+            .post_event_chunks(
+                None,
+                "[decision-required]",
+                &format!(
+                    "@{roster_name} remains SUSPENDED_QUOTA ({reason_text}); manual model switch required in Decision Inbox."
+                ),
+                "\n",
+                None,
+            )
+            .await;
+    }
+
+    async fn attempt_driver_quota_auto_failover(
+        &self,
+        member: &DriverMemberSlot,
+        exit_code: i32,
+        outcome: &heterarchy_orchestration_runtime::DagRunDispatchedTurnOutcome,
+    ) -> bool {
+        let dispatcher = Arc::clone(&self.state.dag_run_dispatcher);
+        let command = self.build_auto_failover_command(member, exit_code, outcome);
+        let failover_result =
+            tokio::task::spawn_blocking(move || dispatcher.attempt_auto_model_failover(&command))
+                .await;
+
+        match failover_result {
+            Ok(Ok(AutoFailoverAttemptOutcome::Switched {
+                switch_outcome,
+                receipt,
+            })) => {
+                self.state.publish_state_changed(
+                    RealtimeEventKind::DagRunMemberStateChanged,
+                    switch_outcome.member.member_id(),
+                    switch_outcome.member.attempt_epoch().max(1),
+                    Some(self.workspace_id.into_uuid()),
+                );
+                self.emit_auto_failover_receipt_event(&receipt).await;
+                true
+            }
+            Ok(Ok(AutoFailoverAttemptOutcome::EscalatedToSuspendedQuota { reason, .. })) => {
+                self.emit_auto_failover_escalation_event(&member.roster_name, reason)
+                    .await;
+                false
+            }
+            Ok(Err(err)) => {
+                warn!(
+                    dag_run_id = %self.dag_run_id,
+                    member_id = %member.member_id,
+                    error = %err,
+                    "auto model failover failed; leaving member SuspendedQuota"
+                );
+                false
+            }
+            Err(_) => false,
         }
     }
 
@@ -1058,6 +1378,41 @@ async fn wait_cancellable(cancellation: &CancellationToken, duration: Duration) 
         biased;
         () = cancellation.cancelled() => false,
         () = tokio::time::sleep(duration) => true,
+    }
+}
+
+fn map_convergence_round_to_operations(
+    round: &ConvergenceRoundRecord,
+) -> DagRunConvergenceRoundRecord {
+    DagRunConvergenceRoundRecord {
+        round_ordinal: round.round_ordinal,
+        worker_attempt: round.worker_attempt,
+        reviewer_verdict: round.reviewer_verdict.map(|v| match v {
+            ReviewerVerdictKind::Pending => DagRunReviewerVerdict::Pending,
+            ReviewerVerdictKind::Approved => DagRunReviewerVerdict::Approved,
+            ReviewerVerdictKind::Rejected => DagRunReviewerVerdict::Rejected,
+            ReviewerVerdictKind::Skipped => DagRunReviewerVerdict::Skipped,
+        }),
+        verifier_outcome: round.verifier_outcome.map(|v| match v {
+            VerifierOutcomeKind::Pending => DagRunVerifierOutcome::Pending,
+            VerifierOutcomeKind::SkippedFastFail => DagRunVerifierOutcome::SkippedFastFail,
+            VerifierOutcomeKind::Passed => DagRunVerifierOutcome::Passed,
+            VerifierOutcomeKind::Failed => DagRunVerifierOutcome::Failed,
+            VerifierOutcomeKind::Unobserved => DagRunVerifierOutcome::Unobserved,
+        }),
+        circuit_tripped_kind: round.circuit_tripped_kind.map(|k| match k {
+            CircuitTrippedKind::None => DagRunCircuitTrippedKind::None,
+            CircuitTrippedKind::MaxRoundsExceeded => DagRunCircuitTrippedKind::MaxRoundsExceeded,
+            CircuitTrippedKind::OscillationDetected => {
+                DagRunCircuitTrippedKind::OscillationDetected
+            }
+            CircuitTrippedKind::SpinDetected => DagRunCircuitTrippedKind::SpinDetected,
+            CircuitTrippedKind::BudgetExhausted => DagRunCircuitTrippedKind::BudgetExhausted,
+        }),
+        candidate_tree_blake3_hex: round.candidate_tree_blake3_hex.clone(),
+        diff_digest_hex: round.diff_digest_hex.clone(),
+        verifier_skipped: round.verifier_skipped,
+        rejection_summary: round.rejection_summary.clone(),
     }
 }
 

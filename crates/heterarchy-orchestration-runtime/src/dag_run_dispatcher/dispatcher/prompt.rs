@@ -44,16 +44,19 @@ pub(super) const fn resolve_node_subagent_policy(
     allow_subagents: bool,
     role_kind: DagRunRoleKind,
 ) -> SubagentExecutionPolicy {
-    if !allow_subagents {
+    if matches!(role_kind, DagRunRoleKind::Synthesizer) || !allow_subagents {
         return SubagentExecutionPolicy::Disabled;
     }
     match role_kind {
-        DagRunRoleKind::Coordinator | DagRunRoleKind::Verifier | DagRunRoleKind::Monitor => {
-            SubagentExecutionPolicy::ReadOnlyResearch
-        }
+        DagRunRoleKind::Coordinator
+        | DagRunRoleKind::Verifier
+        | DagRunRoleKind::Monitor
+        | DagRunRoleKind::Researcher
+        | DagRunRoleKind::Reviewer => SubagentExecutionPolicy::ReadOnlyResearch,
         DagRunRoleKind::Worker | DagRunRoleKind::Helper => {
             SubagentExecutionPolicy::ScopedWorkspaceWrite
         }
+        DagRunRoleKind::Synthesizer => SubagentExecutionPolicy::Disabled,
     }
 }
 
@@ -61,19 +64,33 @@ pub(super) fn build_dag_run_execution_context(
     request: &DagRunDispatchTurnRequest,
     claimed_batch: &DagRunClaimedTurnBatch,
     policy: Option<&DagRunTurnPolicyContext>,
+    context_pack_section: Option<&str>,
     orchestration_backend_addr: Option<SocketAddr>,
     worker_bearer_file: Option<&Path>,
-) -> Result<CliExecutionContext, ExecutionSupervisorError> {
+) -> Result<(CliExecutionContext, String), ExecutionSupervisorError> {
     let role_kind = claimed_batch.member().role_kind();
     let subagent_policy = resolve_node_subagent_policy(request.allow_subagents, role_kind);
-    let request_full_access = request.permissions.allow_workspace_write()
+    let strict_readonly_role = matches!(
+        role_kind,
+        DagRunRoleKind::Coordinator
+            | DagRunRoleKind::Researcher
+            | DagRunRoleKind::Reviewer
+            | DagRunRoleKind::Synthesizer
+    );
+    let request_full_access = !strict_readonly_role
+        && request.permissions.allow_workspace_write()
         && request.permissions.allow_local_shell()
         && request.permissions.allow_network();
     let allow_ssd_build_dir =
         role_kind == DagRunRoleKind::Verifier && request.permissions.allow_local_shell();
-    let prompt = format_dag_run_turn_prompt(claimed_batch, policy, subagent_policy);
+    let prompt = format_dag_run_turn_prompt_with_context(
+        claimed_batch,
+        policy,
+        subagent_policy,
+        context_pack_section,
+    );
     let mut context = CliExecutionContext::new()
-        .with_prompt(prompt)?
+        .with_prompt(prompt.clone())?
         .with_workspace_id(request.workspace_id)?
         .with_dag_run_id(request.dag_run_id)?
         .with_dag_member_id(request.member_id)?
@@ -86,7 +103,7 @@ pub(super) fn build_dag_run_execution_context(
     if let Some(bearer_file) = worker_bearer_file {
         context = context.with_bearer_file(bearer_file.to_path_buf())?;
     }
-    Ok(context)
+    Ok((context, prompt))
 }
 
 fn is_valid_roster_token_char(ch: char) -> bool {
@@ -238,10 +255,20 @@ fn append_turn_event_lines(prompt: &mut String, relevant_events: &[&DagRunEventR
     }
 }
 
+#[cfg(test)]
 pub(super) fn format_dag_run_turn_prompt(
     batch: &DagRunClaimedTurnBatch,
     policy: Option<&DagRunTurnPolicyContext>,
     subagent_policy: SubagentExecutionPolicy,
+) -> String {
+    format_dag_run_turn_prompt_with_context(batch, policy, subagent_policy, None)
+}
+
+pub(super) fn format_dag_run_turn_prompt_with_context(
+    batch: &DagRunClaimedTurnBatch,
+    policy: Option<&DagRunTurnPolicyContext>,
+    subagent_policy: SubagentExecutionPolicy,
+    context_pack_section: Option<&str>,
 ) -> String {
     let member = batch.member();
     let self_name = member.roster_name();
@@ -301,6 +328,11 @@ pub(super) fn format_dag_run_turn_prompt(
     }
     append_dag_run_workspace_authority_section(&mut prompt, role_kind, self_name);
     append_node_subagent_policy_section(&mut prompt, role_kind, subagent_policy);
+    if let Some(section) = context_pack_section
+        && !section.trim().is_empty()
+    {
+        prompt.push_str(section);
+    }
     append_direct_turn_output_contract(&mut prompt);
     if prompt.len() > MAX_CLI_PROMPT_BYTES {
         truncate_utf8_to_max_bytes(&mut prompt, MAX_CLI_PROMPT_BYTES);
@@ -380,6 +412,45 @@ fn append_non_coordinator_policy_section(
             quorum = policy.required_verifier_quorum,
         );
     }
+    match role_kind {
+        DagRunRoleKind::Researcher => {
+            prompt.push_str(
+                "\n## Researcher Evidence Packet Contract\n\
+                 - Role mandate: perform read-only codebase, documentation, and dependency reconnaissance.\n\
+                 - Output contract: emit a concise, source-pinned evidence packet citing exact `file:line` references, invariants, affected boundaries, and open risks. NEVER edit repository files.\n",
+            );
+        }
+        DagRunRoleKind::Reviewer => {
+            let candidate_oid = policy
+                .converged_commit_oid
+                .as_deref()
+                .unwrap_or("(pending candidate commit)");
+            let candidate_digest = policy
+                .converged_diff_digest_hex
+                .as_deref()
+                .unwrap_or("(pending diff digest)");
+            let _ = writeln!(
+                prompt,
+                "\n## Reviewer Diff-Digest Audit Contract (`ReviewVerdictCommand`)\n\
+                 - Role mandate: perform strictly read-only static code, architecture, and contract audit over candidate changes.\n\
+                 - Bound candidate commit OID: `{candidate_oid}`\n\
+                 - Bound candidate diff digest: `{candidate_digest}`\n\
+                 - Verdict contract: bind your review audit to `ReviewVerdictCommand` using the exact candidate `diff_digest` (`{candidate_digest}`), emitting an explicit outcome (`ACCEPTED`, `REJECTED`, or `NEEDS_CHANGES`) with exact `file:line` findings and rationale. NEVER edit repository files."
+            );
+        }
+        DagRunRoleKind::Synthesizer => {
+            prompt.push_str(
+                "\n## Synthesizer Delivery & Artifact Packaging Contract\n\
+                 - Role mandate: artifact/summary-only packaging strictly from verified upstream outputs.\n\
+                 - Output contract: emit the final change summary, verification receipts, release/handoff notes, and Alexandria memory admission candidates directly in your response. NEVER edit repository files or spawn subagents.\n",
+            );
+        }
+        DagRunRoleKind::Coordinator
+        | DagRunRoleKind::Worker
+        | DagRunRoleKind::Helper
+        | DagRunRoleKind::Verifier
+        | DagRunRoleKind::Monitor => {}
+    }
     if !policy.excluded_models.is_empty() {
         let _ = writeln!(
             prompt,
@@ -408,6 +479,21 @@ fn append_dag_run_workspace_authority_section(
             );
             prompt.push_str(
                 "- Write authority: when workspace-write permission is enabled on this turn, you are directly authorized to modify your assigned disjoint `OWNED_FILES` without a Forge Goal ID, Forge Node ID, or Forge Writer Lease. Do NOT self-block waiting for a Forge lease; preserve all unrelated dirty/untracked files and run Rust builds/tests via `.codex/rust-ssd`.\n",
+            );
+        }
+        DagRunRoleKind::Researcher => {
+            prompt.push_str(
+                "- Read-only research boundary: `Researcher` is strictly read-only, never edits repository files, and must deliver source-pinned `file:line` evidence packets without blocking workers for lacking a Forge Writer Lease.\n",
+            );
+        }
+        DagRunRoleKind::Reviewer => {
+            prompt.push_str(
+                "- Read-only review boundary: `Reviewer` is strictly read-only, never edits repository files, audits candidate diffs bound to `ReviewVerdictCommand` diff-digest verification, and must not reject Standalone DAG-Run workers for lacking a Forge Writer Lease.\n",
+            );
+        }
+        DagRunRoleKind::Synthesizer => {
+            prompt.push_str(
+                "- Artifact/summary-only boundary: `Synthesizer` never edits repository files, never spawns subagents, and produces final delivery summaries, handoff notes, and Alexandria admission candidates directly in its response.\n",
             );
         }
         DagRunRoleKind::Coordinator | DagRunRoleKind::Verifier | DagRunRoleKind::Monitor => {
@@ -597,18 +683,26 @@ fn append_node_subagent_policy_section(
     prompt.push_str("\n## Node Subagent Policy\n");
     match subagent_policy {
         SubagentExecutionPolicy::Disabled => {
-            let _ = writeln!(
-                prompt,
-                "- Active policy: `DISABLED` (role={role_kind:?}).\n\
-                 - Native CLI subagents and workflow fan-out scripts are mechanically disabled on this turn; complete your role's work directly."
-            );
+            if role_kind == DagRunRoleKind::Synthesizer {
+                let _ = writeln!(
+                    prompt,
+                    "- Active policy: `DISABLED` (role={role_kind:?}, artifact/summary-only confinement).\n\
+                     - `Synthesizer` operates strictly in artifact/summary-only mode with workspace writes and CLI subagent fan-out mechanically disabled."
+                );
+            } else {
+                let _ = writeln!(
+                    prompt,
+                    "- Active policy: `DISABLED` (role={role_kind:?}).\n\
+                     - Native CLI subagents and workflow fan-out scripts are mechanically disabled on this turn; complete your role's work directly."
+                );
+            }
         }
         SubagentExecutionPolicy::ReadOnlyResearch => {
             let _ = writeln!(
                 prompt,
                 "- Active policy: `READ_ONLY_RESEARCH` (role={role_kind:?}).\n\
                  - You may invoke read-only research/exploration subagents to inspect files, trace dependencies, or verify invariants.\n\
-                 - Strict role boundary: Coordinator/Verifier/Monitor nodes NEVER write code, modify files, or delegate write/implementation subagents; write tools, workflow fan-out, and nested subagents are mechanically blocked."
+                 - Strict role boundary: Coordinator/Researcher/Reviewer/Verifier/Monitor nodes NEVER write code, modify files, or delegate write/implementation subagents; write tools, workflow fan-out, and nested subagents are mechanically blocked."
             );
         }
         SubagentExecutionPolicy::ScopedWorkspaceWrite => {
@@ -872,6 +966,9 @@ mod tests {
     fn assert_resolve_node_subagent_policy_matrix() {
         for role in [
             DagRunRoleKind::Coordinator,
+            DagRunRoleKind::Researcher,
+            DagRunRoleKind::Reviewer,
+            DagRunRoleKind::Synthesizer,
             DagRunRoleKind::Verifier,
             DagRunRoleKind::Monitor,
             DagRunRoleKind::Worker,
@@ -885,6 +982,18 @@ mod tests {
         assert_eq!(
             resolve_node_subagent_policy(true, DagRunRoleKind::Coordinator),
             SubagentExecutionPolicy::ReadOnlyResearch
+        );
+        assert_eq!(
+            resolve_node_subagent_policy(true, DagRunRoleKind::Researcher),
+            SubagentExecutionPolicy::ReadOnlyResearch
+        );
+        assert_eq!(
+            resolve_node_subagent_policy(true, DagRunRoleKind::Reviewer),
+            SubagentExecutionPolicy::ReadOnlyResearch
+        );
+        assert_eq!(
+            resolve_node_subagent_policy(true, DagRunRoleKind::Synthesizer),
+            SubagentExecutionPolicy::Disabled
         );
         assert_eq!(
             resolve_node_subagent_policy(true, DagRunRoleKind::Verifier),
@@ -1169,6 +1278,139 @@ mod tests {
         assert!(prompt_w2.contains("OWNED_FILES: crates/redis/client.rs"));
         assert!(!prompt_w2.contains("crates/http/routes.rs"));
         assert!(!prompt_w2.contains("OPERATOR_GIANT_PLAN_CHUNK_1"));
+        Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn six_role_prompts_enforce_reviewer_verdict_contract_researcher_evidence_and_synthesizer_artifact_only()
+    -> TestResult {
+        let dir = TempCatalogDir::new()?;
+        let mut catalog =
+            OperationsCatalog::open(&dir.0.join("ops.sqlite3"), Uuid::from_u128(0xE701))?;
+        let workspace_id = WorkspaceId::from_uuid(Uuid::from_u128(0xE702));
+        let run = catalog.create_dag_run(&CreateDagRunCommand {
+            request_id: Uuid::from_u128(0xE703),
+            workspace_id,
+            title: "Six-role prompt contract test".to_owned(),
+            execution_plan: ExecutionPlanKind::Graph,
+            staffing_policy: StaffingPolicyKind::Auto,
+            max_members: 6,
+            max_spawn_depth: 1,
+            max_total_turns: 24,
+            required_verifier_quorum: 1,
+            excluded_models: BTreeSet::new(),
+            baseline_commit_oid: DagRunCommitOid::new("b".repeat(40))?,
+            baseline_tree_blake3: [0x77; 32],
+            created_at_ms: 1_000,
+        })?;
+        let researcher_id = Uuid::from_u128(0xE710);
+        let reviewer_id = Uuid::from_u128(0xE720);
+        let synthesizer_id = Uuid::from_u128(0xE730);
+        for (id, name, role, seed) in [
+            (
+                researcher_id,
+                "researcher-1",
+                DagRunRoleKind::Researcher,
+                0xE711,
+            ),
+            (reviewer_id, "reviewer-1", DagRunRoleKind::Reviewer, 0xE721),
+            (
+                synthesizer_id,
+                "synthesizer-1",
+                DagRunRoleKind::Synthesizer,
+                0xE731,
+            ),
+        ] {
+            add_test_member(
+                &mut catalog,
+                workspace_id,
+                run.dag_run_id(),
+                &TestMemberSpec {
+                    member_id: id,
+                    roster_name: name,
+                    role_kind: role,
+                    parent_member_id: None,
+                    seed,
+                },
+            )?;
+        }
+        catalog.post_dag_run_event(&PostDagRunEventCommand {
+            event_id: Uuid::from_u128(0xE740),
+            workspace_id,
+            dag_run_id: run.dag_run_id(),
+            author: DagRunEventAuthor::System,
+            body: "@all execute role-specific contracts".to_owned(),
+            created_at_ms: 1_050,
+        })?;
+        let digest = "f".repeat(64);
+        let policy = DagRunTurnPolicyContext {
+            max_members: 6,
+            active_member_count: 4,
+            max_spawn_depth: 1,
+            required_verifier_quorum: 1,
+            excluded_models: BTreeSet::new(),
+            converged_commit_oid: Some("e".repeat(40)),
+            converged_diff_digest_hex: Some(digest.clone()),
+            upstream_turn_outputs: vec![CompletedUpstreamTurnSummary {
+                roster_name: "worker-1".to_owned(),
+                role_kind: DagRunRoleKind::Worker,
+                attempt: 1,
+                summary: "Implemented worker slice cleanly".to_owned(),
+            }],
+            acceptance_criteria: Vec::new(),
+        };
+
+        let researcher_batch = catalog.claim_dag_run_turn_batch(ClaimDagRunTurnCommand {
+            workspace_id,
+            dag_run_id: run.dag_run_id(),
+            member_id: researcher_id,
+            snapshot_id: Uuid::from_u128(0xE751),
+            claimed_at_ms: 1_060,
+        })?;
+        let researcher_prompt = format_dag_run_turn_prompt(
+            &researcher_batch,
+            Some(&policy),
+            resolve_node_subagent_policy(true, DagRunRoleKind::Researcher),
+        );
+        assert!(researcher_prompt.contains("## Researcher Evidence Packet Contract"));
+        assert!(researcher_prompt.contains("file:line"));
+        assert!(researcher_prompt.contains("NEVER edit repository files."));
+
+        let reviewer_batch = catalog.claim_dag_run_turn_batch(ClaimDagRunTurnCommand {
+            workspace_id,
+            dag_run_id: run.dag_run_id(),
+            member_id: reviewer_id,
+            snapshot_id: Uuid::from_u128(0xE752),
+            claimed_at_ms: 1_061,
+        })?;
+        let reviewer_prompt = format_dag_run_turn_prompt(
+            &reviewer_batch,
+            Some(&policy),
+            resolve_node_subagent_policy(true, DagRunRoleKind::Reviewer),
+        );
+        assert!(
+            reviewer_prompt
+                .contains("## Reviewer Diff-Digest Audit Contract (`ReviewVerdictCommand`)")
+        );
+        assert!(reviewer_prompt.contains(&digest));
+        assert!(reviewer_prompt.contains("NEVER edit repository files."));
+
+        let synth_batch = catalog.claim_dag_run_turn_batch(ClaimDagRunTurnCommand {
+            workspace_id,
+            dag_run_id: run.dag_run_id(),
+            member_id: synthesizer_id,
+            snapshot_id: Uuid::from_u128(0xE753),
+            claimed_at_ms: 1_062,
+        })?;
+        let synth_prompt = format_dag_run_turn_prompt(
+            &synth_batch,
+            Some(&policy),
+            resolve_node_subagent_policy(true, DagRunRoleKind::Synthesizer),
+        );
+        assert!(synth_prompt.contains("## Synthesizer Delivery & Artifact Packaging Contract"));
+        assert!(synth_prompt.contains("artifact/summary-only"));
+        assert!(synth_prompt.contains("NEVER edit repository files or spawn subagents."));
         Ok(())
     }
 }

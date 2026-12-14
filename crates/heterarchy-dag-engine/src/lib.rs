@@ -7,6 +7,8 @@
 //! 3. Two-step idempotent `HandoffIntent` journal (`execute_handoff_intent`)
 //! 4. Retry / replan / full-quiescence -> `REPLAN_REQUESTED` / `HUMAN_REVIEW` lifecycle transitions.
 
+mod completion_envelope;
+mod convergence;
 mod handoff;
 mod lifecycle;
 mod paths;
@@ -14,17 +16,33 @@ mod planner;
 mod uuid_serde;
 mod verification;
 
+pub use completion_envelope::{
+    CleanWorktreeProof, CompletionEnvelopeContract, CompletionEnvelopeFailure, CriterionProofEntry,
+    CriterionProofStatus, TargetedTestReceipt, VerifiedCompletionReceipt,
+    extract_completion_envelope_from_output, format_completion_envelope_failures,
+    normalize_non_zero_64_hex,
+};
+pub use convergence::{
+    CircuitTrippedKind, ConvergenceError, ConvergenceLoopController, ConvergenceLoopSpec,
+    ConvergenceRoundRecord, ConvergenceRoundTransition, DEFAULT_MAX_CONVERGENCE_ROUNDS,
+    LoopProgressBreaker, MAX_CONVERGENCE_ROUNDS, MAX_RECORDED_CONVERGENCE_ROUNDS,
+    MAX_REJECTION_SUMMARY_BYTES, ReviewerVerdictKind, VerifierOutcomeKind,
+    normalize_failure_signature,
+};
 pub use handoff::{
     HandoffCommitPort, HandoffCommitReply, HandoffError, HandoffIntentJournal, HandoffIntentKey,
-    HandoffIntentPhase, HandoffIntentRecord, HandoffOutcome, InMemoryHandoffIntentJournal,
-    InMemoryJournalError, execute_handoff_intent,
+    HandoffIntentPhase, HandoffIntentRecord, HandoffOutcome, HandoffWriteScopeAudit,
+    InMemoryHandoffIntentJournal, InMemoryJournalError, OUT_OF_DECLARED_WRITE_SCOPE_PREFIX,
+    execute_handoff_intent, execute_handoff_intent_with_write_scope_audit,
 };
 pub use lifecycle::{
     DagRunLifecycleController, HumanReviewReason, NodeAttemptDecision, ReplanTransitionOutcome,
 };
 pub use paths::{
-    NormalizedRelativePath, WritePathError, find_write_set_overlap,
-    is_reserved_root_write_component, paths_overlap,
+    CandidateChangeKind, CandidatePathChange, NormalizedRelativePath, PreMergeWriteScopeAuditor,
+    WritePathError, WriteScopeAuditError, WriteScopeAuditReport, WriteScopeViolation,
+    WriteScopeViolationKind, find_write_set_overlap, is_reserved_root_write_component,
+    paths_overlap,
 };
 pub use planner::{
     DagNodeSpec, DagPlan, DagPlanError, PlannedWave, ValidatedDagNode, WriteConflictPolicy,
@@ -601,6 +619,487 @@ mod tests {
             }
         );
         assert_eq!(controller.status(), OrchestrationRunStatus::HumanReview);
+        Ok(())
+    }
+
+    fn run_git_ok(
+        repo: &std::path::Path,
+        args: &[&str],
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        let output = std::process::Command::new("git")
+            .current_dir(repo)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test Worker")
+            .env("GIT_AUTHOR_EMAIL", "worker@heterarchy.test")
+            .env("GIT_COMMITTER_NAME", "Test Worker")
+            .env("GIT_COMMITTER_EMAIL", "worker@heterarchy.test")
+            .output()?;
+        if !output.status.success() {
+            return Err(format!(
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            )
+            .into());
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    }
+
+    struct TempGitRepo(std::path::PathBuf);
+
+    impl TempGitRepo {
+        fn new(label: &str) -> Result<(Self, String), Box<dyn std::error::Error>> {
+            let root = std::env::temp_dir().join(format!("dag-scope-{label}-{}", Uuid::now_v7()));
+            std::fs::create_dir_all(root.join("src"))?;
+            run_git_ok(&root, &["init", "-q"])?;
+            std::fs::write(root.join("src/a.rs"), "pub fn a() -> u32 { 1 }\n")?;
+            std::fs::write(root.join("src/b.rs"), "pub fn b() -> u32 { 2 }\n")?;
+            std::fs::write(root.join("Cargo.lock"), "# baseline lock\n")?;
+            run_git_ok(&root, &["add", "."])?;
+            run_git_ok(&root, &["commit", "-q", "-m", "baseline"])?;
+            let head = run_git_ok(&root, &["rev-parse", "HEAD"])?;
+            Ok((Self(root), head))
+        }
+    }
+
+    impl Drop for TempGitRepo {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn pre_merge_write_scope_auditor_commits_in_scope_worker_and_rejects_out_of_scope_untracked_rename_and_symlink()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (repo_a, base_a) = TempGitRepo::new("worker-a")?;
+        let (repo_b, base_b) = TempGitRepo::new("worker-b")?;
+        let quiescence = QuiescenceTracker::new();
+        let journal = InMemoryHandoffIntentJournal::new();
+
+        // Worker A modifies ONLY declared `src/a.rs` -> commits cleanly via handoff port.
+        std::fs::write(repo_a.0.join("src/a.rs"), "pub fn a() -> u32 { 42 }\n")?;
+        let port_a = StubCommitPort::new();
+        let key_a = HandoffIntentKey {
+            run_id: Uuid::from_u128(0x5201),
+            dag_revision: 1,
+            node_id: Uuid::from_u128(0x520A),
+            attempt_ordinal: 1,
+        };
+        let auditor_a = PreMergeWriteScopeAuditor::try_new(["src/a.rs"])?;
+        let mut digest_a = [0x1A; 32];
+        digest_a[0] = 0x1B;
+        let outcome_a = execute_handoff_intent_with_write_scope_audit(
+            key_a,
+            digest_a,
+            HandoffWriteScopeAudit::GitWorktree {
+                auditor: &auditor_a,
+                worktree_root: &repo_a.0,
+                baseline_commit_oid: &base_a,
+            },
+            &journal,
+            &port_a,
+            &quiescence,
+        )
+        .await?;
+        assert!(matches!(outcome_a, HandoffOutcome::Committed(_)));
+        assert_eq!(
+            port_a
+                .state
+                .lock()
+                .map_err(|_| "port_a lock poisoned")?
+                .commit_calls,
+            1
+        );
+
+        // Worker B declares ONLY `src/b.rs`, modifies `src/b.rs` AND unauthorized `Cargo.lock` ->
+        // mechanically rejected with OutOfDeclaredWriteScope before `commit_port` is ever called.
+        std::fs::write(repo_b.0.join("src/b.rs"), "pub fn b() -> u32 { 99 }\n")?;
+        std::fs::write(
+            repo_b.0.join("Cargo.lock"),
+            "# unauthorized lock mutation\n",
+        )?;
+        let port_b = StubCommitPort::new();
+        let key_b = HandoffIntentKey {
+            run_id: Uuid::from_u128(0x5201),
+            dag_revision: 1,
+            node_id: Uuid::from_u128(0x520B),
+            attempt_ordinal: 1,
+        };
+        let auditor_b = PreMergeWriteScopeAuditor::try_new(["src/b.rs"])?;
+        let mut digest_b = [0x2B; 32];
+        digest_b[0] = 0x2C;
+        let outcome_b = execute_handoff_intent_with_write_scope_audit(
+            key_b,
+            digest_b,
+            HandoffWriteScopeAudit::GitWorktree {
+                auditor: &auditor_b,
+                worktree_root: &repo_b.0,
+                baseline_commit_oid: &base_b,
+            },
+            &journal,
+            &port_b,
+            &quiescence,
+        )
+        .await?;
+        assert!(outcome_b.is_out_of_declared_write_scope());
+        assert!(matches!(
+            &outcome_b,
+            HandoffOutcome::Rejected(record)
+                if matches!(
+                    &record.phase,
+                    HandoffIntentPhase::Rejected { reason }
+                        if reason.contains(OUT_OF_DECLARED_WRITE_SCOPE_PREFIX)
+                            && reason.contains("Cargo.lock")
+                )
+        ));
+        assert_eq!(
+            port_b
+                .state
+                .lock()
+                .map_err(|_| "port_b lock poisoned")?
+                .commit_calls,
+            0,
+            "commit_port must never be invoked when PreMergeWriteScopeAuditor rejects"
+        );
+
+        // Untracked file outside declared scope is rejected.
+        run_git_ok(&repo_b.0, &["checkout", "--", "Cargo.lock"])?;
+        std::fs::write(repo_b.0.join("src/sneaky.rs"), "pub fn sneaky() {}\n")?;
+        assert!(matches!(
+            auditor_b.audit_git_worktree(&repo_b.0, &base_b),
+            Err(WriteScopeAuditError::OutOfDeclaredWriteScope { violations, .. })
+                if violations.iter().any(|v| v.path == "src/sneaky.rs")
+        ));
+        std::fs::remove_file(repo_b.0.join("src/sneaky.rs"))?;
+
+        // Staged rename moving a declared file outside scope is rejected.
+        run_git_ok(&repo_b.0, &["mv", "src/b.rs", "src/renamed_escape.rs"])?;
+        assert!(matches!(
+            auditor_b.audit_git_worktree(&repo_b.0, &base_b),
+            Err(WriteScopeAuditError::OutOfDeclaredWriteScope { violations, .. })
+                if violations.iter().any(|v| v.path == "src/renamed_escape.rs")
+        ));
+        run_git_ok(&repo_b.0, &["reset", "--hard", &base_b])?;
+
+        // Symlink inside declared directory pointing outside the worktree is rejected.
+        #[cfg(unix)]
+        {
+            let outside =
+                std::env::temp_dir().join(format!("dag-escape-target-{}", Uuid::now_v7()));
+            std::fs::write(&outside, "outside secret\n")?;
+            let dir_auditor = PreMergeWriteScopeAuditor::try_new(["src"])?;
+            std::os::unix::fs::symlink(&outside, repo_b.0.join("src/escape_link.rs"))?;
+            let symlink_result = dir_auditor.audit_git_worktree(&repo_b.0, &base_b);
+            let _ = std::fs::remove_file(&outside);
+            assert!(
+                matches!(
+                    symlink_result,
+                    Err(WriteScopeAuditError::OutOfDeclaredWriteScope { violations, .. })
+                        if violations.iter().any(|v| {
+                            v.path == "src/escape_link.rs"
+                                && v.kind == WriteScopeViolationKind::SymlinkEscape
+                        })
+                ),
+                "expected SymlinkEscape rejection for symlink escaping worktree"
+            );
+        }
+
+        // Worktree inspection errors (e.g. non-git directory / missing baseline) must NOT be
+        // misclassified as OutOfDeclaredWriteScope or poison the journal as Rejected: the intent
+        // stays Prepared and commits cleanly once retried with the valid Git worktree.
+        let bad_dir = std::env::temp_dir().join(format!("dag-not-a-git-repo-{}", Uuid::now_v7()));
+        std::fs::create_dir_all(&bad_dir)?;
+        let port_c = StubCommitPort::new();
+        let key_c = HandoffIntentKey {
+            run_id: Uuid::from_u128(0x5201),
+            dag_revision: 1,
+            node_id: Uuid::from_u128(0x520C),
+            attempt_ordinal: 1,
+        };
+        let mut digest_c = [0x3C; 32];
+        digest_c[0] = 0x3D;
+        let inspect_res = execute_handoff_intent_with_write_scope_audit(
+            key_c,
+            digest_c,
+            HandoffWriteScopeAudit::GitWorktree {
+                auditor: &auditor_a,
+                worktree_root: &bad_dir,
+                baseline_commit_oid: &base_a,
+            },
+            &journal,
+            &port_c,
+            &quiescence,
+        )
+        .await;
+        let _ = std::fs::remove_dir_all(&bad_dir);
+        assert!(matches!(
+            inspect_res,
+            Err(HandoffError::WriteScopeInspection(
+                WriteScopeAuditError::WorktreeInspection { .. }
+            ))
+        ));
+        let intent_c_id = key_c.deterministic_intent_id();
+        let persisted_c = journal
+            .load(intent_c_id)
+            .await?
+            .ok_or("missing prepared intent_c")?;
+        assert_eq!(persisted_c.phase, HandoffIntentPhase::Prepared);
+        let retry_outcome = execute_handoff_intent_with_write_scope_audit(
+            key_c,
+            digest_c,
+            HandoffWriteScopeAudit::GitWorktree {
+                auditor: &auditor_a,
+                worktree_root: &repo_a.0,
+                baseline_commit_oid: &base_a,
+            },
+            &journal,
+            &port_c,
+            &quiescence,
+        )
+        .await?;
+        assert!(matches!(retry_outcome, HandoffOutcome::Committed(_)));
+        Ok(())
+    }
+
+    #[test]
+    fn s3_completion_envelope_rejects_prose_only_done_and_requires_full_mechanical_proof() {
+        let tree_a = "11".repeat(32);
+        let tree_b = "22".repeat(32);
+        let required = vec!["c-tests".to_owned(), "c-clean".to_owned()];
+
+        // 1. Prose "Done" alone fails closed with missing receipts, tree digest, and criteria.
+        let prose_only = extract_completion_envelope_from_output(
+            "Done! Everything looks great.",
+            Some(&tree_a),
+            &required,
+        );
+        let errs = prose_only.verify().err().unwrap_or_default();
+        assert!(errs.contains(&CompletionEnvelopeFailure::MissingTestReceipt));
+        assert!(errs.contains(&CompletionEnvelopeFailure::MissingWorktreeProof));
+        assert!(errs.contains(&CompletionEnvelopeFailure::MissingOrInvalidTreeDigest));
+        assert!(
+            errs.iter()
+                .any(|e| matches!(e, CompletionEnvelopeFailure::UnmetOrMissingCriteria { missing, .. } if missing.len() == 2))
+        );
+
+        // 2. Failing test exit code, dirty worktree, digest mismatch, and UNOBSERVED criterion all fail closed.
+        let defective = CompletionEnvelopeContract {
+            candidate_tree_blake3_hex: Some(tree_b.clone()),
+            expected_tree_blake3_hex: Some(tree_a.clone()),
+            test_receipt: Some(TargetedTestReceipt {
+                command: "cargo test -p dag-engine".to_owned(),
+                exit_code: 101,
+                passed_count: Some(4),
+                failed_count: Some(1),
+                summary: None,
+            }),
+            worktree_proof: Some(CleanWorktreeProof {
+                untracked_files: vec!["scratch.tmp".to_owned()],
+                out_of_scope_files: vec!["Cargo.lock".to_owned()],
+            }),
+            required_criteria: required.clone(),
+            observed_criteria: vec![
+                CriterionProofEntry {
+                    criterion_id: "c-tests".to_owned(),
+                    status: CriterionProofStatus::Met,
+                    evidence: "ok".to_owned(),
+                },
+                CriterionProofEntry {
+                    criterion_id: "c-clean".to_owned(),
+                    status: CriterionProofStatus::Unobserved,
+                    evidence: "skipped".to_owned(),
+                },
+            ],
+            self_reported_summary: "Done".to_owned(),
+        };
+        let bad_errs = defective.verify().err().unwrap_or_default();
+        assert!(bad_errs.iter().any(|e| matches!(
+            e,
+            CompletionEnvelopeFailure::TestsFailed { exit_code: 101, .. }
+        )));
+        assert!(
+            bad_errs
+                .iter()
+                .any(|e| matches!(e, CompletionEnvelopeFailure::DirtyWorktree { .. }))
+        );
+        assert!(
+            bad_errs
+                .iter()
+                .any(|e| matches!(e, CompletionEnvelopeFailure::TreeDigestMismatch { .. }))
+        );
+        assert!(bad_errs.iter().any(|e| matches!(e, CompletionEnvelopeFailure::UnmetOrMissingCriteria { unobserved, .. } if unobserved == &["c-clean"])));
+
+        // 3. Complete mechanical proof passes.
+        let valid = CompletionEnvelopeContract {
+            candidate_tree_blake3_hex: Some(tree_a.clone()),
+            expected_tree_blake3_hex: Some(tree_a.clone()),
+            test_receipt: Some(TargetedTestReceipt {
+                command: "cargo test -p dag-engine".to_owned(),
+                exit_code: 0,
+                passed_count: Some(10),
+                failed_count: Some(0),
+                summary: Some("10 passed".to_owned()),
+            }),
+            worktree_proof: Some(CleanWorktreeProof::default()),
+            required_criteria: required,
+            observed_criteria: vec![
+                CriterionProofEntry {
+                    criterion_id: "c-tests".to_owned(),
+                    status: CriterionProofStatus::Met,
+                    evidence: "exit 0".to_owned(),
+                },
+                CriterionProofEntry {
+                    criterion_id: "c-clean".to_owned(),
+                    status: CriterionProofStatus::Met,
+                    evidence: "git status clean".to_owned(),
+                },
+            ],
+            self_reported_summary: "Verified".to_owned(),
+        };
+        let receipt = valid.verify().ok();
+        assert_eq!(
+            receipt,
+            Some(VerifiedCompletionReceipt {
+                candidate_tree_blake3_hex: tree_a,
+                test_command: "cargo test -p dag-engine".to_owned(),
+                verified_criteria_count: 2,
+            })
+        );
+    }
+
+    #[test]
+    fn g4_reviewer_fast_fail_and_s4_spin_oscillation_circuit_breakers_halt_before_max_rounds()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(
+            ConvergenceLoopSpec::try_new(0, true),
+            Err(ConvergenceError::InvalidMaxRounds(0))
+        );
+        assert_eq!(
+            ConvergenceLoopSpec::try_new(13, true),
+            Err(ConvergenceError::InvalidMaxRounds(13))
+        );
+
+        let tree_a = "aa".repeat(32);
+        let tree_b = "bb".repeat(32);
+        let tree_c = "cc".repeat(32);
+
+        // 1. Reviewer fast-fail skips Verifier and routes structured feedback to Round 2;
+        //    identical tree digest on Round 2 trips SPIN_DETECTED before max_rounds (5).
+        let spec = ConvergenceLoopSpec::try_new(5, true)?;
+        let mut spin_ctrl = ConvergenceLoopController::new(spec);
+        let r1 = spin_ctrl.evaluate_reviewer_fast_fail(
+            1,
+            Some(tree_a.clone()),
+            Some("11".repeat(32)),
+            "missing null guard on line 42",
+        );
+        assert!(matches!(
+            r1,
+            ConvergenceRoundTransition::ReworkNextRound { ref round_record, .. }
+                if round_record.round_ordinal == 1
+                    && round_record.verifier_skipped
+                    && round_record.verifier_outcome == Some(VerifierOutcomeKind::SkippedFastFail)
+                    && round_record.reviewer_verdict == Some(ReviewerVerdictKind::Rejected)
+        ));
+        let r2 = spin_ctrl.evaluate_reviewer_fast_fail(
+            2,
+            Some(tree_a.clone()),
+            Some("11".repeat(32)),
+            "different message but zero tree delta",
+        );
+        assert!(matches!(
+            r2,
+            ConvergenceRoundTransition::EscalateHumanReview {
+                circuit_tripped_kind: CircuitTrippedKind::SpinDetected,
+                ..
+            }
+        ));
+
+        // 2. Repeated normalized failure signature across 2 consecutive failed rounds trips SPIN_DETECTED.
+        let mut sig_ctrl = ConvergenceLoopController::new(spec);
+        let _ = sig_ctrl.evaluate_verifier_round(
+            1,
+            ReviewerVerdictKind::Approved,
+            VerifierOutcomeKind::Failed,
+            None,
+            Some(tree_a.clone()),
+            None,
+            Some("error[E0308] at src/foo.rs:10:5 mismatched types 0xdeadbeef"),
+        );
+        let sig_r2 = sig_ctrl.evaluate_verifier_round(
+            2,
+            ReviewerVerdictKind::Approved,
+            VerifierOutcomeKind::Failed,
+            None,
+            Some(tree_b.clone()),
+            None,
+            Some("error[E0308] at src/foo.rs:99:12 mismatched types 0xcafebabe"),
+        );
+        assert!(matches!(
+            sig_r2,
+            ConvergenceRoundTransition::EscalateHumanReview {
+                circuit_tripped_kind: CircuitTrippedKind::SpinDetected,
+                ..
+            }
+        ));
+
+        // 3. A -> B -> A tree ping-pong trips OSCILLATION_DETECTED before max_rounds (5).
+        let mut osc_ctrl = ConvergenceLoopController::new(spec);
+        let _ = osc_ctrl.evaluate_reviewer_fast_fail(1, Some(tree_a.clone()), None, "defect alpha");
+        let _ = osc_ctrl.evaluate_reviewer_fast_fail(2, Some(tree_b), None, "defect beta");
+        let osc_r3 = osc_ctrl.evaluate_reviewer_fast_fail(3, Some(tree_a), None, "defect gamma");
+        assert!(matches!(
+            osc_r3,
+            ConvergenceRoundTransition::EscalateHumanReview {
+                circuit_tripped_kind: CircuitTrippedKind::OscillationDetected,
+                ..
+            }
+        ));
+        assert_convergence_envelope_and_fast_fail_contradiction(tree_c)?;
+        Ok(())
+    }
+
+    fn assert_convergence_envelope_and_fast_fail_contradiction(
+        tree_c: String,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let prose_env = CompletionEnvelopeContract {
+            self_reported_summary: "Done".to_owned(),
+            ..CompletionEnvelopeContract::default()
+        };
+        let mut env_ctrl = ConvergenceLoopController::new(ConvergenceLoopSpec::try_new(1, true)?);
+        let env_res = env_ctrl.evaluate_verifier_round(
+            1,
+            ReviewerVerdictKind::Approved,
+            VerifierOutcomeKind::Passed,
+            Some(&prose_env),
+            Some(tree_c),
+            None,
+            None,
+        );
+        assert!(matches!(
+            env_res,
+            ConvergenceRoundTransition::EscalateHumanReview {
+                ref round_record,
+                circuit_tripped_kind: CircuitTrippedKind::MaxRoundsExceeded,
+                ..
+            } if round_record.verifier_outcome == Some(VerifierOutcomeKind::Failed)
+        ));
+        let bad_record = ConvergenceRoundRecord {
+            round_ordinal: 1,
+            worker_attempt: 1,
+            reviewer_verdict: Some(ReviewerVerdictKind::Rejected),
+            verifier_outcome: Some(VerifierOutcomeKind::Passed),
+            circuit_tripped_kind: Some(CircuitTrippedKind::None),
+            candidate_tree_blake3_hex: None,
+            diff_digest_hex: None,
+            verifier_skipped: false,
+            rejection_summary: None,
+        };
+        assert_eq!(
+            bad_record.validate(),
+            Err(ConvergenceError::ReviewerFastFailContradiction)
+        );
         Ok(())
     }
 }

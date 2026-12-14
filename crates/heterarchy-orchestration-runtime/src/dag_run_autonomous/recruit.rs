@@ -10,7 +10,7 @@ use serde_json::Value;
 use super::event_and_assessment::clamp_utf8_text;
 use super::model_catalog::{
     ModelAffinityRole, ModelCatalog, RecruitedMemberRole, ResolveRecruitedMemberModelParams,
-    active_model_catalog, is_coordinator_model_monoculture_in,
+    TaskLaneKind, active_model_catalog, is_coordinator_model_monoculture_in,
     is_coordinator_top_specialist_for_role_in, resolve_recruited_member_model_in,
 };
 
@@ -96,6 +96,7 @@ pub struct PlanAutonomousRecruitmentParams<'a> {
     pub available_providers: &'a BTreeSet<CliEngine>,
     pub existing_roster_names: &'a [String],
     pub allow_fallback: bool,
+    pub task_lane: Option<TaskLaneKind>,
 }
 
 const fn is_ascii_word_char(ch: char) -> bool {
@@ -123,7 +124,10 @@ pub fn contains_no_recruitment_needed(text: &str) -> bool {
 
 fn normalize_recruited_role(raw_role: &str) -> RecruitedMemberRole {
     match raw_role.trim().to_ascii_lowercase().as_str() {
-        "verifier" | "reviewer" => RecruitedMemberRole::Verifier,
+        "verifier" => RecruitedMemberRole::Verifier,
+        "reviewer" => RecruitedMemberRole::Reviewer,
+        "researcher" => RecruitedMemberRole::Researcher,
+        "synthesizer" => RecruitedMemberRole::Synthesizer,
         "helper" => RecruitedMemberRole::Helper,
         _ => RecruitedMemberRole::Worker,
     }
@@ -1021,6 +1025,7 @@ fn materialize_recruited_members(
                     role: entry.role,
                     role_ordinal: ordinal,
                     ignore_cloned_coordinator_model: break_monoculture && !is_top_specialist,
+                    task_lane: params.task_lane,
                     used_model_ids: used_models,
                     used_providers,
                     excluded_models: params.excluded_models,
@@ -1045,7 +1050,8 @@ fn materialize_recruited_members(
                 provider: resolved.provider,
                 model_id: resolved.model_id,
                 effect: resolved.effect,
-                allow_subagents: entry.allow_subagents,
+                allow_subagents: entry.allow_subagents
+                    && entry.role != RecruitedMemberRole::Synthesizer,
                 brief: entry.brief.clone(),
             }
         })

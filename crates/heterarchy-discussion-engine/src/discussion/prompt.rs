@@ -3112,16 +3112,37 @@ pub(crate) fn build_plan_handoff_prompt(
     }
     let header = header_parts.join("\n\n");
     let footer = r#"[OUTPUT CONTRACT]
-토론 결론과 근거 경로를 바탕으로 실행 에이전트(3-Wave DAG)에 바로 투입할 수 있는 구체적 구현 계획 프롬프트를 생성하라.
-- `planPrompt` 안에 특정 모델명(예: `gpt-6-*`, `claude-*`, `gemini-*`)을 하드코딩하지 말고 역할명(`Coordinator`, `Worker`, `Verifier`)으로만 기술하라(실제 모델 선택은 실행 시점의 허용 모델 풀 정책을 따른다).
+토론 결론과 근거 경로를 바탕으로 실행 에이전트(6-Role DAG 파이프라인)에 바로 투입할 수 있는 구체적 구현 계획 프롬프트와 선택적 타입화 `dagBlueprint` JSON을 생성하라.
+- `planPrompt` 안에 특정 모델명(예: `gpt-6-*`, `claude-*`, `gemini-*`)을 하드코딩하지 말고 역할명(`Coordinator`, `Researcher`, `Worker`, `Reviewer`, `Verifier`, `Synthesizer`)으로만 기술하라(실제 모델 선택은 실행 시점의 허용 모델 풀 정책을 따른다).
 - 독립 실행일 때는 `Forge Goal ID`나 `Forge Node Writer Lease` 확인을 선행 조건으로 요구하지 말고, 배정된 `OWNED_FILES` 범위 내 직접 구현과 검증 게이트만 명시하라.
 - Scoped Minimal Verification: `planPrompt`의 검증 게이트는 반드시 수정된 크레이트·파일과 영향 테스트 필터에만 한정된 타깃 명령(예: `.codex/rust-ssd <project> cargo check --locked -p <crate>`, `.codex/rust-ssd <project> cargo test --locked -p <crate> --lib <filter>`)으로 명시하라. 사용자가 전체 저장소 CI 스위프를 명시적으로 요청하지 않는 한 `make test`, `make ci`, `cargo test --workspace`, `--all-targets` 같은 광역 모노레포 검증을 지시하지 마라.
+- `dagBlueprint`(선택 JSON 필드):
+  - `slices`: 각 실행 슬라이스(`sliceId`, `title`, `waveIndex` `0..=32`, `role`: `"COORDINATOR"|"RESEARCHER"|"WORKER"|"REVIEWER"|"VERIFIER"|"SYNTHESIZER"|"HELPER"`, `objective`, `writeFiles`, `nodeAcceptanceCriteria`).
+  - 읽기 전용 역할(`COORDINATOR`, `RESEARCHER`, `REVIEWER`, `VERIFIER`, `SYNTHESIZER`)의 `writeFiles`는 반드시 `[]`여야 하며, 같은 `waveIndex`의 병렬 `WORKER` 슬라이스들은 서로 중복·중첩되지 않는 순수 상대 POSIX 경로만 `writeFiles`에 선언해야 한다.
+  - `taskLane`(선택): `"deep_architecture"|"visual_ui"|"quick_fix"|"security_audit"|"research_synthesis"` 또는 `null`.
+  - `convergenceLoop`: `{"maxRounds": 3, "requireReviewerGate": true}` (`maxRounds` `1..=12`).
 반드시 아래 JSON 형식으로만 응답하라(마크다운 코드 펜스 없이 순수 JSON 권장):
 {
   "planTitle": "간결한 한국어 구현 계획 제목",
   "recommendedMode": "dag",
   "citedPaths": ["실제 인용된 상대/절대 경로 목록"],
-  "planPrompt": "대상 파일, 아키텍처 불변식, 단계별 작업, 검증 게이트(테스트/체크)를 포함한 실행용 마크다운 프롬프트"
+  "planPrompt": "대상 파일, 아키텍처 불변식, 단계별 작업, 검증 게이트(테스트/체크)를 포함한 실행용 마크다운 프롬프트",
+  "dagBlueprint": {
+    "slices": [
+      {
+        "sliceId": "worker-impl-1",
+        "title": "단일 범위 구현 슬라이스",
+        "waveIndex": 2,
+        "role": "WORKER",
+        "objective": "배정된 writeFiles 내부 구현 및 단위 테스트 작성",
+        "writeFiles": ["상대/경로/파일.rs"],
+        "nodeAcceptanceCriteria": [{"id": "verify-1", "text": "대상 크레이트 테스트 통과"}]
+      }
+    ],
+    "nodeAcceptanceCriteria": {"worker-impl-1": [{"id": "verify-1", "text": "대상 크레이트 테스트 통과"}]},
+    "taskLane": "deep_architecture",
+    "convergenceLoop": {"maxRounds": 3, "requireReviewerGate": true}
+  }
 }"#;
     assemble_with_turns_and_compactions_for_preset(
         &header,

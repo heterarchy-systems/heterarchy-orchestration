@@ -1,10 +1,17 @@
 //! Workspace-confined relative write-path normalization, reserved root component
 //! rejection (`target`, `.git`, `.heterarchy-forge*`), and path-component overlap detection.
 
+mod write_scope;
+
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+pub use write_scope::{
+    CandidateChangeKind, CandidatePathChange, PreMergeWriteScopeAuditor, WriteScopeAuditError,
+    WriteScopeAuditReport, WriteScopeViolation, WriteScopeViolationKind,
+};
 
 /// Error returned when a declared workspace write path is malformed, escapes
 /// workspace confinement, or targets a reserved root directory.
@@ -103,6 +110,20 @@ impl NormalizedRelativePath {
     #[must_use]
     pub fn overlaps(&self, other: &Self) -> bool {
         paths_overlap(&self.0, &other.0)
+    }
+
+    /// Returns `true` iff `candidate` is identical to `self` or strictly nested beneath
+    /// `self` at a `/` component boundary (asymmetric write-scope containment).
+    ///
+    /// For example, `"src/foo"` contains `"src/foo/bar.rs"`, whereas `"src/foo/bar.rs"`
+    /// does **not** contain `"src/foo"` or `"src/foo/baz.rs"`.
+    #[must_use]
+    pub fn contains(&self, candidate: &Self) -> bool {
+        self.0 == candidate.0
+            || candidate
+                .0
+                .strip_prefix(self.0.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
     }
 }
 

@@ -207,6 +207,7 @@ CREATE TABLE IF NOT EXISTS discussion_plan_history (
     cited_paths_json TEXT NOT NULL,
     generated_at_ms BIGINT NOT NULL,
     launches_json TEXT NOT NULL DEFAULT '[]',
+    dag_blueprint_json TEXT NULL,
     row_seq BIGSERIAL NOT NULL
 );
 
@@ -337,5 +338,11 @@ fn validate_schema(tx: &mut postgres::Transaction<'_>) -> Result<(), DiscussionS
     if !all_present {
         return Err(DiscussionStoreError::CorruptDatabase);
     }
+    tx.batch_execute(
+        "ALTER TABLE discussion_plan_history ADD COLUMN IF NOT EXISTS dag_blueprint_json TEXT NULL;",
+    )
+    .map_err(|error| {
+        DiscussionStoreError::Postgres(redact_pg_error("schema blueprint column", &error))
+    })?;
     Ok(())
 }

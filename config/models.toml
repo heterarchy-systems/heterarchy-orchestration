@@ -6,9 +6,12 @@
 # closed CLI set: minimal, low, medium, high, xhigh, max, extra, ultra, flash.
 
 schema_version = 1
-catalog_version = "2026.12.2"
+catalog_version = "2026.12.3"
 default_model_id = "gpt-6.2-astra"
 default_discussion_assistant_model_id = "gpt-6.1-terra"
+default_switch_cooldown_seconds = 120
+max_switch_cooldown_seconds = 900
+max_auto_switches_per_turn = 3
 discussion_assistant_model_ids = [
   "gpt-6.1-terra",
   "gpt-6-luna",
@@ -58,18 +61,26 @@ supports_fast_mode = true
 strength_label = "계약·심층 검증"
 effects = ["low", "medium", "high", "xhigh", "ultra"]
 default_effect = "xhigh"
+fallback_chain = ["claude-fable-5-2", "gemini-4-hydrogen", "gpt-6.1-sol"]
+min_switch_cooldown_seconds = 120
 
 [models.role_affinity]
 coordinator = 82
 leader_candidate = 88
 worker = 76
 verifier = 100
+researcher = 90
+reviewer = 100
+synthesizer = 84
 
 [models.recommended_effects]
 coordinator = "high"
 leader_candidate = "xhigh"
 worker = "high"
 verifier = "xhigh"
+researcher = "high"
+reviewer = "xhigh"
+synthesizer = "high"
 
 [[models]]
 id = "gpt-6.2-astra"
@@ -79,18 +90,26 @@ supports_fast_mode = true
 strength_label = "총괄·작업 분해"
 effects = ["low", "medium", "high", "xhigh", "ultra"]
 default_effect = "high"
+fallback_chain = ["claude-opus-5-5", "gemini-4-neon", "gpt-6-astra"]
+min_switch_cooldown_seconds = 120
 
 [models.role_affinity]
 coordinator = 100
 leader_candidate = 95
 worker = 84
 verifier = 84
+researcher = 92
+reviewer = 86
+synthesizer = 96
 
 [models.recommended_effects]
 coordinator = "high"
 leader_candidate = "high"
 worker = "high"
 verifier = "xhigh"
+researcher = "high"
+reviewer = "high"
+synthesizer = "high"
 
 [[models]]
 id = "gpt-6.3-astra"
@@ -98,20 +117,28 @@ provider = "codex"
 display_name = "GPT-6.3 Astra"
 supports_fast_mode = true
 strength_label = "총괄·작업 분해"
-effects = ["low", "medium", "high", "xhigh", "max", "ultra"]
+effects = ["low", "medium", "high", "xhigh", "ultra"]
 default_effect = "medium"
+fallback_chain = ["gpt-6.2-astra", "claude-opus-5-5", "gemini-4-neon"]
+min_switch_cooldown_seconds = 120
 
 [models.role_affinity]
 coordinator = 100
 leader_candidate = 95
 worker = 84
 verifier = 84
+researcher = 92
+reviewer = 86
+synthesizer = 96
 
 [models.recommended_effects]
 coordinator = "high"
 leader_candidate = "high"
 worker = "high"
 verifier = "xhigh"
+researcher = "high"
+reviewer = "high"
+synthesizer = "high"
 
 [[models]]
 id = "gpt-6.1-terra"
@@ -121,18 +148,26 @@ supports_fast_mode = true
 strength_label = "고속 구현·리팩터"
 effects = ["low", "medium", "high", "xhigh", "ultra"]
 default_effect = "high"
+fallback_chain = ["claude-sonnet-5-5", "gemini-4-carbon", "gemini-4-argon"]
+min_switch_cooldown_seconds = 120
 
 [models.role_affinity]
 coordinator = 74
 leader_candidate = 76
 worker = 94
 verifier = 72
+researcher = 78
+reviewer = 74
+synthesizer = 78
 
 [models.recommended_effects]
 coordinator = "high"
 leader_candidate = "high"
 worker = "high"
 verifier = "xhigh"
+researcher = "medium"
+reviewer = "high"
+synthesizer = "medium"
 
 [[models]]
 id = "gpt-6.1-sol"
@@ -142,18 +177,26 @@ supports_fast_mode = true
 strength_label = "기술 계약 리뷰"
 effects = ["low", "medium", "high", "xhigh", "ultra"]
 default_effect = "xhigh"
+fallback_chain = ["gemini-4-hydrogen", "claude-opus-5-5", "gpt-6-astra"]
+min_switch_cooldown_seconds = 120
 
 [models.role_affinity]
 coordinator = 78
 leader_candidate = 84
 worker = 74
 verifier = 94
+researcher = 86
+reviewer = 96
+synthesizer = 80
 
 [models.recommended_effects]
 coordinator = "high"
 leader_candidate = "xhigh"
 worker = "high"
 verifier = "xhigh"
+researcher = "high"
+reviewer = "xhigh"
+synthesizer = "high"
 
 [[models]]
 id = "gpt-6-astra"
@@ -163,18 +206,26 @@ supports_fast_mode = true
 strength_label = "광역 조율·계획"
 effects = ["minimal", "low", "medium", "high", "xhigh", "ultra"]
 default_effect = "high"
+fallback_chain = []
+min_switch_cooldown_seconds = 120
 
 [models.role_affinity]
 coordinator = 90
 leader_candidate = 86
 worker = 78
 verifier = 78
+researcher = 84
+reviewer = 78
+synthesizer = 88
 
 [models.recommended_effects]
 coordinator = "high"
 leader_candidate = "high"
 worker = "high"
 verifier = "high"
+researcher = "high"
+reviewer = "high"
+synthesizer = "high"
 
 [[models]]
 id = "gpt-6-luna"
@@ -182,20 +233,28 @@ provider = "codex"
 display_name = "GPT-6 Luna"
 supports_fast_mode = true
 strength_label = "격리 구현·실행"
-effects = ["low", "medium", "high", "xhigh", "max"]
-default_effect = "max"
+effects = ["low", "medium", "high", "xhigh"]
+default_effect = "xhigh"
+fallback_chain = ["gpt-6.1-terra", "claude-sonnet-5-5", "gemini-4-carbon"]
+min_switch_cooldown_seconds = 120
 
 [models.role_affinity]
 coordinator = 72
 leader_candidate = 82
 worker = 100
 verifier = 78
+researcher = 76
+reviewer = 80
+synthesizer = 74
 
 [models.recommended_effects]
 coordinator = "high"
-leader_candidate = "max"
-worker = "max"
-verifier = "max"
+leader_candidate = "xhigh"
+worker = "xhigh"
+verifier = "xhigh"
+researcher = "high"
+reviewer = "xhigh"
+synthesizer = "high"
 
 [[models]]
 id = "agy/claude-opus-5-5"
@@ -205,18 +264,26 @@ supports_fast_mode = false
 strength_label = "심층 설계·조율 (AGY)"
 effects = ["low", "medium", "high"]
 default_effect = "high"
+fallback_chain = ["gemini-4-neon", "gpt-6-astra"]
+min_switch_cooldown_seconds = 120
 
 [models.role_affinity]
 coordinator = 88
 leader_candidate = 88
 worker = 80
 verifier = 88
+researcher = 90
+reviewer = 92
+synthesizer = 94
 
 [models.recommended_effects]
 coordinator = "high"
 leader_candidate = "high"
 worker = "high"
 verifier = "high"
+researcher = "high"
+reviewer = "high"
+synthesizer = "high"
 
 [[models]]
 id = "agy/claude-sonnet-5-5"
@@ -226,18 +293,26 @@ supports_fast_mode = false
 strength_label = "정밀 코드 구현 (AGY)"
 effects = ["low", "medium", "high"]
 default_effect = "high"
+fallback_chain = ["gemini-4-carbon", "claude-haiku-5-5"]
+min_switch_cooldown_seconds = 120
 
 [models.role_affinity]
 coordinator = 74
 leader_candidate = 76
 worker = 86
 verifier = 76
+researcher = 80
+reviewer = 82
+synthesizer = 84
 
 [models.recommended_effects]
 coordinator = "high"
 leader_candidate = "high"
 worker = "high"
 verifier = "high"
+researcher = "high"
+reviewer = "high"
+synthesizer = "high"
 
 [[models]]
 id = "gemini-4-hydrogen"
@@ -247,18 +322,26 @@ supports_fast_mode = false
 strength_label = "초심층 추론·감사"
 effects = ["low", "medium", "high", "extra"]
 default_effect = "extra"
+fallback_chain = ["agy/claude-opus-5-5", "gemini-4-neon", "gpt-6-astra"]
+min_switch_cooldown_seconds = 120
 
 [models.role_affinity]
 coordinator = 88
 leader_candidate = 90
 worker = 80
 verifier = 98
+researcher = 98
+reviewer = 98
+synthesizer = 90
 
 [models.recommended_effects]
 coordinator = "high"
 leader_candidate = "extra"
 worker = "high"
 verifier = "extra"
+researcher = "extra"
+reviewer = "extra"
+synthesizer = "high"
 
 [[models]]
 id = "gemini-4-neon"
@@ -268,18 +351,26 @@ supports_fast_mode = false
 strength_label = "다중모듈 리드·설계"
 effects = ["low", "medium", "high", "extra"]
 default_effect = "extra"
+fallback_chain = ["claude-sonnet-5-5", "gemini-4-carbon", "gpt-6-astra"]
+min_switch_cooldown_seconds = 120
 
 [models.role_affinity]
 coordinator = 96
 leader_candidate = 100
 worker = 90
 verifier = 88
+researcher = 96
+reviewer = 90
+synthesizer = 94
 
 [models.recommended_effects]
 coordinator = "extra"
 leader_candidate = "extra"
 worker = "high"
 verifier = "extra"
+researcher = "high"
+reviewer = "extra"
+synthesizer = "high"
 
 [[models]]
 id = "gemini-4-carbon"
@@ -289,18 +380,26 @@ supports_fast_mode = false
 strength_label = "균형 구현·탐색"
 effects = ["low", "medium", "high"]
 default_effect = "high"
+fallback_chain = ["gemini-4-argon", "claude-haiku-5-5"]
+min_switch_cooldown_seconds = 120
 
 [models.role_affinity]
 coordinator = 80
 leader_candidate = 82
 worker = 96
 verifier = 78
+researcher = 90
+reviewer = 80
+synthesizer = 84
 
 [models.recommended_effects]
 coordinator = "high"
 leader_candidate = "high"
 worker = "high"
 verifier = "high"
+researcher = "high"
+reviewer = "high"
+synthesizer = "high"
 
 [[models]]
 id = "gemini-4-argon"
@@ -310,18 +409,26 @@ supports_fast_mode = false
 strength_label = "고속 병렬 실행"
 effects = ["low", "medium", "high"]
 default_effect = "medium"
+fallback_chain = []
+min_switch_cooldown_seconds = 120
 
 [models.role_affinity]
 coordinator = 66
 leader_candidate = 70
 worker = 86
 verifier = 66
+researcher = 84
+reviewer = 68
+synthesizer = 76
 
 [models.recommended_effects]
 coordinator = "high"
 leader_candidate = "high"
 worker = "medium"
 verifier = "high"
+researcher = "medium"
+reviewer = "medium"
+synthesizer = "medium"
 
 [[models]]
 id = "claude-fable-5-2"
@@ -331,18 +438,26 @@ supports_fast_mode = true
 strength_label = "초심층 추론·난제 해결"
 effects = ["low", "medium", "high", "xhigh", "max"]
 default_effect = "high"
+fallback_chain = ["gemini-4-hydrogen", "claude-opus-5-5", "gpt-6-astra"]
+min_switch_cooldown_seconds = 120
 
 [models.role_affinity]
 coordinator = 90
 leader_candidate = 92
 worker = 84
 verifier = 93
+researcher = 94
+reviewer = 96
+synthesizer = 95
 
 [models.recommended_effects]
 coordinator = "high"
 leader_candidate = "xhigh"
 worker = "high"
 verifier = "xhigh"
+researcher = "high"
+reviewer = "xhigh"
+synthesizer = "high"
 
 [[models]]
 id = "claude-opus-5-5"
@@ -352,18 +467,26 @@ supports_fast_mode = true
 strength_label = "심층 설계·조율"
 effects = ["low", "medium", "high", "xhigh", "max"]
 default_effect = "high"
+fallback_chain = ["agy/claude-opus-5-5", "gemini-4-neon", "gpt-6-astra"]
+min_switch_cooldown_seconds = 120
 
 [models.role_affinity]
 coordinator = 95
 leader_candidate = 94
 worker = 82
 verifier = 94
+researcher = 94
+reviewer = 95
+synthesizer = 98
 
 [models.recommended_effects]
 coordinator = "high"
 leader_candidate = "high"
 worker = "high"
 verifier = "high"
+researcher = "high"
+reviewer = "xhigh"
+synthesizer = "high"
 
 [[models]]
 id = "claude-sonnet-5-5"
@@ -373,18 +496,26 @@ supports_fast_mode = true
 strength_label = "정밀 코드 구현"
 effects = ["low", "medium", "high", "xhigh", "max"]
 default_effect = "high"
+fallback_chain = ["agy/claude-sonnet-5-5", "gemini-4-carbon", "claude-haiku-5-5"]
+min_switch_cooldown_seconds = 120
 
 [models.role_affinity]
 coordinator = 78
 leader_candidate = 80
 worker = 94
 verifier = 80
+researcher = 84
+reviewer = 86
+synthesizer = 88
 
 [models.recommended_effects]
 coordinator = "high"
 leader_candidate = "high"
 worker = "high"
 verifier = "high"
+researcher = "high"
+reviewer = "high"
+synthesizer = "high"
 
 [[models]]
 id = "claude-haiku-5-5"
@@ -394,15 +525,138 @@ supports_fast_mode = true
 strength_label = "고속 탐색·응답"
 effects = ["low", "medium", "high", "xhigh", "max"]
 default_effect = "medium"
+fallback_chain = []
+min_switch_cooldown_seconds = 120
 
 [models.role_affinity]
 coordinator = 68
 leader_candidate = 70
 worker = 84
 verifier = 68
+researcher = 86
+reviewer = 70
+synthesizer = 82
 
 [models.recommended_effects]
 coordinator = "high"
 leader_candidate = "high"
 worker = "medium"
 verifier = "high"
+researcher = "medium"
+reviewer = "medium"
+synthesizer = "medium"
+
+[lanes.deep_architecture]
+title = "심층 아키텍처·계약 설계"
+default_model_id = "gpt-6.2-astra"
+default_effect = "high"
+fallback_chain = ["claude-opus-5-5", "gemini-4-neon", "gpt-6-astra"]
+min_switch_cooldown_seconds = 120
+
+[lanes.deep_architecture.role_models]
+coordinator = "gpt-6.2-astra"
+researcher = "gemini-4-hydrogen"
+worker = "gpt-6-luna"
+reviewer = "gpt-6.2-sol"
+verifier = "gpt-6.2-sol"
+synthesizer = "claude-opus-5-5"
+
+[lanes.deep_architecture.role_effects]
+coordinator = "high"
+researcher = "extra"
+worker = "xhigh"
+reviewer = "xhigh"
+verifier = "xhigh"
+synthesizer = "high"
+
+[lanes.visual_ui]
+title = "프런트엔드·시각 UI 설계 및 구현"
+default_model_id = "gemini-4-neon"
+default_effect = "high"
+fallback_chain = ["claude-sonnet-5-5", "gemini-4-carbon", "gpt-6.1-terra"]
+min_switch_cooldown_seconds = 120
+
+[lanes.visual_ui.role_models]
+coordinator = "gemini-4-neon"
+researcher = "gemini-4-carbon"
+worker = "claude-sonnet-5-5"
+reviewer = "claude-opus-5-5"
+verifier = "gpt-6.1-sol"
+synthesizer = "claude-sonnet-5-5"
+
+[lanes.visual_ui.role_effects]
+coordinator = "high"
+researcher = "high"
+worker = "high"
+reviewer = "high"
+verifier = "xhigh"
+synthesizer = "high"
+
+[lanes.quick_fix]
+title = "고속 수정·회귀 패치"
+default_model_id = "gpt-6.1-terra"
+default_effect = "medium"
+fallback_chain = ["gemini-4-carbon", "gemini-4-argon", "claude-haiku-5-5"]
+min_switch_cooldown_seconds = 60
+
+[lanes.quick_fix.role_models]
+coordinator = "gpt-6.3-astra"
+researcher = "claude-haiku-5-5"
+worker = "gpt-6.1-terra"
+reviewer = "gpt-6.1-sol"
+verifier = "gpt-6.1-sol"
+synthesizer = "claude-haiku-5-5"
+
+[lanes.quick_fix.role_effects]
+coordinator = "medium"
+researcher = "medium"
+worker = "high"
+reviewer = "high"
+verifier = "high"
+synthesizer = "medium"
+
+[lanes.security_audit]
+title = "보안·격리·계약 감사"
+default_model_id = "gpt-6.2-sol"
+default_effect = "xhigh"
+fallback_chain = ["claude-fable-5-2", "gemini-4-hydrogen", "gpt-6.1-sol"]
+min_switch_cooldown_seconds = 120
+
+[lanes.security_audit.role_models]
+coordinator = "gpt-6.2-astra"
+researcher = "gemini-4-hydrogen"
+worker = "gpt-6-luna"
+reviewer = "gpt-6.2-sol"
+verifier = "claude-fable-5-2"
+synthesizer = "claude-opus-5-5"
+
+[lanes.security_audit.role_effects]
+coordinator = "high"
+researcher = "extra"
+worker = "xhigh"
+reviewer = "xhigh"
+verifier = "xhigh"
+synthesizer = "high"
+
+[lanes.research_synthesis]
+title = "심층 리서치·근거 수집·ADR 합성"
+default_model_id = "gemini-4-hydrogen"
+default_effect = "extra"
+fallback_chain = ["claude-opus-5-5", "gemini-4-neon", "gpt-6.2-astra"]
+min_switch_cooldown_seconds = 120
+
+[lanes.research_synthesis.role_models]
+coordinator = "gpt-6.2-astra"
+researcher = "gemini-4-hydrogen"
+worker = "gemini-4-carbon"
+reviewer = "claude-fable-5-2"
+verifier = "gpt-6.1-sol"
+synthesizer = "claude-opus-5-5"
+
+[lanes.research_synthesis.role_effects]
+coordinator = "high"
+researcher = "extra"
+worker = "high"
+reviewer = "xhigh"
+verifier = "xhigh"
+synthesizer = "high"

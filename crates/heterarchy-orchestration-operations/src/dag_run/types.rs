@@ -70,6 +70,9 @@ pub enum DagRunRoleKind {
     Helper,
     Verifier,
     Monitor,
+    Researcher,
+    Reviewer,
+    Synthesizer,
 }
 
 impl DagRunRoleKind {
@@ -81,6 +84,9 @@ impl DagRunRoleKind {
             Self::Helper => "HELPER",
             Self::Verifier => "VERIFIER",
             Self::Monitor => "MONITOR",
+            Self::Researcher => "RESEARCHER",
+            Self::Reviewer => "REVIEWER",
+            Self::Synthesizer => "SYNTHESIZER",
         }
     }
 
@@ -95,8 +101,23 @@ impl DagRunRoleKind {
             "HELPER" => Ok(Self::Helper),
             "VERIFIER" => Ok(Self::Verifier),
             "MONITOR" => Ok(Self::Monitor),
+            "RESEARCHER" => Ok(Self::Researcher),
+            "REVIEWER" => Ok(Self::Reviewer),
+            "SYNTHESIZER" => Ok(Self::Synthesizer),
             _ => Err(OperationsError::Corrupt("dag_run role_kind")),
         }
+    }
+
+    /// Returns `true` when this role is permitted to hold scoped workspace-write authority.
+    #[must_use]
+    pub const fn may_write_workspace(self) -> bool {
+        matches!(self, Self::Worker | Self::Helper)
+    }
+
+    /// Returns `true` when this role must operate strictly read-only with respect to repository files.
+    #[must_use]
+    pub const fn is_read_only_workspace_role(self) -> bool {
+        !self.may_write_workspace()
     }
 }
 

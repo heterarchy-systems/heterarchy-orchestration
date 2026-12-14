@@ -42,6 +42,8 @@ mod reviewer_participation;
 mod reviewer_qualification_rule;
 use app_support::runtime_error_response;
 pub use coordinator_authority::{CoordinatorAuthority, CoordinatorAuthorityError};
+#[path = "dag_run_http/convergence.rs"]
+mod dag_run_convergence_http;
 mod dag_run_driver;
 pub mod dag_run_http;
 mod event_routes;
@@ -1027,19 +1029,33 @@ impl BackendState {
         >,
         ApiError,
     > {
-        self.run_dag_run_dispatch_with_clean_exit_hook(principal, request, |_, _| async {
+        self.run_dag_run_dispatch_with_options(principal, request, None, |_, _| async { Ok(None) })
+            .await
+    }
+
+    pub(crate) async fn run_dag_run_dispatch_with_failover(
+        &self,
+        principal: forge_domain::AuthenticatedPrincipal,
+        request: heterarchy_orchestration_runtime::DagRunDispatchTurnRequest,
+        auto_failover: Option<heterarchy_orchestration_runtime::AutoFailoverPolicy>,
+    ) -> Result<
+        Result<
+            heterarchy_orchestration_runtime::DagRunDispatchedTurnOutcome,
+            heterarchy_orchestration_runtime::DagRunDispatchError,
+        >,
+        ApiError,
+    > {
+        self.run_dag_run_dispatch_with_options(principal, request, auto_failover, |_, _| async {
             Ok(None)
         })
         .await
     }
 
-    /// Authorize an operator + Broker owner and supervise a `DagRunRuntimeDispatcher`
-    /// turn with a clean-exit capture hook inside `catalog_execution.tasks`, publishing
-    /// [`RealtimeEventKind::DagRunMemberStateChanged`] once the turn outcome is durable.
-    pub(crate) async fn run_dag_run_dispatch_with_clean_exit_hook<F, Fut>(
+    pub(crate) async fn run_dag_run_dispatch_with_options<F, Fut>(
         &self,
         principal: forge_domain::AuthenticatedPrincipal,
         request: heterarchy_orchestration_runtime::DagRunDispatchTurnRequest,
+        auto_failover: Option<heterarchy_orchestration_runtime::AutoFailoverPolicy>,
         on_clean_exit: F,
     ) -> Result<
         Result<
@@ -1088,7 +1104,11 @@ impl BackendState {
         let workspace_id = ws_domain.into_uuid();
         let receiver = self.catalog_execution.spawn_dag_run_dispatch(async move {
             let outcome = dispatcher
-                .dispatch_member_turn_with_clean_exit_hook(request, on_clean_exit)
+                .dispatch_member_turn_with_clean_exit_hook_and_failover(
+                    request,
+                    on_clean_exit,
+                    auto_failover,
+                )
                 .await;
             match outcome {
                 Ok(ref turn_outcome) => {
@@ -1793,6 +1813,7 @@ fn router(mut state: BackendState, authorizer: auth::BearerAuthorizer) -> Router
         .merge(forge_read_api::routes())
         .merge(autonomy_loop::routes())
         .merge(dag_run_http::routes())
+        .merge(dag_run_convergence_http::routes())
         .route_layer(axum::middleware::from_fn_with_state(
             ingress_limits::RequestAdmission::new(),
             ingress_limits::middleware,

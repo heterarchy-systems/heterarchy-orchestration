@@ -2,6 +2,7 @@
 //! and wire contracts.
 
 mod backoff;
+pub mod blueprint;
 pub mod engine;
 pub mod handoff;
 mod personas;

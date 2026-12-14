@@ -65,15 +65,28 @@ pub mod work_credit;
 
 pub use autonomy_loop::ExecutionPreferenceSummary;
 pub use dag_run_dispatcher::{
-    AutonomyOutboxApplyReport, AutonomyOutboxBridge, AutonomyOutboxFactKind,
-    AutonomySettlementOutboxFact, DAG_RUN_SETTLED_KIND, DAG_SETTLED_KIND,
-    DEFAULT_DAG_RUN_SUPERVISION_SLOTS, DEFAULT_QUOTA_EXIT_CODE, DagRunBootRecoveryReport,
-    DagRunDispatchError, DagRunDispatchTurnRequest, DagRunDispatchedTurnOutcome,
-    DagRunExitClassification, DagRunExitPolicy, DagRunModelSwitchOutcome, DagRunModelSwitchTarget,
-    DagRunRuntimeDispatcher, DagRunSettledFact, DagRunSettledProjectionReceipt,
-    DagRunTurnDisposition, MAX_SPAWNING_PARENT_SLOTS, MIN_LEAF_HEADROOM_SLOTS,
+    AutoFailoverAttemptOutcome, AutoFailoverEscalationReason, AutoFailoverPolicy,
+    AutoFailoverReceiptHook, AutoModelFailoverCommand, AutonomyOutboxApplyReport,
+    AutonomyOutboxBridge, AutonomyOutboxFactKind, AutonomySettlementOutboxFact,
+    CircuitBreakerConfig, CircuitBreakerState, CircuitFailureOutcome, DAG_RUN_SETTLED_KIND,
+    DAG_SETTLED_KIND, DEFAULT_CIRCUIT_COOLDOWN_MS, DEFAULT_DAG_RUN_SUPERVISION_SLOTS,
+    DEFAULT_MAX_CIRCUIT_COOLDOWN_MS, DEFAULT_QUOTA_EXIT_CODE, DEFAULT_SLIDING_WINDOW_MS,
+    DEFAULT_TRANSIENT_FAILURE_THRESHOLD, DagRunBootRecoveryReport, DagRunDispatchError,
+    DagRunDispatchTurnRequest, DagRunDispatchedTurnOutcome, DagRunExitClassification,
+    DagRunExitPolicy, DagRunModelSwitchOutcome, DagRunModelSwitchTarget, DagRunRuntimeDispatcher,
+    DagRunSettledFact, DagRunSettledProjectionReceipt, DagRunTurnDisposition,
+    FallbackSelectionContext, MAX_AUTO_SWITCHES_PER_TURN, MAX_SPAWNING_PARENT_SLOTS,
+    MIN_LEAF_HEADROOM_SLOTS, ModelAutoFailoverReceipt, ProviderCircuitBreakerRegistry,
+    ProviderFailureKind, ProviderFailureObservation, SelectedFallbackCandidate,
     SnapshotCommittedHook, SwitchDagRunMemberModelCommand, TeamDagRunMemberCandidate,
-    TeamDagRunStaffingContext, TeamDagRunStaffingSnapshot, member_requires_parent_spawner_slot,
+    TeamDagRunStaffingContext, TeamDagRunStaffingSnapshot, classify_provider_failure,
+    member_requires_parent_spawner_slot, parse_retry_after_ms,
+    read_bounded_runner_diagnostic_output, read_bounded_runner_output,
+};
+pub use execution_supervisor::{
+    DEFAULT_SSD_ORCHESTRATION_TARGET_DIR, DEFAULT_SSD_TMPDIR, DEFAULT_SSD_WORKTREE_ROOT,
+    IsolatedWorkerWorktree, IsolatedWorkerWorktreeGuard, WorkerWorktreeManager,
+    WorktreeCleanupReport, WorktreeManagerError,
 };
 pub use heterarchy_orchestration_operations::ProviderModelReceipt;
 

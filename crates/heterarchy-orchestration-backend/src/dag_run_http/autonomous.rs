@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicU64};
+use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64};
 
 use axum::{
     Extension, Json,
@@ -17,9 +17,11 @@ use axum::{
 };
 use forge_domain::{ActivityId, AuthenticatedPrincipal, WorkspaceId};
 use heterarchy_contracts::{ExecutionPlanKind, RuntimePolicy, StaffingPolicyKind};
+use heterarchy_dag_engine::ConvergenceLoopSpec;
 use heterarchy_execution_substrate::{
     ExecutionSubstrateMode, SubstrateResumeRoute, classify_resume_route,
 };
+use heterarchy_orchestration_operations::dag_run::DagRunConvergenceLoopSpec;
 use heterarchy_orchestration_operations::organization::{
     OrganizationError, OrganizationId, OrganizationState,
 };
@@ -37,19 +39,20 @@ use heterarchy_orchestration_operations::{
 use heterarchy_orchestration_runtime::RuntimeError;
 use heterarchy_orchestration_runtime::dag_run_autonomous::{
     DagRunProfileSlotSpec, MAX_EVENT_CHUNK_BYTES, MAX_EVENT_CHUNKS, MAX_EVENT_TOTAL_BYTES,
-    ResolveModelPolicyLabelsParams, active_model_catalog, append_autonomous_dag_coordinator_brief,
-    clamp_utf8_text, detect_available_cli_providers, disabled_cli_provider_model_ids,
-    has_dag_harness_marker, is_excluded_benchmark_model_id_in,
+    ResolveModelPolicyLabelsParams, TaskLaneKind, active_model_catalog,
+    append_autonomous_dag_coordinator_brief, clamp_utf8_text, detect_available_cli_providers,
+    disabled_cli_provider_model_ids, has_dag_harness_marker, is_excluded_benchmark_model_id_in,
     migrate_retired_benchmark_model_id_in, required_verifier_quorum_for_authors,
     resolve_active_model_policy_labels_in, resolve_or_create_dag_run_profiles,
     sanitize_excluded_model_prescriptions_in, split_event_body_into_chunks,
     unwrap_and_sanitize_dag_run_prompt_in,
 };
+use heterarchy_orchestration_runtime::dag_run_dispatcher::TurnContextPack;
 use heterarchy_orchestration_runtime::execution_supervisor::CliExecutableResolver;
 use heterarchy_orchestration_sessions::{AgentProfileId, CliEngine};
 use uuid::Uuid;
 
-use super::error_mapping::{DagRunReply, map_dag_run_error};
+use super::error_mapping::{DagRunReply, map_dag_run_dispatch_error, map_dag_run_error};
 use super::forge_bridge::map_coordinator_bridge_error;
 use super::projections::{project_member_wires, resolve_dag_run_driver_projection};
 use super::team_staffing::{
@@ -133,6 +136,9 @@ struct ValidatedLaunchInput {
     reused_roster_names: Vec<String>,
     acceptance_criteria: Vec<DagRunAcceptanceCriterion>,
     capture_baseline: Option<bool>,
+    task_lane: Option<TaskLaneKind>,
+    convergence_loop: Option<ConvergenceLoopSpec>,
+    turn_context_pack: Option<TurnContextPack>,
 }
 
 #[allow(clippy::too_many_lines)]
@@ -215,6 +221,30 @@ pub(super) async fn launch_autonomous_dag_run(
         return map_dag_run_error(err);
     }
 
+    if let Some(spec) = validated.convergence_loop {
+        let op_spec = DagRunConvergenceLoopSpec {
+            max_rounds: spec.max_rounds,
+            require_reviewer_gate: spec.require_reviewer_gate,
+        };
+        let recorded_at_ms = current_timestamp_millis()?;
+        let dispatcher = state.dag_run_dispatcher.clone();
+        let dag_run_id = run.dag_run_id();
+        let persisted = state
+            .run_catalog(move |runtime| {
+                runtime.require_operator(principal)?;
+                Ok(dispatcher.record_convergence_spec(
+                    workspace_id,
+                    dag_run_id,
+                    op_spec,
+                    recorded_at_ms,
+                ))
+            })
+            .await?;
+        if let Err(err) = persisted {
+            return map_dag_run_dispatch_error(err);
+        }
+    }
+
     let (driver_members, member_wires) = match bootstrap_launch_roster_and_events(
         &state,
         principal,
@@ -228,7 +258,25 @@ pub(super) async fn launch_autonomous_dag_run(
         Err(rejected) => return Ok(rejected),
     };
 
-    spawn_launched_graph_driver(&state, principal, &validated, &run, driver_members)?;
+    if let Some(pack) = validated.turn_context_pack.clone()
+        && let Err(err) = state
+            .dag_run_dispatcher
+            .register_turn_context_pack(run.dag_run_id(), pack)
+    {
+        return Ok(DagRunReply::DomainRejected(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            DagRunErrorResponse::permanent("INVALID_TURN_CONTEXT_PACK", err.to_string()),
+        ));
+    }
+
+    if let Err(err) =
+        spawn_launched_graph_driver(&state, principal, &validated, &run, driver_members)
+    {
+        state
+            .dag_run_dispatcher
+            .clear_turn_context_pack(run.dag_run_id());
+        return Err(err);
+    }
     state.dag_run_drivers.record_launch_replay(
         workspace_id.into_uuid(),
         request_id,
@@ -792,6 +840,54 @@ async fn validate_launch_request(
             }
         },
     };
+    let task_lane = match request
+        .task_lane
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => None,
+        Some(raw) => match TaskLaneKind::parse(raw) {
+            Some(lane) => Some(lane),
+            None => {
+                return Ok(Err(DagRunReply::DomainRejected(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    DagRunErrorResponse::permanent(
+                        "INVALID_TASK_LANE",
+                        format!(
+                            "unsupported taskLane '{raw}' (expected deep_architecture, visual_ui, quick_fix, security_audit, or research_synthesis)"
+                        ),
+                    ),
+                )));
+            }
+        },
+    };
+    let convergence_loop = match request.convergence_loop {
+        None => None,
+        Some(spec) => {
+            match ConvergenceLoopSpec::try_new(spec.max_rounds, spec.require_reviewer_gate) {
+                Ok(valid) => Some(valid),
+                Err(err) => {
+                    return Ok(Err(DagRunReply::DomainRejected(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        DagRunErrorResponse::permanent("INVALID_CONVERGENCE_LOOP", err.to_string()),
+                    )));
+                }
+            }
+        }
+    };
+    let turn_context_pack = match request.turn_context_pack {
+        None => None,
+        Some(pack) => match pack.validate() {
+            Ok(()) => Some(pack),
+            Err(err) => {
+                return Ok(Err(DagRunReply::DomainRejected(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    DagRunErrorResponse::permanent("INVALID_TURN_CONTEXT_PACK", err.to_string()),
+                )));
+            }
+        },
+    };
     if style == DagRunExecutionStyle::ManualRoster && request.agent_slots.is_empty() {
         return Err(ApiError::Runtime(RuntimeError::InvalidInput));
     }
@@ -1152,6 +1248,9 @@ async fn validate_launch_request(
         reused_roster_names: request.reused_roster_names,
         acceptance_criteria,
         capture_baseline: request.capture_baseline,
+        task_lane,
+        convergence_loop,
+        turn_context_pack,
     }))
 }
 
@@ -1323,12 +1422,32 @@ fn parse_manual_agent_slots(
             continue;
         }
 
+        if matches!(
+            role_kind,
+            DagRunRoleKind::Researcher | DagRunRoleKind::Reviewer | DagRunRoleKind::Synthesizer
+        ) && !write_files.is_empty()
+        {
+            return Ok(Err(DagRunReply::DomainRejected(
+                StatusCode::CONFLICT,
+                DagRunErrorResponse::permanent(
+                    "READ_ONLY_ROLE_WRITE_FORBIDDEN",
+                    format!(
+                        "read-only role '{}' cannot declare writeFiles",
+                        role_kind.as_str()
+                    ),
+                ),
+            )));
+        }
+
         let role_prefix = match role_kind {
             DagRunRoleKind::Worker => "worker",
             DagRunRoleKind::Helper => "helper",
             DagRunRoleKind::Verifier => "verifier",
             DagRunRoleKind::Monitor => "monitor",
             DagRunRoleKind::Coordinator => "coordinator",
+            DagRunRoleKind::Researcher => "researcher",
+            DagRunRoleKind::Reviewer => "reviewer",
+            DagRunRoleKind::Synthesizer => "synthesizer",
         };
         let next_idx = role_counts
             .entry(role_prefix)
@@ -1347,7 +1466,7 @@ fn parse_manual_agent_slots(
                 || format!("Execute assigned {role_prefix} stage for @{roster_name}."),
                 str::to_owned,
             );
-        if write_files.is_empty() {
+        if write_files.is_empty() && role_kind.may_write_workspace() {
             write_files = extract_owned_files_from_brief(&objective);
         }
         parsed.push(ParsedManualSlot {
@@ -1357,7 +1476,7 @@ fn parse_manual_agent_slots(
             model_id,
             effect,
             objective,
-            allow_subagents: slot.allow_subagents,
+            allow_subagents: slot.allow_subagents && role_kind != DagRunRoleKind::Synthesizer,
             write_files,
             bound_profile_id: None,
             bound_participant_id: None,
@@ -1741,9 +1860,12 @@ async fn bootstrap_launch_roster_and_events(
         )?;
         let workspace_mode = match slot.role_kind {
             DagRunRoleKind::Worker | DagRunRoleKind::Helper => DagRunWorkspaceMode::Share,
-            DagRunRoleKind::Coordinator | DagRunRoleKind::Verifier | DagRunRoleKind::Monitor => {
-                DagRunWorkspaceMode::Inherit
-            }
+            DagRunRoleKind::Coordinator
+            | DagRunRoleKind::Verifier
+            | DagRunRoleKind::Monitor
+            | DagRunRoleKind::Researcher
+            | DagRunRoleKind::Reviewer
+            | DagRunRoleKind::Synthesizer => DagRunWorkspaceMode::Inherit,
         };
         add_commands.push(AddDagRunMemberCommand {
             member_id: *member_id,
@@ -1893,6 +2015,17 @@ fn build_initial_event_bodies(
     Ok(events)
 }
 
+struct TurnContextPackCleanupGuard {
+    dispatcher: Arc<heterarchy_orchestration_runtime::DagRunRuntimeDispatcher>,
+    dag_run_id: Uuid,
+}
+
+impl Drop for TurnContextPackCleanupGuard {
+    fn drop(&mut self) {
+        self.dispatcher.clear_turn_context_pack(self.dag_run_id);
+    }
+}
+
 fn spawn_launched_graph_driver(
     state: &BackendState,
     principal: AuthenticatedPrincipal,
@@ -1916,13 +2049,20 @@ fn spawn_launched_graph_driver(
     );
     let mut base_ctx = base_ctx;
     base_ctx.capture_baseline = validated.capture_baseline;
+    base_ctx.task_lane = validated.task_lane;
+    base_ctx.convergence_loop = validated.convergence_loop;
     let is_auto = validated.substrate_mode.is_auto_staffed();
     let start_from_wave_index = validated.start_from_wave_index;
     let reused_roster_names = validated.reused_roster_names.clone();
+    let cleanup_dispatcher = state.dag_run_dispatcher.clone();
 
     let _ = state
         .dag_run_drivers
         .spawn_driver(dag_run_id, move |token| async move {
+            let _context_pack_guard = TurnContextPackCleanupGuard {
+                dispatcher: cleanup_dispatcher,
+                dag_run_id,
+            };
             let mut ctx = base_ctx;
             ctx.cancellation = token;
             if is_auto && driver_members.len() <= 1 {
@@ -2063,6 +2203,28 @@ async fn spawn_resumed_graph_driver(
 
     let original_prompt = recover_original_prompt(events, run.title());
     let recovered_baseline = recover_acceptance_baseline(events);
+    let dispatcher_for_spec = state.dag_run_dispatcher.clone();
+    let (recovered_convergence_loop, persisted_max_round_ordinal) = state
+        .run_catalog(move |_runtime| {
+            let Some(proj) = dispatcher_for_spec
+                .load_convergence_projection(workspace_id, dag_run_id)
+                .ok()
+            else {
+                return Ok((None, 0));
+            };
+            let spec = proj.convergence_loop.and_then(|s| {
+                ConvergenceLoopSpec::try_new(s.max_rounds, s.require_reviewer_gate).ok()
+            });
+            let max_round = proj
+                .rounds
+                .iter()
+                .map(|r| r.round_ordinal)
+                .max()
+                .unwrap_or(0);
+            Ok((spec, max_round))
+        })
+        .await
+        .unwrap_or((None, 0));
     let lease_policy = RuntimePolicy::default().lease;
     let mut base_ctx = build_driver_context_template(
         state,
@@ -2077,10 +2239,19 @@ async fn spawn_resumed_graph_driver(
         lease_policy,
     );
     base_ctx.recovered_baseline = recovered_baseline;
+    base_ctx.convergence_loop = recovered_convergence_loop;
+    base_ctx.convergence_round_cursor = Arc::new(AtomicU32::new(
+        persisted_max_round_ordinal.saturating_add(1),
+    ));
+    let cleanup_dispatcher = state.dag_run_dispatcher.clone();
 
     let _ = state
         .dag_run_drivers
         .spawn_driver(dag_run_id, move |token| async move {
+            let _context_pack_guard = TurnContextPackCleanupGuard {
+                dispatcher: cleanup_dispatcher,
+                dag_run_id,
+            };
             let mut ctx = base_ctx;
             ctx.cancellation = token;
             match route {
@@ -2143,6 +2314,9 @@ fn build_driver_context_template(
         cancellation: tokio_util::sync::CancellationToken::new(),
         capture_baseline: None,
         recovered_baseline: None,
+        task_lane: None,
+        convergence_loop: None,
+        convergence_round_cursor: Arc::new(AtomicU32::new(1)),
     }
 }
 
@@ -2166,7 +2340,11 @@ fn hydrate_driver_slot(
             || format!("Execute assigned role for @{}.", member.roster_name()),
             |ev| ev.body().to_owned(),
         );
-    let write_files = extract_owned_files_from_brief(&objective);
+    let write_files = if member.role_kind().may_write_workspace() {
+        extract_owned_files_from_brief(&objective)
+    } else {
+        Vec::new()
+    };
     Some(DriverMemberSlot {
         member_id: member.member_id(),
         roster_name: member.roster_name().to_owned(),

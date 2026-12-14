@@ -28,6 +28,7 @@ mod local_runner;
 mod remote_runner;
 mod runner_client;
 mod snapshot_output;
+mod worktree_manager;
 
 use std::fs;
 use std::net::SocketAddr;
@@ -71,6 +72,11 @@ pub use snapshot_output::{
     CliJsonStreamEvent, RemoteOutputSink, SnapshotCliEvents, SnapshotOutputChunk,
     SnapshotOutputError, parse_agy_stream_json_line, parse_claude_stream_json_line,
     parse_codex_jsonl_line,
+};
+pub use worktree_manager::{
+    DEFAULT_SSD_ORCHESTRATION_TARGET_DIR, DEFAULT_SSD_TMPDIR, DEFAULT_SSD_WORKTREE_ROOT,
+    IsolatedWorkerWorktree, IsolatedWorkerWorktreeGuard, WorkerWorktreeManager,
+    WorktreeCleanupReport, WorktreeManagerError,
 };
 
 const DEFAULT_MAX_CONCURRENT_SUPERVISIONS: usize = 8;

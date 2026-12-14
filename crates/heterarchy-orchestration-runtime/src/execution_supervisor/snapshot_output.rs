@@ -1565,6 +1565,26 @@ impl SnapshotOutputChunk {
     pub const fn diagnostic_truncated(&self) -> bool {
         self.diagnostic_truncated
     }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn closed_for_test(
+        snapshot_id: Uuid,
+        text: String,
+        diagnostic_text: String,
+    ) -> Self {
+        let offset = u64::try_from(text.len()).unwrap_or(u64::MAX);
+        Self {
+            snapshot_id,
+            start_offset: 0,
+            offset,
+            text,
+            closed: true,
+            truncated: false,
+            diagnostic_text,
+            diagnostic_truncated: false,
+        }
+    }
 }
 
 /// Ordered parsed CLI events retained by one execution snapshot.

@@ -12,6 +12,7 @@ use heterarchy_orchestration_runtime::execution_supervisor::{
 };
 use heterarchy_orchestration_runtime::{
     DagRunDispatchTurnRequest, DagRunDispatchedTurnOutcome, DagRunTurnDisposition,
+    ModelAutoFailoverReceipt,
 };
 use heterarchy_orchestration_sessions::RolePromptDigest;
 use serde::{Deserialize, Serialize};
@@ -318,6 +319,47 @@ const fn termination_disposition_str(disposition: TerminationDisposition) -> &'s
     }
 }
 
+/// Wire projection of an automatic model failover receipt (`S1`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ModelAutoFailoverReceiptWire {
+    pub workspace_id: Uuid,
+    pub dag_run_id: Uuid,
+    pub member_id: Uuid,
+    pub roster_name: String,
+    pub from_provider: String,
+    pub from_model_id: String,
+    pub to_provider: String,
+    pub to_model_id: String,
+    pub to_effect: String,
+    pub failure_kind: String,
+    pub cooldown_until_ms: i64,
+    pub switch_ordinal_for_turn: u32,
+    pub preserved_committed_seen_seq: u64,
+    pub switched_at_ms: i64,
+}
+
+impl From<&ModelAutoFailoverReceipt> for ModelAutoFailoverReceiptWire {
+    fn from(receipt: &ModelAutoFailoverReceipt) -> Self {
+        Self {
+            workspace_id: receipt.workspace_id.into_uuid(),
+            dag_run_id: receipt.dag_run_id,
+            member_id: receipt.member_id,
+            roster_name: receipt.roster_name.clone(),
+            from_provider: receipt.from_provider.as_str().to_owned(),
+            from_model_id: receipt.from_model_id.clone(),
+            to_provider: receipt.to_provider.as_str().to_owned(),
+            to_model_id: receipt.to_model_id.clone(),
+            to_effect: receipt.to_effect.clone(),
+            failure_kind: receipt.failure_kind.as_str().to_owned(),
+            cooldown_until_ms: receipt.cooldown_until_ms,
+            switch_ordinal_for_turn: receipt.switch_ordinal_for_turn,
+            preserved_committed_seen_seq: receipt.preserved_committed_seen_seq,
+            switched_at_ms: receipt.switched_at_ms,
+        }
+    }
+}
+
 /// Wire projection of the post-turn [`DagRunTurnDisposition`] applied to `ops_dag_run_members`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -328,6 +370,8 @@ pub struct DispatchedTurnDispositionWire {
     pub exit_code: Option<i32>,
     #[serde(default)]
     pub timed_out: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_failover_receipt: Option<ModelAutoFailoverReceiptWire>,
 }
 
 impl From<&DagRunTurnDisposition> for DispatchedTurnDispositionWire {
@@ -338,12 +382,25 @@ impl From<&DagRunTurnDisposition> for DispatchedTurnDispositionWire {
                 member: DagRunMemberWire::from(member),
                 exit_code: Some(*exit_code),
                 timed_out: false,
+                auto_failover_receipt: None,
             },
             DagRunTurnDisposition::SuspendedQuota { member, exit_code } => Self {
                 kind: "SUSPENDED_QUOTA".to_owned(),
                 member: DagRunMemberWire::from(member),
                 exit_code: Some(*exit_code),
                 timed_out: false,
+                auto_failover_receipt: None,
+            },
+            DagRunTurnDisposition::AutoFailedOver {
+                member,
+                exit_code,
+                receipt,
+            } => Self {
+                kind: "AUTO_FAILED_OVER".to_owned(),
+                member: DagRunMemberWire::from(member),
+                exit_code: *exit_code,
+                timed_out: false,
+                auto_failover_receipt: Some(ModelAutoFailoverReceiptWire::from(receipt.as_ref())),
             },
             DagRunTurnDisposition::TransientFailed {
                 member,
@@ -354,18 +411,21 @@ impl From<&DagRunTurnDisposition> for DispatchedTurnDispositionWire {
                 member: DagRunMemberWire::from(member),
                 exit_code: *exit_code,
                 timed_out: *timed_out,
+                auto_failover_receipt: None,
             },
             DagRunTurnDisposition::Stopped { member, exit_code } => Self {
                 kind: "STOPPED".to_owned(),
                 member: DagRunMemberWire::from(member),
                 exit_code: *exit_code,
                 timed_out: false,
+                auto_failover_receipt: None,
             },
             DagRunTurnDisposition::CancelledWhileWorking { member } => Self {
                 kind: "CANCELLED_WHILE_WORKING".to_owned(),
                 member: DagRunMemberWire::from(member),
                 exit_code: None,
                 timed_out: false,
+                auto_failover_receipt: None,
             },
         }
     }

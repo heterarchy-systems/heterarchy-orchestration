@@ -31,7 +31,8 @@ use super::dispatcher::WorkingTurnDropGuard;
 use super::*;
 use crate::execution_supervisor::{
     CliExecutableResolver, CliExecutionContext, ExecutionRunner, ExecutionSupervisorError,
-    OwnershipVerification, SpawnedProcessHandle, TerminationDisposition,
+    OwnershipVerification, SnapshotOutputChunk, SnapshotOutputError, SpawnedProcessHandle,
+    TerminationDisposition,
 };
 use crate::{AgentProfileCreateCommand, OrchestrationRuntime};
 
@@ -85,6 +86,12 @@ impl Drop for TestNonSsdScratch {
 
 enum ScriptedSpawnBehavior {
     Exit(i32),
+    ExitWithDiagnostics {
+        code: i32,
+        text: String,
+        diagnostics: String,
+    },
+    StayRunningTimeout,
     ParkUntilRelease(Arc<std::sync::Condvar>, Arc<Mutex<bool>>, i32),
 }
 
@@ -93,6 +100,7 @@ struct ScriptedRunnerInner {
     next_pid: AtomicU32,
     scripted: Mutex<VecDeque<ScriptedSpawnBehavior>>,
     spawn_observed: Mutex<Vec<(AssignmentExecutionSnapshot, CliExecutionContext)>>,
+    captured_outputs: Mutex<std::collections::BTreeMap<Uuid, (String, String)>>,
     spawn_notify: Notify,
 }
 
@@ -106,6 +114,7 @@ impl ScriptedRunner {
             next_pid: AtomicU32::new(10_000),
             scripted: Mutex::new(VecDeque::new()),
             spawn_observed: Mutex::new(Vec::new()),
+            captured_outputs: Mutex::new(std::collections::BTreeMap::new()),
             spawn_notify: Notify::new(),
         }))
     }
@@ -116,6 +125,33 @@ impl ScriptedRunner {
             .lock()
             .map_err(|_| "scripted lock")?
             .push_back(ScriptedSpawnBehavior::Exit(code));
+        Ok(())
+    }
+
+    fn push_exit_with_diagnostics(
+        &self,
+        code: i32,
+        text: impl Into<String>,
+        diagnostics: impl Into<String>,
+    ) -> TestResult {
+        self.0
+            .scripted
+            .lock()
+            .map_err(|_| "scripted lock")?
+            .push_back(ScriptedSpawnBehavior::ExitWithDiagnostics {
+                code,
+                text: text.into(),
+                diagnostics: diagnostics.into(),
+            });
+        Ok(())
+    }
+
+    fn push_timeout(&self) -> TestResult {
+        self.0
+            .scripted
+            .lock()
+            .map_err(|_| "scripted lock")?
+            .push_back(ScriptedSpawnBehavior::StayRunningTimeout);
         Ok(())
     }
 
@@ -196,7 +232,20 @@ impl ExecutionRunner for ScriptedRunner {
                 .map_err(ExecutionSupervisorError::invalid_ownership_identity)?;
 
         let raw_code = match behavior {
-            ScriptedSpawnBehavior::Exit(code) => code,
+            ScriptedSpawnBehavior::Exit(code) => Some(code),
+            ScriptedSpawnBehavior::ExitWithDiagnostics {
+                code,
+                text,
+                diagnostics,
+            } => {
+                self.0
+                    .captured_outputs
+                    .lock()
+                    .map_err(|_| ExecutionSupervisorError::CatalogPoisoned)?
+                    .insert(snapshot.snapshot_id(), (text, diagnostics));
+                Some(code)
+            }
+            ScriptedSpawnBehavior::StayRunningTimeout => None,
             ScriptedSpawnBehavior::ParkUntilRelease(cvar, released, code) => {
                 let mut guard = released
                     .lock()
@@ -206,11 +255,11 @@ impl ExecutionRunner for ScriptedRunner {
                         .wait(guard)
                         .map_err(|_| ExecutionSupervisorError::CatalogPoisoned)?;
                 }
-                code
+                Some(code)
             }
         };
-        let status = ExitStatus::from_raw((raw_code & 0xff) << 8);
-        Ok(SpawnedProcessHandle::unpinned(ownership, Some(status)))
+        let status = raw_code.map(|code| ExitStatus::from_raw((code & 0xff) << 8));
+        Ok(SpawnedProcessHandle::unpinned(ownership, status))
     }
 
     fn verify_ownership(
@@ -226,6 +275,25 @@ impl ExecutionRunner for ScriptedRunner {
         _grace_period: Duration,
     ) -> Result<TerminationDisposition, ExecutionSupervisorError> {
         Ok(TerminationDisposition::AlreadyExited)
+    }
+
+    fn read_captured_snapshot_output(
+        &self,
+        snapshot_id: Uuid,
+        _attempt_key: heterarchy_orchestration_operations::ExecutionAttemptKey,
+        from_offset: u64,
+    ) -> Result<Option<SnapshotOutputChunk>, SnapshotOutputError> {
+        if from_offset > 0 {
+            return Ok(None);
+        }
+        let guard = self
+            .0
+            .captured_outputs
+            .lock()
+            .map_err(|_| SnapshotOutputError::LockPoisoned)?;
+        Ok(guard.get(&snapshot_id).map(|(text, diagnostics)| {
+            SnapshotOutputChunk::closed_for_test(snapshot_id, text.clone(), diagnostics.clone())
+        }))
     }
 }
 
@@ -1887,4 +1955,960 @@ async fn verifier_full_access_dispatch_unlocks_unsandboxed_execution_while_snaps
             .any(|a| a == "--dangerously-skip-permissions")
     );
     Ok(())
+}
+
+#[tokio::test]
+async fn read_only_six_roles_forbid_unsandboxed_full_access_and_workspace_write() -> TestResult {
+    let dir = TestRuntimeDir::new("six-role-readonly-ctx")?;
+    let runtime = OrchestrationRuntime::open(&dir.0, dir.database_url())?;
+    let ws = WorkspaceId::from_uuid(Uuid::from_u128(0x70E9));
+    let (run, coord) = setup_dag_run_with_coordinator(&runtime, ws)?;
+    let runner = ScriptedRunner::new();
+    let dispatcher = runtime.dag_run_dispatcher(runner.clone());
+
+    // First verify Coordinator itself obeys strict read-only permissions & sandbox policy.
+    runtime
+        .post_dag_run_event(&PostDagRunEventCommand {
+            event_id: Uuid::now_v7(),
+            workspace_id: ws,
+            dag_run_id: run.dag_run_id(),
+            author: DagRunEventAuthor::System,
+            body: "@coordinator run audited read-only turn".to_owned(),
+            created_at_ms: 190,
+        })?
+        .map_err(|e| format!("post coord wake: {e}"))?;
+    let mut coord_req = sample_dispatch_request(ws, run.dag_run_id(), coord.member_id(), 195)?;
+    coord_req.permissions = ExecutionPermissions::new(true, true, true);
+    coord_req.allow_subagents = true;
+    let _ = dispatcher.dispatch_member_turn(coord_req).await?;
+    let coord_invocations = runner.recorded_invocations()?;
+    let (coord_snap, coord_ctx) = &coord_invocations[0];
+    assert!(!coord_snap.permissions().allow_workspace_write());
+    assert!(!coord_ctx.unsandboxed_full_access());
+    assert!(!coord_ctx.allow_ssd_build_dir());
+    assert_eq!(
+        coord_ctx.subagent_policy(),
+        crate::execution_supervisor::SubagentExecutionPolicy::ReadOnlyResearch
+    );
+
+    let cases = [
+        (
+            0xD910_u128,
+            "researcher-1",
+            DagRunRoleKind::Researcher,
+            crate::execution_supervisor::SubagentExecutionPolicy::ReadOnlyResearch,
+        ),
+        (
+            0xD920_u128,
+            "reviewer-1",
+            DagRunRoleKind::Reviewer,
+            crate::execution_supervisor::SubagentExecutionPolicy::ReadOnlyResearch,
+        ),
+        (
+            0xD930_u128,
+            "synthesizer-1",
+            DagRunRoleKind::Synthesizer,
+            crate::execution_supervisor::SubagentExecutionPolicy::Disabled,
+        ),
+    ];
+
+    for (idx, (seed, name, role_kind, expected_subagent)) in cases.into_iter().enumerate() {
+        let (prof_id, _) =
+            create_active_profile(&runtime, seed, name, CliEngine::Agy, "gemini-4-neon")?;
+        let member = runtime
+            .add_dag_run_member(&AddDagRunMemberCommand {
+                member_id: Uuid::from_u128(seed + 1),
+                workspace_id: ws,
+                dag_run_id: run.dag_run_id(),
+                roster_name: name.to_owned(),
+                role_kind,
+                parent_member_id: Some(coord.member_id()),
+                workspace_mode: DagRunWorkspaceMode::Inherit,
+                worktree_path: None,
+                identity: member_identity(prof_id, seed + 2)?,
+                added_at_ms: 200 + i64::try_from(idx)?,
+            })?
+            .map_err(|e| format!("add {name}: {e}"))?;
+
+        let ts = 220 + i64::try_from(idx)? * 10;
+        post_run_event(
+            &runtime,
+            ws,
+            run.dag_run_id(),
+            coord.member_id(),
+            &format!("@{name} run audited turn"),
+            ts,
+        )?;
+        let mut req = sample_dispatch_request(ws, run.dag_run_id(), member.member_id(), ts + 5)?;
+        req.permissions = ExecutionPermissions::new(true, true, true);
+        req.allow_subagents = true;
+        let _ = dispatcher.dispatch_member_turn(req).await?;
+
+        let invocations = runner.recorded_invocations()?;
+        let (snap, ctx) = &invocations[idx + 1];
+        assert!(
+            !snap.permissions().allow_workspace_write(),
+            "{role_kind:?} must never receive workspace write permission"
+        );
+        assert!(
+            !ctx.unsandboxed_full_access(),
+            "{role_kind:?} must never unlock unsandboxed full access"
+        );
+        assert!(
+            !ctx.allow_ssd_build_dir(),
+            "{role_kind:?} must not unlock SSD build dir"
+        );
+        assert_eq!(ctx.subagent_policy(), expected_subagent);
+    }
+    Ok(())
+}
+
+#[test]
+fn circuit_breaker_enforces_retry_after_transient_window_backoff_and_governance_exclusion()
+-> TestResult {
+    let catalog = crate::dag_run_autonomous::model_catalog::parse_and_validate_model_catalog(
+        crate::dag_run_autonomous::model_catalog::BUNDLED_MODEL_CATALOG_TOML,
+    )?;
+    let breaker = ProviderCircuitBreakerRegistry::new(CircuitBreakerConfig::from_catalog(&catalog));
+
+    // 1. Single HTTP 429 with explicit Retry-After immediately opens circuit for Retry-After window.
+    let rate_limit = breaker.record_failure(&ProviderFailureObservation {
+        provider: CliEngine::Codex,
+        model_id: "gpt-6-luna".to_owned(),
+        kind: ProviderFailureKind::RateLimited,
+        retry_after_ms: Some(180_000),
+        model_cooldown_seconds: Some(120),
+        observed_at_ms: 10_000,
+    });
+    assert!(rate_limit.tripped);
+    assert_eq!(rate_limit.cooldown_until_ms, Some(190_000));
+    assert!(breaker.is_benched(CliEngine::Codex, "gpt-6-luna", 100_000));
+    assert!(!breaker.is_benched(CliEngine::Codex, "gpt-6-luna", 190_000));
+    assert!(matches!(
+        breaker.state(CliEngine::Codex, "gpt-6-luna", 190_000),
+        CircuitBreakerState::HalfOpen {
+            consecutive_trips: 1,
+            ..
+        }
+    ));
+
+    // Clean success from HalfOpen closes the breaker and resets trip escalation.
+    breaker.record_success(CliEngine::Codex, "gpt-6-luna");
+    assert_eq!(
+        breaker.state(CliEngine::Codex, "gpt-6-luna", 190_001),
+        CircuitBreakerState::Closed
+    );
+
+    // 2. Transient 5xx requires threshold (2) failures inside sliding window before tripping,
+    //    and consecutive trips double cooldown up to max_cooldown_ms (900_000 ms).
+    let first_503 = breaker.record_failure(&ProviderFailureObservation {
+        provider: CliEngine::Claude,
+        model_id: "claude-sonnet-5-5".to_owned(),
+        kind: ProviderFailureKind::TransientUpstream,
+        retry_after_ms: None,
+        model_cooldown_seconds: Some(120),
+        observed_at_ms: 1_000,
+    });
+    assert!(!first_503.tripped);
+    let second_503 = breaker.record_failure(&ProviderFailureObservation {
+        provider: CliEngine::Claude,
+        model_id: "claude-sonnet-5-5".to_owned(),
+        kind: ProviderFailureKind::TransientUpstream,
+        retry_after_ms: None,
+        model_cooldown_seconds: Some(120),
+        observed_at_ms: 2_000,
+    });
+    assert!(second_503.tripped);
+    assert_eq!(second_503.cooldown_until_ms, Some(122_000));
+
+    let retrip = breaker.record_failure(&ProviderFailureObservation {
+        provider: CliEngine::Claude,
+        model_id: "claude-sonnet-5-5".to_owned(),
+        kind: ProviderFailureKind::QuotaExhausted,
+        retry_after_ms: None,
+        model_cooldown_seconds: Some(120),
+        observed_at_ms: 130_000,
+    });
+    assert!(retrip.tripped);
+    assert_eq!(retrip.cooldown_until_ms, Some(370_000)); // 240s exponential backoff
+
+    // 3. Governance exclusion is strictly enforced alongside circuit benching:
+    //    gpt-6-luna fallback chain is ["gpt-6.1-terra", "claude-sonnet-5-5", "gemini-4-carbon"].
+    //    Exclude gpt-6.1-terra, bench claude-sonnet-5-5 -> must pick gemini-4-carbon.
+    let available =
+        std::collections::BTreeSet::from([CliEngine::Codex, CliEngine::Agy, CliEngine::Claude]);
+    let excluded = std::collections::BTreeSet::from(["gpt-6.1-terra".to_owned()]);
+    let selected = breaker
+        .select_fallback_candidate(&FallbackSelectionContext {
+            catalog: &catalog,
+            current_model_id: "gpt-6-luna",
+            role_kind: DagRunRoleKind::Worker,
+            task_lane: None,
+            excluded_models: &excluded,
+            available_providers: &available,
+            now_ms: 140_000,
+        })
+        .ok_or("expected gemini-4-carbon fallback candidate")?;
+    assert_eq!(selected.provider, CliEngine::Agy);
+    assert_eq!(selected.model_id, "gemini-4-carbon");
+
+    // Retry-After header parsing covers delta-seconds and rejects negative/garbage values.
+    assert_eq!(
+        parse_retry_after_ms("HTTP 429 Too Many Requests\nRetry-After: 45\n"),
+        Some(45_000)
+    );
+    assert_eq!(parse_retry_after_ms("rate limit exceeded"), None);
+    Ok(())
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn auto_model_failover_switches_preserving_watermark_skips_excluded_and_caps_flapping_at_three()
+-> TestResult {
+    let dir = TestRuntimeDir::new("auto-failover-s1")?;
+    let runtime = OrchestrationRuntime::open(&dir.0, dir.database_url())?;
+    let workspace_id = WorkspaceId::from_uuid(Uuid::from_u128(0x70F1));
+
+    // Create run with `gpt-6.1-terra` explicitly excluded by governance policy.
+    let run = runtime
+        .create_dag_run(&CreateDagRunCommand {
+            request_id: Uuid::now_v7(),
+            workspace_id,
+            title: "S1 auto-model failover test".to_owned(),
+            execution_plan: ExecutionPlanKind::Graph,
+            staffing_policy: StaffingPolicyKind::Auto,
+            max_members: 6,
+            max_spawn_depth: 2,
+            max_total_turns: 64,
+            required_verifier_quorum: 1,
+            excluded_models: std::collections::BTreeSet::from(["gpt-6.1-terra".to_owned()]),
+            baseline_commit_oid: DagRunCommitOid::new("0123456789abcdef0123456789abcdef01234567")?,
+            baseline_tree_blake3: [0x22; 32],
+            created_at_ms: 100,
+        })?
+        .map_err(|e| format!("create_dag_run: {e}"))?;
+    let (coord_prof, _) = create_active_profile(
+        &runtime,
+        0xF100,
+        "coord-s1",
+        CliEngine::Codex,
+        "gpt-6.2-astra",
+    )?;
+    let coord = runtime
+        .add_dag_run_member(&AddDagRunMemberCommand {
+            member_id: Uuid::from_u128(0xF101),
+            workspace_id,
+            dag_run_id: run.dag_run_id(),
+            roster_name: "coordinator".to_owned(),
+            role_kind: DagRunRoleKind::Coordinator,
+            parent_member_id: None,
+            workspace_mode: DagRunWorkspaceMode::Inherit,
+            worktree_path: None,
+            identity: member_identity(coord_prof, 0xF102)?,
+            added_at_ms: 110,
+        })?
+        .map_err(|e| format!("add coordinator: {e}"))?;
+
+    let (worker_recover, _, _) = add_share_worker(
+        &runtime,
+        workspace_id,
+        run.dag_run_id(),
+        coord.member_id(),
+        &ShareWorkerSeed {
+            seed: 0xF200,
+            name: "worker-recover",
+            engine: CliEngine::Codex,
+            model: "gpt-6-luna",
+            added_at_ms: 120,
+        },
+    )?;
+    let (worker_flap, _, _) = add_share_worker(
+        &runtime,
+        workspace_id,
+        run.dag_run_id(),
+        coord.member_id(),
+        &ShareWorkerSeed {
+            seed: 0xF300,
+            name: "worker-flap",
+            engine: CliEngine::Codex,
+            model: "gpt-6-luna",
+            added_at_ms: 121,
+        },
+    )?;
+
+    let runner = ScriptedRunner::new();
+    // worker-recover: 1st attempt hits exit 75 (auto-failover -> claude-sonnet-5-5), 2nd succeeds.
+    runner.push_exit(DEFAULT_QUOTA_EXIT_CODE)?;
+    runner.push_exit(0)?;
+    // worker-flap: 4 consecutive exit 75 failures -> switches 3 times, 4th escalates to SuspendedQuota.
+    for _ in 0..4 {
+        runner.push_exit(DEFAULT_QUOTA_EXIT_CODE)?;
+    }
+
+    let receipts: Arc<Mutex<Vec<ModelAutoFailoverReceipt>>> = Arc::new(Mutex::new(Vec::new()));
+    let receipts_hook = Arc::clone(&receipts);
+    let dispatcher = runtime
+        .dag_run_dispatcher(runner.clone())
+        .with_auto_failover(AutoFailoverPolicy {
+            available_providers: std::collections::BTreeSet::from([
+                CliEngine::Codex,
+                CliEngine::Agy,
+                CliEngine::Claude,
+            ]),
+            task_lane: None,
+            catalog_override: None,
+            max_auto_switches_per_turn: Some(MAX_AUTO_SWITCHES_PER_TURN),
+        })
+        .with_auto_failover_hook(move |receipt: &ModelAutoFailoverReceipt| {
+            if let Ok(mut guard) = receipts_hook.lock() {
+                guard.push(receipt.clone());
+            }
+        });
+
+    // Scenario A: single quota failure auto-fails over skipping excluded `gpt-6.1-terra`,
+    // preserves `committed_seen_seq == 0`, and succeeds cleanly on retry with zero lost events.
+    post_run_event(
+        &runtime,
+        workspace_id,
+        run.dag_run_id(),
+        coord.member_id(),
+        "@worker-recover execute assigned slice",
+        200,
+    )?;
+    let failover_turn = dispatch_turn_at(
+        &dispatcher,
+        workspace_id,
+        run.dag_run_id(),
+        worker_recover.member_id(),
+        250,
+    )
+    .await?;
+    let DagRunTurnDisposition::AutoFailedOver {
+        member: after_switch,
+        receipt,
+        ..
+    } = failover_turn.disposition
+    else {
+        return Err(format!(
+            "expected AutoFailedOver, got {:?}",
+            failover_turn.disposition
+        )
+        .into());
+    };
+    assert_eq!(after_switch.member_state(), DagRunMemberState::WakeQueued);
+    assert_eq!(after_switch.committed_seen_seq(), 0);
+    assert_eq!(receipt.from_model_id, "gpt-6-luna");
+    assert_eq!(receipt.to_provider, CliEngine::Claude);
+    assert_eq!(receipt.to_model_id, "claude-sonnet-5-5");
+    assert_eq!(receipt.switch_ordinal_for_turn, 1);
+    assert_eq!(receipt.preserved_committed_seen_seq, 0);
+
+    let recovered = dispatch_turn_at(
+        &dispatcher,
+        workspace_id,
+        run.dag_run_id(),
+        worker_recover.member_id(),
+        300,
+    )
+    .await?;
+    assert!(matches!(
+        recovered.disposition,
+        DagRunTurnDisposition::Completed { ref member, exit_code: 0 }
+            if member.committed_seen_seq() > 0
+    ));
+    let snaps = runner.recorded_snapshots()?;
+    assert_eq!(snaps[1].resolved_model(), "claude-sonnet-5-5");
+
+    // Scenario B: fresh breaker + 4 consecutive quota failures hit anti-flapping cap (3 switches)
+    // and cleanly escalate to SuspendedQuota on the 4th failure without thrashing.
+    let flap_breaker = Arc::new(ProviderCircuitBreakerRegistry::default());
+    let flap_dispatcher = dispatcher.with_circuit_breaker(flap_breaker);
+    post_run_event(
+        &runtime,
+        workspace_id,
+        run.dag_run_id(),
+        coord.member_id(),
+        "@worker-flap execute flapping stress test",
+        400,
+    )?;
+    for expected_ordinal in 1..=3_u32 {
+        let out = dispatch_turn_at(
+            &flap_dispatcher,
+            workspace_id,
+            run.dag_run_id(),
+            worker_flap.member_id(),
+            450 + i64::from(expected_ordinal) * 10,
+        )
+        .await?;
+        match out.disposition {
+            DagRunTurnDisposition::AutoFailedOver {
+                member, receipt, ..
+            } => {
+                assert_eq!(member.member_state(), DagRunMemberState::WakeQueued);
+                assert_eq!(member.committed_seen_seq(), 0);
+                assert_eq!(receipt.switch_ordinal_for_turn, expected_ordinal);
+                assert_ne!(receipt.to_model_id, "gpt-6.1-terra");
+            }
+            other => {
+                return Err(format!(
+                    "expected AutoFailedOver on switch #{expected_ordinal}, got {other:?}"
+                )
+                .into());
+            }
+        }
+    }
+    let fourth = dispatch_turn_at(
+        &flap_dispatcher,
+        workspace_id,
+        run.dag_run_id(),
+        worker_flap.member_id(),
+        520,
+    )
+    .await?;
+    assert!(matches!(
+        fourth.disposition,
+        DagRunTurnDisposition::SuspendedQuota { ref member, .. }
+            if member.member_state() == DagRunMemberState::SuspendedQuota
+                && member.committed_seen_seq() == 0
+    ));
+    assert_eq!(
+        receipts.lock().map_err(|_| "receipts lock")?.len(),
+        4,
+        "1 recovery switch + 3 flapping switches before cap escalation"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn rate_limit_429_and_transient_503_in_stderr_auto_failover_with_retry_after_and_watermark_preservation()
+-> TestResult {
+    let dir = TestRuntimeDir::new("auto-failover-429-503")?;
+    let runtime = OrchestrationRuntime::open(&dir.0, dir.database_url())?;
+    let workspace_id = WorkspaceId::from_uuid(Uuid::from_u128(0x70F2));
+    let run = runtime
+        .create_dag_run(&CreateDagRunCommand {
+            request_id: Uuid::now_v7(),
+            workspace_id,
+            title: "S1 429/503 stderr failover test".to_owned(),
+            execution_plan: ExecutionPlanKind::Graph,
+            staffing_policy: StaffingPolicyKind::Auto,
+            max_members: 4,
+            max_spawn_depth: 2,
+            max_total_turns: 32,
+            required_verifier_quorum: 1,
+            excluded_models: std::collections::BTreeSet::from(["gpt-6.1-terra".to_owned()]),
+            baseline_commit_oid: DagRunCommitOid::new("0123456789abcdef0123456789abcdef01234567")?,
+            baseline_tree_blake3: [0x24; 32],
+            created_at_ms: 100,
+        })?
+        .map_err(|e| format!("create_dag_run: {e}"))?;
+    let (coord_prof, _) = create_active_profile(
+        &runtime,
+        0xF400,
+        "coord-429",
+        CliEngine::Codex,
+        "gpt-6.2-astra",
+    )?;
+    let coord = runtime
+        .add_dag_run_member(&AddDagRunMemberCommand {
+            member_id: Uuid::from_u128(0xF401),
+            workspace_id,
+            dag_run_id: run.dag_run_id(),
+            roster_name: "coordinator".to_owned(),
+            role_kind: DagRunRoleKind::Coordinator,
+            parent_member_id: None,
+            workspace_mode: DagRunWorkspaceMode::Inherit,
+            worktree_path: None,
+            identity: member_identity(coord_prof, 0xF402)?,
+            added_at_ms: 110,
+        })?
+        .map_err(|e| format!("add coordinator: {e}"))?;
+    let (worker, _, _) = add_share_worker(
+        &runtime,
+        workspace_id,
+        run.dag_run_id(),
+        coord.member_id(),
+        &ShareWorkerSeed {
+            seed: 0xF500,
+            name: "worker-429",
+            engine: CliEngine::Codex,
+            model: "gpt-6-luna",
+            added_at_ms: 120,
+        },
+    )?;
+
+    let runner = ScriptedRunner::new();
+    // 1. CLI exits with exit code 1 + stderr 429 & Retry-After: 45 -> immediate AutoFailedOver.
+    runner.push_exit_with_diagnostics(
+        1,
+        "",
+        "[STDERR] HTTP 429 Too Many Requests\nRetry-After: 45\n",
+    )?;
+    // 2. Switched model claude-sonnet-5-5 hits 1st 503 -> below threshold (2), stays TransientFailed.
+    runner.push_exit_with_diagnostics(1, "", "[STDERR] HTTP 503 Service Unavailable\n")?;
+    // 3. 2nd 503 inside sliding window -> trips circuit, suspends & auto-fails over to gemini-4-carbon.
+    runner.push_exit_with_diagnostics(1, "", "[STDERR] HTTP 503 Service Unavailable\n")?;
+    // 4. Switched gemini-4-carbon exits 0 -> Completed cleanly with zero lost events.
+    runner.push_exit(0)?;
+
+    let dispatcher = runtime
+        .dag_run_dispatcher(runner)
+        .with_auto_failover(AutoFailoverPolicy {
+            available_providers: std::collections::BTreeSet::from([
+                CliEngine::Codex,
+                CliEngine::Agy,
+                CliEngine::Claude,
+            ]),
+            task_lane: None,
+            catalog_override: None,
+            max_auto_switches_per_turn: Some(MAX_AUTO_SWITCHES_PER_TURN),
+        });
+
+    post_run_event(
+        &runtime,
+        workspace_id,
+        run.dag_run_id(),
+        coord.member_id(),
+        "@worker-429 handle rate limits cleanly",
+        200,
+    )?;
+
+    let attempt1 = dispatch_turn_at(
+        &dispatcher,
+        workspace_id,
+        run.dag_run_id(),
+        worker.member_id(),
+        250,
+    )
+    .await?;
+    let DagRunTurnDisposition::AutoFailedOver {
+        member: m1,
+        receipt: r1,
+        ..
+    } = attempt1.disposition
+    else {
+        return Err(format!(
+            "expected AutoFailedOver on 429, got {:?}",
+            attempt1.disposition
+        )
+        .into());
+    };
+    assert_eq!(r1.failure_kind, ProviderFailureKind::RateLimited);
+    assert_eq!(r1.from_model_id, "gpt-6-luna");
+    assert_eq!(r1.to_model_id, "claude-sonnet-5-5");
+    assert_eq!(m1.committed_seen_seq(), 0);
+    assert!(dispatcher.circuit_breaker().is_benched(
+        CliEngine::Codex,
+        "gpt-6-luna",
+        r1.cooldown_until_ms - 1,
+    ));
+    assert!(!dispatcher.circuit_breaker().is_benched(
+        CliEngine::Codex,
+        "gpt-6-luna",
+        r1.cooldown_until_ms,
+    ));
+
+    let attempt2 = dispatch_turn_at(
+        &dispatcher,
+        workspace_id,
+        run.dag_run_id(),
+        worker.member_id(),
+        300,
+    )
+    .await?;
+    assert!(matches!(
+        attempt2.disposition,
+        DagRunTurnDisposition::TransientFailed { ref member, exit_code: Some(1), .. }
+            if member.member_state() == DagRunMemberState::WakeQueued
+                && member.committed_seen_seq() == 0
+    ));
+
+    let attempt3 = dispatch_turn_at(
+        &dispatcher,
+        workspace_id,
+        run.dag_run_id(),
+        worker.member_id(),
+        350,
+    )
+    .await?;
+    let DagRunTurnDisposition::AutoFailedOver {
+        member: m3,
+        receipt: r3,
+        ..
+    } = attempt3.disposition
+    else {
+        return Err(format!(
+            "expected AutoFailedOver on 2nd 503, got {:?}",
+            attempt3.disposition
+        )
+        .into());
+    };
+    assert_eq!(r3.failure_kind, ProviderFailureKind::TransientUpstream);
+    assert_eq!(r3.from_model_id, "claude-sonnet-5-5");
+    assert_eq!(r3.to_provider, CliEngine::Agy);
+    assert_eq!(r3.to_model_id, "agy/claude-sonnet-5-5");
+    assert_eq!(m3.committed_seen_seq(), 0);
+
+    let attempt4 = dispatch_turn_at(
+        &dispatcher,
+        workspace_id,
+        run.dag_run_id(),
+        worker.member_id(),
+        400,
+    )
+    .await?;
+    assert!(matches!(
+        attempt4.disposition,
+        DagRunTurnDisposition::Completed { ref member, exit_code: 0 }
+            if member.committed_seen_seq() > 0
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn consecutive_timeouts_auto_fail_over_preserving_watermark_and_recording_model_cooldown()
+-> TestResult {
+    let dir = TestRuntimeDir::new("s1-timeout-failover")?;
+    let runtime = OrchestrationRuntime::open(&dir.0, dir.database_url())?;
+    let workspace_id = WorkspaceId::from_uuid(Uuid::from_u128(0x70EC));
+    let (run, coord) = setup_dag_run_with_coordinator(&runtime, workspace_id)?;
+    let (worker, _, _) = add_share_worker(
+        &runtime,
+        workspace_id,
+        run.dag_run_id(),
+        coord.member_id(),
+        &ShareWorkerSeed {
+            seed: 0xF600,
+            name: "worker-timeout",
+            engine: CliEngine::Codex,
+            model: "gpt-6.1-terra",
+            added_at_ms: 120,
+        },
+    )?;
+
+    let runner = ScriptedRunner::new();
+    runner.push_timeout()?;
+    runner.push_timeout()?;
+    runner.push_exit(0)?;
+
+    let dispatcher = runtime.dag_run_dispatcher(runner);
+    post_run_event(
+        &runtime,
+        workspace_id,
+        run.dag_run_id(),
+        coord.member_id(),
+        "@worker-timeout survive consecutive timeouts",
+        200,
+    )?;
+
+    let failover_policy = AutoFailoverPolicy {
+        available_providers: std::collections::BTreeSet::from([
+            CliEngine::Codex,
+            CliEngine::Agy,
+            CliEngine::Claude,
+        ]),
+        task_lane: None,
+        catalog_override: None,
+        max_auto_switches_per_turn: Some(MAX_AUTO_SWITCHES_PER_TURN),
+    };
+
+    // Attempt 1: 1st timeout stays TransientFailed (under threshold 2), records ConsecutiveTimeout.
+    let mut req1 =
+        sample_dispatch_request(workspace_id, run.dag_run_id(), worker.member_id(), 250)?;
+    req1.timeouts = ExecutionTimeouts::new(2_000, 100, 100)?;
+    let t1 = dispatcher
+        .dispatch_member_turn_with_clean_exit_hook_and_failover(
+            req1,
+            |_, _| async { Ok(None) },
+            Some(failover_policy.clone()),
+        )
+        .await?;
+    assert!(matches!(
+        t1.disposition,
+        DagRunTurnDisposition::TransientFailed { ref member, exit_code: None, timed_out: true }
+            if member.member_state() == DagRunMemberState::WakeQueued
+                && member.committed_seen_seq() == 0
+    ));
+
+    // Attempt 2: 2nd timeout in 300s window trips ConsecutiveTimeout -> AutoFailedOver preserving seq=0
+    // and honoring gpt-6.1-terra's models.toml min_switch_cooldown_seconds=120.
+    let mut req2 =
+        sample_dispatch_request(workspace_id, run.dag_run_id(), worker.member_id(), 350)?;
+    req2.timeouts = ExecutionTimeouts::new(2_000, 100, 100)?;
+    let t2 = dispatcher
+        .dispatch_member_turn_with_clean_exit_hook_and_failover(
+            req2,
+            |_, _| async { Ok(None) },
+            Some(failover_policy.clone()),
+        )
+        .await?;
+    let DagRunTurnDisposition::AutoFailedOver {
+        member: m2,
+        receipt: r2,
+        ..
+    } = t2.disposition
+    else {
+        return Err(format!(
+            "expected AutoFailedOver on 2nd timeout, got {:?}",
+            t2.disposition
+        )
+        .into());
+    };
+    assert_eq!(r2.failure_kind, ProviderFailureKind::ConsecutiveTimeout);
+    assert_eq!(r2.from_model_id, "gpt-6.1-terra");
+    assert_ne!(r2.to_model_id, "gpt-6.1-terra");
+    assert_eq!(m2.committed_seen_seq(), 0);
+    // gpt-6.1-terra configures min_switch_cooldown_seconds=120 in models.toml (120_000ms).
+    let expected_cooldown_until = r2.switched_at_ms + 120_000;
+    assert_eq!(r2.cooldown_until_ms, expected_cooldown_until);
+    assert!(dispatcher.circuit_breaker().is_benched(
+        CliEngine::Codex,
+        "gpt-6.1-terra",
+        expected_cooldown_until - 1,
+    ));
+
+    // Attempt 3 on switched model succeeds cleanly and advances committed_seen_seq.
+    let req3 = sample_dispatch_request(workspace_id, run.dag_run_id(), worker.member_id(), 500)?;
+    let t3 = dispatcher
+        .dispatch_member_turn_with_clean_exit_hook_and_failover(
+            req3,
+            |_, _| async { Ok(None) },
+            Some(failover_policy),
+        )
+        .await?;
+    assert!(matches!(
+        t3.disposition,
+        DagRunTurnDisposition::Completed { ref member, exit_code: 0 }
+            if member.committed_seen_seq() > 0
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn g3_context_pack_enforces_byte_caps_round2_dedup_and_fail_open_timeout() -> TestResult {
+    use super::context_pack::{
+        AlexandriaBriefEntry, AlexandriaBriefSlice, AlexandriaDeliveryStatus, CodeGraphSlice,
+        ContextPackDegradedSource, ContextPackError, MAX_ALEXANDRIA_BRIEF_BYTES,
+        MAX_CODEGRAPH_SLICE_BYTES, MemberContextDeliveryLedger, TurnContextPack,
+        TurnContextPackStatus, assemble_local_turn_context_pack_bounded,
+    };
+
+    // 1. Validation fails closed when CodeGraph > 12KB or Alexandria > 16KB / > 8 entries.
+    let oversized_cg = TurnContextPack {
+        pack_id: "pack-bad-cg".to_owned(),
+        status: TurnContextPackStatus::Complete,
+        code_graph_slice: CodeGraphSlice {
+            rendered_markdown: "x".repeat(MAX_CODEGRAPH_SLICE_BYTES + 1),
+            ..CodeGraphSlice::default()
+        },
+        alexandria_brief_slice: AlexandriaBriefSlice::default(),
+        delivered_context_hashes: Vec::new(),
+        degraded_reasons: Vec::new(),
+        rendered_prompt_section: String::new(),
+        total_bytes: 0,
+        assembled_at_ms: 100,
+    };
+    assert_eq!(
+        oversized_cg.validate(),
+        Err(ContextPackError::CodeGraphBudgetExceeded)
+    );
+
+    let oversized_alex = TurnContextPack {
+        pack_id: "pack-bad-alex".to_owned(),
+        status: TurnContextPackStatus::Complete,
+        code_graph_slice: CodeGraphSlice::default(),
+        alexandria_brief_slice: AlexandriaBriefSlice {
+            context_brief_markdown: "a".repeat(MAX_ALEXANDRIA_BRIEF_BYTES + 1),
+            ..AlexandriaBriefSlice::default()
+        },
+        delivered_context_hashes: Vec::new(),
+        degraded_reasons: Vec::new(),
+        rendered_prompt_section: String::new(),
+        total_bytes: 0,
+        assembled_at_ms: 100,
+    };
+    assert_eq!(
+        oversized_alex.validate(),
+        Err(ContextPackError::AlexandriaBudgetExceeded)
+    );
+
+    // 2. Round 1 delivers full Alexandria entries; Round 2 deduplicates unchanged
+    //    (context_id, content_hash) into compact `[already delivered in prior round]` citations
+    //    while re-delivering an entry whose content_hash changed.
+    let run_id = Uuid::now_v7();
+    let member_id = Uuid::now_v7();
+    let mut ledger = MemberContextDeliveryLedger::new();
+    let pack_r1 = TurnContextPack {
+        pack_id: "pack-r1".to_owned(),
+        status: TurnContextPackStatus::Complete,
+        code_graph_slice: CodeGraphSlice {
+            rendered_markdown: "fn solve_graph() -> Result<()>".to_owned(),
+            total_bytes: 30,
+            ..CodeGraphSlice::default()
+        },
+        alexandria_brief_slice: AlexandriaBriefSlice {
+            entries: vec![
+                AlexandriaBriefEntry {
+                    context_id: "adr-001".to_owned(),
+                    title: "DAG Convergence Rules".to_owned(),
+                    score: 0.95,
+                    content_hash: "hash_v1_aaa".to_owned(),
+                    delivery_status: AlexandriaDeliveryStatus::New,
+                    summary_markdown: "FULL_ADR_001_PROSE_BODY".to_owned(),
+                    delivered_bytes: 23,
+                },
+                AlexandriaBriefEntry {
+                    context_id: "adr-002".to_owned(),
+                    title: "Worktree Isolation".to_owned(),
+                    score: 0.88,
+                    content_hash: "hash_v1_bbb".to_owned(),
+                    delivery_status: AlexandriaDeliveryStatus::New,
+                    summary_markdown: "FULL_ADR_002_PROSE_BODY".to_owned(),
+                    delivered_bytes: 23,
+                },
+            ],
+            ..AlexandriaBriefSlice::default()
+        },
+        delivered_context_hashes: Vec::new(),
+        degraded_reasons: Vec::new(),
+        rendered_prompt_section: String::new(),
+        total_bytes: 0,
+        assembled_at_ms: 200,
+    };
+    let r1 = ledger.render_for_member(run_id, member_id, &pack_r1, 32_000);
+    assert_eq!(r1.newly_delivered_count, 2);
+    assert_eq!(r1.suppressed_already_delivered_count, 0);
+    assert!(r1.rendered_markdown.contains("FULL_ADR_001_PROSE_BODY"));
+    assert!(r1.rendered_markdown.contains("FULL_ADR_002_PROSE_BODY"));
+
+    // Round 2: adr-001 unchanged -> suppressed; adr-002 changed hash -> re-delivered.
+    let mut pack_r2 = pack_r1.clone();
+    pack_r2.pack_id = "pack-r2".to_owned();
+    pack_r2.alexandria_brief_slice.entries[1].content_hash = "hash_v2_ccc".to_owned();
+    pack_r2.alexandria_brief_slice.entries[1].summary_markdown =
+        "UPDATED_ADR_002_PROSE_BODY".to_owned();
+    let r2 = ledger.render_for_member(run_id, member_id, &pack_r2, 32_000);
+    assert_eq!(r2.suppressed_already_delivered_count, 1);
+    assert_eq!(r2.newly_delivered_count, 1);
+    assert!(!r2.rendered_markdown.contains("FULL_ADR_001_PROSE_BODY"));
+    assert!(
+        r2.rendered_markdown
+            .contains("[already delivered in prior round] DAG Convergence Rules")
+    );
+    assert!(r2.rendered_markdown.contains("UPDATED_ADR_002_PROSE_BODY"));
+
+    // 3. Fail-open <=1.5s bounded assembly isolates slow/failing channels cleanly.
+    let started = std::time::Instant::now();
+    let degraded = assemble_local_turn_context_pack_bounded(
+        "pack-timeout".to_owned(),
+        Duration::from_millis(60),
+        300,
+        async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            Ok(CodeGraphSlice::default())
+        },
+        async { Err("alexandria offline".to_owned()) },
+    )
+    .await;
+    assert!(started.elapsed() < Duration::from_millis(500));
+    assert_eq!(degraded.status, TurnContextPackStatus::DegradedEmpty);
+    assert_eq!(degraded.degraded_reasons.len(), 2);
+    assert!(
+        degraded
+            .degraded_reasons
+            .iter()
+            .any(|r| r.source == ContextPackDegradedSource::Codegraph
+                && r.reason_code == "CODEGRAPH_TIMEOUT")
+    );
+    assert!(
+        degraded
+            .degraded_reasons
+            .iter()
+            .any(|r| r.source == ContextPackDegradedSource::Alexandria
+                && r.reason_code == "ALEXANDRIA_UNAVAILABLE")
+    );
+    Ok(())
+}
+
+#[test]
+fn g3_context_pack_multibyte_utf8_content_hash_dedup_never_panics() {
+    use super::context_pack::{
+        AlexandriaBriefEntry, AlexandriaBriefSlice, AlexandriaDeliveryStatus, CodeGraphSlice,
+        DeliveredContextHash, MemberContextDeliveryLedger, TurnContextPack, TurnContextPackStatus,
+    };
+
+    // Byte offset 12 falls strictly inside a 3-byte Hangul scalar in `"sha256:한글해시값-v1"`.
+    let multibyte_hash = "sha256:한글해시값-v1".to_owned();
+    assert!(!multibyte_hash.is_char_boundary(12));
+
+    let run_id = Uuid::from_u128(0x99A0_0001);
+    let member_id = Uuid::from_u128(0x99A0_0002);
+    let mut ledger = MemberContextDeliveryLedger::new();
+
+    // Path 1 (`entries` Round-2 dedup) + Path 2 (`suppressed_already_delivered`).
+    let pack = TurnContextPack {
+        pack_id: "pack-utf8-1".to_owned(),
+        status: TurnContextPackStatus::Complete,
+        code_graph_slice: CodeGraphSlice::default(),
+        alexandria_brief_slice: AlexandriaBriefSlice {
+            entries: vec![AlexandriaBriefEntry {
+                context_id: "adr-utf8-1".to_owned(),
+                title: "UTF-8 Hash Entry".to_owned(),
+                score: 0.9,
+                content_hash: multibyte_hash.clone(),
+                delivery_status: AlexandriaDeliveryStatus::New,
+                summary_markdown: "UTF8_BODY".to_owned(),
+                delivered_bytes: 9,
+            }],
+            suppressed_already_delivered: vec![DeliveredContextHash {
+                context_id: "adr-utf8-suppressed".to_owned(),
+                content_hash: multibyte_hash.clone(),
+            }],
+            ..AlexandriaBriefSlice::default()
+        },
+        delivered_context_hashes: Vec::new(),
+        degraded_reasons: Vec::new(),
+        rendered_prompt_section: String::new(),
+        total_bytes: 0,
+        assembled_at_ms: 100,
+    };
+    let r1 = ledger.render_for_member(run_id, member_id, &pack, 32_000);
+    assert_eq!(r1.suppressed_already_delivered_count, 1);
+    let r2 = ledger.render_for_member(run_id, member_id, &pack, 32_000);
+    assert_eq!(r2.suppressed_already_delivered_count, 2);
+    assert!(
+        r2.rendered_markdown
+            .contains("[already delivered in prior round] UTF-8 Hash Entry")
+    );
+
+    // Path 3 (`delivered_context_hashes` fallback markdown dedup).
+    let fallback_run = Uuid::from_u128(0x99A0_0003);
+    let fallback_pack = TurnContextPack {
+        pack_id: "pack-utf8-2".to_owned(),
+        status: TurnContextPackStatus::Complete,
+        code_graph_slice: CodeGraphSlice::default(),
+        alexandria_brief_slice: AlexandriaBriefSlice {
+            context_brief_markdown: "FALLBACK_UTF8_BRIEF".to_owned(),
+            ..AlexandriaBriefSlice::default()
+        },
+        delivered_context_hashes: vec![DeliveredContextHash {
+            context_id: "adr-utf8-fallback".to_owned(),
+            content_hash: multibyte_hash,
+        }],
+        degraded_reasons: Vec::new(),
+        rendered_prompt_section: String::new(),
+        total_bytes: 0,
+        assembled_at_ms: 200,
+    };
+    let fb1 = ledger.render_for_member(fallback_run, member_id, &fallback_pack, 32_000);
+    assert!(fb1.rendered_markdown.contains("FALLBACK_UTF8_BRIEF"));
+    let fb2 = ledger.render_for_member(fallback_run, member_id, &fallback_pack, 32_000);
+    assert_eq!(fb2.suppressed_already_delivered_count, 1);
+    assert!(
+        fb2.rendered_markdown
+            .contains("[already delivered in prior round] (contextId=adr-utf8-fallback")
+    );
 }

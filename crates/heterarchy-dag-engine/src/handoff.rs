@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use heterarchy_contracts::{
@@ -13,6 +14,12 @@ use heterarchy_execution_substrate::QuiescenceTracker;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
+
+use crate::paths::{CandidatePathChange, PreMergeWriteScopeAuditor, WriteScopeAuditError};
+
+/// Canonical rejection prefix persisted in [`HandoffIntentPhase::Rejected`] when
+/// [`PreMergeWriteScopeAuditor`] rejects an out-of-scope candidate delta or symlink escape.
+pub const OUT_OF_DECLARED_WRITE_SCOPE_PREFIX: &str = "OutOfDeclaredWriteScope";
 
 /// Domain-separated `UUIDv5` namespace for deterministic `HandoffIntent` identities.
 const HANDOFF_INTENT_NAMESPACE: Uuid = Uuid::from_u128(0x7c3e_91a4_2d0f_4b86_9e5a_11f2_6c84_3d01);
@@ -110,6 +117,57 @@ impl HandoffOutcome {
             Self::ReplayedCommitted(_) | Self::ReplayedRejected(_) | Self::ReconciledCommitted(_)
         )
     }
+
+    /// Returns `true` when this handoff was rejected (freshly or replayed) due to
+    /// an [`OUT_OF_DECLARED_WRITE_SCOPE_PREFIX`] mechanical write-scope violation.
+    #[must_use]
+    pub fn is_out_of_declared_write_scope(&self) -> bool {
+        matches!(
+            &self.record().phase,
+            HandoffIntentPhase::Rejected { reason }
+                if reason.starts_with(OUT_OF_DECLARED_WRITE_SCOPE_PREFIX)
+        )
+    }
+}
+
+/// Mechanical pre-merge write-scope audit input evaluated strictly between `Prepared`
+/// and `Committed` in [`execute_handoff_intent_with_write_scope_audit`].
+pub enum HandoffWriteScopeAudit<'a> {
+    /// Pure audit against already-extracted candidate path deltas.
+    Changes {
+        auditor: &'a PreMergeWriteScopeAuditor,
+        changes: &'a [CandidatePathChange],
+    },
+    /// Real Git worktree audit against `baseline_commit_oid` (tracked diffs, renames,
+    /// untracked files, and filesystem symlink-escape verification).
+    GitWorktree {
+        auditor: &'a PreMergeWriteScopeAuditor,
+        worktree_root: &'a Path,
+        baseline_commit_oid: &'a str,
+    },
+}
+
+impl HandoffWriteScopeAudit<'_> {
+    async fn verify_async(&self) -> Result<(), WriteScopeAuditError> {
+        match self {
+            Self::Changes { auditor, changes } => auditor.audit_changes(changes).map(|_| ()),
+            Self::GitWorktree {
+                auditor,
+                worktree_root,
+                baseline_commit_oid,
+            } => {
+                let auditor = (*auditor).clone();
+                let root = (*worktree_root).to_path_buf();
+                let oid = (*baseline_commit_oid).to_owned();
+                tokio::task::spawn_blocking(move || auditor.audit_git_worktree(&root, &oid))
+                    .await
+                    .map_err(|err| WriteScopeAuditError::WorktreeInspection {
+                        detail: format!("write-scope audit worker task failed: {err}"),
+                    })?
+                    .map(|_| ())
+            }
+        }
+    }
 }
 
 /// Fail-closed errors returned during two-step idempotent handoff execution.
@@ -133,6 +191,8 @@ pub enum HandoffError<JE, CE> {
     Journal(#[source] JE),
     #[error("handoff commit port error: {0}")]
     CommitPort(#[source] CE),
+    #[error("handoff pre-merge write-scope inspection error: {0}")]
+    WriteScopeInspection(#[source] WriteScopeAuditError),
 }
 
 /// Durable storage port for `HandoffIntentRecord` entries.
@@ -303,16 +363,67 @@ where
     J: HandoffIntentJournal,
     C: HandoffCommitPort,
 {
-    if key.attempt_ordinal == 0 {
-        return Err(HandoffError::InvalidAttemptOrdinal);
-    }
-    validate_baseline_tree_blake3(&candidate_tree_blake3)
-        .map_err(HandoffError::InvalidCandidateTreeDigest)?;
+    execute_handoff_intent_inner(
+        key,
+        candidate_tree_blake3,
+        None,
+        journal,
+        commit_port,
+        quiescence,
+    )
+    .await
+}
 
-    let _uncommitted_guard = quiescence.track_uncommitted_intent();
-    let intent_id = key.deterministic_intent_id();
+/// Execute a two-step idempotent handoff commit gated mechanically by
+/// [`PreMergeWriteScopeAuditor`] strictly between `Prepared` and `Committed`.
+///
+/// Any candidate diff, untracked file, rename, or symlink escape touching paths outside
+/// the node's declared `write_files` manifest transitions the prepared intent directly to
+/// `Rejected("OutOfDeclaredWriteScope: ...")` without ever invoking `commit_port`.
+///
+/// # Errors
+/// Fails closed on invalid attempt ordinal, placeholder tree digest or commit OID,
+/// candidate digest mismatch across replays, or journal/commit-port failures.
+pub async fn execute_handoff_intent_with_write_scope_audit<J, C>(
+    key: HandoffIntentKey,
+    candidate_tree_blake3: [u8; 32],
+    write_scope_audit: HandoffWriteScopeAudit<'_>,
+    journal: &J,
+    commit_port: &C,
+    quiescence: &QuiescenceTracker,
+) -> Result<HandoffOutcome, HandoffError<J::Error, C::Error>>
+where
+    J: HandoffIntentJournal,
+    C: HandoffCommitPort,
+{
+    execute_handoff_intent_inner(
+        key,
+        candidate_tree_blake3,
+        Some(write_scope_audit),
+        journal,
+        commit_port,
+        quiescence,
+    )
+    .await
+}
 
-    let prepared = if let Some(existing) = journal
+enum PreparedOrResolved {
+    Prepared(HandoffIntentRecord),
+    Resolved(HandoffOutcome),
+}
+
+async fn prepare_or_reconcile_handoff_intent<J, C>(
+    key: HandoffIntentKey,
+    intent_id: Uuid,
+    candidate_tree_blake3: [u8; 32],
+    journal: &J,
+    commit_port: &C,
+) -> Result<PreparedOrResolved, HandoffError<J::Error, C::Error>>
+where
+    J: HandoffIntentJournal,
+    C: HandoffCommitPort,
+{
+    if let Some(existing) = journal
         .load(intent_id)
         .await
         .map_err(HandoffError::Journal)?
@@ -324,13 +435,13 @@ where
                 actual: candidate_tree_blake3,
             });
         }
-        match &existing.phase {
-            HandoffIntentPhase::Committed { .. } => {
-                return Ok(HandoffOutcome::ReplayedCommitted(existing));
-            }
-            HandoffIntentPhase::Rejected { .. } => {
-                return Ok(HandoffOutcome::ReplayedRejected(existing));
-            }
+        return match &existing.phase {
+            HandoffIntentPhase::Committed { .. } => Ok(PreparedOrResolved::Resolved(
+                HandoffOutcome::ReplayedCommitted(existing),
+            )),
+            HandoffIntentPhase::Rejected { .. } => Ok(PreparedOrResolved::Resolved(
+                HandoffOutcome::ReplayedRejected(existing),
+            )),
             HandoffIntentPhase::Prepared => {
                 if let Some(existing_oid) = commit_port
                     .read_committed_by_intent(intent_id)
@@ -342,42 +453,100 @@ where
                         .mark_committed(intent_id, normalized)
                         .await
                         .map_err(HandoffError::Journal)?;
-                    return Ok(HandoffOutcome::ReconciledCommitted(reconciled));
+                    return Ok(PreparedOrResolved::Resolved(
+                        HandoffOutcome::ReconciledCommitted(reconciled),
+                    ));
                 }
-                existing
+                Ok(PreparedOrResolved::Prepared(existing))
             }
-        }
-    } else {
-        let fresh = HandoffIntentRecord {
-            intent_id,
-            run_id: key.run_id,
-            dag_revision: key.dag_revision,
-            node_id: key.node_id,
-            attempt_ordinal: key.attempt_ordinal,
-            candidate_tree_blake3,
-            phase: HandoffIntentPhase::Prepared,
         };
-        let persisted = journal
-            .prepare(fresh)
+    }
+
+    let fresh = HandoffIntentRecord {
+        intent_id,
+        run_id: key.run_id,
+        dag_revision: key.dag_revision,
+        node_id: key.node_id,
+        attempt_ordinal: key.attempt_ordinal,
+        candidate_tree_blake3,
+        phase: HandoffIntentPhase::Prepared,
+    };
+    let persisted = journal
+        .prepare(fresh)
+        .await
+        .map_err(HandoffError::Journal)?;
+    if persisted.candidate_tree_blake3 != candidate_tree_blake3 {
+        return Err(HandoffError::CandidateDigestMismatch {
+            intent_id,
+            expected: persisted.candidate_tree_blake3,
+            actual: candidate_tree_blake3,
+        });
+    }
+    match &persisted.phase {
+        HandoffIntentPhase::Committed { .. } => Ok(PreparedOrResolved::Resolved(
+            HandoffOutcome::ReplayedCommitted(persisted),
+        )),
+        HandoffIntentPhase::Rejected { .. } => Ok(PreparedOrResolved::Resolved(
+            HandoffOutcome::ReplayedRejected(persisted),
+        )),
+        HandoffIntentPhase::Prepared => Ok(PreparedOrResolved::Prepared(persisted)),
+    }
+}
+
+async fn execute_handoff_intent_inner<J, C>(
+    key: HandoffIntentKey,
+    candidate_tree_blake3: [u8; 32],
+    write_scope_audit: Option<HandoffWriteScopeAudit<'_>>,
+    journal: &J,
+    commit_port: &C,
+    quiescence: &QuiescenceTracker,
+) -> Result<HandoffOutcome, HandoffError<J::Error, C::Error>>
+where
+    J: HandoffIntentJournal,
+    C: HandoffCommitPort,
+{
+    if key.attempt_ordinal == 0 {
+        return Err(HandoffError::InvalidAttemptOrdinal);
+    }
+    validate_baseline_tree_blake3(&candidate_tree_blake3)
+        .map_err(HandoffError::InvalidCandidateTreeDigest)?;
+
+    let _uncommitted_guard = quiescence.track_uncommitted_intent();
+    let intent_id = key.deterministic_intent_id();
+
+    let prepared = match prepare_or_reconcile_handoff_intent(
+        key,
+        intent_id,
+        candidate_tree_blake3,
+        journal,
+        commit_port,
+    )
+    .await?
+    {
+        PreparedOrResolved::Resolved(outcome) => return Ok(outcome),
+        PreparedOrResolved::Prepared(record) => record,
+    };
+
+    if let Some(audit) = write_scope_audit
+        && let Err(audit_err) = audit.verify_async().await
+    {
+        let reason = match audit_err {
+            WriteScopeAuditError::OutOfDeclaredWriteScope {
+                violations_summary, ..
+            } => format!("{OUT_OF_DECLARED_WRITE_SCOPE_PREFIX}: {violations_summary}"),
+            invalid @ WriteScopeAuditError::InvalidDeclaredWritePath(_) => {
+                format!("{OUT_OF_DECLARED_WRITE_SCOPE_PREFIX}: {invalid}")
+            }
+            inspection @ WriteScopeAuditError::WorktreeInspection { .. } => {
+                return Err(HandoffError::WriteScopeInspection(inspection));
+            }
+        };
+        let rejected = journal
+            .mark_rejected(intent_id, reason)
             .await
             .map_err(HandoffError::Journal)?;
-        if persisted.candidate_tree_blake3 != candidate_tree_blake3 {
-            return Err(HandoffError::CandidateDigestMismatch {
-                intent_id,
-                expected: persisted.candidate_tree_blake3,
-                actual: candidate_tree_blake3,
-            });
-        }
-        match &persisted.phase {
-            HandoffIntentPhase::Committed { .. } => {
-                return Ok(HandoffOutcome::ReplayedCommitted(persisted));
-            }
-            HandoffIntentPhase::Rejected { .. } => {
-                return Ok(HandoffOutcome::ReplayedRejected(persisted));
-            }
-            HandoffIntentPhase::Prepared => persisted,
-        }
-    };
+        return Ok(HandoffOutcome::Rejected(rejected));
+    }
 
     match commit_port
         .commit_candidate(&prepared)

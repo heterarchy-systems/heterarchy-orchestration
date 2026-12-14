@@ -240,6 +240,8 @@ async fn run_acceptance_fix_round(
         label: "Acceptance fix".to_owned(),
         node_order: &node_order,
         members_by_id: roster.members_by_id,
+        reviewers: &[],
+        reviewer_mentions: "",
         verifiers: roster.verifiers,
         verifier_mentions: roster.verifier_mentions,
         relay_author_reports: roster.relay_author_reports,

@@ -19,6 +19,7 @@ use super::{
 const PRAGMA_TABLE_INFO_SESSIONS: &str = "PRAGMA table_info(discussion_sessions)";
 const PRAGMA_TABLE_INFO_TURNS: &str = "PRAGMA table_info(discussion_turns)";
 const PRAGMA_TABLE_INFO_INTERVENTIONS: &str = "PRAGMA table_info(discussion_interventions)";
+const PRAGMA_TABLE_INFO_PLAN_HISTORY: &str = "PRAGMA table_info(discussion_plan_history)";
 
 const V4_SESSION_COLUMNS: &[(&str, &str)] = &[
     (
@@ -189,7 +190,8 @@ CREATE TABLE IF NOT EXISTS discussion_plan_history (
     moderator_model TEXT NOT NULL,
     cited_paths_json TEXT NOT NULL,
     generated_at_ms INTEGER NOT NULL,
-    launches_json TEXT NOT NULL DEFAULT '[]'
+    launches_json TEXT NOT NULL DEFAULT '[]',
+    dag_blueprint_json TEXT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_discussion_plan_history_session
     ON discussion_plan_history (session_id, generated_at_ms DESC);
@@ -396,7 +398,8 @@ CREATE TABLE discussion_plan_history (
     moderator_model TEXT NOT NULL,
     cited_paths_json TEXT NOT NULL,
     generated_at_ms INTEGER NOT NULL,
-    launches_json TEXT NOT NULL DEFAULT '[]'
+    launches_json TEXT NOT NULL DEFAULT '[]',
+    dag_blueprint_json TEXT NULL
 );
 CREATE TABLE discussion_step_identities (
     session_id TEXT NOT NULL REFERENCES discussion_sessions(session_id) ON DELETE CASCADE,
@@ -647,6 +650,12 @@ fn ensure_v8_schema(conn: &mut Connection, now_ms: i64) -> Result<(), Discussion
         "prompt_bundle_meta_json",
         "ALTER TABLE discussion_sessions ADD COLUMN prompt_bundle_meta_json TEXT NULL",
     )?;
+    ensure_column_in_tx(
+        &tx,
+        "discussion_plan_history",
+        "dag_blueprint_json",
+        "ALTER TABLE discussion_plan_history ADD COLUMN dag_blueprint_json TEXT NULL",
+    )?;
     migrate_v8_prompt_bundles_in_tx(&tx, now_ms)?;
     strip_v8_turn_attribution_prose_in_tx(&tx)?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -786,6 +795,7 @@ fn table_has_column_in_tx(
         "discussion_sessions" => PRAGMA_TABLE_INFO_SESSIONS,
         "discussion_turns" => PRAGMA_TABLE_INFO_TURNS,
         "discussion_interventions" => PRAGMA_TABLE_INFO_INTERVENTIONS,
+        "discussion_plan_history" => PRAGMA_TABLE_INFO_PLAN_HISTORY,
         _ => return Err(DiscussionStoreError::CorruptDatabase),
     };
     let mut stmt = tx.prepare(pragma_sql)?;

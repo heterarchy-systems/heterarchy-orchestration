@@ -859,3 +859,267 @@ fn acceptance_ledger_gates_settlement_on_latest_pass_and_verifier_authority() ->
     assert_eq!(settled.state(), DagRunState::Settled);
     Ok(())
 }
+
+#[test]
+fn six_role_read_only_roles_enforce_inherit_non_spawner_and_preserve_three_role_compat()
+-> TestResult {
+    let (tmp, mut catalog) = TempCatalog::open()?;
+    let workspace_id = ws(0x7100);
+    let run = catalog.create_dag_run(&run_cmd(0x7101, workspace_id)?)?;
+
+    // Existing 3-role triad remains fully compatible alongside the new first-class roles.
+    let (coord, _worker, _verifier) = setup_triad(&mut catalog, &run, 0x7110)?;
+
+    for (idx, (role, name)) in [
+        (DagRunRoleKind::Researcher, "researcher-1"),
+        (DagRunRoleKind::Reviewer, "reviewer-1"),
+        (DagRunRoleKind::Synthesizer, "synthesizer-1"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(!role.may_write_workspace() && role.is_read_only_workspace_role());
+        assert_eq!(DagRunRoleKind::parse(role.as_str())?, role);
+        let idx_u128 = idx as u128;
+
+        for bad_mode in [DagRunWorkspaceMode::Share, DagRunWorkspaceMode::Branch] {
+            let err = add_member(
+                &mut catalog,
+                &run,
+                &MemberSpec {
+                    member_seed: 0x7200 + idx_u128 * 10,
+                    roster_name: name,
+                    role_kind: role,
+                    parent_member_id: Some(coord.member_id()),
+                    workspace_mode: bad_mode,
+                    identity_seed: 700 + idx_u128 * 10,
+                    added_at_ms: 1_400,
+                },
+            );
+            assert!(matches!(
+                err,
+                Err(e) if matches!(
+                    e.downcast_ref::<DagRunError>(),
+                    Some(DagRunError::ReadOnlyRoleMustInherit { role: actual }) if *actual == role
+                )
+            ));
+        }
+
+        let admitted = add_member(
+            &mut catalog,
+            &run,
+            &MemberSpec {
+                member_seed: 0x7300 + idx_u128,
+                roster_name: name,
+                role_kind: role,
+                parent_member_id: Some(coord.member_id()),
+                workspace_mode: DagRunWorkspaceMode::Inherit,
+                identity_seed: 800 + idx_u128,
+                added_at_ms: 1_450 + i64::try_from(idx)?,
+            },
+        )?;
+        assert_eq!(
+            (admitted.role_kind(), admitted.workspace_mode()),
+            (role, DagRunWorkspaceMode::Inherit)
+        );
+
+        let spawn_err = add_member(
+            &mut catalog,
+            &run,
+            &MemberSpec {
+                member_seed: 0x7400 + idx_u128,
+                roster_name: &format!("{name}-child"),
+                role_kind: DagRunRoleKind::Helper,
+                parent_member_id: Some(admitted.member_id()),
+                workspace_mode: DagRunWorkspaceMode::Share,
+                identity_seed: 900 + idx_u128,
+                added_at_ms: 1_500,
+            },
+        );
+        assert!(matches!(
+            spawn_err,
+            Err(e) if matches!(e.downcast_ref::<DagRunError>(), Some(DagRunError::WorkerVerifierSpawnForbidden))
+        ));
+    }
+
+    drop(catalog);
+    let reopened = tmp.reopen()?;
+    let snapshot = reopened
+        .get_dag_run_snapshot(workspace_id, run.dag_run_id())?
+        .ok_or("reopened dag_run snapshot missing")?;
+    let roles: BTreeSet<DagRunRoleKind> = snapshot
+        .members()
+        .iter()
+        .map(DagRunMemberRecord::role_kind)
+        .collect();
+    assert_eq!(
+        roles,
+        BTreeSet::from([
+            DagRunRoleKind::Coordinator,
+            DagRunRoleKind::Worker,
+            DagRunRoleKind::Verifier,
+            DagRunRoleKind::Researcher,
+            DagRunRoleKind::Reviewer,
+            DagRunRoleKind::Synthesizer,
+        ])
+    );
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn g4_convergence_ledger_enforces_fast_fail_monotonicity_sha256_immutability_and_workspace_scope()
+-> TestResult {
+    let (tmp, mut catalog) = TempCatalog::open()?;
+    let workspace_id = ws(0x7800);
+    let foreign_workspace_id = ws(0x78FF);
+    let run = catalog.create_dag_run(&run_cmd(0x7801, workspace_id)?)?;
+
+    // 1. Spec persistence: rejects invalid bounds, replays idempotently, rejects conflicting rewrite.
+    assert!(
+        catalog
+            .record_dag_run_convergence_spec(
+                workspace_id,
+                run.dag_run_id(),
+                DagRunConvergenceLoopSpec {
+                    max_rounds: 0,
+                    require_reviewer_gate: true,
+                },
+                1_500,
+            )
+            .is_err()
+    );
+    let spec = DagRunConvergenceLoopSpec::try_new(4, true)?;
+    assert_eq!(
+        catalog.record_dag_run_convergence_spec(workspace_id, run.dag_run_id(), spec, 1_500)?,
+        spec
+    );
+    assert_eq!(
+        catalog.record_dag_run_convergence_spec(workspace_id, run.dag_run_id(), spec, 1_501)?,
+        spec
+    );
+    assert!(matches!(
+        catalog.record_dag_run_convergence_spec(
+            workspace_id,
+            run.dag_run_id(),
+            DagRunConvergenceLoopSpec::try_new(2, false)?,
+            1_502,
+        ),
+        Err(DagRunError::Operations(OperationsError::Conflict(_)))
+    ));
+
+    // 2. Round records reject fast-fail contradictions & non-monotone ordinals.
+    let bad_round = DagRunConvergenceRoundRecord {
+        round_ordinal: 1,
+        worker_attempt: 1,
+        reviewer_verdict: Some(DagRunReviewerVerdict::Rejected),
+        verifier_outcome: Some(DagRunVerifierOutcome::Passed),
+        circuit_tripped_kind: Some(DagRunCircuitTrippedKind::None),
+        candidate_tree_blake3_hex: None,
+        diff_digest_hex: None,
+        verifier_skipped: false,
+        rejection_summary: Some("bad".to_owned()),
+    };
+    assert!(
+        catalog
+            .record_dag_run_convergence_round(workspace_id, run.dag_run_id(), bad_round, 1_510)
+            .is_err()
+    );
+    let round1 = DagRunConvergenceRoundRecord {
+        round_ordinal: 1,
+        worker_attempt: 1,
+        reviewer_verdict: Some(DagRunReviewerVerdict::Rejected),
+        verifier_outcome: Some(DagRunVerifierOutcome::SkippedFastFail),
+        circuit_tripped_kind: Some(DagRunCircuitTrippedKind::None),
+        candidate_tree_blake3_hex: Some("aa".repeat(32)),
+        diff_digest_hex: Some("bb".repeat(32)),
+        verifier_skipped: true,
+        rejection_summary: Some("missing edge guard".to_owned()),
+    };
+    catalog.record_dag_run_convergence_round(
+        workspace_id,
+        run.dag_run_id(),
+        round1.clone(),
+        1_510,
+    )?;
+    assert!(matches!(
+        catalog.record_dag_run_convergence_round(
+            workspace_id,
+            run.dag_run_id(),
+            round1.clone(),
+            1_515
+        ),
+        Err(DagRunError::Operations(OperationsError::Conflict(_)))
+    ));
+
+    // 3. #seq prompt receipts enforce exact SHA-256 and immutability.
+    let prompt = "You are @worker-1.\nFix edge guard.\n".to_owned();
+    let sha = compute_prompt_sha256_hex(&prompt);
+    let mut bad_receipt = DagRunEdgePromptReceiptRecord {
+        event_seq: 3,
+        from_node_id: "coordinator".to_owned(),
+        to_node_id: "worker-1".to_owned(),
+        sender_turn_summary: "Assigned slice".to_owned(),
+        structured_handoff_packet: DagRunStructuredHandoffPacket {
+            write_files: vec!["src/lib.rs".to_owned()],
+            acceptance_criteria: vec![DagRunHandoffCriterion {
+                id: "c-1".to_owned(),
+                text: "unit tests pass".to_owned(),
+            }],
+            rejection_feedback: vec!["missing edge guard".to_owned()],
+            context_pack_ids: vec!["pack-1".to_owned()],
+        },
+        assembled_cli_prompt: prompt.clone(),
+        dispatched_prompt_sha256: "00".repeat(32),
+        round_ordinal: 1,
+        attempt_ordinal: 1,
+    };
+    assert!(
+        catalog
+            .record_dag_run_edge_prompt_receipt(
+                workspace_id,
+                run.dag_run_id(),
+                bad_receipt.clone(),
+                1_520,
+            )
+            .is_err()
+    );
+    bad_receipt.dispatched_prompt_sha256 = sha;
+    let saved = catalog.record_dag_run_edge_prompt_receipt(
+        workspace_id,
+        run.dag_run_id(),
+        bad_receipt.clone(),
+        1_520,
+    )?;
+    let mut mutated = bad_receipt;
+    mutated.sender_turn_summary = "tampered".to_owned();
+    assert!(matches!(
+        catalog.record_dag_run_edge_prompt_receipt(workspace_id, run.dag_run_id(), mutated, 1_525),
+        Err(DagRunError::Operations(OperationsError::Conflict(_)))
+    ));
+
+    // 4. Reopen catalog: durability, workspace isolation (foreign -> NotFound), and exact #seq lookup.
+    drop(catalog);
+    let mut reopened = tmp.reopen()?;
+    assert!(matches!(
+        reopened.load_dag_run_convergence_projection(foreign_workspace_id, run.dag_run_id()),
+        Err(DagRunError::NotFound(_))
+    ));
+    assert!(matches!(
+        reopened.load_dag_run_edge_prompt_receipt(foreign_workspace_id, run.dag_run_id(), 3),
+        Err(DagRunError::NotFound(_))
+    ));
+    assert!(matches!(
+        reopened.load_dag_run_edge_prompt_receipt(workspace_id, run.dag_run_id(), 999),
+        Err(DagRunError::NotFound(_))
+    ));
+    let proj = reopened.load_dag_run_convergence_projection(workspace_id, run.dag_run_id())?;
+    assert_eq!(proj.convergence_loop, Some(spec));
+    assert_eq!(proj.rounds, vec![round1]);
+    assert_eq!(proj.prompt_receipts, vec![saved.clone()]);
+    assert_eq!(
+        reopened.load_dag_run_edge_prompt_receipt(workspace_id, run.dag_run_id(), 3)?,
+        saved
+    );
+    Ok(())
+}

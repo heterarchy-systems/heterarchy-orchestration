@@ -1,3 +1,4 @@
+mod blueprint_contracts;
 mod compaction_contracts;
 mod gate_contracts;
 mod roundtable_contracts;

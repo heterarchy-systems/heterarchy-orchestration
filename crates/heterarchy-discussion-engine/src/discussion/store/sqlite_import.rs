@@ -108,8 +108,8 @@ INSERT INTO discussion_interventions (
 const PG_INSERT_PLAN_HISTORY_SQL: &str = r"
 INSERT INTO discussion_plan_history (
     session_id, plan_id, plan_title, plan_prompt, recommended_mode,
-    moderator_model, cited_paths_json, generated_at_ms, launches_json
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+    moderator_model, cited_paths_json, generated_at_ms, launches_json, dag_blueprint_json
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 ";
 
 const PG_INSERT_STEP_IDENTITY_SQL: &str = r"
@@ -300,6 +300,7 @@ struct PlanHistoryImportRow {
     cited_paths_json: String,
     generated_at_ms: i64,
     launches_json: String,
+    dag_blueprint_json: Option<String>,
 }
 
 struct StepIdentityImportRow {
@@ -686,9 +687,18 @@ fn read_interventions(
 }
 
 fn read_plan_history(conn: &Connection) -> Result<Vec<PlanHistoryImportRow>, DiscussionStoreError> {
-    let mut stmt = conn.prepare(
-        "SELECT session_id, plan_id, plan_title, plan_prompt, recommended_mode, moderator_model, cited_paths_json, generated_at_ms, launches_json FROM discussion_plan_history ORDER BY rowid ASC",
-    )?;
+    let mut info_stmt = conn.prepare("PRAGMA table_info(discussion_plan_history)")?;
+    let has_blueprint_col = info_stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?
+        .iter()
+        .any(|col| col == "dag_blueprint_json");
+    let sql = if has_blueprint_col {
+        "SELECT session_id, plan_id, plan_title, plan_prompt, recommended_mode, moderator_model, cited_paths_json, generated_at_ms, launches_json, dag_blueprint_json FROM discussion_plan_history ORDER BY rowid ASC"
+    } else {
+        "SELECT session_id, plan_id, plan_title, plan_prompt, recommended_mode, moderator_model, cited_paths_json, generated_at_ms, launches_json, NULL AS dag_blueprint_json FROM discussion_plan_history ORDER BY rowid ASC"
+    };
+    let mut stmt = conn.prepare(sql)?;
     let rows = stmt.query_map([], |row| {
         Ok(PlanHistoryImportRow {
             session_id: row.get(0)?,
@@ -700,6 +710,7 @@ fn read_plan_history(conn: &Connection) -> Result<Vec<PlanHistoryImportRow>, Dis
             cited_paths_json: row.get(6)?,
             generated_at_ms: row.get(7)?,
             launches_json: row.get(8)?,
+            dag_blueprint_json: row.get(9)?,
         })
     })?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -1027,6 +1038,7 @@ fn insert_intervention_and_plan_rows(
                 &row.cited_paths_json,
                 &row.generated_at_ms,
                 &row.launches_json,
+                &row.dag_blueprint_json,
             ],
         )
         .map_err(|error| {
@@ -1410,7 +1422,7 @@ fn pg_read_plan_history(
 ) -> Result<Vec<PlanHistoryImportRow>, DiscussionStoreError> {
     let rows = client
         .query(
-            "SELECT session_id, plan_id, plan_title, plan_prompt, recommended_mode, moderator_model, cited_paths_json, generated_at_ms, launches_json FROM discussion_plan_history ORDER BY row_seq ASC",
+            "SELECT session_id, plan_id, plan_title, plan_prompt, recommended_mode, moderator_model, cited_paths_json, generated_at_ms, launches_json, dag_blueprint_json FROM discussion_plan_history ORDER BY row_seq ASC",
             &[],
         )
         .map_err(|e| DiscussionStoreError::Postgres(redact_pg_error("export plan_history", &e)))?;
@@ -1426,6 +1438,7 @@ fn pg_read_plan_history(
             cited_paths_json: r.get(6),
             generated_at_ms: r.get(7),
             launches_json: r.get(8),
+            dag_blueprint_json: r.get(9),
         })
         .collect())
 }
@@ -1633,10 +1646,11 @@ fn write_sqlite_children_part2(
 ) -> Result<(), DiscussionStoreError> {
     for row in &snapshot.plan_history {
         tx.execute(
-            "INSERT INTO discussion_plan_history (session_id, plan_id, plan_title, plan_prompt, recommended_mode, moderator_model, cited_paths_json, generated_at_ms, launches_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO discussion_plan_history (session_id, plan_id, plan_title, plan_prompt, recommended_mode, moderator_model, cited_paths_json, generated_at_ms, launches_json, dag_blueprint_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             rusqlite::params![
                 row.session_id, row.plan_id, row.plan_title, row.plan_prompt, row.recommended_mode,
                 row.moderator_model, row.cited_paths_json, row.generated_at_ms, row.launches_json,
+                row.dag_blueprint_json,
             ],
         )?;
     }

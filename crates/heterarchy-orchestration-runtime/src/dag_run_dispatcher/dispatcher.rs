@@ -9,6 +9,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use forge_domain::{ActivityId, AgentAssignmentId, WorkspaceId};
+use heterarchy_orchestration_operations::dag_run::{
+    DagRunConvergenceLoopSpec, DagRunConvergenceProjection, DagRunConvergenceRoundRecord,
+    DagRunEdgePromptReceiptRecord, DagRunHandoffCriterion, DagRunStructuredHandoffPacket,
+    MAX_SENDER_TURN_SUMMARY_BYTES, compute_prompt_sha256_hex,
+};
 use heterarchy_orchestration_operations::{
     AssignmentExecutionSnapshot, AssignmentExecutionSnapshotParts, ClaimDagRunTurnCommand,
     CompleteDagRunTurnCommand, DagRunClaimedTurnBatch, DagRunError, DagRunEventRecord,
@@ -31,12 +36,25 @@ use self::guards::{
     wait_for_inflight_entry_removal,
 };
 use self::prompt::build_dag_run_execution_context;
+use crate::dag_run_autonomous::model_catalog::active_model_catalog;
 use crate::execution_supervisor::{
     CliExecutionContext, ExecutionCancellation, ExecutionRunner, ExecutionSupervisor,
     ExecutionSupervisorError, LocalProcessRunner, SupervisionOutcome,
 };
 use crate::{CatalogHandle, OrchestrationRuntime};
 
+use super::circuit_breaker::{
+    ModelAutoFailoverReceipt, ProviderCircuitBreakerRegistry, ProviderFailureKind,
+    ProviderFailureObservation, classify_provider_failure, parse_retry_after_ms,
+};
+use super::context_pack::{
+    ContextPackError, MAX_ALEXANDRIA_BRIEF_BYTES, MAX_CODEGRAPH_SLICE_BYTES,
+    MemberContextDeliveryLedger, TurnContextPack, clamp_utf8,
+};
+use super::quota_and_recovery::{
+    AutoFailoverAttemptOutcome, AutoFailoverEscalationReason, AutoFailoverPolicy,
+    AutoFailoverReceiptHook, AutoModelFailoverCommand, resolve_model_cooldown_seconds,
+};
 use super::{
     DEFAULT_DAG_RUN_SUPERVISION_SLOTS, DEFAULT_QUOTA_EXIT_CODE, DagRunDispatchError,
     MAX_SPAWNING_PARENT_SLOTS, member_requires_parent_spawner_slot,
@@ -92,6 +110,16 @@ impl DagRunExitPolicy {
         self
     }
 
+    /// Return the primary quota exit code configured on this policy.
+    #[must_use]
+    pub fn primary_quota_exit_code(&self) -> i32 {
+        self.quota_exit_codes
+            .iter()
+            .next()
+            .copied()
+            .unwrap_or(DEFAULT_QUOTA_EXIT_CODE)
+    }
+
     /// Deterministically classify an observed process `exit_code`.
     #[must_use]
     pub fn classify_exit_code(&self, exit_code: i32) -> DagRunExitClassification {
@@ -137,6 +165,11 @@ pub enum DagRunTurnDisposition {
         member: DagRunMemberRecord,
         exit_code: i32,
     },
+    AutoFailedOver {
+        member: DagRunMemberRecord,
+        exit_code: Option<i32>,
+        receipt: Box<ModelAutoFailoverReceipt>,
+    },
     TransientFailed {
         member: DagRunMemberRecord,
         exit_code: Option<i32>,
@@ -158,6 +191,7 @@ impl DagRunTurnDisposition {
         match self {
             Self::Completed { member, .. }
             | Self::SuspendedQuota { member, .. }
+            | Self::AutoFailedOver { member, .. }
             | Self::TransientFailed { member, .. }
             | Self::Stopped { member, .. }
             | Self::CancelledWhileWorking { member } => member,
@@ -173,6 +207,7 @@ pub struct DagRunDispatchedTurnOutcome {
     pub supervision: SupervisionOutcome,
     pub disposition: DagRunTurnDisposition,
     pub used_parent_spawner_slot: bool,
+    pub auto_failover_escalation: Option<AutoFailoverEscalationReason>,
 }
 
 /// Optional callback invoked immediately after a `WakeQueued -> Working`
@@ -180,6 +215,17 @@ pub struct DagRunDispatchedTurnOutcome {
 /// strictly before child process supervision blocks.
 pub type SnapshotCommittedHook =
     Arc<dyn Fn(&DagRunClaimedTurnBatch, &AssignmentExecutionSnapshot) + Send + Sync>;
+
+/// Per-turn structured handoff metadata registered by the autonomous driver
+/// before dispatching a member turn so `#seq` prompt receipts record exact
+/// round, attempt, write-file scope, and Reviewer/Verifier rejection feedback.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TurnHandoffDispatchHint {
+    pub round_ordinal: u32,
+    pub attempt_ordinal: u32,
+    pub write_files: Vec<String>,
+    pub rejection_feedback: Vec<String>,
+}
 
 /// Single-flight on-demand DAG-run turn dispatcher enforcing `6/8` parent-slot
 /// headroom, lazy pre-spawn [`AssignmentExecutionSnapshot`] freezing, and lossless
@@ -196,6 +242,11 @@ pub struct DagRunRuntimeDispatcher<R = LocalProcessRunner> {
     orchestration_backend_addr: Option<SocketAddr>,
     worker_bearer_file: Option<PathBuf>,
     on_snapshot_committed: Option<SnapshotCommittedHook>,
+    pub(super) circuit_breaker: Arc<ProviderCircuitBreakerRegistry>,
+    auto_failover: Option<AutoFailoverPolicy>,
+    pub(super) on_auto_failover: Option<AutoFailoverReceiptHook>,
+    context_delivery: Arc<Mutex<MemberContextDeliveryLedger>>,
+    handoff_hints: Arc<Mutex<BTreeMap<(Uuid, Uuid), TurnHandoffDispatchHint>>>,
     total_slot_capacity: usize,
     parent_slot_capacity: usize,
 }
@@ -214,6 +265,11 @@ impl<R> Clone for DagRunRuntimeDispatcher<R> {
             orchestration_backend_addr: self.orchestration_backend_addr,
             worker_bearer_file: self.worker_bearer_file.clone(),
             on_snapshot_committed: self.on_snapshot_committed.as_ref().map(Arc::clone),
+            circuit_breaker: Arc::clone(&self.circuit_breaker),
+            auto_failover: self.auto_failover.clone(),
+            on_auto_failover: self.on_auto_failover.as_ref().map(Arc::clone),
+            context_delivery: Arc::clone(&self.context_delivery),
+            handoff_hints: Arc::clone(&self.handoff_hints),
             total_slot_capacity: self.total_slot_capacity,
             parent_slot_capacity: self.parent_slot_capacity,
         }
@@ -268,6 +324,11 @@ impl<R: ExecutionRunner + 'static> DagRunRuntimeDispatcher<R> {
             orchestration_backend_addr: None,
             worker_bearer_file: None,
             on_snapshot_committed: None,
+            circuit_breaker: Arc::new(ProviderCircuitBreakerRegistry::default()),
+            auto_failover: None,
+            on_auto_failover: None,
+            context_delivery: Arc::new(Mutex::new(MemberContextDeliveryLedger::new())),
+            handoff_hints: Arc::new(Mutex::new(BTreeMap::new())),
             total_slot_capacity: DEFAULT_DAG_RUN_SUPERVISION_SLOTS,
             parent_slot_capacity: MAX_SPAWNING_PARENT_SLOTS,
         }
@@ -294,6 +355,11 @@ impl<R: ExecutionRunner + 'static> DagRunRuntimeDispatcher<R> {
             orchestration_backend_addr: None,
             worker_bearer_file: None,
             on_snapshot_committed: None,
+            circuit_breaker: Arc::new(ProviderCircuitBreakerRegistry::default()),
+            auto_failover: None,
+            on_auto_failover: None,
+            context_delivery: Arc::new(Mutex::new(MemberContextDeliveryLedger::new())),
+            handoff_hints: Arc::new(Mutex::new(BTreeMap::new())),
             total_slot_capacity: DEFAULT_DAG_RUN_SUPERVISION_SLOTS,
             parent_slot_capacity: MAX_SPAWNING_PARENT_SLOTS,
         }
@@ -324,6 +390,144 @@ impl<R: ExecutionRunner + 'static> DagRunRuntimeDispatcher<R> {
     {
         self.on_snapshot_committed = Some(Arc::new(hook));
         self
+    }
+
+    /// Register a validated `G3` [`TurnContextPack`] for `dag_run_id` so subsequent
+    /// dispatched turns inject bounded CodeGraph/Alexandria context and deduplicate
+    /// unchanged `(context_id, content_hash)` notes across Round 2+.
+    ///
+    /// # Errors
+    /// Rejects context packs violating `G3` byte or record ceilings.
+    pub fn register_turn_context_pack(
+        &self,
+        dag_run_id: Uuid,
+        pack: TurnContextPack,
+    ) -> Result<(), ContextPackError> {
+        if let Ok(mut guard) = self.context_delivery.lock() {
+            guard.register_run_pack(dag_run_id, pack)?;
+        }
+        Ok(())
+    }
+
+    /// Clear tracked context packs and member delivery history once `dag_run_id` finishes.
+    pub fn clear_turn_context_pack(&self, dag_run_id: Uuid) {
+        if let Ok(mut guard) = self.context_delivery.lock() {
+            guard.clear_run(dag_run_id);
+        }
+        if let Ok(mut hints) = self.handoff_hints.lock() {
+            hints.retain(|(run_id, _), _| *run_id != dag_run_id);
+        }
+    }
+
+    /// Attach structured handoff metadata (`round_ordinal`, `attempt_ordinal`,
+    /// `write_files`, `rejection_feedback`) to the next turn dispatched for
+    /// `(dag_run_id, member_id)`.
+    pub fn set_next_turn_handoff_hint(
+        &self,
+        dag_run_id: Uuid,
+        member_id: Uuid,
+        hint: TurnHandoffDispatchHint,
+    ) {
+        if let Ok(mut hints) = self.handoff_hints.lock() {
+            hints.insert((dag_run_id, member_id), hint);
+        }
+    }
+
+    /// Persist a DAG run's `G4` bounded convergence loop specification durably.
+    ///
+    /// # Errors
+    /// Propagates lock poisoning or durable catalog validation/conflict errors.
+    pub fn record_convergence_spec(
+        &self,
+        workspace_id: WorkspaceId,
+        dag_run_id: Uuid,
+        spec: DagRunConvergenceLoopSpec,
+        recorded_at_ms: i64,
+    ) -> Result<DagRunConvergenceLoopSpec, DagRunDispatchError> {
+        let mut catalog = self.lock_operations()?;
+        catalog
+            .record_dag_run_convergence_spec(workspace_id, dag_run_id, spec, recorded_at_ms)
+            .map_err(Into::into)
+    }
+
+    /// Append one validated `G4` convergence round record durably.
+    ///
+    /// # Errors
+    /// Propagates lock poisoning or durable catalog validation/monotonicity errors.
+    pub fn record_convergence_round(
+        &self,
+        workspace_id: WorkspaceId,
+        dag_run_id: Uuid,
+        record: DagRunConvergenceRoundRecord,
+        recorded_at_ms: i64,
+    ) -> Result<DagRunConvergenceRoundRecord, DagRunDispatchError> {
+        let mut catalog = self.lock_operations()?;
+        catalog
+            .record_dag_run_convergence_round(workspace_id, dag_run_id, record, recorded_at_ms)
+            .map_err(Into::into)
+    }
+
+    /// Load the workspace-scoped `G4` convergence projection (spec, rounds, `#seq` prompt receipts).
+    ///
+    /// # Errors
+    /// Returns [`DagRunError::NotFound`] on unknown or foreign-workspace runs.
+    pub fn load_convergence_projection(
+        &self,
+        workspace_id: WorkspaceId,
+        dag_run_id: Uuid,
+    ) -> Result<DagRunConvergenceProjection, DagRunDispatchError> {
+        let mut catalog = self.lock_operations()?;
+        catalog
+            .load_dag_run_convergence_projection(workspace_id, dag_run_id)
+            .map_err(Into::into)
+    }
+
+    /// Load one immutable `#seq` edge prompt lineage receipt scoped to `(workspace_id, dag_run_id)`.
+    ///
+    /// # Errors
+    /// Returns [`DagRunError::NotFound`] on unknown/foreign runs or missing `#seq`.
+    pub fn load_edge_prompt_receipt(
+        &self,
+        workspace_id: WorkspaceId,
+        dag_run_id: Uuid,
+        event_seq: u64,
+    ) -> Result<DagRunEdgePromptReceiptRecord, DagRunDispatchError> {
+        let mut catalog = self.lock_operations()?;
+        catalog
+            .load_dag_run_edge_prompt_receipt(workspace_id, dag_run_id, event_seq)
+            .map_err(Into::into)
+    }
+
+    /// Share a caller-owned [`ProviderCircuitBreakerRegistry`] across dispatchers/drivers.
+    #[must_use]
+    pub fn with_circuit_breaker(
+        mut self,
+        circuit_breaker: Arc<ProviderCircuitBreakerRegistry>,
+    ) -> Self {
+        self.circuit_breaker = circuit_breaker;
+        self
+    }
+
+    /// Enable automatic attempt-boundary model failover on quota/rate-limit/circuit trips.
+    #[must_use]
+    pub fn with_auto_failover(mut self, policy: AutoFailoverPolicy) -> Self {
+        self.auto_failover = Some(policy);
+        self
+    }
+
+    /// Register a non-blocking callback invoked whenever automatic model failover succeeds.
+    #[must_use]
+    pub fn with_auto_failover_hook<F>(mut self, hook: F) -> Self
+    where
+        F: Fn(&ModelAutoFailoverReceipt) + Send + Sync + 'static,
+    {
+        self.on_auto_failover = Some(Arc::new(hook));
+        self
+    }
+
+    #[must_use]
+    pub const fn circuit_breaker(&self) -> &Arc<ProviderCircuitBreakerRegistry> {
+        &self.circuit_breaker
     }
 
     /// Configure the loopback Orchestration HTTP backend socket address forwarded
@@ -615,6 +819,29 @@ impl<R: ExecutionRunner + 'static> DagRunRuntimeDispatcher<R> {
         Fut:
             Future<Output = Result<Option<DagRunTurnOutput>, DagRunDispatchError>> + Send + 'static,
     {
+        self.dispatch_member_turn_with_clean_exit_hook_and_failover(request, on_clean_exit, None)
+            .await
+    }
+
+    /// Dispatch one `WakeQueued` DAG-run member turn with a clean-exit hook and an optional
+    /// per-turn [`AutoFailoverPolicy`] override (used by autonomous DAG drivers to supply run-scoped
+    /// `task_lane`, active `ModelCatalogStore`, and available CLI providers).
+    ///
+    /// # Errors
+    /// Rejects duplicate in-flight turns, non-`WakeQueued` members, inactive/missing profiles,
+    /// snapshot validation mismatches, spawn/supervision errors, clean-exit hook errors, or
+    /// catalog failures.
+    pub async fn dispatch_member_turn_with_clean_exit_hook_and_failover<F, Fut>(
+        &self,
+        request: DagRunDispatchTurnRequest,
+        on_clean_exit: F,
+        auto_failover_override: Option<AutoFailoverPolicy>,
+    ) -> Result<DagRunDispatchedTurnOutcome, DagRunDispatchError>
+    where
+        F: FnOnce(&DagRunDispatchTurnRequest, &AssignmentExecutionSnapshot) -> Fut + Send + 'static,
+        Fut:
+            Future<Output = Result<Option<DagRunTurnOutput>, DagRunDispatchError>> + Send + 'static,
+    {
         let (inflight_guard, cancellation) = InflightMemberGuard::try_acquire(
             &self.inflight_members,
             request.dag_run_id,
@@ -671,7 +898,13 @@ impl<R: ExecutionRunner + 'static> DagRunRuntimeDispatcher<R> {
         let dispatcher = self.clone();
         tokio::spawn(async move {
             dispatcher
-                .execute_claimed_turn_owned(request, guards, cancellation, on_clean_exit)
+                .execute_claimed_turn_owned(
+                    request,
+                    guards,
+                    cancellation,
+                    on_clean_exit,
+                    auto_failover_override,
+                )
                 .await
         })
         .await
@@ -686,6 +919,7 @@ impl<R: ExecutionRunner + 'static> DagRunRuntimeDispatcher<R> {
         guards: ClaimedTurnGuards,
         cancellation: ExecutionCancellation,
         on_clean_exit: F,
+        auto_failover_override: Option<AutoFailoverPolicy>,
     ) -> Result<DagRunDispatchedTurnOutcome, DagRunDispatchError>
     where
         F: FnOnce(&DagRunDispatchTurnRequest, &AssignmentExecutionSnapshot) -> Fut + Send + 'static,
@@ -721,14 +955,37 @@ impl<R: ExecutionRunner + 'static> DagRunRuntimeDispatcher<R> {
             attempt_key,
             request.dispatched_at_ms,
         );
+        let rendered_context_pack = self.context_delivery.lock().ok().and_then(|mut ledger| {
+            ledger.render_registered_for_member(
+                request.dag_run_id,
+                request.member_id,
+                MAX_CODEGRAPH_SLICE_BYTES + MAX_ALEXANDRIA_BRIEF_BYTES + 1_024,
+            )
+        });
+        let handoff_hint = self
+            .handoff_hints
+            .lock()
+            .ok()
+            .and_then(|mut hints| hints.remove(&(request.dag_run_id, request.member_id)));
         let supervision_result = match build_dag_run_execution_context(
             &request,
             &claimed_batch,
             Some(&turn_policy),
+            rendered_context_pack
+                .as_ref()
+                .map(|rendered| rendered.rendered_markdown.as_str()),
             self.orchestration_backend_addr,
             self.worker_bearer_file.as_deref(),
         ) {
-            Ok(context) => {
+            Ok((context, assembled_cli_prompt)) => {
+                self.record_dispatched_edge_prompt_receipt(
+                    &request,
+                    &claimed_batch,
+                    &turn_policy,
+                    handoff_hint.as_ref(),
+                    rendered_context_pack.as_ref().map(|r| r.pack_id.as_str()),
+                    &assembled_cli_prompt,
+                );
                 self.supervisor
                     .supervise_attempt_with_context_and_cancellation(
                         attempt_key,
@@ -747,11 +1004,12 @@ impl<R: ExecutionRunner + 'static> DagRunRuntimeDispatcher<R> {
             request.clean_exit_output = on_clean_exit(&request, &committed_snapshot).await?;
         }
         let requeue_on_cancel = guards.inflight_guard.requeue_on_cancel();
-        let (supervision, disposition) = self.finalize_supervised_turn(
+        let (supervision, disposition, auto_failover_escalation) = self.finalize_supervised_turn(
             &request,
             &committed_snapshot,
             supervision_result,
             requeue_on_cancel,
+            auto_failover_override.as_ref(),
         )?;
         working_guard.disarm();
         drop(guards);
@@ -762,7 +1020,83 @@ impl<R: ExecutionRunner + 'static> DagRunRuntimeDispatcher<R> {
             supervision,
             disposition,
             used_parent_spawner_slot: needs_parent_slot,
+            auto_failover_escalation,
         })
+    }
+
+    fn record_dispatched_edge_prompt_receipt(
+        &self,
+        request: &DagRunDispatchTurnRequest,
+        claimed_batch: &DagRunClaimedTurnBatch,
+        turn_policy: &self::prompt::DagRunTurnPolicyContext,
+        handoff_hint: Option<&TurnHandoffDispatchHint>,
+        context_pack_id: Option<&str>,
+        assembled_cli_prompt: &str,
+    ) {
+        if assembled_cli_prompt.trim().is_empty() {
+            return;
+        }
+        let to_node_id = claimed_batch.member().roster_name().to_owned();
+        let trigger_event = select_triggering_event_for_member(claimed_batch.events(), &to_node_id);
+        let event_seq = trigger_event.map_or_else(
+            || claimed_batch.inflight_target_seq(),
+            DagRunEventRecord::seq,
+        );
+        if event_seq == 0 {
+            return;
+        }
+        let from_node_id = trigger_event
+            .map_or("system", DagRunEventRecord::author_name)
+            .to_owned();
+        let raw_summary = trigger_event.map_or("", DagRunEventRecord::body);
+        let sender_turn_summary = clamp_utf8(raw_summary, MAX_SENDER_TURN_SUMMARY_BYTES).to_owned();
+        let member_attempt = u32::try_from(claimed_batch.member().attempt_epoch().max(1))
+            .unwrap_or(1)
+            .min(64);
+        let round_ordinal = handoff_hint.map_or(1, |h| h.round_ordinal.max(1)).min(64);
+        let attempt_ordinal = handoff_hint
+            .map_or(member_attempt, |h| h.attempt_ordinal.max(1))
+            .min(64);
+        let acceptance_criteria: Vec<DagRunHandoffCriterion> = turn_policy
+            .acceptance_criteria
+            .iter()
+            .take(32)
+            .map(|(id, text)| DagRunHandoffCriterion {
+                id: id.clone(),
+                text: text.clone(),
+            })
+            .collect();
+        let context_pack_ids = context_pack_id
+            .map(|id| vec![id.to_owned()])
+            .unwrap_or_default();
+        let receipt = DagRunEdgePromptReceiptRecord {
+            event_seq,
+            from_node_id,
+            to_node_id,
+            sender_turn_summary,
+            structured_handoff_packet: DagRunStructuredHandoffPacket {
+                write_files: handoff_hint
+                    .map(|h| h.write_files.clone())
+                    .unwrap_or_default(),
+                acceptance_criteria,
+                rejection_feedback: handoff_hint
+                    .map(|h| h.rejection_feedback.clone())
+                    .unwrap_or_default(),
+                context_pack_ids,
+            },
+            assembled_cli_prompt: assembled_cli_prompt.to_owned(),
+            dispatched_prompt_sha256: compute_prompt_sha256_hex(assembled_cli_prompt),
+            round_ordinal,
+            attempt_ordinal,
+        };
+        if let Ok(mut catalog) = self.lock_operations() {
+            let _ = catalog.record_dag_run_edge_prompt_receipt(
+                request.workspace_id,
+                request.dag_run_id,
+                receipt,
+                request.dispatched_at_ms.max(0),
+            );
+        }
     }
 
     pub(super) fn lock_operations(
@@ -981,40 +1315,139 @@ impl<R: ExecutionRunner + 'static> DagRunRuntimeDispatcher<R> {
         }
     }
 
+    fn inspect_post_turn_failure(
+        &self,
+        snapshot: &AssignmentExecutionSnapshot,
+        outcome: &SupervisionOutcome,
+        observed_at_ms: i64,
+        requeue_on_cancel: bool,
+        auto_failover: Option<&AutoFailoverPolicy>,
+    ) -> PostTurnFailureContext {
+        if requeue_on_cancel {
+            return PostTurnFailureContext::none();
+        }
+        let (exit_code, timed_out) = match outcome {
+            SupervisionOutcome::Unknown {
+                reason: LaunchUnknownReason::ExecutionTimedOut,
+                ..
+            }
+            | SupervisionOutcome::TimedOut { .. } => (None, true),
+            SupervisionOutcome::Exited { exit_code, .. }
+                if *exit_code != 0
+                    && self.exit_policy.classify_exit_code(*exit_code)
+                        != DagRunExitClassification::FatalStop =>
+            {
+                (Some(*exit_code), false)
+            }
+            SupervisionOutcome::Exited { .. } | SupervisionOutcome::Unknown { .. } => {
+                return PostTurnFailureContext::none();
+            }
+        };
+
+        let captured_output = read_bounded_runner_diagnostic_output(
+            self.supervisor.runner(),
+            snapshot.snapshot_id(),
+            snapshot.attempt_key(),
+        );
+        let failure_signal = if let Some(code) = exit_code
+            && self.exit_policy.classify_exit_code(code) == DagRunExitClassification::QuotaExhausted
+        {
+            Some((
+                ProviderFailureKind::QuotaExhausted,
+                captured_output.as_deref().and_then(parse_retry_after_ms),
+            ))
+        } else {
+            classify_provider_failure(
+                exit_code,
+                self.exit_policy.primary_quota_exit_code(),
+                None,
+                captured_output.as_deref(),
+                timed_out,
+            )
+        };
+        let promote_to_quota_failover = match failure_signal {
+            Some((ProviderFailureKind::QuotaExhausted | ProviderFailureKind::RateLimited, _)) => {
+                true
+            }
+            Some((kind, _)) if auto_failover.is_some() => {
+                self.circuit_breaker.would_trip_on_failure(
+                    snapshot.resolved_engine(),
+                    snapshot.resolved_model(),
+                    kind,
+                    observed_at_ms,
+                )
+            }
+            _ => false,
+        };
+        PostTurnFailureContext {
+            captured_output,
+            failure_signal,
+            promote_to_quota_failover,
+        }
+    }
+
     fn finalize_supervised_turn(
         &self,
         request: &DagRunDispatchTurnRequest,
         snapshot: &AssignmentExecutionSnapshot,
         supervision_result: Result<SupervisionOutcome, ExecutionSupervisorError>,
         requeue_on_cancel: bool,
-    ) -> Result<(SupervisionOutcome, DagRunTurnDisposition), DagRunDispatchError> {
+        auto_failover_override: Option<&AutoFailoverPolicy>,
+    ) -> Result<
+        (
+            SupervisionOutcome,
+            DagRunTurnDisposition,
+            Option<AutoFailoverEscalationReason>,
+        ),
+        DagRunDispatchError,
+    > {
+        let effective_auto_failover = auto_failover_override.or(self.auto_failover.as_ref());
         match supervision_result {
             Ok(outcome) => {
                 let observed_at_ms = outcome
                     .ledger()
                     .updated_at_ms()
                     .max(request.dispatched_at_ms);
-                let mut catalog = self.lock_operations()?;
-                if let Some(killed) = find_concurrently_killed_member(
-                    &catalog,
-                    request.workspace_id,
-                    request.dag_run_id,
-                    request.member_id,
-                )? {
-                    return Ok((
-                        outcome,
-                        DagRunTurnDisposition::CancelledWhileWorking { member: killed },
-                    ));
-                }
-                let disposition = self.apply_outcome_to_catalog(
-                    &mut catalog,
-                    request,
-                    snapshot.snapshot_id(),
+                let failure_ctx = self.inspect_post_turn_failure(
+                    snapshot,
                     &outcome,
                     observed_at_ms,
                     requeue_on_cancel,
+                    effective_auto_failover,
+                );
+                let disposition = {
+                    let mut catalog = self.lock_operations()?;
+                    if let Some(killed) = find_concurrently_killed_member(
+                        &catalog,
+                        request.workspace_id,
+                        request.dag_run_id,
+                        request.member_id,
+                    )? {
+                        return Ok((
+                            outcome,
+                            DagRunTurnDisposition::CancelledWhileWorking { member: killed },
+                            None,
+                        ));
+                    }
+                    self.apply_outcome_to_catalog(
+                        &mut catalog,
+                        request,
+                        snapshot.snapshot_id(),
+                        &outcome,
+                        observed_at_ms,
+                        requeue_on_cancel,
+                        failure_ctx.promote_to_quota_failover,
+                    )?
+                };
+                let (finalized, escalation) = self.apply_post_turn_circuit_and_failover(
+                    request,
+                    snapshot,
+                    disposition,
+                    observed_at_ms,
+                    &failure_ctx,
+                    effective_auto_failover,
                 )?;
-                Ok((outcome, disposition))
+                Ok((outcome, finalized, escalation))
             }
             Err(supervisor_err) => {
                 let failure_disposition = if matches!(
@@ -1050,6 +1483,28 @@ impl<R: ExecutionRunner + 'static> DagRunRuntimeDispatcher<R> {
         }
     }
 
+    fn record_member_turn_failure(
+        catalog: &mut OperationsCatalog,
+        request: &DagRunDispatchTurnRequest,
+        snapshot_id: Uuid,
+        disposition: DagRunTurnFailureDisposition,
+        consume_turn: bool,
+        observed_at_ms: i64,
+    ) -> Result<DagRunMemberRecord, DagRunDispatchError> {
+        Ok(
+            catalog.fail_or_suspend_dag_run_member_turn(FailOrSuspendDagRunTurnCommand {
+                workspace_id: request.workspace_id,
+                dag_run_id: request.dag_run_id,
+                member_id: request.member_id,
+                expected_snapshot_id: snapshot_id,
+                disposition,
+                consume_turn,
+                observed_at_ms,
+            })?,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn apply_outcome_to_catalog(
         &self,
         catalog: &mut OperationsCatalog,
@@ -1058,27 +1513,52 @@ impl<R: ExecutionRunner + 'static> DagRunRuntimeDispatcher<R> {
         outcome: &SupervisionOutcome,
         observed_at_ms: i64,
         requeue_on_cancel: bool,
+        promote_to_quota_failover: bool,
     ) -> Result<DagRunTurnDisposition, DagRunDispatchError> {
-        match outcome {
-            SupervisionOutcome::Exited { exit_code, .. } => self.apply_exited_outcome_to_catalog(
+        if let SupervisionOutcome::Exited { exit_code, .. } = outcome {
+            return self.apply_exited_outcome_to_catalog(
                 catalog,
                 request,
                 snapshot_id,
                 *exit_code,
                 observed_at_ms,
                 requeue_on_cancel,
-            ),
+                promote_to_quota_failover,
+            );
+        }
+        if !requeue_on_cancel
+            && promote_to_quota_failover
+            && matches!(
+                outcome,
+                SupervisionOutcome::TimedOut { .. }
+                    | SupervisionOutcome::Unknown {
+                        reason: LaunchUnknownReason::ExecutionTimedOut,
+                        ..
+                    }
+            )
+        {
+            let member = Self::record_member_turn_failure(
+                catalog,
+                request,
+                snapshot_id,
+                DagRunTurnFailureDisposition::QuotaExceeded,
+                false,
+                observed_at_ms,
+            )?;
+            return Ok(DagRunTurnDisposition::SuspendedQuota {
+                member,
+                exit_code: self.exit_policy.primary_quota_exit_code(),
+            });
+        }
+        match outcome {
             SupervisionOutcome::TimedOut { .. } => {
-                let member = catalog.fail_or_suspend_dag_run_member_turn(
-                    FailOrSuspendDagRunTurnCommand {
-                        workspace_id: request.workspace_id,
-                        dag_run_id: request.dag_run_id,
-                        member_id: request.member_id,
-                        expected_snapshot_id: snapshot_id,
-                        disposition: DagRunTurnFailureDisposition::TransientRetry,
-                        consume_turn: true,
-                        observed_at_ms,
-                    },
+                let member = Self::record_member_turn_failure(
+                    catalog,
+                    request,
+                    snapshot_id,
+                    DagRunTurnFailureDisposition::TransientRetry,
+                    true,
+                    observed_at_ms,
                 )?;
                 Ok(DagRunTurnDisposition::TransientFailed {
                     member,
@@ -1100,16 +1580,13 @@ impl<R: ExecutionRunner + 'static> DagRunRuntimeDispatcher<R> {
                         DagRunTurnFailureDisposition::Stopped
                     }
                 };
-                let member = catalog.fail_or_suspend_dag_run_member_turn(
-                    FailOrSuspendDagRunTurnCommand {
-                        workspace_id: request.workspace_id,
-                        dag_run_id: request.dag_run_id,
-                        member_id: request.member_id,
-                        expected_snapshot_id: snapshot_id,
-                        disposition,
-                        consume_turn: false,
-                        observed_at_ms,
-                    },
+                let member = Self::record_member_turn_failure(
+                    catalog,
+                    request,
+                    snapshot_id,
+                    disposition,
+                    false,
+                    observed_at_ms,
                 )?;
                 if matches!(disposition, DagRunTurnFailureDisposition::TransientRetry) {
                     Ok(DagRunTurnDisposition::TransientFailed {
@@ -1124,9 +1601,11 @@ impl<R: ExecutionRunner + 'static> DagRunRuntimeDispatcher<R> {
                     })
                 }
             }
+            SupervisionOutcome::Exited { .. } => unreachable!("handled above"),
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_exited_outcome_to_catalog(
         &self,
         catalog: &mut OperationsCatalog,
@@ -1135,24 +1614,36 @@ impl<R: ExecutionRunner + 'static> DagRunRuntimeDispatcher<R> {
         exit_code: i32,
         observed_at_ms: i64,
         requeue_on_cancel: bool,
+        promote_to_quota_failover: bool,
     ) -> Result<DagRunTurnDisposition, DagRunDispatchError> {
         let classification = self.exit_policy.classify_exit_code(exit_code);
         if requeue_on_cancel && classification != DagRunExitClassification::CleanSuccess {
-            let member =
-                catalog.fail_or_suspend_dag_run_member_turn(FailOrSuspendDagRunTurnCommand {
-                    workspace_id: request.workspace_id,
-                    dag_run_id: request.dag_run_id,
-                    member_id: request.member_id,
-                    expected_snapshot_id: snapshot_id,
-                    disposition: DagRunTurnFailureDisposition::TransientRetry,
-                    consume_turn: false,
-                    observed_at_ms,
-                })?;
+            let member = Self::record_member_turn_failure(
+                catalog,
+                request,
+                snapshot_id,
+                DagRunTurnFailureDisposition::TransientRetry,
+                false,
+                observed_at_ms,
+            )?;
             return Ok(DagRunTurnDisposition::TransientFailed {
                 member,
                 exit_code: Some(exit_code),
                 timed_out: false,
             });
+        }
+        if matches!(classification, DagRunExitClassification::TransientCrash)
+            && promote_to_quota_failover
+        {
+            let member = Self::record_member_turn_failure(
+                catalog,
+                request,
+                snapshot_id,
+                DagRunTurnFailureDisposition::QuotaExceeded,
+                false,
+                observed_at_ms,
+            )?;
+            return Ok(DagRunTurnDisposition::SuspendedQuota { member, exit_code });
         }
         match classification {
             DagRunExitClassification::CleanSuccess => {
@@ -1167,30 +1658,24 @@ impl<R: ExecutionRunner + 'static> DagRunRuntimeDispatcher<R> {
                 Ok(DagRunTurnDisposition::Completed { member, exit_code })
             }
             DagRunExitClassification::QuotaExhausted => {
-                let member = catalog.fail_or_suspend_dag_run_member_turn(
-                    FailOrSuspendDagRunTurnCommand {
-                        workspace_id: request.workspace_id,
-                        dag_run_id: request.dag_run_id,
-                        member_id: request.member_id,
-                        expected_snapshot_id: snapshot_id,
-                        disposition: DagRunTurnFailureDisposition::QuotaExceeded,
-                        consume_turn: false,
-                        observed_at_ms,
-                    },
+                let member = Self::record_member_turn_failure(
+                    catalog,
+                    request,
+                    snapshot_id,
+                    DagRunTurnFailureDisposition::QuotaExceeded,
+                    false,
+                    observed_at_ms,
                 )?;
                 Ok(DagRunTurnDisposition::SuspendedQuota { member, exit_code })
             }
             DagRunExitClassification::FatalStop => {
-                let member = catalog.fail_or_suspend_dag_run_member_turn(
-                    FailOrSuspendDagRunTurnCommand {
-                        workspace_id: request.workspace_id,
-                        dag_run_id: request.dag_run_id,
-                        member_id: request.member_id,
-                        expected_snapshot_id: snapshot_id,
-                        disposition: DagRunTurnFailureDisposition::Stopped,
-                        consume_turn: true,
-                        observed_at_ms,
-                    },
+                let member = Self::record_member_turn_failure(
+                    catalog,
+                    request,
+                    snapshot_id,
+                    DagRunTurnFailureDisposition::Stopped,
+                    true,
+                    observed_at_ms,
                 )?;
                 Ok(DagRunTurnDisposition::Stopped {
                     member,
@@ -1198,16 +1683,13 @@ impl<R: ExecutionRunner + 'static> DagRunRuntimeDispatcher<R> {
                 })
             }
             DagRunExitClassification::TransientCrash => {
-                let member = catalog.fail_or_suspend_dag_run_member_turn(
-                    FailOrSuspendDagRunTurnCommand {
-                        workspace_id: request.workspace_id,
-                        dag_run_id: request.dag_run_id,
-                        member_id: request.member_id,
-                        expected_snapshot_id: snapshot_id,
-                        disposition: DagRunTurnFailureDisposition::TransientRetry,
-                        consume_turn: true,
-                        observed_at_ms,
-                    },
+                let member = Self::record_member_turn_failure(
+                    catalog,
+                    request,
+                    snapshot_id,
+                    DagRunTurnFailureDisposition::TransientRetry,
+                    true,
+                    observed_at_ms,
                 )?;
                 Ok(DagRunTurnDisposition::TransientFailed {
                     member,
@@ -1215,6 +1697,173 @@ impl<R: ExecutionRunner + 'static> DagRunRuntimeDispatcher<R> {
                     timed_out: false,
                 })
             }
+        }
+    }
+
+    fn try_auto_failover_after_quota(
+        &self,
+        request: &DagRunDispatchTurnRequest,
+        exit_code: i32,
+        observed_at_ms: i64,
+        failure_ctx: &PostTurnFailureContext,
+        policy: &AutoFailoverPolicy,
+    ) -> Result<AutoFailoverAttemptOutcome, DagRunDispatchError> {
+        let (failure_kind, retry_after_ms) = failure_ctx
+            .failure_signal
+            .or_else(|| {
+                classify_provider_failure(
+                    Some(exit_code),
+                    self.exit_policy.primary_quota_exit_code(),
+                    None,
+                    failure_ctx.captured_output.as_deref(),
+                    false,
+                )
+            })
+            .unwrap_or((ProviderFailureKind::QuotaExhausted, None));
+
+        self.attempt_auto_model_failover(&AutoModelFailoverCommand {
+            workspace_id: request.workspace_id,
+            dag_run_id: request.dag_run_id,
+            member_id: request.member_id,
+            failure_kind,
+            retry_after_ms,
+            task_lane: policy.task_lane,
+            available_providers: policy.available_providers.clone(),
+            catalog_override: policy.catalog_override.clone(),
+            max_auto_switches_per_turn: policy.max_auto_switches_per_turn,
+            observed_at_ms,
+        })
+    }
+
+    fn record_transient_provider_failure(
+        &self,
+        snapshot: &AssignmentExecutionSnapshot,
+        observed_at_ms: i64,
+        failure_signal: (ProviderFailureKind, Option<i64>),
+        effective_auto_failover: Option<&AutoFailoverPolicy>,
+    ) {
+        let (failure_kind, retry_after_ms) = failure_signal;
+        let catalog = effective_auto_failover
+            .and_then(|policy| policy.catalog_override.clone())
+            .unwrap_or_else(active_model_catalog);
+        let task_lane = effective_auto_failover.and_then(|policy| policy.task_lane);
+        let model_cooldown_seconds = resolve_model_cooldown_seconds(
+            &catalog,
+            snapshot.resolved_model(),
+            snapshot.resolved_engine(),
+            task_lane,
+        );
+        let _ = self
+            .circuit_breaker
+            .record_failure(&ProviderFailureObservation {
+                provider: snapshot.resolved_engine(),
+                model_id: snapshot.resolved_model().to_owned(),
+                kind: failure_kind,
+                retry_after_ms,
+                model_cooldown_seconds,
+                observed_at_ms,
+            });
+    }
+
+    fn apply_post_turn_circuit_and_failover(
+        &self,
+        request: &DagRunDispatchTurnRequest,
+        snapshot: &AssignmentExecutionSnapshot,
+        disposition: DagRunTurnDisposition,
+        observed_at_ms: i64,
+        failure_ctx: &PostTurnFailureContext,
+        effective_auto_failover: Option<&AutoFailoverPolicy>,
+    ) -> Result<(DagRunTurnDisposition, Option<AutoFailoverEscalationReason>), DagRunDispatchError>
+    {
+        match disposition {
+            DagRunTurnDisposition::Completed {
+                ref member,
+                exit_code: 0,
+            } => {
+                self.circuit_breaker
+                    .record_success(snapshot.resolved_engine(), snapshot.resolved_model());
+                self.circuit_breaker.record_turn_settled(
+                    request.dag_run_id,
+                    request.member_id,
+                    member.committed_seen_seq(),
+                );
+                Ok((disposition, None))
+            }
+            DagRunTurnDisposition::SuspendedQuota { member, exit_code } => {
+                let Some(policy) = effective_auto_failover else {
+                    return Ok((
+                        DagRunTurnDisposition::SuspendedQuota { member, exit_code },
+                        None,
+                    ));
+                };
+                match self.try_auto_failover_after_quota(
+                    request,
+                    exit_code,
+                    observed_at_ms,
+                    failure_ctx,
+                    policy,
+                )? {
+                    AutoFailoverAttemptOutcome::Switched {
+                        switch_outcome,
+                        receipt,
+                    } => Ok((
+                        DagRunTurnDisposition::AutoFailedOver {
+                            member: switch_outcome.member,
+                            exit_code: Some(exit_code),
+                            receipt,
+                        },
+                        None,
+                    )),
+                    AutoFailoverAttemptOutcome::EscalatedToSuspendedQuota { member, reason } => {
+                        Ok((
+                            DagRunTurnDisposition::SuspendedQuota {
+                                member: *member,
+                                exit_code,
+                            },
+                            Some(reason),
+                        ))
+                    }
+                }
+            }
+            DagRunTurnDisposition::TransientFailed {
+                member,
+                exit_code,
+                timed_out,
+            } => {
+                if let Some(failure_signal) = failure_ctx.failure_signal {
+                    self.record_transient_provider_failure(
+                        snapshot,
+                        observed_at_ms,
+                        failure_signal,
+                        effective_auto_failover,
+                    );
+                }
+                Ok((
+                    DagRunTurnDisposition::TransientFailed {
+                        member,
+                        exit_code,
+                        timed_out,
+                    },
+                    None,
+                ))
+            }
+            other => Ok((other, None)),
+        }
+    }
+}
+
+struct PostTurnFailureContext {
+    captured_output: Option<String>,
+    failure_signal: Option<(ProviderFailureKind, Option<i64>)>,
+    promote_to_quota_failover: bool,
+}
+
+impl PostTurnFailureContext {
+    const fn none() -> Self {
+        Self {
+            captured_output: None,
+            failure_signal: None,
+            promote_to_quota_failover: false,
         }
     }
 }
@@ -1316,14 +1965,44 @@ struct UpstreamSnapshotTarget {
 fn is_upstream_role_for(downstream: DagRunRoleKind, candidate: DagRunRoleKind) -> bool {
     match downstream {
         DagRunRoleKind::Monitor => false,
+        DagRunRoleKind::Researcher => candidate == DagRunRoleKind::Coordinator,
         DagRunRoleKind::Coordinator => matches!(
             candidate,
-            DagRunRoleKind::Worker | DagRunRoleKind::Helper | DagRunRoleKind::Verifier
+            DagRunRoleKind::Researcher
+                | DagRunRoleKind::Worker
+                | DagRunRoleKind::Helper
+                | DagRunRoleKind::Reviewer
+                | DagRunRoleKind::Verifier
         ),
-        DagRunRoleKind::Worker | DagRunRoleKind::Helper => candidate == DagRunRoleKind::Coordinator,
+        DagRunRoleKind::Worker | DagRunRoleKind::Helper => {
+            matches!(
+                candidate,
+                DagRunRoleKind::Coordinator | DagRunRoleKind::Researcher
+            )
+        }
+        DagRunRoleKind::Reviewer => matches!(
+            candidate,
+            DagRunRoleKind::Coordinator
+                | DagRunRoleKind::Researcher
+                | DagRunRoleKind::Worker
+                | DagRunRoleKind::Helper
+        ),
         DagRunRoleKind::Verifier => matches!(
             candidate,
-            DagRunRoleKind::Coordinator | DagRunRoleKind::Worker | DagRunRoleKind::Helper
+            DagRunRoleKind::Coordinator
+                | DagRunRoleKind::Researcher
+                | DagRunRoleKind::Worker
+                | DagRunRoleKind::Helper
+                | DagRunRoleKind::Reviewer
+        ),
+        DagRunRoleKind::Synthesizer => matches!(
+            candidate,
+            DagRunRoleKind::Coordinator
+                | DagRunRoleKind::Researcher
+                | DagRunRoleKind::Worker
+                | DagRunRoleKind::Helper
+                | DagRunRoleKind::Reviewer
+                | DagRunRoleKind::Verifier
         ),
     }
 }
@@ -1412,10 +2091,31 @@ fn collect_upstream_turn_summaries<R: ExecutionRunner>(
     outputs
 }
 
-fn read_bounded_runner_output<R: ExecutionRunner>(
+/// Read bounded raw captured stdout/stderr text for one execution snapshot via [`ExecutionRunner`].
+#[must_use]
+pub fn read_bounded_runner_output<R: ExecutionRunner>(
     runner: &R,
     snapshot_id: Uuid,
     attempt_key: ExecutionAttemptKey,
+) -> Option<String> {
+    read_runner_chunks(runner, snapshot_id, attempt_key, false)
+}
+
+/// Read bounded stdout + stderr diagnostic text for failure/rate-limit classification (`S1`).
+#[must_use]
+pub fn read_bounded_runner_diagnostic_output<R: ExecutionRunner>(
+    runner: &R,
+    snapshot_id: Uuid,
+    attempt_key: ExecutionAttemptKey,
+) -> Option<String> {
+    read_runner_chunks(runner, snapshot_id, attempt_key, true)
+}
+
+fn read_runner_chunks<R: ExecutionRunner>(
+    runner: &R,
+    snapshot_id: Uuid,
+    attempt_key: ExecutionAttemptKey,
+    include_diagnostics: bool,
 ) -> Option<String> {
     const MAX_SCAN_BYTES: usize = 1_048_576;
     let mut offset: u64 = 0;
@@ -1426,6 +2126,12 @@ fn read_bounded_runner_output<R: ExecutionRunner>(
             .ok()??;
         if !chunk.text().is_empty() {
             collected.push_str(chunk.text());
+        }
+        if include_diagnostics && !chunk.diagnostic_text().is_empty() {
+            if !collected.is_empty() && !collected.ends_with('\n') {
+                collected.push('\n');
+            }
+            collected.push_str(chunk.diagnostic_text());
         }
         if chunk.closed() || chunk.offset() <= offset || collected.len() >= MAX_SCAN_BYTES {
             break;
@@ -1441,4 +2147,33 @@ fn encode_lower_hex_32(bytes: [u8; 32]) -> String {
         let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{byte:02x}"));
     }
     out
+}
+
+fn select_triggering_event_for_member<'a>(
+    events: &'a [DagRunEventRecord],
+    roster_name: &str,
+) -> Option<&'a DagRunEventRecord> {
+    let direct_target = format!("@{roster_name}");
+    events
+        .iter()
+        .rev()
+        .find(|ev| {
+            ev.body().lines().next().is_some_and(|first| {
+                first.split_whitespace().any(|tok| {
+                    tok.trim_end_matches([':', ',', ';'])
+                        .eq_ignore_ascii_case(&direct_target)
+                })
+            })
+        })
+        .or_else(|| {
+            events.iter().rev().find(|ev| {
+                ev.body().lines().next().is_some_and(|first| {
+                    first.split_whitespace().any(|tok| {
+                        tok.trim_end_matches([':', ',', ';'])
+                            .eq_ignore_ascii_case("@all")
+                    })
+                })
+            })
+        })
+        .or_else(|| events.last())
 }

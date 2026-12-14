@@ -2463,3 +2463,218 @@ fn terminate_owned_group_reaps_detached_setsid_descendant_processes() -> TestRes
     );
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn ssd_worker_worktree_manager_isolates_parallel_workers_shares_target_dir_forbids_nesting_and_cleans_up()
+-> TestResult {
+    use super::{WorkerWorktreeManager, WorktreeManagerError};
+
+    let run_git = |cwd: &Path, args: &[&str]| -> TestResult<String> {
+        let out = std::process::Command::new("git")
+            .current_dir(cwd)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Supervisor Test")
+            .env("GIT_AUTHOR_EMAIL", "test@heterarchy.local")
+            .env("GIT_COMMITTER_NAME", "Supervisor Test")
+            .env("GIT_COMMITTER_EMAIL", "test@heterarchy.local")
+            .output()?;
+        if !out.status.success() {
+            return Err(format!(
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            )
+            .into());
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    };
+
+    // 1. Canonical SSD isolated worktree path allowlist preserves strict forbidden-prefix guard.
+    let ws_id = WorkspaceId::from_uuid(Uuid::from_u128(0x5200_0001));
+    let run_id = Uuid::from_u128(0x5200_0002);
+    let member_a = Uuid::from_u128(0x5200_000A);
+    let member_b = Uuid::from_u128(0x5200_000B);
+    let canonical_ssd_wt = PathBuf::from(format!(
+        "/Volumes/256.SSD/RustBuild/worktrees/{}/{}/{}",
+        ws_id.into_uuid(),
+        run_id,
+        member_a
+    ));
+    assert!(ForgeWorktreeRef::new(canonical_ssd_wt).is_ok());
+    assert!(ForgeWorktreeRef::new(PathBuf::from(FORBIDDEN_SSD_BUILD_PREFIX)).is_err());
+    assert!(ForgeWorktreeRef::new(PathBuf::from(dict::FORBIDDEN_WORKTREE_SUBPATH)).is_err());
+    assert!(
+        ForgeWorktreeRef::new(PathBuf::from(
+            "/Volumes/256.SSD/RustBuild/worktrees/not-a-uuid/run/member"
+        ))
+        .is_err()
+    );
+    assert!(ForgeWorktreeRef::new(PathBuf::from("/Volumes/256.SSD/RustBuild/tmp/x")).is_err());
+
+    // 2. Create real temporary source repository + isolated worktree root + separate shared target dir.
+    let sandbox = ScratchDir::new("s2-worktree-mgr")?;
+    let source_repo = sandbox.path.join("repo");
+    fs::create_dir_all(source_repo.join("src"))?;
+    run_git(&source_repo, &["init", "-q"])?;
+    fs::write(
+        source_repo.join("src/lib.rs"),
+        "pub fn base() -> u32 { 1 }\n",
+    )?;
+    run_git(&source_repo, &["add", "."])?;
+    run_git(&source_repo, &["commit", "-q", "-m", "baseline"])?;
+    let baseline_oid = run_git(&source_repo, &["rev-parse", "HEAD"])?;
+
+    let wt_root = sandbox.path.join("worktrees");
+    let shared_target = sandbox.path.join("shared-target");
+    let shared_tmp = sandbox.path.join("shared-tmp");
+    fs::create_dir_all(&wt_root)?;
+    fs::create_dir_all(&shared_target)?;
+    fs::create_dir_all(&shared_tmp)?;
+
+    // Attempting to nest CARGO_TARGET_DIR inside the worktree root (lexically OR via symlink alias)
+    // must fail closed.
+    assert!(matches!(
+        WorkerWorktreeManager::with_roots(&wt_root, &wt_root.join("nested-target"), &shared_tmp,),
+        Err(WorktreeManagerError::TargetDirDuplicationForbidden { .. })
+    ));
+    #[cfg(unix)]
+    {
+        let alias_target = sandbox.path.join("target-symlink-alias");
+        symlink(&wt_root, &alias_target)?;
+        assert!(matches!(
+            WorkerWorktreeManager::with_roots(&wt_root, &alias_target.join("nested"), &shared_tmp),
+            Err(WorktreeManagerError::TargetDirDuplicationForbidden { .. })
+        ));
+        let _ = fs::remove_file(&alias_target);
+    }
+
+    let manager = WorkerWorktreeManager::with_roots(&wt_root, &shared_target, &shared_tmp)?;
+
+    // 3. Provision two parallel worker worktrees from the same baseline commit.
+    let wt_b =
+        manager.provision_worker_worktree(&source_repo, ws_id, run_id, member_b, &baseline_oid)?;
+    let wt_a_path = {
+        let guard_a = manager.provision_guarded_worker_worktree(
+            &source_repo,
+            ws_id,
+            run_id,
+            member_a,
+            &baseline_oid,
+        )?;
+        let wt_a = guard_a.worktree();
+        assert_ne!(wt_a.worktree_path(), wt_b.worktree_path());
+        assert!(wt_a.worktree_path().is_dir());
+        assert!(wt_b.worktree_path().is_dir());
+        assert_eq!(
+            run_git(wt_a.worktree_path(), &["rev-parse", "HEAD"])?,
+            baseline_oid
+        );
+        assert_eq!(
+            run_git(wt_b.worktree_path(), &["rev-parse", "HEAD"])?,
+            baseline_oid
+        );
+
+        // Both worktrees share the exact same canonical CARGO_TARGET_DIR and never duplicate `target/`.
+        let canonical_target = fs::canonicalize(&shared_target)?;
+        assert_eq!(wt_a.shared_cargo_target_dir(), canonical_target.as_path());
+        assert_eq!(wt_b.shared_cargo_target_dir(), canonical_target.as_path());
+        assert!(!wt_a.worktree_path().join("target").exists());
+        assert!(!wt_b.worktree_path().join("target").exists());
+        assert_eq!(wt_a.shared_build_env(), wt_b.shared_build_env());
+        assert_eq!(manager.list_run_worktrees(ws_id, run_id)?.len(), 2);
+        wt_a.worktree_path().to_path_buf()
+    };
+    // 4. RAII abort guard deterministically removed worker A on drop.
+    assert!(!wt_a_path.exists());
+    assert_eq!(manager.list_run_worktrees(ws_id, run_id)?.len(), 1);
+
+    // 5. Settlement cleanup removes remaining worktree B and is idempotent on replay.
+    let report = manager.cleanup_dag_run_worktrees(&source_repo, ws_id, run_id)?;
+    assert_eq!(report.removed_worktrees.len(), 1);
+    assert!(!wt_b.worktree_path().exists());
+    assert!(manager.list_run_worktrees(ws_id, run_id)?.is_empty());
+
+    let replay_report = manager.cleanup_dag_run_worktrees(&source_repo, ws_id, run_id)?;
+    assert_eq!(replay_report.removed_worktrees.len(), 0);
+
+    // 6. Confined broken symlink inside worktree_root is removed safely without escaping root.
+    #[cfg(unix)]
+    {
+        let member_sym = Uuid::from_u128(0x5200_000C);
+        let sym_path = manager.worker_worktree_path(ws_id, run_id, member_sym)?;
+        if let Some(parent) = sym_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let outside = sandbox.path.join("outside-untouched");
+        fs::write(&outside, "keep me intact\n")?;
+        symlink("/nonexistent/outside/path", &sym_path)?;
+        assert!(manager.remove_worker_worktree(&source_repo, &sym_path)?);
+        assert!(fs::symlink_metadata(&sym_path).is_err());
+        assert!(outside.exists());
+
+        // Attempting to remove the worktree_root itself or escape via symlink fails closed.
+        let escaped_dir = sandbox.path.join("escape-dir");
+        fs::create_dir_all(&escaped_dir)?;
+        let ws_dir = manager.worktree_root().join(ws_id.into_uuid().to_string());
+        fs::create_dir_all(&ws_dir)?;
+        let bad_run_id = Uuid::from_u128(0x5200_000D);
+        let link_run_dir = ws_dir.join(bad_run_id.to_string());
+        symlink(&escaped_dir, &link_run_dir)?;
+        assert!(matches!(
+            manager.list_run_worktrees(ws_id, bad_run_id),
+            Err(WorktreeManagerError::WorktreeRootEscape { .. })
+        ));
+        assert!(matches!(
+            manager.cleanup_dag_run_worktrees(&source_repo, ws_id, bad_run_id),
+            Err(WorktreeManagerError::WorktreeRootEscape { .. })
+        ));
+        assert!(escaped_dir.exists());
+        let _ = fs::remove_file(&link_run_dir);
+
+        // Symlinked <workspace_id> directory escaping worktree_root fails closed BEFORE creating
+        // any directory outside worktree_root during provision.
+        let symlink_ws_id = WorkspaceId::from_uuid(Uuid::from_u128(0x5200_000E));
+        let symlink_ws_dir = manager
+            .worktree_root()
+            .join(symlink_ws_id.into_uuid().to_string());
+        symlink(&escaped_dir, &symlink_ws_dir)?;
+        let evil_run_id = Uuid::from_u128(0x5200_000F);
+        let evil_member_id = Uuid::from_u128(0x5200_0010);
+        assert!(matches!(
+            manager.provision_worker_worktree(
+                &source_repo,
+                symlink_ws_id,
+                evil_run_id,
+                evil_member_id,
+                &baseline_oid,
+            ),
+            Err(WorktreeManagerError::WorktreeRootEscape { .. })
+        ));
+        assert!(
+            !escaped_dir.join(evil_run_id.to_string()).exists(),
+            "provision_worker_worktree must never create directories outside worktree_root via symlink"
+        );
+        let _ = fs::remove_file(&symlink_ws_dir);
+
+        // Dangling symlink at exact member worktree_path fails closed before git worktree add.
+        let dangling_member_id = Uuid::from_u128(0x5200_0011);
+        let dangling_wt = manager.worker_worktree_path(ws_id, evil_run_id, dangling_member_id)?;
+        if let Some(parent) = dangling_wt.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        symlink("/nonexistent/dangling/escape-target", &dangling_wt)?;
+        assert!(matches!(
+            manager.provision_worker_worktree(
+                &source_repo,
+                ws_id,
+                evil_run_id,
+                dangling_member_id,
+                &baseline_oid,
+            ),
+            Err(WorktreeManagerError::WorktreeRootEscape { .. })
+        ));
+        let _ = fs::remove_file(&dangling_wt);
+    }
+    Ok(())
+}

@@ -146,7 +146,8 @@ pub use assignment_execution_snapshot::{
     ExecutionPermissions, ExecutionTimeouts, ForgeWorktreeRef, LatestExecutionSnapshot,
     LaunchLedgerRecord, LaunchLedgerState, LaunchUnknownReason, LeaseRef, MAX_EXECUTION_TIMEOUT_MS,
     MAX_PROCESS_OWNERSHIP_FIELD_BYTES, MAX_WORKTREE_PATH_BYTES, McpGrant, ProcessOwnershipIdentity,
-    ProviderModelCapture, ProviderModelReceipt, SnapshotValidationError, provider_models_match,
+    ProviderModelCapture, ProviderModelReceipt, SSD_WORKER_WORKTREE_ROOT, SnapshotValidationError,
+    is_canonical_ssd_worker_worktree_path, provider_models_match,
 };
 pub use binding_observation::{
     BindingActivationObservation, BindingRejectionObservation, BindingReservationObservation,
@@ -222,8 +223,10 @@ pub use effect_fact::{
     AssignmentReviewedFact, AssignmentSubmitProjectionRow, AssignmentSubmittedFact,
     ChangeSetProjectionRow, ChangeSetTerminalFact, DagSettledFact, DagSettledProjectionRow,
     DagSettlementGovernanceLink, EffectFactConsumerProgress, EffectFactInput,
-    ExecutionTerminalFact, ExecutionTerminalProjectionRow, NodeLifecycleAuthority,
-    WorkspaceDagSettlementAuthority,
+    ExecutionTerminalFact, ExecutionTerminalProjectionRow, MAX_CANDIDATES_PER_SETTLEMENT,
+    MemoryAdmissionDisposition, MemoryAdmissionValidationError, MemorySettlementProvenance,
+    NodeLifecycleAuthority, SettlementMemoryAdmissionBatch, SettlementMemoryAdmissionCandidate,
+    WorkspaceDagSettlementAuthority, is_valid_candidate_slug, validate_vault_relative_target_path,
 };
 pub use election_subject::ElectionSubjectCutoverReceipt;
 pub use events::{InboxReceiptRecord, PresenceRecord};

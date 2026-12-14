@@ -20,6 +20,8 @@
 //!    `Mutex<AgentProfileCatalog>` are never held simultaneously and are never
 //!    held across `.await`, semaphore waits, process spawns, sleeps, or signals.
 
+mod circuit_breaker;
+pub mod context_pack;
 mod dispatcher;
 mod outbox_bridge;
 mod quota_and_recovery;
@@ -37,17 +39,35 @@ use uuid::Uuid;
 
 use crate::execution_supervisor::ExecutionSupervisorError;
 
+pub use circuit_breaker::{
+    CircuitBreakerConfig, CircuitBreakerState, CircuitFailureOutcome, DEFAULT_CIRCUIT_COOLDOWN_MS,
+    DEFAULT_MAX_CIRCUIT_COOLDOWN_MS, DEFAULT_SLIDING_WINDOW_MS,
+    DEFAULT_TRANSIENT_FAILURE_THRESHOLD, FallbackSelectionContext, MAX_AUTO_SWITCHES_PER_TURN,
+    ModelAutoFailoverReceipt, ProviderCircuitBreakerRegistry, ProviderFailureKind,
+    ProviderFailureObservation, SelectedFallbackCandidate, classify_provider_failure,
+    parse_retry_after_ms,
+};
+pub use context_pack::{
+    AlexandriaBriefEntry, AlexandriaBriefSlice, AlexandriaDeliveryStatus, CodeGraphHopRelation,
+    CodeGraphSignatureRecord, CodeGraphSlice, ContextPackDegradedReason, ContextPackDegradedSource,
+    ContextPackError, DeliveredContextHash, MAX_ALEXANDRIA_BRIEF_BYTES, MAX_ALEXANDRIA_RECORDS,
+    MAX_CODEGRAPH_SLICE_BYTES, MemberContextDeliveryLedger, RenderedMemberContextPack,
+    TURN_CONTEXT_PACK_TIMEOUT, TURN_CONTEXT_PACK_TIMEOUT_MS, TurnContextPack,
+    TurnContextPackStatus, assemble_local_turn_context_pack_bounded,
+};
 pub use dispatcher::{
     DagRunDispatchTurnRequest, DagRunDispatchedTurnOutcome, DagRunExitClassification,
     DagRunExitPolicy, DagRunRuntimeDispatcher, DagRunTurnDisposition, SnapshotCommittedHook,
+    TurnHandoffDispatchHint, read_bounded_runner_diagnostic_output, read_bounded_runner_output,
 };
 pub use outbox_bridge::{
     AutonomyOutboxApplyReport, AutonomyOutboxBridge, AutonomyOutboxFactKind,
     AutonomySettlementOutboxFact, DagRunSettledFact, DagRunSettledProjectionReceipt,
 };
 pub use quota_and_recovery::{
-    DagRunBootRecoveryReport, DagRunModelSwitchOutcome, DagRunModelSwitchTarget,
-    SwitchDagRunMemberModelCommand,
+    AutoFailoverAttemptOutcome, AutoFailoverEscalationReason, AutoFailoverPolicy,
+    AutoFailoverReceiptHook, AutoModelFailoverCommand, DagRunBootRecoveryReport,
+    DagRunModelSwitchOutcome, DagRunModelSwitchTarget, SwitchDagRunMemberModelCommand,
 };
 pub(crate) use runtime_facade::{
     HydratedStaffingProfile, RawTeamStaffingCandidate, hydrate_staffing_candidate,
@@ -140,7 +160,11 @@ pub fn member_requires_parent_spawner_slot(
     let effective_max_depth = run.max_spawn_depth().min(MAX_DAG_RUN_SPAWN_DEPTH);
     match member.role_kind() {
         DagRunRoleKind::Coordinator => true,
-        DagRunRoleKind::Verifier | DagRunRoleKind::Monitor => false,
+        DagRunRoleKind::Verifier
+        | DagRunRoleKind::Monitor
+        | DagRunRoleKind::Researcher
+        | DagRunRoleKind::Reviewer
+        | DagRunRoleKind::Synthesizer => false,
         DagRunRoleKind::Worker | DagRunRoleKind::Helper => {
             member.spawn_depth() < effective_max_depth
         }

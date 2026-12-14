@@ -113,6 +113,15 @@ impl OperationsCatalog {
         {
             return Err(DagRunError::VerifierMustInherit);
         }
+        if matches!(
+            command.role_kind,
+            DagRunRoleKind::Researcher | DagRunRoleKind::Reviewer | DagRunRoleKind::Synthesizer
+        ) && command.workspace_mode != DagRunWorkspaceMode::Inherit
+        {
+            return Err(DagRunError::ReadOnlyRoleMustInherit {
+                role: command.role_kind,
+            });
+        }
         let spawn_depth = resolve_and_validate_spawn_parent(&tx, &run, command)?;
         enforce_member_capacity(&tx, &run)?;
         let (principal_kind, principal_id) = encode_principal(command.identity.principal());
@@ -696,7 +705,11 @@ fn resolve_and_validate_spawn_parent(
                         return Err(DagRunError::WorkerVerifierSpawnForbidden);
                     }
                 }
-                DagRunRoleKind::Verifier | DagRunRoleKind::Monitor => {
+                DagRunRoleKind::Verifier
+                | DagRunRoleKind::Monitor
+                | DagRunRoleKind::Researcher
+                | DagRunRoleKind::Reviewer
+                | DagRunRoleKind::Synthesizer => {
                     return Err(DagRunError::WorkerVerifierSpawnForbidden);
                 }
             }

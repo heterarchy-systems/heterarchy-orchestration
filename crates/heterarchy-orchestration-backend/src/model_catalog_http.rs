@@ -12,7 +12,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use heterarchy_orchestration_runtime::dag_run_autonomous::model_catalog::{
-    BenchmarkModelSpec, ModelCatalog, active_model_catalog, refresh_model_catalog_blocking,
+    BenchmarkModelSpec, DEFAULT_MAX_AUTO_SWITCHES_PER_TURN, DEFAULT_MAX_SWITCH_COOLDOWN_SECONDS,
+    DEFAULT_SWITCH_COOLDOWN_SECONDS, ModelCatalog, TaskLaneRoleOverrides, TaskLaneRoutingSpec,
+    active_model_catalog, refresh_model_catalog_blocking,
 };
 use heterarchy_orchestration_sessions::CliEngine;
 use serde::{Deserialize, Serialize};
@@ -46,6 +48,12 @@ pub struct ModelRoleAffinityWire {
     pub leader_candidate: u8,
     pub worker: u8,
     pub verifier: u8,
+    #[serde(default)]
+    pub researcher: u8,
+    #[serde(default)]
+    pub reviewer: u8,
+    #[serde(default)]
+    pub synthesizer: u8,
 }
 
 /// Recommended reasoning effort per role serialized with `SCREAMING_SNAKE_CASE` keys.
@@ -56,6 +64,79 @@ pub struct ModelRecommendedEffectsWire {
     pub leader_candidate: String,
     pub worker: String,
     pub verifier: String,
+    #[serde(default)]
+    pub researcher: String,
+    #[serde(default)]
+    pub reviewer: String,
+    #[serde(default)]
+    pub synthesizer: String,
+}
+
+/// Optional per-role overrides inside a `[lanes.<lane_id>]` HTTP projection.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE", deny_unknown_fields)]
+pub struct TaskLaneRoleOverridesWire {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordinator: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leader_candidate: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verifier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub researcher: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synthesizer: Option<String>,
+}
+
+impl From<&TaskLaneRoleOverrides> for TaskLaneRoleOverridesWire {
+    fn from(value: &TaskLaneRoleOverrides) -> Self {
+        Self {
+            coordinator: value.coordinator.clone(),
+            leader_candidate: value.leader_candidate.clone(),
+            worker: value.worker.clone(),
+            verifier: value.verifier.clone(),
+            researcher: value.researcher.clone(),
+            reviewer: value.reviewer.clone(),
+            synthesizer: value.synthesizer.clone(),
+        }
+    }
+}
+
+/// Wire specification for one validated task-lane routing rule.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TaskLaneRoutingSpecWire {
+    pub lane_id: String,
+    pub title: String,
+    pub default_model_id: String,
+    pub default_effect: String,
+    #[serde(default)]
+    pub role_models: TaskLaneRoleOverridesWire,
+    #[serde(default)]
+    pub role_effects: TaskLaneRoleOverridesWire,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallback_chain: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_switch_cooldown_seconds: Option<u64>,
+}
+
+impl From<&TaskLaneRoutingSpec> for TaskLaneRoutingSpecWire {
+    fn from(spec: &TaskLaneRoutingSpec) -> Self {
+        Self {
+            lane_id: spec.lane_id.clone(),
+            title: spec.title.clone(),
+            default_model_id: spec.default_model_id.clone(),
+            default_effect: spec.default_effect.clone(),
+            role_models: TaskLaneRoleOverridesWire::from(&spec.role_models),
+            role_effects: TaskLaneRoleOverridesWire::from(&spec.role_effects),
+            fallback_chain: spec.fallback_chain.clone(),
+            min_switch_cooldown_seconds: spec.min_switch_cooldown_seconds,
+        }
+    }
 }
 
 /// Default model IDs assigned to Discussion seats (`a`, `moderator`, `b`).
@@ -80,6 +161,10 @@ pub struct BenchmarkModelSpecWire {
     pub default_effect: String,
     pub role_affinity: ModelRoleAffinityWire,
     pub recommended_effects: ModelRecommendedEffectsWire,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallback_chain: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_switch_cooldown_seconds: Option<u64>,
 }
 
 impl From<&BenchmarkModelSpec> for BenchmarkModelSpecWire {
@@ -97,15 +182,35 @@ impl From<&BenchmarkModelSpec> for BenchmarkModelSpecWire {
                 leader_candidate: spec.role_affinity.leader_candidate,
                 worker: spec.role_affinity.worker,
                 verifier: spec.role_affinity.verifier,
+                researcher: spec.role_affinity.researcher,
+                reviewer: spec.role_affinity.reviewer,
+                synthesizer: spec.role_affinity.synthesizer,
             },
             recommended_effects: ModelRecommendedEffectsWire {
                 coordinator: spec.recommended_effects.coordinator.clone(),
                 leader_candidate: spec.recommended_effects.leader_candidate.clone(),
                 worker: spec.recommended_effects.worker.clone(),
                 verifier: spec.recommended_effects.verifier.clone(),
+                researcher: spec.recommended_effects.researcher.clone(),
+                reviewer: spec.recommended_effects.reviewer.clone(),
+                synthesizer: spec.recommended_effects.synthesizer.clone(),
             },
+            fallback_chain: spec.fallback_chain.clone(),
+            min_switch_cooldown_seconds: spec.min_switch_cooldown_seconds,
         }
     }
+}
+
+const fn default_switch_cooldown_seconds() -> u64 {
+    DEFAULT_SWITCH_COOLDOWN_SECONDS
+}
+
+const fn default_max_switch_cooldown_seconds() -> u64 {
+    DEFAULT_MAX_SWITCH_COOLDOWN_SECONDS
+}
+
+const fn default_max_auto_switches_per_turn() -> u32 {
+    DEFAULT_MAX_AUTO_SWITCHES_PER_TURN
 }
 
 /// Authoritative `GET /v1/model-catalog` response payload.
@@ -120,6 +225,14 @@ pub struct ModelCatalogHttpResponse {
     pub discussion_seat_defaults: DiscussionSeatDefaultsWire,
     pub effect_titles: BTreeMap<String, String>,
     pub effect_runner_efforts: BTreeMap<String, String>,
+    #[serde(default = "default_switch_cooldown_seconds")]
+    pub default_switch_cooldown_seconds: u64,
+    #[serde(default = "default_max_switch_cooldown_seconds")]
+    pub max_switch_cooldown_seconds: u64,
+    #[serde(default = "default_max_auto_switches_per_turn")]
+    pub max_auto_switches_per_turn: u32,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub lanes: BTreeMap<String, TaskLaneRoutingSpecWire>,
     pub models: Vec<BenchmarkModelSpecWire>,
 }
 
@@ -142,6 +255,14 @@ impl ModelCatalogHttpResponse {
             },
             effect_titles: catalog.effect_titles.clone(),
             effect_runner_efforts: catalog.effect_runner_efforts.clone(),
+            default_switch_cooldown_seconds: catalog.default_switch_cooldown_seconds,
+            max_switch_cooldown_seconds: catalog.max_switch_cooldown_seconds,
+            max_auto_switches_per_turn: catalog.max_auto_switches_per_turn,
+            lanes: catalog
+                .lanes
+                .iter()
+                .map(|(key, spec)| (key.clone(), TaskLaneRoutingSpecWire::from(spec)))
+                .collect(),
             models: catalog
                 .models
                 .iter()

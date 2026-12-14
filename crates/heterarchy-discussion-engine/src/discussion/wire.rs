@@ -15,6 +15,15 @@ use sha2::{Digest, Sha256};
 
 use crate::discussion_harness::{DiscussionHarnessResponse, DiscussionParticipantRole};
 
+pub use super::blueprint::{
+    AutopilotCoverageAnswerInput, AutopilotCoverageAxis, AutopilotCoverageQuestionWire,
+    AutopilotCoverageStatus, AutopilotPreflightCoverageRequest, AutopilotPreflightCoverageResponse,
+    BlueprintAcceptanceCriterionWire, BlueprintConvergenceLoopSpecWire,
+    BlueprintRecommendedRosterSlotWire, BlueprintRosterProvider, BlueprintRosterRole,
+    BlueprintSliceRole, BlueprintSliceWire, BlueprintTaskLane, BlueprintValidationError,
+    DagBlueprintHandoffWire, evaluate_autopilot_preflight_coverage, normalize_slice_write_path,
+    synthesize_fallback_dag_blueprint, validate_dag_blueprint, write_paths_overlap,
+};
 pub(super) const MAX_GOAL_CHARS: usize = 64_000;
 pub(super) const MAX_TITLE_CHARS: usize = 200;
 pub(super) const MAX_BRANCH_LABEL_CHARS: usize = 160;
@@ -2026,6 +2035,12 @@ pub struct DiscussionPlanHandoffResponse {
     pub plan_prompt: String,
     pub recommended_mode: String,
     pub cited_paths: Vec<String>,
+    #[serde(
+        rename = "dagBlueprint",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub dag_blueprint: Option<DagBlueprintHandoffWire>,
     pub generated_at_ms: i64,
 }
 

@@ -5,6 +5,7 @@
 mod acceptance;
 mod codecs;
 mod convergence;
+mod convergence_ledger;
 mod events;
 mod members_and_turns;
 mod organization;
@@ -37,6 +38,14 @@ pub use acceptance::{
     MAX_DAG_RUN_ACCEPTANCE_CRITERIA, RecordDagRunCriterionObservationsCommand,
     bound_criterion_evidence, combine_criterion_statuses, is_valid_acceptance_criterion_id,
     validate_acceptance_criteria_list,
+};
+pub use convergence_ledger::{
+    DagRunCircuitTrippedKind, DagRunConvergenceLoopSpec, DagRunConvergenceProjection,
+    DagRunConvergenceRoundRecord, DagRunEdgePromptReceiptRecord, DagRunHandoffCriterion,
+    DagRunReviewerVerdict, DagRunStructuredHandoffPacket, DagRunVerifierOutcome,
+    MAX_ASSEMBLED_CLI_PROMPT_BYTES, MAX_CONVERGENCE_LOOP_ROUNDS,
+    MAX_CONVERGENCE_REJECTION_SUMMARY_BYTES, MAX_CONVERGENCE_ROUNDS_STORED,
+    MAX_EDGE_PROMPT_RECEIPTS_STORED, MAX_SENDER_TURN_SUMMARY_BYTES, compute_prompt_sha256_hex,
 };
 pub use organization::{
     BindDagRunOrganizationCommand, DagRunOrganizationBindingRecord, DagRunWorkCreditAwardOutcome,
@@ -120,6 +129,8 @@ pub enum DagRunError {
     SybilLineageViolation { reason: &'static str },
     #[error("DAG-run Verifier members must use Inherit workspace mode")]
     VerifierMustInherit,
+    #[error("DAG-run read-only role {role:?} must use Inherit workspace mode")]
+    ReadOnlyRoleMustInherit { role: DagRunRoleKind },
     #[error("workers and helpers may only spawn Helper members, never Verifier or Coordinator")]
     WorkerVerifierSpawnForbidden,
     #[error("DAG-run spawn depth {depth} exceeds maximum {max_depth}")]

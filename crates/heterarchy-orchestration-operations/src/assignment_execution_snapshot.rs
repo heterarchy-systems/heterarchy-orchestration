@@ -43,6 +43,9 @@ const MAX_LATEST_SNAPSHOT_SCOPE_ROWS: i64 = 4_096;
 const MAX_PURGE_RUN_SNAPSHOT_ROWS: i64 = 16_384;
 
 const FORBIDDEN_SSD_RUSTBUILD_PREFIX: &str = "/Volumes/256.SSD/RustBuild";
+/// Canonical SSD root exclusively reserved for isolated parallel worker Git worktrees
+/// (`/Volumes/256.SSD/RustBuild/worktrees/<workspace_id>/<dag_run_id>/<member_id>`).
+pub const SSD_WORKER_WORKTREE_ROOT: &str = "/Volumes/256.SSD/RustBuild/worktrees";
 const SNAPSHOT_DIGEST_DOMAIN: &[u8] =
     b"heterarchy.orchestration.assignment_execution_snapshot.v1\0";
 
@@ -185,7 +188,46 @@ fn validate_worktree_segments(normalized: &str) -> Result<(), SnapshotValidation
     Ok(())
 }
 
+fn is_canonical_lowercase_non_nil_uuid(segment: &str) -> bool {
+    segment.len() == 36
+        && segment
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte) || byte == b'-')
+        && Uuid::parse_str(segment).is_ok_and(|id| !id.is_nil())
+}
+
+/// Returns `true` iff `path` is a canonical isolated worker worktree under
+/// `/Volumes/256.SSD/RustBuild/worktrees/<workspace_id>/<dag_run_id>/<member_id>`
+/// with three non-nil lowercase hyphenated UUID segments and no extra segments.
+#[must_use]
+pub fn is_canonical_ssd_worker_worktree_path(path: &Path) -> bool {
+    let mut components = path.components();
+    if !matches!(components.next(), Some(Component::RootDir)) {
+        return false;
+    }
+    let parts: Vec<&str> = components
+        .map(|component| match component {
+            Component::Normal(part) => part.to_str(),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()
+        .unwrap_or_default();
+    if parts.len() != 7 {
+        return false;
+    }
+    parts[0].eq_ignore_ascii_case("Volumes")
+        && parts[1].eq_ignore_ascii_case("256.SSD")
+        && parts[2].eq_ignore_ascii_case("RustBuild")
+        && parts[3] == "worktrees"
+        && is_canonical_lowercase_non_nil_uuid(parts[4])
+        && is_canonical_lowercase_non_nil_uuid(parts[5])
+        && is_canonical_lowercase_non_nil_uuid(parts[6])
+}
+
 fn is_forbidden_ssd_worktree(path: &Path) -> bool {
+    if is_canonical_ssd_worker_worktree_path(path) {
+        return false;
+    }
     if path.starts_with(FORBIDDEN_SSD_RUSTBUILD_PREFIX) {
         return true;
     }

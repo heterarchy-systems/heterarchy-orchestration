@@ -1,13 +1,14 @@
 //! Wire DTOs for native autonomous DAG-run launch, pause, and resume endpoints.
 
 use heterarchy_orchestration_operations::ExecutionPermissions;
+use heterarchy_orchestration_runtime::dag_run_dispatcher::TurnContextPack;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::wire::WorkspaceQueryScope;
 use crate::wire::autonomy_loop::ExecutionPermissionsWire;
 use crate::{ApiError, RuntimeError};
 
-use super::{DagRunMemberWire, DagRunWire};
+use super::{ConvergenceLoopSpecWire, DagRunMemberWire, DagRunWire};
 
 fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
@@ -38,7 +39,7 @@ pub struct LaunchDagRunAgentSlotWire {
 }
 
 /// Request payload for `POST /v1/workspaces/{workspace_id}/dag-runs/launch`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LaunchAutonomousDagRunRequest {
     pub request_id: String,
@@ -115,6 +116,17 @@ pub struct LaunchAutonomousDagRunRequest {
         skip_serializing_if = "Option::is_none"
     )]
     pub capture_baseline: Option<bool>,
+    /// Optional task-lane routing identifier (`deep_architecture`, `visual_ui`,
+    /// `quick_fix`, `security_audit`, `research_synthesis`). Omitted when unset
+    /// for full backward compatibility with legacy 3-role launch requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_lane: Option<String>,
+    /// Optional `G4` bounded convergence loop specification (`Worker <-> Reviewer -> Verifier`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub convergence_loop: Option<ConvergenceLoopSpecWire>,
+    /// Optional `G3` bounded turn-start context pack (`CodeGraph <= 12KB`, `Alexandria <= 16KB`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_context_pack: Option<TurnContextPack>,
 }
 
 /// One requested run-level acceptance criterion.

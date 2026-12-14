@@ -68,7 +68,7 @@ pub(super) const SELECT_DAG_RUN_EXCLUDED_MODELS_SQL: &str = StaticSql::dml(
 .as_str();
 
 pub(super) const DAG_RUN_MEMBERS_SQL: &str = StaticSql::ddl(
-    "CREATE TABLE ops_dag_run_members (member_id BLOB PRIMARY KEY NOT NULL CHECK(length(member_id)=16 AND member_id!=zeroblob(16)), dag_run_id BLOB NOT NULL REFERENCES ops_dag_runs(dag_run_id) CHECK(length(dag_run_id)=16 AND dag_run_id!=zeroblob(16)), workspace_id BLOB NOT NULL CHECK(length(workspace_id)=16 AND workspace_id!=zeroblob(16)), roster_name TEXT NOT NULL CHECK(length(trim(roster_name))>=1 AND length(CAST(roster_name AS BLOB)) BETWEEN 1 AND 128), role_kind TEXT NOT NULL CHECK(role_kind IN('COORDINATOR','WORKER','HELPER','VERIFIER','MONITOR')), parent_member_id BLOB CHECK(parent_member_id IS NULL OR (length(parent_member_id)=16 AND parent_member_id!=zeroblob(16))), spawn_depth INTEGER NOT NULL CHECK(spawn_depth BETWEEN 0 AND 4), workspace_mode TEXT NOT NULL CHECK(workspace_mode IN('INHERIT','SHARE','BRANCH')), worktree_path TEXT CHECK(worktree_path IS NULL OR (length(worktree_path) BETWEEN 2 AND 4096 AND length(CAST(worktree_path AS BLOB)) BETWEEN 2 AND 4096 AND substr(worktree_path,1,1)='/' AND substr(worktree_path,1,27)!='/Volumes/256.SSD/RustBuild/' AND worktree_path!='/Volumes/256.SSD/RustBuild')), member_state TEXT NOT NULL CHECK(member_state IN('WAITING','WAKE_QUEUED','WORKING','SUSPENDED_QUOTA','STOPPED','KILLED')), profile_id BLOB NOT NULL CHECK(length(profile_id)=16 AND profile_id!=zeroblob(16)), participant_id BLOB NOT NULL CHECK(length(participant_id)=16 AND participant_id!=zeroblob(16)), principal_kind INTEGER NOT NULL CHECK(principal_kind IN(0,1,2)), principal_id BLOB CHECK((principal_kind=0 AND principal_id IS NULL) OR (principal_kind IN(1,2) AND principal_id IS NOT NULL AND length(principal_id)=16 AND principal_id!=zeroblob(16))), committed_seen_seq INTEGER NOT NULL DEFAULT 0 CHECK(committed_seen_seq>=0), inflight_target_seq INTEGER NOT NULL DEFAULT 0 CHECK(inflight_target_seq>=committed_seen_seq), queued_wake_seq INTEGER NOT NULL DEFAULT 0 CHECK(queued_wake_seq>=0), active_snapshot_id BLOB CHECK(active_snapshot_id IS NULL OR (length(active_snapshot_id)=16 AND active_snapshot_id!=zeroblob(16))), attempt_epoch INTEGER NOT NULL DEFAULT 0 CHECK(attempt_epoch>=0), turns_used INTEGER NOT NULL DEFAULT 0 CHECK(turns_used>=0), last_output_commit_oid TEXT CHECK(last_output_commit_oid IS NULL OR length(CAST(last_output_commit_oid AS BLOB)) BETWEEN 40 AND 64), last_output_tree_blake3 BLOB CHECK(last_output_tree_blake3 IS NULL OR (length(last_output_tree_blake3)=32 AND last_output_tree_blake3!=zeroblob(32))), created_at_ms INTEGER NOT NULL CHECK(created_at_ms>=0), updated_at_ms INTEGER NOT NULL CHECK(updated_at_ms>=created_at_ms), UNIQUE(dag_run_id,roster_name), UNIQUE(dag_run_id,member_id), FOREIGN KEY(dag_run_id,parent_member_id) REFERENCES ops_dag_run_members(dag_run_id,member_id), CHECK((parent_member_id IS NULL AND spawn_depth=0) OR (parent_member_id IS NOT NULL AND spawn_depth BETWEEN 1 AND 4)), CHECK(role_kind!='COORDINATOR' OR (parent_member_id IS NULL AND spawn_depth=0)), CHECK(role_kind!='VERIFIER' OR workspace_mode='INHERIT'), CHECK((member_state='WORKING' AND active_snapshot_id IS NOT NULL AND inflight_target_seq>committed_seen_seq) OR (member_state!='WORKING' AND active_snapshot_id IS NULL AND inflight_target_seq=committed_seen_seq)), CHECK(workspace_mode!='INHERIT' OR (last_output_commit_oid IS NULL AND last_output_tree_blake3 IS NULL)), CHECK((last_output_commit_oid IS NULL AND last_output_tree_blake3 IS NULL) OR (last_output_commit_oid IS NOT NULL AND last_output_tree_blake3 IS NOT NULL)))",
+    "CREATE TABLE ops_dag_run_members (member_id BLOB PRIMARY KEY NOT NULL CHECK(length(member_id)=16 AND member_id!=zeroblob(16)), dag_run_id BLOB NOT NULL REFERENCES ops_dag_runs(dag_run_id) CHECK(length(dag_run_id)=16 AND dag_run_id!=zeroblob(16)), workspace_id BLOB NOT NULL CHECK(length(workspace_id)=16 AND workspace_id!=zeroblob(16)), roster_name TEXT NOT NULL CHECK(length(trim(roster_name))>=1 AND length(CAST(roster_name AS BLOB)) BETWEEN 1 AND 128), role_kind TEXT NOT NULL CHECK(role_kind IN('COORDINATOR','WORKER','HELPER','VERIFIER','MONITOR','RESEARCHER','REVIEWER','SYNTHESIZER')), parent_member_id BLOB CHECK(parent_member_id IS NULL OR (length(parent_member_id)=16 AND parent_member_id!=zeroblob(16))), spawn_depth INTEGER NOT NULL CHECK(spawn_depth BETWEEN 0 AND 4), workspace_mode TEXT NOT NULL CHECK(workspace_mode IN('INHERIT','SHARE','BRANCH')), worktree_path TEXT CHECK(worktree_path IS NULL OR (length(worktree_path) BETWEEN 2 AND 4096 AND length(CAST(worktree_path AS BLOB)) BETWEEN 2 AND 4096 AND substr(worktree_path,1,1)='/' AND ((substr(worktree_path,1,27)!='/Volumes/256.SSD/RustBuild/' AND worktree_path!='/Volumes/256.SSD/RustBuild') OR (substr(worktree_path,1,37)='/Volumes/256.SSD/RustBuild/worktrees/' AND length(worktree_path)=147)))), member_state TEXT NOT NULL CHECK(member_state IN('WAITING','WAKE_QUEUED','WORKING','SUSPENDED_QUOTA','STOPPED','KILLED')), profile_id BLOB NOT NULL CHECK(length(profile_id)=16 AND profile_id!=zeroblob(16)), participant_id BLOB NOT NULL CHECK(length(participant_id)=16 AND participant_id!=zeroblob(16)), principal_kind INTEGER NOT NULL CHECK(principal_kind IN(0,1,2)), principal_id BLOB CHECK((principal_kind=0 AND principal_id IS NULL) OR (principal_kind IN(1,2) AND principal_id IS NOT NULL AND length(principal_id)=16 AND principal_id!=zeroblob(16))), committed_seen_seq INTEGER NOT NULL DEFAULT 0 CHECK(committed_seen_seq>=0), inflight_target_seq INTEGER NOT NULL DEFAULT 0 CHECK(inflight_target_seq>=committed_seen_seq), queued_wake_seq INTEGER NOT NULL DEFAULT 0 CHECK(queued_wake_seq>=0), active_snapshot_id BLOB CHECK(active_snapshot_id IS NULL OR (length(active_snapshot_id)=16 AND active_snapshot_id!=zeroblob(16))), attempt_epoch INTEGER NOT NULL DEFAULT 0 CHECK(attempt_epoch>=0), turns_used INTEGER NOT NULL DEFAULT 0 CHECK(turns_used>=0), last_output_commit_oid TEXT CHECK(last_output_commit_oid IS NULL OR length(CAST(last_output_commit_oid AS BLOB)) BETWEEN 40 AND 64), last_output_tree_blake3 BLOB CHECK(last_output_tree_blake3 IS NULL OR (length(last_output_tree_blake3)=32 AND last_output_tree_blake3!=zeroblob(32))), created_at_ms INTEGER NOT NULL CHECK(created_at_ms>=0), updated_at_ms INTEGER NOT NULL CHECK(updated_at_ms>=created_at_ms), UNIQUE(dag_run_id,roster_name), UNIQUE(dag_run_id,member_id), FOREIGN KEY(dag_run_id,parent_member_id) REFERENCES ops_dag_run_members(dag_run_id,member_id), CHECK((parent_member_id IS NULL AND spawn_depth=0) OR (parent_member_id IS NOT NULL AND spawn_depth BETWEEN 1 AND 4)), CHECK(role_kind!='COORDINATOR' OR (parent_member_id IS NULL AND spawn_depth=0)), CHECK(role_kind NOT IN('VERIFIER','RESEARCHER','REVIEWER','SYNTHESIZER') OR workspace_mode='INHERIT'), CHECK((member_state='WORKING' AND active_snapshot_id IS NOT NULL AND inflight_target_seq>committed_seen_seq) OR (member_state!='WORKING' AND active_snapshot_id IS NULL AND inflight_target_seq=committed_seen_seq)), CHECK(workspace_mode!='INHERIT' OR (last_output_commit_oid IS NULL AND last_output_tree_blake3 IS NULL)), CHECK((last_output_commit_oid IS NULL AND last_output_tree_blake3 IS NULL) OR (last_output_commit_oid IS NOT NULL AND last_output_tree_blake3 IS NOT NULL)))",
 )
 .as_str();
 
@@ -396,5 +396,62 @@ pub(super) const EXISTS_REGISTERED_WORKSPACE_PARTICIPANT_SQL: &str = StaticSql::
 
 pub(super) const INSERT_DAG_RUN_WORK_CREDIT_ENTRY_SQL: &str = StaticSql::dml(
     "INSERT INTO ops_work_credit_entries(credit_id,workspace_id,assignment_id,participant_id,agent_id,activity_id,goal_id,node_id,budget,award_source_sequence,evidence_execution_id,awarded_at_ms,created_digest) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13) ON CONFLICT(workspace_id,assignment_id) DO NOTHING",
+)
+.as_str();
+
+// --- DDL & DML: G4 Bounded Convergence Ledger & Immutable #seq Prompt Receipts ---
+
+pub(super) const DAG_CONVERGENCE_SPECS_IF_NOT_EXISTS_SQL: &str = StaticSql::ddl(
+    "CREATE TABLE IF NOT EXISTS dag_convergence_specs (dag_run_id BLOB PRIMARY KEY NOT NULL REFERENCES ops_dag_runs(dag_run_id) CHECK(length(dag_run_id)=16 AND dag_run_id!=zeroblob(16)), workspace_id BLOB NOT NULL CHECK(length(workspace_id)=16 AND workspace_id!=zeroblob(16)), max_rounds INTEGER NOT NULL CHECK(max_rounds BETWEEN 1 AND 12), require_reviewer_gate INTEGER NOT NULL CHECK(require_reviewer_gate IN(0,1)), created_at_ms INTEGER NOT NULL CHECK(created_at_ms>=0))",
+)
+.as_str();
+
+pub(super) const DAG_CONVERGENCE_ROUNDS_IF_NOT_EXISTS_SQL: &str = StaticSql::ddl(
+    "CREATE TABLE IF NOT EXISTS dag_convergence_rounds (dag_run_id BLOB NOT NULL REFERENCES ops_dag_runs(dag_run_id) CHECK(length(dag_run_id)=16 AND dag_run_id!=zeroblob(16)), round_ordinal INTEGER NOT NULL CHECK(round_ordinal BETWEEN 1 AND 64), workspace_id BLOB NOT NULL CHECK(length(workspace_id)=16 AND workspace_id!=zeroblob(16)), worker_attempt INTEGER NOT NULL CHECK(worker_attempt BETWEEN 1 AND 64), reviewer_verdict TEXT CHECK(reviewer_verdict IS NULL OR reviewer_verdict IN('PENDING','APPROVED','REJECTED','SKIPPED')), verifier_outcome TEXT CHECK(verifier_outcome IS NULL OR verifier_outcome IN('PENDING','SKIPPED_FAST_FAIL','PASSED','FAILED','UNOBSERVED')), circuit_tripped_kind TEXT CHECK(circuit_tripped_kind IS NULL OR circuit_tripped_kind IN('NONE','MAX_ROUNDS_EXCEEDED','OSCILLATION_DETECTED','SPIN_DETECTED','BUDGET_EXHAUSTED')), candidate_tree_blake3_hex TEXT CHECK(candidate_tree_blake3_hex IS NULL OR length(CAST(candidate_tree_blake3_hex AS BLOB)) BETWEEN 1 AND 128), diff_digest_hex TEXT CHECK(diff_digest_hex IS NULL OR length(CAST(diff_digest_hex AS BLOB)) BETWEEN 1 AND 128), verifier_skipped INTEGER NOT NULL CHECK(verifier_skipped IN(0,1)), rejection_summary TEXT CHECK(rejection_summary IS NULL OR length(CAST(rejection_summary AS BLOB))<=4000), recorded_at_ms INTEGER NOT NULL CHECK(recorded_at_ms>=0), PRIMARY KEY(dag_run_id,round_ordinal))",
+)
+.as_str();
+
+pub(super) const DAG_EDGE_PROMPT_RECEIPTS_IF_NOT_EXISTS_SQL: &str = StaticSql::ddl(
+    "CREATE TABLE IF NOT EXISTS dag_edge_prompt_receipts (dag_run_id BLOB NOT NULL REFERENCES ops_dag_runs(dag_run_id) CHECK(length(dag_run_id)=16 AND dag_run_id!=zeroblob(16)), event_seq INTEGER NOT NULL CHECK(event_seq>=1), workspace_id BLOB NOT NULL CHECK(length(workspace_id)=16 AND workspace_id!=zeroblob(16)), from_node_id TEXT NOT NULL CHECK(length(trim(from_node_id))>=1 AND length(CAST(from_node_id AS BLOB))<=128), to_node_id TEXT NOT NULL CHECK(length(trim(to_node_id))>=1 AND length(CAST(to_node_id AS BLOB))<=128), sender_turn_summary TEXT NOT NULL CHECK(length(CAST(sender_turn_summary AS BLOB))<=32768), structured_handoff_packet_json TEXT NOT NULL CHECK(length(CAST(structured_handoff_packet_json AS BLOB))<=65536), assembled_cli_prompt TEXT NOT NULL CHECK(length(trim(assembled_cli_prompt))>=1 AND length(CAST(assembled_cli_prompt AS BLOB))<=262144), dispatched_prompt_sha256 TEXT NOT NULL CHECK(length(CAST(dispatched_prompt_sha256 AS BLOB))=64), round_ordinal INTEGER NOT NULL CHECK(round_ordinal BETWEEN 1 AND 64), attempt_ordinal INTEGER NOT NULL CHECK(attempt_ordinal BETWEEN 1 AND 64), recorded_at_ms INTEGER NOT NULL CHECK(recorded_at_ms>=0), PRIMARY KEY(dag_run_id,event_seq))",
+)
+.as_str();
+
+pub(super) const INSERT_DAG_CONVERGENCE_SPEC_SQL: &str = StaticSql::dml(
+    "INSERT INTO dag_convergence_specs(dag_run_id,workspace_id,max_rounds,require_reviewer_gate,created_at_ms) VALUES(?1,?2,?3,?4,?5)",
+)
+.as_str();
+
+pub(super) const SELECT_DAG_CONVERGENCE_SPEC_SQL: &str = StaticSql::dml(
+    "SELECT max_rounds,require_reviewer_gate FROM dag_convergence_specs WHERE workspace_id=?1 AND dag_run_id=?2",
+)
+.as_str();
+
+pub(super) const SELECT_MAX_DAG_CONVERGENCE_ROUND_ORDINAL_SQL: &str = StaticSql::dml(
+    "SELECT COALESCE(MAX(round_ordinal),0) FROM dag_convergence_rounds WHERE dag_run_id=?1",
+)
+.as_str();
+
+pub(super) const INSERT_DAG_CONVERGENCE_ROUND_SQL: &str = StaticSql::dml(
+    "INSERT INTO dag_convergence_rounds(dag_run_id,round_ordinal,workspace_id,worker_attempt,reviewer_verdict,verifier_outcome,circuit_tripped_kind,candidate_tree_blake3_hex,diff_digest_hex,verifier_skipped,rejection_summary,recorded_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+)
+.as_str();
+
+pub(super) const SELECT_DAG_CONVERGENCE_ROUNDS_SQL: &str = StaticSql::dml(
+    "SELECT round_ordinal,worker_attempt,reviewer_verdict,verifier_outcome,circuit_tripped_kind,candidate_tree_blake3_hex,diff_digest_hex,verifier_skipped,rejection_summary FROM dag_convergence_rounds WHERE workspace_id=?1 AND dag_run_id=?2 ORDER BY round_ordinal ASC LIMIT ?3",
+)
+.as_str();
+
+pub(super) const INSERT_DAG_EDGE_PROMPT_RECEIPT_SQL: &str = StaticSql::dml(
+    "INSERT INTO dag_edge_prompt_receipts(dag_run_id,event_seq,workspace_id,from_node_id,to_node_id,sender_turn_summary,structured_handoff_packet_json,assembled_cli_prompt,dispatched_prompt_sha256,round_ordinal,attempt_ordinal,recorded_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+)
+.as_str();
+
+pub(super) const SELECT_DAG_EDGE_PROMPT_RECEIPTS_SQL: &str = StaticSql::dml(
+    "SELECT event_seq,from_node_id,to_node_id,sender_turn_summary,structured_handoff_packet_json,assembled_cli_prompt,dispatched_prompt_sha256,round_ordinal,attempt_ordinal FROM dag_edge_prompt_receipts WHERE workspace_id=?1 AND dag_run_id=?2 ORDER BY event_seq ASC LIMIT ?3",
+)
+.as_str();
+
+pub(super) const SELECT_DAG_EDGE_PROMPT_RECEIPT_BY_SEQ_SQL: &str = StaticSql::dml(
+    "SELECT event_seq,from_node_id,to_node_id,sender_turn_summary,structured_handoff_packet_json,assembled_cli_prompt,dispatched_prompt_sha256,round_ordinal,attempt_ordinal FROM dag_edge_prompt_receipts WHERE workspace_id=?1 AND dag_run_id=?2 AND event_seq=?3",
 )
 .as_str();

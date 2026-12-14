@@ -1,6 +1,15 @@
 //! Runtime autonomy bridge for CLI execution preferences, registered Workspace scopes,
 //! independent reviewer assignment/gating, leadership-fenced DAG settlement authority,
-//! and pre-spawn `AssignmentExecutionSnapshot` preparation.
+//! G5 settlement memory admission extraction, and pre-spawn `AssignmentExecutionSnapshot`
+//! preparation.
+
+mod memory_admission;
+
+pub use memory_admission::{
+    RejectedMemoryCandidate, SettlementMemoryDisposition, SettlementMemoryError,
+    SettlementMemoryProvenance, SynthesizerSettlementMemoryExtraction,
+    extract_synthesizer_settlement_candidates,
+};
 
 use forge_domain::{GoalId, TimestampMillis, WorkspaceId};
 use heterarchy_orchestration_operations::{
@@ -471,7 +480,7 @@ mod tests {
 
     type TestResult = Result<(), Box<dyn Error>>;
 
-    struct TestRoot(
+    pub(in crate::autonomy_loop) struct TestRoot(
         PathBuf,
         heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema,
     );
@@ -559,6 +568,14 @@ mod tests {
             timeouts: ExecutionTimeouts::new(5_000, 60_000, 5_000)?,
             committed_at_ms: 500,
         })
+    }
+
+    pub(in crate::autonomy_loop) fn open_test_runtime(
+        label: &str,
+    ) -> Result<(TestRoot, OrchestrationRuntime), Box<dyn Error>> {
+        let root = TestRoot::new(label)?;
+        let runtime = OrchestrationRuntime::open(&root.0, root.database_url())?;
+        Ok((root, runtime))
     }
 
     #[test]
