@@ -28,6 +28,12 @@ pub struct LaunchDagRunAgentSlotWire {
     pub effect: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub objective: Option<String>,
+    #[serde(
+        default,
+        rename = "personaSkillId",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub persona_skill_id: Option<String>,
     #[serde(default)]
     pub allow_subagents: bool,
     #[serde(

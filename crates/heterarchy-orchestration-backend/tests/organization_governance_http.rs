@@ -210,6 +210,7 @@ fn governed_profile(
             display_name: format!("{name} agent"),
             preferred_model: None,
             preferred_reasoning: None,
+            persona_skill_id: None,
             base_capabilities: vec!["code".to_owned()],
             created_at_ms: 1_000,
         };
@@ -243,6 +244,7 @@ fn form_team(
             .map(|profile_id| OrganizationTeamMemberInput {
                 profile_id: *profile_id,
                 role: None,
+                persona_skill_id: None,
             })
             .collect(),
         observed_at: TimestampMillis::new(at)?,

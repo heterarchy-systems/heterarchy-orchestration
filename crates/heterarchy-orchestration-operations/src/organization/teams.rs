@@ -46,7 +46,7 @@ const LIST_TEAM_IDS_SQL: &str = crate::static_sql::StaticSql::dml(
 )
 .as_str();
 const LIST_JOINED_MEMBERS_SQL: &str = crate::static_sql::StaticSql::dml(
-    "SELECT m.workspace_id,m.team_id,m.participation_id,m.state,m.revision,m.joined_at_ms,m.left_at_ms,p.agent_profile_id,m.role FROM ops_team_members AS m LEFT JOIN ops_workspace_participations AS p ON p.workspace_id=m.workspace_id AND p.participation_id=m.participation_id WHERE m.workspace_id=?1 AND m.team_id=?2 AND m.state='JOINED' ORDER BY m.participation_id LIMIT ?3",
+    "SELECT m.workspace_id,m.team_id,m.participation_id,m.state,m.revision,m.joined_at_ms,m.left_at_ms,p.agent_profile_id,m.role,mp.persona_skill_id FROM ops_team_members AS m LEFT JOIN ops_workspace_participations AS p ON p.workspace_id=m.workspace_id AND p.participation_id=m.participation_id LEFT JOIN ops_org_team_member_personas AS mp ON mp.organization_id=m.workspace_id AND mp.team_id=m.team_id AND mp.participation_id=m.participation_id WHERE m.workspace_id=?1 AND m.team_id=?2 AND m.state='JOINED' ORDER BY m.participation_id LIMIT ?3",
 )
 .as_str();
 const SELECT_LEADERSHIP_SQL: &str = crate::static_sql::StaticSql::dml(
@@ -104,6 +104,18 @@ const RETIRE_TEAM_SQL: &str = crate::static_sql::StaticSql::dml(
     "UPDATE ops_teams SET state='RETIRED',revision=revision+1,updated_at_ms=MAX(created_at_ms,?4) WHERE workspace_id=?1 AND team_id=?2 AND revision=?3 AND state='ACTIVE'",
 )
 .as_str();
+const UPSERT_MEMBER_PERSONA_SQL: &str = crate::static_sql::StaticSql::dml(
+    "INSERT INTO ops_org_team_member_personas(organization_id,team_id,participation_id,persona_skill_id) VALUES(?1,?2,?3,?4) ON CONFLICT(organization_id,team_id,participation_id) DO UPDATE SET persona_skill_id=excluded.persona_skill_id",
+)
+.as_str();
+const DELETE_MEMBER_PERSONA_SQL: &str = crate::static_sql::StaticSql::dml(
+    "DELETE FROM ops_org_team_member_personas WHERE organization_id=?1 AND team_id=?2 AND participation_id=?3",
+)
+.as_str();
+const DELETE_TEAM_MEMBER_PERSONAS_SQL: &str = crate::static_sql::StaticSql::dml(
+    "DELETE FROM ops_org_team_member_personas WHERE organization_id=?1 AND team_id=?2",
+)
+.as_str();
 
 /// Load one Organization Team projection; `None` when the Team is not a
 /// Team of this Organization.
@@ -152,17 +164,32 @@ fn load_joined_members(
     let limit = i64::try_from(MAX_ORGANIZATION_TEAM_MEMBERS.saturating_add(1))
         .map_err(|_| OperationsError::Bounds("organization team member read"))?;
     let mut statement = connection.prepare(LIST_JOINED_MEMBERS_SQL)?;
-    let members = statement
+    let raw_members = statement
         .query_map(
             params![
                 organization_id.into_uuid().as_bytes(),
                 team_id.as_bytes(),
                 limit
             ],
-            crate::teams::decode_team_member_row,
+            |row| {
+                let member = crate::teams::decode_team_member_row(row)?;
+                let persona_skill_id: Option<String> = row.get(9)?;
+                Ok((member, persona_skill_id))
+            },
         )?
         .collect::<Result<Vec<_>, _>>()?;
     drop(statement);
+    let mut members = Vec::with_capacity(raw_members.len());
+    for (member, persona_skill_id) in raw_members {
+        if let Some(ref skill_id) = persona_skill_id
+            && !heterarchy_orchestration_sessions::is_valid_persona_skill_id(skill_id)
+        {
+            return Err(OperationsError::Corrupt(
+                "organization team member persona skill id",
+            ));
+        }
+        members.push(member.with_persona_skill_id(persona_skill_id));
+    }
     if members.len() > MAX_ORGANIZATION_TEAM_MEMBERS
         || members
             .iter()
@@ -270,6 +297,23 @@ fn receipt(
     })
 }
 
+fn normalized_member_persona_skill_id(
+    member: &OrganizationTeamMemberInput,
+) -> Result<Option<&str>, OrganizationError> {
+    let Some(raw) = member.persona_skill_id.as_deref() else {
+        return Ok(None);
+    };
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    if !heterarchy_orchestration_sessions::is_valid_persona_skill_id(raw) {
+        return Err(OrganizationError::InvalidInput(
+            "team member personaSkillId",
+        ));
+    }
+    Ok(Some(raw))
+}
+
 fn validate_member(member: &OrganizationTeamMemberInput) -> Result<(), OrganizationError> {
     if let Some(role) = member.role.as_deref() {
         let chars = role.chars().count();
@@ -281,6 +325,7 @@ fn validate_member(member: &OrganizationTeamMemberInput) -> Result<(), Organizat
             return Err(OrganizationError::InvalidInput("team member role"));
         }
     }
+    let _ = normalized_member_persona_skill_id(member)?;
     Ok(())
 }
 
@@ -479,6 +524,23 @@ fn insert_team(
             observed_at_ms
         ],
     )?;
+    for (member, participation) in command.members.iter().zip(participations) {
+        if let Some(skill_id) = member
+            .persona_skill_id
+            .as_deref()
+            .filter(|raw| !raw.trim().is_empty())
+        {
+            transaction.execute(
+                UPSERT_MEMBER_PERSONA_SQL,
+                params![
+                    org_bytes.as_bytes(),
+                    command.team_id.as_bytes(),
+                    participation.into_uuid().as_bytes(),
+                    skill_id,
+                ],
+            )?;
+        }
+    }
     Ok(())
 }
 
@@ -679,6 +741,31 @@ fn join_member(
     if changed != 1 {
         return Err(OperationsError::Corrupt("organization team member join"));
     }
+    if let Some(skill_id) = command
+        .member
+        .persona_skill_id
+        .as_deref()
+        .filter(|raw| !raw.trim().is_empty())
+    {
+        transaction.execute(
+            UPSERT_MEMBER_PERSONA_SQL,
+            params![
+                org_bytes.as_bytes(),
+                command.team_id.as_bytes(),
+                participation.into_uuid().as_bytes(),
+                skill_id,
+            ],
+        )?;
+    } else {
+        transaction.execute(
+            DELETE_MEMBER_PERSONA_SQL,
+            params![
+                org_bytes.as_bytes(),
+                command.team_id.as_bytes(),
+                participation.into_uuid().as_bytes(),
+            ],
+        )?;
+    }
     Ok(())
 }
 
@@ -740,6 +827,14 @@ pub(super) fn remove_member(
     if left != 1 {
         return Err(OperationsError::Corrupt("organization team member leave").into());
     }
+    transaction.execute(
+        DELETE_MEMBER_PERSONA_SQL,
+        params![
+            org_bytes.as_bytes(),
+            command.team_id.as_bytes(),
+            participation_bytes.as_bytes(),
+        ],
+    )?;
     transaction.execute(
         VACATE_LEADER_SQL,
         params![
@@ -825,6 +920,10 @@ pub(super) fn retire_team(
             command.team_id.as_bytes(),
             observed_at_ms
         ],
+    )?;
+    transaction.execute(
+        DELETE_TEAM_MEMBER_PERSONAS_SQL,
+        params![org_bytes.as_bytes(), command.team_id.as_bytes()],
     )?;
     transaction.execute(
         VACATE_ANY_LEADER_SQL,

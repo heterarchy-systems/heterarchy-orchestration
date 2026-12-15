@@ -999,6 +999,7 @@ fn create_dag_run_agent_profile(
             display_name,
             preferred_model: Some(model_id.to_owned()),
             preferred_reasoning,
+            persona_skill_id: None,
             base_capabilities: Vec::new(),
             created_at_ms: now_ms,
         },

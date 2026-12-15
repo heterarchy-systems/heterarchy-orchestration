@@ -55,6 +55,7 @@ async fn update(
         body.preferred_reasoning,
         body.base_capabilities,
     )
+    .and_then(|config| config.with_persona_skill_id(body.persona_skill_id))
     .map_err(crate::RuntimeError::from)
     .map_err(ApiError::Runtime)?
     .with_execution_preference(execution_preference);

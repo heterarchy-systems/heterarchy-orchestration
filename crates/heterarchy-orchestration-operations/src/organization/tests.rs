@@ -95,6 +95,7 @@ fn members(seeds: &[u128]) -> Result<Vec<OrganizationTeamMemberInput>, Box<dyn E
             Ok(OrganizationTeamMemberInput {
                 profile_id: profile(*seed)?,
                 role: None,
+                persona_skill_id: None,
             })
         })
         .collect()
@@ -131,6 +132,7 @@ fn add_cmd(
         member: OrganizationTeamMemberInput {
             profile_id: profile(member_seed)?,
             role: Some("reviewer".to_owned()),
+            persona_skill_id: None,
         },
         observed_at: at(3_000)?,
     })
@@ -1491,4 +1493,166 @@ fn archive_organization_blocks_each_activity_category_and_dismisses_pending_sign
         leader_participation,
         after_deadlines + 1_000,
     )
+}
+
+#[allow(clippy::too_many_lines)]
+#[test]
+fn organization_team_member_persona_override_persists_replays_and_clears_on_leave_or_retire()
+-> TestResult {
+    let (_tmp, mut catalog) = TempCatalog::open()?;
+    let organization = create_org(&mut catalog, 0x90)?;
+    let org = organization.organization_id();
+
+    // Reject malformed personaSkillId fail-closed.
+    let bad_create = CreateOrganizationTeamCommand {
+        request_id: Uuid::from_u128(0x9010),
+        organization_id: org,
+        team_id: Uuid::from_u128(0x9020),
+        name: "Alpha".to_owned(),
+        purpose: "Verify persona validation".to_owned(),
+        max_members: 4,
+        members: vec![
+            OrganizationTeamMemberInput {
+                profile_id: profile(1)?,
+                role: Some("analyst".to_owned()),
+                persona_skill_id: Some("../bad/path".to_owned()),
+            },
+            OrganizationTeamMemberInput {
+                profile_id: profile(2)?,
+                role: None,
+                persona_skill_id: None,
+            },
+        ],
+        observed_at: at(2_000)?,
+    };
+    assert!(matches!(
+        catalog.create_organization_team(&bad_create),
+        Err(OrganizationError::InvalidInput(
+            "team member personaSkillId"
+        ))
+    ));
+
+    // Create team with one per-member persona override and one blank (normalized to None).
+    let team_id = Uuid::from_u128(0x9021);
+    let create_cmd = CreateOrganizationTeamCommand {
+        request_id: Uuid::from_u128(0x9011),
+        organization_id: org,
+        team_id,
+        name: "Quant".to_owned(),
+        purpose: "Verify persona persistence".to_owned(),
+        max_members: 4,
+        members: vec![
+            OrganizationTeamMemberInput {
+                profile_id: profile(1)?,
+                role: Some("lead".to_owned()),
+                persona_skill_id: Some("persona-quant-ceo".to_owned()),
+            },
+            OrganizationTeamMemberInput {
+                profile_id: profile(2)?,
+                role: Some("builder".to_owned()),
+                persona_skill_id: Some("   ".to_owned()),
+            },
+        ],
+        observed_at: at(2_000)?,
+    };
+    let created = catalog.create_organization_team(&create_cmd)?;
+    assert!(!created.replayed);
+    let member_persona =
+        |view: &OrganizationTeamView, seed: u128| -> Result<Option<String>, Box<dyn Error>> {
+            let pid = profile(seed)?.into_uuid();
+            Ok(view
+                .members()
+                .iter()
+                .find(|m| m.profile_id() == Some(pid))
+                .and_then(|m| m.persona_skill_id().map(str::to_owned)))
+        };
+    assert_eq!(
+        member_persona(&created.team, 1)?.as_deref(),
+        Some("persona-quant-ceo")
+    );
+    assert_eq!(member_persona(&created.team, 2)?, None);
+
+    // Exact replay succeeds; conflicting persona on same request_id rejects RequestIdReused.
+    let replayed = catalog.create_organization_team(&create_cmd)?;
+    assert!(replayed.replayed);
+    let mut conflicting = create_cmd.clone();
+    conflicting.members[0].persona_skill_id = Some("persona-other".to_owned());
+    assert!(matches!(
+        catalog.create_organization_team(&conflicting),
+        Err(OrganizationError::RequestIdReused)
+    ));
+
+    // Add member with explicit persona override.
+    let add_cmd = AddOrganizationTeamMemberCommand {
+        request_id: Uuid::from_u128(0x9012),
+        organization_id: org,
+        team_id,
+        expected_team_revision: created.team.team().revision(),
+        member: OrganizationTeamMemberInput {
+            profile_id: profile(3)?,
+            role: Some("risk".to_owned()),
+            persona_skill_id: Some("persona-risk-underwriter".to_owned()),
+        },
+        observed_at: at(3_000)?,
+    };
+    let added = catalog.add_organization_team_member(&add_cmd)?;
+    assert_eq!(
+        member_persona(&added.team, 3)?.as_deref(),
+        Some("persona-risk-underwriter")
+    );
+
+    // Remove member and rejoin without persona override -> stale override must be cleared.
+    let p3_part = added
+        .team
+        .members()
+        .iter()
+        .find(|m| {
+            m.profile_id()
+                == Some(
+                    profile(3)
+                        .ok()
+                        .map(AgentProfileId::into_uuid)
+                        .unwrap_or_default(),
+                )
+        })
+        .map(crate::TeamMemberRecord::participation_id)
+        .ok_or("missing member 3")?;
+    let removed =
+        catalog.remove_organization_team_member(&RemoveOrganizationTeamMemberCommand {
+            request_id: Uuid::from_u128(0x9013),
+            organization_id: org,
+            team_id,
+            expected_team_revision: added.team.team().revision(),
+            participation_id: p3_part,
+            observed_at: at(4_000)?,
+        })?;
+    let rejoined = catalog.add_organization_team_member(&AddOrganizationTeamMemberCommand {
+        request_id: Uuid::from_u128(0x9014),
+        organization_id: org,
+        team_id,
+        expected_team_revision: removed.team.team().revision(),
+        member: OrganizationTeamMemberInput {
+            profile_id: profile(3)?,
+            role: Some("general".to_owned()),
+            persona_skill_id: None,
+        },
+        observed_at: at(5_000)?,
+    })?;
+    assert_eq!(member_persona(&rejoined.team, 3)?, None);
+
+    // Retiring team clears sidecar persona rows.
+    let _retired = catalog.retire_organization_team(&RetireOrganizationTeamCommand {
+        request_id: Uuid::from_u128(0x9015),
+        organization_id: org,
+        team_id,
+        expected_team_revision: rejoined.team.team().revision(),
+        observed_at: at(6_000)?,
+    })?;
+    let remaining_personas: i64 = catalog.connection.query_row(
+        "SELECT COUNT(*) FROM ops_org_team_member_personas WHERE organization_id=?1 AND team_id=?2",
+        crate::pg_db::params![org.into_uuid().as_bytes(), team_id.as_bytes()],
+        |row| row.get(0),
+    )?;
+    assert_eq!(remaining_personas, 0);
+    Ok(())
 }

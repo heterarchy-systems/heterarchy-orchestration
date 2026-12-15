@@ -216,6 +216,7 @@ pub struct TeamMemberRecord {
     participation_id: WorkspaceParticipationId,
     profile_id: Option<Uuid>,
     role: Option<String>,
+    persona_skill_id: Option<String>,
     state: TeamMembershipState,
     revision: u64,
     joined_at: TimestampMillis,
@@ -223,6 +224,11 @@ pub struct TeamMemberRecord {
 }
 
 impl TeamMemberRecord {
+    pub(crate) fn with_persona_skill_id(mut self, persona_skill_id: Option<String>) -> Self {
+        self.persona_skill_id = persona_skill_id;
+        self
+    }
+
     #[must_use]
     pub const fn workspace_id(&self) -> WorkspaceId {
         self.workspace_id
@@ -246,6 +252,11 @@ impl TeamMemberRecord {
     #[must_use]
     pub fn role(&self) -> Option<&str> {
         self.role.as_deref()
+    }
+
+    #[must_use]
+    pub fn persona_skill_id(&self) -> Option<&str> {
+        self.persona_skill_id.as_deref()
     }
 
     #[must_use]
@@ -924,6 +935,7 @@ fn resolve_initial_roster(
                 participation_id,
                 profile_id: Some(profile_id),
                 role: Some(input.role.clone()),
+                persona_skill_id: None,
                 state: TeamMembershipState::Joined,
                 revision: 1,
                 joined_at: TimestampMillis::new(observed_at)
@@ -1878,6 +1890,7 @@ pub(crate) fn decode_team_member_row(
         participation_id,
         profile_id,
         role: row.get(8)?,
+        persona_skill_id: None,
         state: TeamMembershipState::decode(&row.get::<_, String>(3)?).map_err(to_sql_error)?,
         revision: decode_revision(row.get(4)?).map_err(to_sql_error)?,
         joined_at: decode_timestamp(row.get(5)?).map_err(to_sql_error)?,
@@ -2199,6 +2212,7 @@ fn decode_request_membership(
                     .flatten(),
                 participation_id,
                 role,
+                persona_skill_id: None,
                 state: TeamMembershipState::decode(&state).map_err(to_sql_error)?,
                 revision: decode_revision(row.get(17)?).map_err(to_sql_error)?,
                 joined_at: decode_timestamp(row.get(18)?).map_err(to_sql_error)?,
@@ -2316,6 +2330,7 @@ fn load_team_create_roster(
             participation_id,
             profile_id: Some(profile_id),
             role: Some(role),
+            persona_skill_id: None,
             state: TeamMembershipState::Joined,
             revision: decode_revision(revision)?,
             joined_at: decode_timestamp(joined_at)?,

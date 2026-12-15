@@ -110,6 +110,8 @@ pub struct AgentProfileCreateRequest {
     pub display_name: String,
     pub preferred_model: Option<String>,
     pub preferred_reasoning: Option<String>,
+    #[serde(default, rename = "personaSkillId")]
+    pub persona_skill_id: Option<String>,
     pub base_capabilities: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_preference: Option<ExecutionPreferenceWire>,
@@ -126,6 +128,8 @@ pub struct AgentProfileResponse {
     pub provider_family: String,
     pub preferred_model: Option<String>,
     pub preferred_reasoning: Option<String>,
+    #[serde(default, rename = "personaSkillId")]
+    pub persona_skill_id: Option<String>,
     pub base_capabilities: Vec<String>,
     pub lifecycle_state: String,
     pub creation_origin: String,
@@ -147,6 +151,7 @@ impl From<AgentProfileSummary> for AgentProfileResponse {
             provider_family: value.provider_family.to_owned(),
             preferred_model: value.preferred_model,
             preferred_reasoning: value.preferred_reasoning,
+            persona_skill_id: value.persona_skill_id,
             base_capabilities: value.base_capabilities,
             lifecycle_state: value.lifecycle_state.to_owned(),
             creation_origin: value.creation_origin.to_owned(),

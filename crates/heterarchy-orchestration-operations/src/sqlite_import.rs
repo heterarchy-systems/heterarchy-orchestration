@@ -35,6 +35,7 @@ const PG_ONLY_OPTIONAL_TABLES: &[&str] = &[
     "ops_org_requests",
     "ops_org_team_settings",
     "ops_org_team_leadership",
+    "ops_org_team_member_personas",
     "ops_org_dag_run_staffing",
     "ops_org_dag_run_staffing_members",
     "ops_org_missions",

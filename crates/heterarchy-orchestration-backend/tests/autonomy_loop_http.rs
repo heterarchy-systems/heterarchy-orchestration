@@ -689,6 +689,7 @@ async fn slice_1_agent_profile_execution_preference_create_get_and_update_over_h
         display_name: "Astra Orchestrator".to_owned(),
         preferred_model: Some("gpt-6-astra".to_owned()),
         preferred_reasoning: Some("high".to_owned()),
+        persona_skill_id: None,
         base_capabilities: vec!["orchestration".to_owned()],
         execution_preference: Some(ExecutionPreferenceWire {
             cli_engine: "codex".to_owned(),
@@ -736,6 +737,7 @@ async fn slice_1_agent_profile_execution_preference_create_get_and_update_over_h
         display_name: "Carbon Verifier".to_owned(),
         preferred_model: Some("gemini-4-carbon-high".to_owned()),
         preferred_reasoning: Some("high".to_owned()),
+        persona_skill_id: None,
         base_capabilities: vec!["orchestration".to_owned(), "review".to_owned()],
         execution_preference: Some(expected_v2.clone()),
     };
@@ -1402,6 +1404,7 @@ async fn slice_5_execution_snapshot_rejects_secret_fields_ssd_worktree_mismatche
             display_name: "Snapshot Worker".to_owned(),
             preferred_model: Some("gpt-6-astra".to_owned()),
             preferred_reasoning: Some("high".to_owned()),
+            persona_skill_id: None,
             base_capabilities: vec!["rust".to_owned()],
             execution_preference: Some(ExecutionPreferenceWire {
                 cli_engine: "codex".to_owned(),
@@ -1642,6 +1645,7 @@ async fn create_purge_fixture_profile<'a>(
             display_name: "Purge Worker".to_owned(),
             preferred_model: Some("gpt-6-astra".to_owned()),
             preferred_reasoning: Some("high".to_owned()),
+            persona_skill_id: None,
             base_capabilities: vec!["rust".to_owned()],
             execution_preference: Some(ExecutionPreferenceWire {
                 cli_engine: "codex".to_owned(),

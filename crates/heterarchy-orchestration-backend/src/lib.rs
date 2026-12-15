@@ -1969,6 +1969,7 @@ async fn agent_profile_create(
             display_name: request.display_name,
             preferred_model: request.preferred_model,
             preferred_reasoning: request.preferred_reasoning,
+            persona_skill_id: request.persona_skill_id,
             base_capabilities: request.base_capabilities,
             created_at_ms,
         },
@@ -2637,6 +2638,7 @@ mod tests {
             display_name: "Profile event".to_owned(),
             preferred_model: None,
             preferred_reasoning: None,
+            persona_skill_id: None,
             base_capabilities: Vec::new(),
             created_at_ms: 1,
         };
@@ -2696,6 +2698,7 @@ mod tests {
             display_name: "Disconnected Profile".to_owned(),
             preferred_model: None,
             preferred_reasoning: None,
+            persona_skill_id: None,
             base_capabilities: Vec::new(),
             created_at_ms: 1,
         };

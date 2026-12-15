@@ -88,6 +88,8 @@ pub struct TeamMemberWire {
     pub profile_id: Option<Uuid>,
     pub display_name: Option<String>,
     pub role: Option<String>,
+    #[serde(default, rename = "personaSkillId")]
+    pub persona_skill_id: Option<String>,
     pub state: String,
     pub revision: u64,
     pub joined_at_ms: i64,

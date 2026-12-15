@@ -279,6 +279,7 @@ fn member_input(
     Ok(OrganizationTeamMemberInput {
         profile_id: profile_id(&member.profile_id)?,
         role: member.role,
+        persona_skill_id: member.persona_skill_id,
     })
 }
 
@@ -445,6 +446,7 @@ async fn add_member(
         member: OrganizationTeamMemberInput {
             profile_id: profile_id(&request.profile_id)?,
             role: request.role,
+            persona_skill_id: request.persona_skill_id,
         },
         observed_at: observed_at()?,
     };

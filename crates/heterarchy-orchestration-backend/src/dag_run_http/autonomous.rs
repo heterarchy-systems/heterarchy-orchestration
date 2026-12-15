@@ -100,6 +100,7 @@ struct ParsedManualSlot {
     model_id: String,
     effect: String,
     objective: String,
+    persona_skill_id: Option<String>,
     allow_subagents: bool,
     write_files: Vec<String>,
     bound_profile_id: Option<AgentProfileId>,
@@ -1045,7 +1046,13 @@ async fn validate_launch_request(
         coordinator_provider = coord_slot.provider;
         coordinator_model_id = coord_slot.model_id;
         coordinator_effect = coord_slot.effect;
-        coordinator_objective_override = Some(coord_slot.objective);
+        let objective = match coord_slot.persona_skill_id.as_deref() {
+            Some(skill_id) => {
+                super::persona_charter::append_persona_charter_by_id(coord_slot.objective, skill_id)
+            }
+            None => coord_slot.objective,
+        };
+        coordinator_objective_override = Some(objective);
     }
 
     let available_providers = detect_available_cli_providers(&resolver);
@@ -1094,6 +1101,7 @@ async fn validate_launch_request(
                     model_id: slot.model_id,
                     effect: slot.effect,
                     objective: slot.objective,
+                    persona_skill_id: None,
                     allow_subagents: false,
                     write_files: Vec::new(),
                     bound_profile_id: slot.bound_profile_id,
@@ -1359,6 +1367,10 @@ fn parse_manual_agent_slots(
             )));
         }
         let effect = normalize_effect(&slot.effect)?;
+        let persona_skill_id = heterarchy_orchestration_sessions::validate_persona_skill_id(
+            slot.persona_skill_id.as_deref(),
+        )
+        .map_err(|_| ApiError::Runtime(RuntimeError::InvalidInput))?;
         if slot.write_files.len() > MAX_SLOT_WRITE_FILES {
             return Ok(Err(DagRunReply::DomainRejected(
                 StatusCode::CONFLICT,
@@ -1414,6 +1426,7 @@ fn parse_manual_agent_slots(
                 model_id,
                 effect,
                 objective,
+                persona_skill_id,
                 allow_subagents: slot.allow_subagents,
                 write_files: Vec::new(),
                 bound_profile_id: None,
@@ -1476,6 +1489,7 @@ fn parse_manual_agent_slots(
             model_id,
             effect,
             objective,
+            persona_skill_id,
             allow_subagents: slot.allow_subagents && role_kind != DagRunRoleKind::Synthesizer,
             write_files,
             bound_profile_id: None,
@@ -1879,6 +1893,13 @@ async fn bootstrap_launch_roster_and_events(
             identity,
             added_at_ms: now_ms,
         });
+        let objective = match slot.persona_skill_id.as_deref() {
+            Some(skill_id) => super::persona_charter::append_persona_charter_by_id(
+                slot.objective.clone(),
+                skill_id,
+            ),
+            None => slot.objective.clone(),
+        };
         driver_members.push(DriverMemberSlot {
             member_id: *member_id,
             roster_name: slot.roster_name.clone(),
@@ -1887,7 +1908,7 @@ async fn bootstrap_launch_roster_and_events(
             provider: member_provider,
             model_id: member_model_id,
             effect: member_effect,
-            objective: slot.objective.clone(),
+            objective,
             allow_subagents: slot.allow_subagents,
             write_files: slot.write_files.clone(),
         });
@@ -1962,10 +1983,13 @@ fn build_initial_event_bodies(
     };
 
     let prompt_body = if validated.substrate_mode.is_auto_staffed() {
-        append_autonomous_dag_coordinator_brief(
+        let base = append_autonomous_dag_coordinator_brief(
             &prompt_with_prior,
             usize::try_from(validated.max_members).unwrap_or(12),
-        )
+        );
+        let available_personas =
+            super::persona_charter::discover_default_installed_persona_skills();
+        super::persona_charter::append_available_persona_skills_catalog(base, &available_personas)
     } else if let Some(coord_obj) = validated.coordinator_objective_override.as_deref() {
         let max_prompt = MAX_EVENT_TOTAL_BYTES.saturating_sub(coord_obj.len().saturating_add(512));
         format!(

@@ -476,22 +476,34 @@ impl DagRunDriverContext {
             })
             .await?;
         match add_result {
-            Ok(member) => Ok(Some(DriverMemberSlot {
-                member_id: member.member_id(),
-                roster_name: member.roster_name().to_owned(),
-                role: member.role_kind(),
-                profile_id: resolved.profile_id,
-                provider: resolved.provider,
-                model_id: resolved.model_id.clone(),
-                effect: resolved.effect.clone(),
-                objective: spec.brief.clone(),
-                allow_subagents: spec.allow_subagents,
-                write_files: if member.role_kind().may_write_workspace() {
+            Ok(member) => {
+                let write_files = if member.role_kind().may_write_workspace() {
                     extract_owned_files_from_brief(&spec.brief)
                 } else {
                     Vec::new()
-                },
-            })),
+                };
+                let objective = match spec.persona_skill_id.as_deref() {
+                    Some(skill_id) => {
+                        crate::dag_run_http::persona_charter::append_persona_charter_by_id(
+                            spec.brief.clone(),
+                            skill_id,
+                        )
+                    }
+                    None => spec.brief.clone(),
+                };
+                Ok(Some(DriverMemberSlot {
+                    member_id: member.member_id(),
+                    roster_name: member.roster_name().to_owned(),
+                    role: member.role_kind(),
+                    profile_id: resolved.profile_id,
+                    provider: resolved.provider,
+                    model_id: resolved.model_id.clone(),
+                    effect: resolved.effect.clone(),
+                    objective,
+                    allow_subagents: spec.allow_subagents,
+                    write_files,
+                }))
+            }
             Err(err) => {
                 warn!(
                     dag_run_id = %self.dag_run_id,

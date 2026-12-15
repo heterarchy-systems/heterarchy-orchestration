@@ -561,6 +561,7 @@ pub(crate) struct ExecutionPreferenceFlagBuilder {
     pub(crate) cli_engine: Option<String>,
     pub(crate) preferred_model: Option<String>,
     pub(crate) preferred_reasoning: Option<String>,
+    pub(crate) persona_skill_id: Option<String>,
     pub(crate) capabilities: Vec<String>,
     pub(crate) role_prompt_digest_hex: Option<String>,
 }
@@ -570,6 +571,7 @@ pub(crate) struct ExecutionPreferenceFlagBuilder {
 pub(crate) struct ResolvedProfileFields {
     pub(crate) preferred_model: Option<String>,
     pub(crate) preferred_reasoning: Option<String>,
+    pub(crate) persona_skill_id: Option<String>,
     pub(crate) base_capabilities: Vec<String>,
     pub(crate) execution_preference: Option<ExecutionPreferenceWire>,
 }
@@ -604,6 +606,13 @@ impl ExecutionPreferenceFlagBuilder {
                 )?;
                 Ok(true)
             }
+            "--persona-skill-id" => {
+                set_once(
+                    &mut self.persona_skill_id,
+                    next_utf8_value(arguments, index)?.to_owned(),
+                )?;
+                Ok(true)
+            }
             "--capability" | "--base-capability" => {
                 self.capabilities
                     .push(next_utf8_value(arguments, index)?.to_owned());
@@ -622,6 +631,7 @@ impl ExecutionPreferenceFlagBuilder {
         self.cli_engine.is_some()
             || self.preferred_model.is_some()
             || self.preferred_reasoning.is_some()
+            || self.persona_skill_id.is_some()
             || !self.capabilities.is_empty()
             || self.role_prompt_digest_hex.is_some()
     }
@@ -641,6 +651,7 @@ impl ExecutionPreferenceFlagBuilder {
             Ok(ResolvedProfileFields {
                 preferred_model: Some(model),
                 preferred_reasoning: self.preferred_reasoning,
+                persona_skill_id: self.persona_skill_id,
                 base_capabilities: self.capabilities,
                 execution_preference: Some(pref),
             })
@@ -651,6 +662,7 @@ impl ExecutionPreferenceFlagBuilder {
             Ok(ResolvedProfileFields {
                 preferred_model: self.preferred_model,
                 preferred_reasoning: self.preferred_reasoning,
+                persona_skill_id: self.persona_skill_id,
                 base_capabilities: self.capabilities,
                 execution_preference: None,
             })

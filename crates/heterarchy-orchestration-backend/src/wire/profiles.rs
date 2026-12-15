@@ -13,6 +13,8 @@ pub struct ProfileUpdateRequest {
     pub display_name: String,
     pub preferred_model: Option<String>,
     pub preferred_reasoning: Option<String>,
+    #[serde(default, rename = "personaSkillId")]
+    pub persona_skill_id: Option<String>,
     pub base_capabilities: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_preference: Option<super::autonomy_loop::ExecutionPreferenceWire>,

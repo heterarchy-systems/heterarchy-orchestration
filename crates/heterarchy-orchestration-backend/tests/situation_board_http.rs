@@ -324,6 +324,7 @@ fn create_team(
             .map(|profile_id| OrganizationTeamMemberInput {
                 profile_id,
                 role: None,
+                persona_skill_id: None,
             })
             .collect(),
         observed_at: ts(at_ms)?,

@@ -570,6 +570,7 @@ mod tests {
             profile_id: Some(Uuid::from_u128(7)),
             display_name: Some("Member".to_owned()),
             role: Some("reviewer".to_owned()),
+            persona_skill_id: None,
             state: "joined".to_owned(),
             revision: 2,
             joined_at_ms: 9,

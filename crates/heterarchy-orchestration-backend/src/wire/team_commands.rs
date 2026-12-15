@@ -308,6 +308,7 @@ mod tests {
                     profile_id: None,
                     display_name: None,
                     role: Some("reviewer".to_owned()),
+                    persona_skill_id: None,
                     state: "joined".to_owned(),
                     revision: 1,
                     joined_at_ms: 10,

@@ -34,8 +34,9 @@ pub use profile_catalog::{
     AgentProfileLifecycleState, AgentProfileLogicalSessionLink,
     AgentProfileLogicalSessionLinkOutcome, AgentProfileOperationalState,
     AgentProfileProviderFamily, AgentProfileRevision, CliEngine, CreateAgentProfile,
-    ExecutionPreference, ProfileConfiguration, ProfileMutation, ProfileMutationCommand,
-    ProfileMutationKind, ProfileMutationReceipt, RolePromptDigest, is_retired_model_id,
+    ExecutionPreference, MAX_PERSONA_SKILL_ID_BYTES, ProfileConfiguration, ProfileMutation,
+    ProfileMutationCommand, ProfileMutationKind, ProfileMutationReceipt, RolePromptDigest,
+    is_retired_model_id, is_valid_persona_skill_id, validate_persona_skill_id,
 };
 pub use profile_catalog::{
     AgentProfileLogicalSessionHistory, MAX_AGENT_PROFILE_LOGICAL_SESSION_LINKS,

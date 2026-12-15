@@ -623,6 +623,7 @@ fn create_test_profile(
             display_name: display_name.to_owned(),
             preferred_model: Some(model_id.to_owned()),
             preferred_reasoning: Some("high".to_owned()),
+            persona_skill_id: None,
             base_capabilities: vec!["code".to_owned()],
             created_at_ms: 1_000,
         },

@@ -603,6 +603,7 @@ async fn create_live_profile(
             display_name: format!("Profile {stable_name}"),
             preferred_model: Some(model_id.to_owned()),
             preferred_reasoning: Some("high".to_owned()),
+            persona_skill_id: None,
             base_capabilities: vec!["rust".to_owned()],
             execution_preference: Some(ExecutionPreferenceWire {
                 cli_engine: "codex".to_owned(),
@@ -2050,6 +2051,7 @@ mod live_east_west_bridge_e2e {
             display_name: "E2E4 Bridge Worker".to_owned(),
             preferred_model: Some("gpt-6-astra".to_owned()),
             preferred_reasoning: Some("high".to_owned()),
+            persona_skill_id: None,
             base_capabilities: vec!["rust".to_owned()],
             execution_preference: Some(ExecutionPreferenceWire {
                 cli_engine: "codex".to_owned(),

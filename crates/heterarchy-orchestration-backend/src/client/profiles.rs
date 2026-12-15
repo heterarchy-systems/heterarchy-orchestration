@@ -316,6 +316,7 @@ fn profile_configuration(
         request.preferred_reasoning.clone(),
         request.base_capabilities.clone(),
     )
+    .and_then(|config| config.with_persona_skill_id(request.persona_skill_id.clone()))
     .map(|config| config.with_execution_preference(execution_preference))
     .map_err(|_| ClientError::InvalidRequest)
 }
@@ -375,6 +376,7 @@ fn valid_update_response(
         && response.profile.display_name == configuration.display_name()
         && response.profile.preferred_model.as_deref() == configuration.preferred_model()
         && response.profile.preferred_reasoning.as_deref() == configuration.preferred_reasoning()
+        && response.profile.persona_skill_id.as_deref() == configuration.persona_skill_id()
         && response.profile.base_capabilities == configuration.capabilities()
         && response.profile.execution_preference.as_ref()
             == configuration
@@ -453,6 +455,7 @@ mod tests {
             provider_family: "chatgpt".to_owned(),
             preferred_model: Some("gpt-6-luna".to_owned()),
             preferred_reasoning: Some("max".to_owned()),
+            persona_skill_id: None,
             base_capabilities: vec!["backend".to_owned(), "rust".to_owned()],
             lifecycle_state: lifecycle_state.to_owned(),
             creation_origin: "user_manual".to_owned(),
@@ -632,6 +635,7 @@ mod tests {
             display_name: "Display".to_owned(),
             preferred_model: Some("gpt-6-luna".to_owned()),
             preferred_reasoning: Some("max".to_owned()),
+            persona_skill_id: None,
             base_capabilities: vec!["backend".to_owned(), "rust".to_owned()],
             execution_preference: None,
         };
@@ -685,6 +689,7 @@ mod tests {
             display_name: "Display".to_owned(),
             preferred_model: Some("gpt-6-luna".to_owned()),
             preferred_reasoning: Some("max".to_owned()),
+            persona_skill_id: None,
             base_capabilities: vec!["backend".to_owned(), "rust".to_owned()],
             execution_preference: None,
         };

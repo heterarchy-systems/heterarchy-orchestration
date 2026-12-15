@@ -324,6 +324,7 @@ fn create_active_profile(
             display_name: format!("Agent {name}"),
             preferred_model: Some(model.to_owned()),
             preferred_reasoning: Some("high".to_owned()),
+            persona_skill_id: None,
             base_capabilities: vec!["rust".to_owned()],
             created_at_ms: 10,
         },

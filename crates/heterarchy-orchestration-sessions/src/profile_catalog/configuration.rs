@@ -4,7 +4,7 @@ use uuid::Uuid;
 use super::{
     AgentProfile, AgentProfileError, AgentProfileId, AgentProfileRevision, ExecutionPreference,
     MAX_CAPABILITIES, MAX_CAPABILITY_BYTES, MAX_PROFILE_NAME_BYTES, MAX_PROVIDER_PREFERENCE_BYTES,
-    is_retired_model_id, validate_optional_text, validate_text,
+    is_retired_model_id, normalize_owned_persona_skill_id, validate_optional_text, validate_text,
 };
 
 /// Validated mutable metadata for one global Agent Profile.
@@ -13,6 +13,7 @@ pub struct ProfileConfiguration {
     display_name: String,
     preferred_model: Option<String>,
     preferred_reasoning: Option<String>,
+    persona_skill_id: Option<String>,
     capabilities: Vec<String>,
     execution_preference: Option<Box<ExecutionPreference>>,
 }
@@ -61,6 +62,7 @@ impl ProfileConfiguration {
             display_name,
             preferred_model,
             preferred_reasoning,
+            persona_skill_id: None,
             capabilities,
             execution_preference: None,
         })
@@ -77,6 +79,19 @@ impl ProfileConfiguration {
         self
     }
 
+    /// Attach or clear the bound Mission Persona skill ID on this
+    /// configuration.
+    ///
+    /// # Errors
+    /// Rejects non-empty skill IDs that violate `^[a-z0-9][a-z0-9-]{0,63}$`.
+    pub fn with_persona_skill_id(
+        mut self,
+        persona_skill_id: Option<String>,
+    ) -> Result<Self, AgentProfileError> {
+        self.persona_skill_id = normalize_owned_persona_skill_id(persona_skill_id)?;
+        Ok(self)
+    }
+
     #[must_use]
     pub fn display_name(&self) -> &str {
         &self.display_name
@@ -90,6 +105,11 @@ impl ProfileConfiguration {
     #[must_use]
     pub fn preferred_reasoning(&self) -> Option<&str> {
         self.preferred_reasoning.as_deref()
+    }
+
+    #[must_use]
+    pub fn persona_skill_id(&self) -> Option<&str> {
+        self.persona_skill_id.as_deref()
     }
 
     #[must_use]
@@ -259,6 +279,11 @@ impl ProfileMutationReceipt {
     #[must_use]
     pub fn profile(&self) -> &AgentProfile {
         &self.profile
+    }
+
+    #[must_use]
+    pub fn persona_skill_id(&self) -> Option<&str> {
+        self.profile.persona_skill_id()
     }
 
     #[must_use]

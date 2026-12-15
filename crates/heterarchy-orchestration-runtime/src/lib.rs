@@ -208,6 +208,7 @@ pub struct AgentProfileCreateCommand {
     pub display_name: String,
     pub preferred_model: Option<String>,
     pub preferred_reasoning: Option<String>,
+    pub persona_skill_id: Option<String>,
     pub base_capabilities: Vec<String>,
     pub created_at_ms: i64,
 }
@@ -227,6 +228,7 @@ pub struct AgentProfileSummary {
     pub provider_family: &'static str,
     pub preferred_model: Option<String>,
     pub preferred_reasoning: Option<String>,
+    pub persona_skill_id: Option<String>,
     pub base_capabilities: Vec<String>,
     pub execution_preference: Option<ExecutionPreferenceSummary>,
     pub lifecycle_state: &'static str,
@@ -799,6 +801,7 @@ fn agent_profile_summary(profile: &AgentProfile) -> AgentProfileSummary {
         },
         preferred_model: profile.preferred_model().map(str::to_owned),
         preferred_reasoning: profile.preferred_reasoning().map(str::to_owned),
+        persona_skill_id: profile.persona_skill_id().map(str::to_owned),
         base_capabilities: profile.base_capabilities().to_vec(),
         execution_preference: profile
             .execution_preference()

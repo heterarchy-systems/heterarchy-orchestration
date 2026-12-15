@@ -40,6 +40,7 @@ pub struct TeamDagRunMemberCandidate {
     pub profile_id: Option<AgentProfileId>,
     pub profile_name: Option<String>,
     pub team_role: Option<String>,
+    pub persona_skill_id: Option<String>,
     pub execution_preference: Option<ExecutionPreference>,
     pub preferred_model: Option<String>,
     pub base_capabilities: Vec<String>,
@@ -68,6 +69,7 @@ pub enum TeamDagRunStaffingSnapshot {
 
 pub(crate) struct HydratedStaffingProfile {
     display_name: String,
+    persona_skill_id: Option<String>,
     execution_preference: Option<ExecutionPreference>,
     preferred_model: Option<String>,
     base_capabilities: Vec<String>,
@@ -78,6 +80,7 @@ pub(crate) struct RawTeamStaffingCandidate {
     pub(crate) participant_id: Uuid,
     pub(crate) profile_id: Option<AgentProfileId>,
     pub(crate) team_role: Option<String>,
+    pub(crate) persona_skill_id: Option<String>,
 }
 
 fn split_dag_run_result<T>(
@@ -831,6 +834,7 @@ impl OrchestrationRuntime {
                     profile_id,
                     HydratedStaffingProfile {
                         display_name: profile.display_name().to_owned(),
+                        persona_skill_id: profile.persona_skill_id().map(str::to_owned),
                         execution_preference: profile.execution_preference().cloned(),
                         preferred_model: profile.preferred_model().map(str::to_owned),
                         base_capabilities: profile.base_capabilities().to_vec(),
@@ -874,6 +878,7 @@ fn collect_raw_team_staffing(
 
     let leader_meta = by_participant.get(&leader_participant_id).copied();
     let mut leader_team_role = None;
+    let mut leader_persona_skill_id = None;
     let mut active_members = Vec::new();
     let mut team_participant_ids = BTreeSet::new();
     team_participant_ids.insert(leader_participant_id);
@@ -889,6 +894,7 @@ fn collect_raw_team_staffing(
         };
         if participant_id == leader_participant_id {
             leader_team_role = member.role().map(str::to_owned);
+            leader_persona_skill_id = member.persona_skill_id().map(str::to_owned);
             continue;
         }
         if team_participant_ids.insert(participant_id) {
@@ -897,6 +903,7 @@ fn collect_raw_team_staffing(
                 participant_id,
                 profile_id: Some(profile_id),
                 team_role: member.role().map(str::to_owned),
+                persona_skill_id: member.persona_skill_id().map(str::to_owned),
             });
         }
     }
@@ -906,6 +913,7 @@ fn collect_raw_team_staffing(
         participant_id: leader_participant_id,
         profile_id: leader_meta.map(|(_, prof)| prof),
         team_role: leader_team_role,
+        persona_skill_id: leader_persona_skill_id,
     };
 
     let mut external_participants = Vec::new();
@@ -921,6 +929,7 @@ fn collect_raw_team_staffing(
                 participant_id,
                 profile_id: Some(snap.profile_id()),
                 team_role: None,
+                persona_skill_id: None,
             });
         }
     }
@@ -946,6 +955,9 @@ pub(crate) fn hydrate_staffing_candidate(
         profile_id: raw.profile_id,
         profile_name: profile_info.map(|info| info.display_name.clone()),
         team_role: raw.team_role,
+        persona_skill_id: raw
+            .persona_skill_id
+            .or_else(|| profile_info.and_then(|info| info.persona_skill_id.clone())),
         execution_preference: profile_info.and_then(|info| info.execution_preference.clone()),
         preferred_model: profile_info.and_then(|info| info.preferred_model.clone()),
         base_capabilities: profile_info

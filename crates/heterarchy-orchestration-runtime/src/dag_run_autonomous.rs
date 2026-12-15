@@ -249,6 +249,71 @@ mod tests {
     }
 
     #[test]
+    fn dag_recruit_parses_optional_persona_skill_id_and_fails_closed_on_invalid() {
+        let brief = append_autonomous_dag_coordinator_brief("Run analysis", 4);
+        assert!(brief.contains("personaSkillId"));
+
+        let available = BTreeSet::from([CliEngine::Codex, CliEngine::Agy]);
+        let plan = plan_autonomous_recruitment(&PlanAutonomousRecruitmentParams {
+            coordinator_response: r#"Plan summary.
+```dag-recruit
+{
+  "members": [
+    {
+      "rosterName": "worker-1",
+      "role": "worker",
+      "model": "gpt-6-luna",
+      "effect": "high",
+      "personaSkillId": "persona-macro-economist",
+      "allowSubagents": false,
+      "brief": "OWNED_FILES: src/macro.rs\nOUT_OF_SCOPE: src/risk.rs\nAnalyze macro regime."
+    },
+    {
+      "rosterName": "worker-2",
+      "role": "worker",
+      "model": "gemini-4-neon",
+      "effect": "high",
+      "persona_skill_id": "persona-strategy-architect",
+      "allowSubagents": false,
+      "brief": "OWNED_FILES: src/strategy.rs\nOUT_OF_SCOPE: src/macro.rs\nDraft strategy."
+    },
+    {
+      "rosterName": "verifier-1",
+      "role": "verifier",
+      "model": "gpt-6.1-sol",
+      "effect": "xhigh",
+      "personaSkillId": "../etc/passwd",
+      "allowSubagents": false,
+      "brief": "Verify outputs fail-closed."
+    }
+  ]
+}
+```"#,
+            original_prompt: "Run macro and strategy review",
+            max_members: 5,
+            excluded_models: &[],
+            coordinator_model_id: "gpt-6.2-astra",
+            coordinator_provider: CliEngine::Codex,
+            coordinator_effect: "high",
+            available_providers: &available,
+            existing_roster_names: &["coordinator".to_owned()],
+            allow_fallback: false,
+            task_lane: None,
+        });
+        assert_eq!(plan.members.len(), 3);
+        assert_eq!(
+            plan.members[0].persona_skill_id.as_deref(),
+            Some("persona-macro-economist")
+        );
+        assert_eq!(
+            plan.members[1].persona_skill_id.as_deref(),
+            Some("persona-strategy-architect")
+        );
+        // Untrusted invalid path-traversal skill ID fails closed to None.
+        assert_eq!(plan.members[2].persona_skill_id, None);
+    }
+
+    #[test]
     fn event_chunking_preserves_utf8_boundaries_and_places_wakeup_on_final_chunk()
     -> Result<(), EventChunkError> {
         let body = "가나다라마바사아자차카타파하\n".repeat(1_200);

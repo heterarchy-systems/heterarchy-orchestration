@@ -92,12 +92,14 @@ fn raw_candidate(
     participation_id: WorkspaceParticipationId,
     profile_id: AgentProfileId,
     team_role: Option<String>,
+    persona_skill_id: Option<String>,
 ) -> RawTeamStaffingCandidate {
     RawTeamStaffingCandidate {
         participation_id: Some(participation_id.into_uuid()),
         participant_id: run_participant_id(request_id, participation_id),
         profile_id: Some(profile_id),
         team_role,
+        persona_skill_id,
     }
 }
 
@@ -109,6 +111,16 @@ fn member_role(
         .iter()
         .find(|member| member.participation_id() == participation_id)
         .and_then(|member| member.role().map(str::to_owned))
+}
+
+fn member_persona_skill_id(
+    members: &[TeamMemberRecord],
+    participation_id: WorkspaceParticipationId,
+) -> Option<String> {
+    members
+        .iter()
+        .find(|member| member.participation_id() == participation_id)
+        .and_then(|member| member.persona_skill_id().map(str::to_owned))
 }
 
 impl OrchestrationRuntime {
@@ -256,6 +268,7 @@ fn staff_team(
         coordinator_participation_id,
         coordinator_profile_id,
         member_role(team.members(), coordinator_participation_id),
+        member_persona_skill_id(team.members(), coordinator_participation_id),
     );
     let mut roster = vec![OrganizationStaffingMember {
         participation_id: coordinator_participation_id,
@@ -279,6 +292,7 @@ fn staff_team(
             participation_id,
             profile_id,
             member.role().map(str::to_owned),
+            member.persona_skill_id().map(str::to_owned),
         );
         roster.push(OrganizationStaffingMember {
             participation_id,

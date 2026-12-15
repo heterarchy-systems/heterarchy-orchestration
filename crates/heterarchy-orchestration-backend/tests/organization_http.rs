@@ -1284,3 +1284,225 @@ async fn organization_staffed_launch_roster_is_exactly_the_team() -> TestResult 
 
     host.shutdown().await
 }
+
+#[allow(clippy::too_many_lines)]
+#[tokio::test]
+async fn organization_team_member_persona_override_and_profile_fallback_over_http() -> TestResult {
+    let host = TestHost::start("org-persona-wire", ORG_DAG_MOCK_CLI_PY).await?;
+
+    // Create 3 profiles over HTTP: one orchestrator (no persona), two members with default personas.
+    let (status, orch_body) = post(
+        &host,
+        "/internal/v1/agent-profiles",
+        &json!({
+            "requestId": Uuid::now_v7(),
+            "stableName": "org-persona-orch",
+            "displayName": "Org Persona Orchestrator",
+            "preferredModel": MODEL,
+            "preferredReasoning": "high",
+            "baseCapabilities": ["orchestration"]
+        }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "unexpected body: {orch_body}");
+    assert_eq!(
+        orch_body["profile"].get("personaSkillId"),
+        Some(&Value::Null),
+        "personaSkillId must always be serialized (null when unset)"
+    );
+    let orchestrator: Uuid = orch_body["profile"]["profileId"]
+        .as_str()
+        .ok_or("missing orchestrator profileId")?
+        .parse()?;
+
+    let (status, bad_profile_body) = post(
+        &host,
+        "/internal/v1/agent-profiles",
+        &json!({
+            "requestId": Uuid::now_v7(),
+            "stableName": "bad-persona",
+            "displayName": "Bad Persona",
+            "preferredModel": MODEL,
+            "preferredReasoning": "high",
+            "personaSkillId": "../escape",
+            "baseCapabilities": []
+        }),
+    )
+    .await?;
+    assert!(
+        matches!(
+            status,
+            StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
+        ),
+        "expected 400/422 for invalid profile personaSkillId, got {status}: {bad_profile_body}"
+    );
+
+    let (status, p1_body) = post(
+        &host,
+        "/internal/v1/agent-profiles",
+        &json!({
+            "requestId": Uuid::now_v7(),
+            "stableName": "org-persona-p1",
+            "displayName": "Member One",
+            "preferredModel": MODEL,
+            "preferredReasoning": "high",
+            "personaSkillId": "persona-profile-default",
+            "baseCapabilities": ["code"]
+        }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "unexpected body: {p1_body}");
+    assert_eq!(
+        p1_body["profile"]["personaSkillId"],
+        json!("persona-profile-default")
+    );
+    let p1: Uuid = p1_body["profile"]["profileId"]
+        .as_str()
+        .ok_or("missing p1 profileId")?
+        .parse()?;
+
+    let (status, p2_body) = post(
+        &host,
+        "/internal/v1/agent-profiles",
+        &json!({
+            "requestId": Uuid::now_v7(),
+            "stableName": "org-persona-p2",
+            "displayName": "Member Two",
+            "preferredModel": MODEL,
+            "preferredReasoning": "high",
+            "personaSkillId": "persona-profile-secondary",
+            "baseCapabilities": ["code"]
+        }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "unexpected body: {p2_body}");
+    let p2: Uuid = p2_body["profile"]["profileId"]
+        .as_str()
+        .ok_or("missing p2 profileId")?
+        .parse()?;
+
+    // Update profile 1 configuration via PUT and verify personaSkillId updates cleanly.
+    let (status, updated_p1) = send_json_request(
+        host.address,
+        "PUT",
+        &format!("/internal/v1/agent-profiles/{p1}/configuration"),
+        &host.bearer,
+        Some(&json!({
+            "requestId": Uuid::now_v7(),
+            "expectedRevision": 1,
+            "displayName": "Member One Updated",
+            "preferredModel": MODEL,
+            "preferredReasoning": "high",
+            "personaSkillId": "persona-profile-updated",
+            "baseCapabilities": ["code"]
+        })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "unexpected body: {updated_p1}");
+    assert_eq!(
+        updated_p1["profile"]["personaSkillId"],
+        json!("persona-profile-updated")
+    );
+
+    let organization_id = Uuid::now_v7();
+    let workspace_id = create_organization(&host, organization_id, orchestrator).await?;
+    let team_id = Uuid::now_v7();
+    let teams_path = format!("/internal/v1/organizations/{organization_id}/teams/create");
+
+    // Member 1 inherits profile persona; Member 2 overrides it at the team level.
+    let (status, team_body) = post(
+        &host,
+        &teams_path,
+        &json!({
+            "requestId": Uuid::now_v7(),
+            "teamId": team_id,
+            "name": "Persona Squad",
+            "purpose": "Verify override vs fallback",
+            "maxMembers": 4,
+            "members": [
+                { "profileId": p1, "role": "Order API Developer" },
+                { "profileId": p2, "role": "Microservice Architect", "personaSkillId": "persona-team-override" }
+            ]
+        }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "unexpected body: {team_body}");
+    let members = team_body["team"]["members"]
+        .as_array()
+        .ok_or("missing team members")?;
+    let m1 = members
+        .iter()
+        .find(|m| m["profileId"] == json!(p1))
+        .ok_or("missing m1")?;
+    let m2 = members
+        .iter()
+        .find(|m| m["profileId"] == json!(p2))
+        .ok_or("missing m2")?;
+    assert_eq!(m1["personaSkillId"], json!("persona-profile-updated"));
+    assert_eq!(m2["personaSkillId"], json!("persona-team-override"));
+
+    // Verify staffing snapshot threads override.or(profile) onto TeamDagRunMemberCandidate.
+    let OrganizationTeamDagRunStaffingSnapshot::Ready(staffing) =
+        host.runtime.resolve_organization_team_dag_run_staffing(
+            OrganizationId::from_uuid(organization_id)?,
+            WorkspaceId::from_uuid(workspace_id),
+            team_id,
+            Uuid::now_v7(),
+        )?
+    else {
+        return Err("expected Ready organization staffing snapshot".into());
+    };
+    let c1 = staffing
+        .context
+        .active_members
+        .iter()
+        .find(|c| {
+            c.profile_id
+                .map(heterarchy_orchestration_sessions::AgentProfileId::into_uuid)
+                == Some(p1)
+        })
+        .ok_or("missing candidate 1")?;
+    let c2 = staffing
+        .context
+        .active_members
+        .iter()
+        .find(|c| {
+            c.profile_id
+                .map(heterarchy_orchestration_sessions::AgentProfileId::into_uuid)
+                == Some(p2)
+        })
+        .ok_or("missing candidate 2")?;
+    assert_eq!(
+        c1.persona_skill_id.as_deref(),
+        Some("persona-profile-updated")
+    );
+    assert_eq!(
+        c2.persona_skill_id.as_deref(),
+        Some("persona-team-override")
+    );
+
+    // Reject malformed personaSkillId on add_member with 422 INVALID_INPUT.
+    let extra = create_test_profile(&host.runtime, "extra-p", "Extra", CliEngine::Agy, MODEL)?;
+    let add_path =
+        format!("/internal/v1/organizations/{organization_id}/teams/{team_id}/members/add");
+    let (status, err_body) = post(
+        &host,
+        &add_path,
+        &json!({
+            "requestId": Uuid::now_v7(),
+            "expectedTeamRevision": 1,
+            "profileId": extra,
+            "role": "reviewer",
+            "personaSkillId": "UpperCase/Bad"
+        }),
+    )
+    .await?;
+    assert_rejected(
+        status,
+        &err_body,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "INVALID_INPUT",
+    );
+
+    host.shutdown().await
+}

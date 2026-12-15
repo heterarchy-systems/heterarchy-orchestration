@@ -295,6 +295,7 @@ mod tests {
                 display_name: "Projection Agent".to_owned(),
                 preferred_model: Some("gpt-6-luna".to_owned()),
                 preferred_reasoning: Some("max".to_owned()),
+                persona_skill_id: None,
                 base_capabilities: vec!["backend".to_owned(), "rust".to_owned()],
                 created_at_ms: 1,
             })?
@@ -388,6 +389,7 @@ mod tests {
                 display_name: "Agent B".to_owned(),
                 preferred_model: Some("gpt-6-luna".to_owned()),
                 preferred_reasoning: None,
+                persona_skill_id: None,
                 base_capabilities: vec!["rust".to_owned()],
                 created_at_ms: 1,
             })?
@@ -399,6 +401,7 @@ mod tests {
                 display_name: "Agent A".to_owned(),
                 preferred_model: None,
                 preferred_reasoning: Some("high".to_owned()),
+                persona_skill_id: None,
                 base_capabilities: vec!["docs".to_owned(), "audit".to_owned()],
                 created_at_ms: 2,
             })?

@@ -149,6 +149,10 @@ impl OrchestrationHttpClient {
         request: &AgentProfileCreateRequest,
     ) -> Result<AgentProfileCreateResponse, ClientError> {
         let nonce = canonical_identity(&request.request_id)?;
+        heterarchy_orchestration_sessions::validate_persona_skill_id(
+            request.persona_skill_id.as_deref(),
+        )
+        .map_err(|_| ClientError::InvalidRequest)?;
         if let Some(pref) = &request.execution_preference {
             pref.to_execution_preference()
                 .map_err(|_| ClientError::InvalidRequest)?;

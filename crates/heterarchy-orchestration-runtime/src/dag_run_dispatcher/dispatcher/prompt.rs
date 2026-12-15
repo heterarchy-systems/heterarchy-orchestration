@@ -537,6 +537,7 @@ fn append_direct_turn_coordinator_policy(
                    \"role\": \"worker\",\n\
                    \"model\": \"gemini-4-neon\",\n\
                    \"effect\": \"high\",\n\
+                   \"personaSkillId\": null,\n\
                    \"allowSubagents\": false,\n\
                    \"brief\": \"OWNED_FILES: <disjoint paths for worker-1 only>\\nOUT_OF_SCOPE: <paths/slices owned by worker-2>\\n<self-contained implementation instructions and scoped minimal verification gates for worker-1 only>\"\n\
                  }},\n\
@@ -599,7 +600,7 @@ fn append_direct_turn_coordinator_policy(
     if remaining_slots > 0 {
         let _ = writeln!(
             prompt,
-            "- Optional specialist recruitment: if `remaining_recruit_slots={remaining_slots}` and a new specialist is genuinely needed for follow-up work, you may append a fenced ```dag-recruit JSON block (`members[].{{rosterName, role, model, effect, allowSubagents, brief}}`) selecting strictly from the Allowed Model Catalog below; otherwise do NOT emit a recruitment block."
+            "- Optional specialist recruitment: if `remaining_recruit_slots={remaining_slots}` and a new specialist is genuinely needed for follow-up work, you may append a fenced ```dag-recruit JSON block (`members[].{{rosterName, role, model, effect, personaSkillId, allowSubagents, brief}}`) selecting strictly from the Allowed Model Catalog below; otherwise do NOT emit a recruitment block."
         );
         append_allowed_model_catalog(prompt, catalog, &policy.excluded_models);
     } else {

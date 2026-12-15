@@ -51,6 +51,7 @@ pub(super) const AGENT_PROFILES_TABLE_SQL: &str = StaticSql::ddl(
     provider_family BIGINT NOT NULL CHECK(provider_family IN (0, 1)),
     preferred_model TEXT CHECK(preferred_model IS NULL OR octet_length(preferred_model) BETWEEN 1 AND 128),
     preferred_reasoning TEXT CHECK(preferred_reasoning IS NULL OR octet_length(preferred_reasoning) BETWEEN 1 AND 128),
+    persona_skill_id TEXT CHECK(persona_skill_id IS NULL OR octet_length(persona_skill_id) BETWEEN 1 AND 64),
     lifecycle_state BIGINT NOT NULL CHECK(lifecycle_state IN (1, 2, 3)),
     creation_origin BIGINT NOT NULL CHECK(creation_origin IN (1, 2, 3, 4)),
     created_at_ms BIGINT NOT NULL CHECK(created_at_ms >= 0),
@@ -96,6 +97,7 @@ pub(super) const AGENT_PROFILE_MUTATION_RECEIPTS_TABLE_SQL: &str = StaticSql::dd
     provider_family BIGINT NOT NULL CHECK(provider_family IN (0, 1)),
     preferred_model TEXT CHECK(preferred_model IS NULL OR octet_length(preferred_model) BETWEEN 1 AND 128),
     preferred_reasoning TEXT CHECK(preferred_reasoning IS NULL OR octet_length(preferred_reasoning) BETWEEN 1 AND 128),
+    persona_skill_id TEXT CHECK(persona_skill_id IS NULL OR octet_length(persona_skill_id) BETWEEN 1 AND 64),
     lifecycle_state BIGINT NOT NULL CHECK(lifecycle_state IN (1, 2, 3)),
     creation_origin BIGINT NOT NULL CHECK(creation_origin IN (1, 2, 3, 4)),
     created_at_ms BIGINT NOT NULL CHECK(created_at_ms >= 0),
@@ -152,10 +154,16 @@ DROP TABLE IF EXISTS agent_profile_home_acceptance_pins;",
 )
 .as_str();
 
+pub(super) const MIGRATE_V2_TO_V3_SQL: &str = StaticSql::ddl(
+    "ALTER TABLE agent_profiles ADD COLUMN IF NOT EXISTS persona_skill_id TEXT CHECK(persona_skill_id IS NULL OR octet_length(persona_skill_id) BETWEEN 1 AND 64);
+ALTER TABLE agent_profile_mutation_receipts ADD COLUMN IF NOT EXISTS persona_skill_id TEXT CHECK(persona_skill_id IS NULL OR octet_length(persona_skill_id) BETWEEN 1 AND 64);",
+)
+.as_str();
+
 pub(super) const SELECT_PROFILES_FOR_LIST_SQL: &str = StaticSql::dml(
     "SELECT profile_id, request_id, stable_name, display_name, provider_family,
        preferred_model, preferred_reasoning, lifecycle_state, creation_origin,
-       created_at_ms, updated_at_ms, last_used_at_ms, revision
+       created_at_ms, updated_at_ms, last_used_at_ms, revision, persona_skill_id
 FROM agent_profiles ORDER BY created_at_ms DESC, profile_id DESC LIMIT $1",
 )
 .as_str();
@@ -163,7 +171,7 @@ FROM agent_profiles ORDER BY created_at_ms DESC, profile_id DESC LIMIT $1",
 pub(super) const SELECT_PROFILES_BY_IDS_SQL: &str = StaticSql::dml(
     "SELECT p.profile_id, p.request_id, p.stable_name, p.display_name, p.provider_family,
        p.preferred_model, p.preferred_reasoning, p.lifecycle_state, p.creation_origin,
-       p.created_at_ms, p.updated_at_ms, p.last_used_at_ms, p.revision
+       p.created_at_ms, p.updated_at_ms, p.last_used_at_ms, p.revision, p.persona_skill_id
 FROM agent_profiles AS p
 WHERE p.profile_id = ANY($1::bytea[])",
 )
@@ -209,7 +217,7 @@ pub(super) const SELECT_PROFILE_MUTATION_RECEIPT_SQL: &str = StaticSql::dml(
     "SELECT request_id, profile_id, operation_kind, expected_revision,
        creation_request_id, stable_name, display_name, provider_family,
        preferred_model, preferred_reasoning, lifecycle_state, creation_origin,
-       created_at_ms, updated_at_ms, last_used_at_ms, revision
+       created_at_ms, updated_at_ms, last_used_at_ms, revision, persona_skill_id
 FROM agent_profile_mutation_receipts WHERE request_id = $1",
 )
 .as_str();
@@ -225,8 +233,8 @@ pub(super) const INSERT_PROFILE_MUTATION_RECEIPT_SQL: &str = StaticSql::dml(
     request_id, profile_id, operation_kind, expected_revision,
     creation_request_id, stable_name, display_name, provider_family,
     preferred_model, preferred_reasoning, lifecycle_state, creation_origin,
-    created_at_ms, updated_at_ms, last_used_at_ms, revision
-) VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
+    created_at_ms, updated_at_ms, last_used_at_ms, revision, persona_skill_id
+) VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)",
 )
 .as_str();
 
@@ -238,8 +246,8 @@ pub(super) const INSERT_PROFILE_MUTATION_CAPABILITY_SQL: &str = StaticSql::dml(
 pub(super) const UPDATE_PROFILE_SQL: &str = StaticSql::dml(
     "UPDATE agent_profiles
 SET display_name = $1, preferred_model = $2, preferred_reasoning = $3,
-    lifecycle_state = $4, updated_at_ms = $5, revision = $6
-WHERE profile_id = $7 AND revision = $8",
+    persona_skill_id = $4, lifecycle_state = $5, updated_at_ms = $6, revision = $7
+WHERE profile_id = $8 AND revision = $9",
 )
 .as_str();
 
@@ -254,15 +262,15 @@ pub(super) const INSERT_PROFILE_SQL: &str = StaticSql::dml(
     "INSERT INTO agent_profiles(
     profile_id, request_id, stable_name, display_name, provider_family,
     preferred_model, preferred_reasoning, lifecycle_state, creation_origin,
-    created_at_ms, updated_at_ms, last_used_at_ms, revision
-) VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+    created_at_ms, updated_at_ms, last_used_at_ms, revision, persona_skill_id
+) VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
 )
 .as_str();
 
 pub(super) const SELECT_PROFILE_BY_ID_SQL: &str = StaticSql::dml(
     "SELECT profile_id, request_id, stable_name, display_name, provider_family,
        preferred_model, preferred_reasoning, lifecycle_state, creation_origin,
-       created_at_ms, updated_at_ms, last_used_at_ms, revision
+       created_at_ms, updated_at_ms, last_used_at_ms, revision, persona_skill_id
 FROM agent_profiles WHERE profile_id = $1",
 )
 .as_str();
@@ -270,7 +278,7 @@ FROM agent_profiles WHERE profile_id = $1",
 pub(super) const SELECT_PROFILE_BY_ID_FOR_UPDATE_SQL: &str = StaticSql::dml(
     "SELECT profile_id, request_id, stable_name, display_name, provider_family,
        preferred_model, preferred_reasoning, lifecycle_state, creation_origin,
-       created_at_ms, updated_at_ms, last_used_at_ms, revision
+       created_at_ms, updated_at_ms, last_used_at_ms, revision, persona_skill_id
 FROM agent_profiles WHERE profile_id = $1 FOR UPDATE",
 )
 .as_str();

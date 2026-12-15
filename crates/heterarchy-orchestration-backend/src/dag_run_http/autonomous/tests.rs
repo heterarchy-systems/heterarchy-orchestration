@@ -120,6 +120,7 @@ fn profile(runtime: &OrchestrationRuntime, name: &str) -> TestResult<AgentProfil
             display_name: name.to_owned(),
             preferred_model: Some(MODEL.to_owned()),
             preferred_reasoning: Some("high".to_owned()),
+            persona_skill_id: None,
             base_capabilities: vec!["code".to_owned()],
             created_at_ms: 1_000,
         },
@@ -210,6 +211,7 @@ fn swap_member(
         member: OrganizationTeamMemberInput {
             profile_id: incoming,
             role: None,
+            persona_skill_id: None,
         },
         observed_at: TimestampMillis::new(3_001)?,
     })??;
@@ -265,6 +267,7 @@ async fn failed_organization_bind_aborts_the_run_and_no_replay_answers_success()
                 .map(|profile_id| OrganizationTeamMemberInput {
                     profile_id: *profile_id,
                     role: None,
+                    persona_skill_id: None,
                 })
                 .collect(),
             observed_at: TimestampMillis::new(2_000)?,
@@ -405,5 +408,64 @@ fn manual_agent_slots_reject_write_files_for_read_only_six_roles_and_disable_syn
         !parsed[2].allow_subagents,
         "Synthesizer must force allow_subagents = false"
     );
+    Ok(())
+}
+
+#[test]
+fn manual_agent_slots_validate_persona_skill_id_and_reject_malformed_ids() -> TestResult {
+    let catalog = active_model_catalog();
+    let resolver = CliExecutableResolver::new();
+
+    // Malformed personaSkillId must fail closed at slot parsing.
+    let bad_slot: LaunchDagRunAgentSlotWire = serde_json::from_value(json!({
+        "role": "WORKER",
+        "provider": "codex",
+        "modelId": "gpt-6-luna",
+        "effect": "high",
+        "objective": "Implement order endpoint",
+        "personaSkillId": "../etc/passwd"
+    }))?;
+    assert!(parse_manual_agent_slots(&catalog, &resolver, &[bad_slot], &[]).is_err());
+
+    // Valid personaSkillId parses cleanly onto Coordinator and Worker slots, while blank normalizes to None.
+    let slots: Vec<LaunchDagRunAgentSlotWire> = serde_json::from_value(json!([
+        {
+            "role": "COORDINATOR",
+            "provider": "codex",
+            "modelId": "gpt-6.2-astra",
+            "effect": "high",
+            "objective": "Coordinate run",
+            "personaSkillId": "persona-quant-ceo"
+        },
+        {
+            "role": "WORKER",
+            "provider": "agy",
+            "modelId": "gemini-4-neon",
+            "effect": "high",
+            "objective": "OWNED_FILES: `src/api.rs`\nBuild order API",
+            "personaSkillId": "persona-macro-economist"
+        },
+        {
+            "role": "VERIFIER",
+            "provider": "codex",
+            "modelId": "gpt-6.1-sol",
+            "effect": "xhigh",
+            "objective": "Verify changes",
+            "personaSkillId": "   "
+        }
+    ]))?;
+    let Ok((coord, parsed)) = api(parse_manual_agent_slots(&catalog, &resolver, &slots, &[]))?
+    else {
+        return Err("expected valid manual slots with personaSkillId to succeed".into());
+    };
+    let coord = coord.ok_or("missing coordinator override")?;
+    assert_eq!(coord.persona_skill_id.as_deref(), Some("persona-quant-ceo"));
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(
+        parsed[0].persona_skill_id.as_deref(),
+        Some("persona-macro-economist")
+    );
+    assert_eq!(parsed[0].write_files, vec!["src/api.rs".to_owned()]);
+    assert_eq!(parsed[1].persona_skill_id, None);
     Ok(())
 }

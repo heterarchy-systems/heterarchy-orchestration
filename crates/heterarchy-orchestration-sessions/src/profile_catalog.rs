@@ -33,7 +33,7 @@ use sql::{
     COUNT_FORBIDDEN_PROFILE_COLUMNS_SQL, DELETE_PROFILE_CAPABILITIES_SQL,
     INSERT_LOGICAL_SESSION_LINK_SQL, INSERT_PROFILE_CAPABILITY_SQL,
     INSERT_PROFILE_MUTATION_CAPABILITY_SQL, INSERT_PROFILE_MUTATION_RECEIPT_SQL,
-    INSERT_PROFILE_SQL, MIGRATE_V1_TO_V2_SQL, SCHEMA_MIGRATIONS_TABLE_SQL,
+    INSERT_PROFILE_SQL, MIGRATE_V1_TO_V2_SQL, MIGRATE_V2_TO_V3_SQL, SCHEMA_MIGRATIONS_TABLE_SQL,
     SELECT_LOGICAL_SESSION_HISTORY_SQL, SELECT_LOGICAL_SESSION_LINK_BY_REQUEST_SQL,
     SELECT_LOGICAL_SESSION_LINK_BY_SESSION_SQL, SELECT_PROFILE_BY_ID_FOR_UPDATE_SQL,
     SELECT_PROFILE_BY_ID_SQL, SELECT_PROFILE_CAPABILITIES_BY_IDS_SQL,
@@ -46,13 +46,55 @@ use sql::{
 /// Advisory lock / application identifier for the global Agent Profile catalog.
 pub const AGENT_PROFILE_APPLICATION_ID: i64 = 0x4846_4150;
 /// Single canonical schema version for the non-authoritative Agent Profile catalog.
-pub const AGENT_PROFILE_SCHEMA_VERSION: i64 = 2;
+pub const AGENT_PROFILE_SCHEMA_VERSION: i64 = 3;
 const SCHEMA_COMPONENT: &str = "agent_profiles";
-const SCHEMA_VERSION_I32: i32 = 2;
+const SCHEMA_VERSION_I32: i32 = 3;
 const MAX_PROFILE_NAME_BYTES: usize = 128;
 const MAX_PROVIDER_PREFERENCE_BYTES: usize = 128;
 const MAX_CAPABILITY_BYTES: usize = 64;
 const MAX_CAPABILITIES: usize = 32;
+/// Maximum byte length of a canonical Mission Persona skill ID.
+pub const MAX_PERSONA_SKILL_ID_BYTES: usize = 64;
+
+/// Return `true` when `raw` matches `^[a-z0-9][a-z0-9-]{0,63}$` (`1..=64` ASCII bytes).
+#[must_use]
+pub fn is_valid_persona_skill_id(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    (1..=MAX_PERSONA_SKILL_ID_BYTES).contains(&bytes.len())
+        && bytes
+            .first()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+}
+
+/// Normalize and validate an optional Mission Persona skill ID.
+///
+/// `None` or a trimmed-empty string normalizes to `Ok(None)`. Any non-empty
+/// string must match `^[a-z0-9][a-z0-9-]{0,63}$`; otherwise fails closed.
+///
+/// # Errors
+/// Rejects invalid characters, path separators, uppercase letters, leading
+/// hyphens, or IDs longer than 64 ASCII bytes.
+pub fn validate_persona_skill_id(value: Option<&str>) -> Result<Option<String>, AgentProfileError> {
+    normalize_owned_persona_skill_id(value.map(str::to_owned))
+}
+
+pub(super) fn normalize_owned_persona_skill_id(
+    value: Option<String>,
+) -> Result<Option<String>, AgentProfileError> {
+    let Some(raw) = value else {
+        return Ok(None);
+    };
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    if !is_valid_persona_skill_id(&raw) {
+        return Err(AgentProfileError::InvalidIdentity("persona_skill_id"));
+    }
+    Ok(Some(raw))
+}
 /// Maximum logical Session links returned in one Profile history read.
 pub const MAX_AGENT_PROFILE_LOGICAL_SESSION_LINKS: usize = 32;
 const UUID_BYTES: usize = 16;
@@ -160,6 +202,7 @@ pub struct CreateAgentProfile {
     provider_family: AgentProfileProviderFamily,
     preferred_model: Option<String>,
     preferred_reasoning: Option<String>,
+    persona_skill_id: Option<String>,
     base_capabilities: Vec<String>,
     execution_preference: Option<ExecutionPreference>,
     creation_origin: AgentProfileCreationOrigin,
@@ -225,6 +268,7 @@ impl CreateAgentProfile {
             provider_family: AgentProfileProviderFamily::Unbound,
             preferred_model,
             preferred_reasoning,
+            persona_skill_id: None,
             base_capabilities,
             execution_preference: None,
             creation_origin,
@@ -243,9 +287,26 @@ impl CreateAgentProfile {
         self
     }
 
+    /// Attach or clear a bound Mission Persona skill ID on this create request.
+    ///
+    /// # Errors
+    /// Rejects non-empty skill IDs that violate `^[a-z0-9][a-z0-9-]{0,63}$`.
+    pub fn with_persona_skill_id(
+        mut self,
+        persona_skill_id: Option<String>,
+    ) -> Result<Self, AgentProfileError> {
+        self.persona_skill_id = normalize_owned_persona_skill_id(persona_skill_id)?;
+        Ok(self)
+    }
+
     #[must_use]
     pub const fn execution_preference(&self) -> Option<&ExecutionPreference> {
         self.execution_preference.as_ref()
+    }
+
+    #[must_use]
+    pub fn persona_skill_id(&self) -> Option<&str> {
+        self.persona_skill_id.as_deref()
     }
 }
 
@@ -259,6 +320,7 @@ pub struct AgentProfile {
     provider_family: AgentProfileProviderFamily,
     preferred_model: Option<String>,
     preferred_reasoning: Option<String>,
+    persona_skill_id: Option<String>,
     base_capabilities: Vec<String>,
     execution_preference: Option<ExecutionPreference>,
     lifecycle_state: AgentProfileLifecycleState,
@@ -306,6 +368,11 @@ impl AgentProfile {
     }
 
     #[must_use]
+    pub fn persona_skill_id(&self) -> Option<&str> {
+        self.persona_skill_id.as_deref()
+    }
+
+    #[must_use]
     pub fn base_capabilities(&self) -> &[String] {
         &self.base_capabilities
     }
@@ -350,6 +417,7 @@ impl AgentProfile {
             && self.display_name == command.display_name
             && self.preferred_model == command.preferred_model
             && self.preferred_reasoning == command.preferred_reasoning
+            && self.persona_skill_id == command.persona_skill_id
             && self.base_capabilities == command.base_capabilities
             && self.execution_preference == command.execution_preference
             && self.creation_origin == command.creation_origin
@@ -536,6 +604,7 @@ impl AgentProfileCatalog {
                 provider_family: command.provider_family,
                 preferred_model: command.preferred_model.clone(),
                 preferred_reasoning: command.preferred_reasoning.clone(),
+                persona_skill_id: command.persona_skill_id.clone(),
                 base_capabilities: command.base_capabilities.clone(),
                 execution_preference: command.execution_preference.clone(),
                 lifecycle_state: AgentProfileLifecycleState::Active,
@@ -1007,6 +1076,33 @@ fn validate_optional_text(
     Ok(())
 }
 
+fn migrate_and_record_schema_version(
+    transaction: &mut postgres::Transaction<'_>,
+    migration_sqls: &[&str],
+) -> Result<(), AgentProfileError> {
+    for sql in migration_sqls {
+        transaction.batch_execute(sql).map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile catalog query",
+                &error,
+            ))
+        })?;
+    }
+    let now_ms = current_unix_millis();
+    transaction
+        .execute(
+            UPSERT_SCHEMA_VERSION_SQL,
+            &[&SCHEMA_COMPONENT, &SCHEMA_VERSION_I32, &now_ms],
+        )
+        .map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile catalog query",
+                &error,
+            ))
+        })?;
+    validate_schema(transaction)
+}
+
 fn initialize_or_validate(client: &mut postgres::Client) -> Result<(), AgentProfileError> {
     let mut transaction = client.transaction().map_err(|error| {
         AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
@@ -1048,42 +1144,16 @@ fn initialize_or_validate(client: &mut postgres::Client) -> Result<(), AgentProf
                 ));
             }
             create_schema(&mut transaction)?;
-            let now_ms = current_unix_millis();
-            transaction
-                .execute(
-                    UPSERT_SCHEMA_VERSION_SQL,
-                    &[&SCHEMA_COMPONENT, &SCHEMA_VERSION_I32, &now_ms],
-                )
-                .map_err(|error| {
-                    AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
-                        "profile catalog query",
-                        &error,
-                    ))
-                })?;
-            validate_schema(&mut transaction)?;
+            migrate_and_record_schema_version(&mut transaction, &[])?;
         }
         Some(1) => {
-            transaction
-                .batch_execute(MIGRATE_V1_TO_V2_SQL)
-                .map_err(|error| {
-                    AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
-                        "profile catalog query",
-                        &error,
-                    ))
-                })?;
-            let now_ms = current_unix_millis();
-            transaction
-                .execute(
-                    UPSERT_SCHEMA_VERSION_SQL,
-                    &[&SCHEMA_COMPONENT, &SCHEMA_VERSION_I32, &now_ms],
-                )
-                .map_err(|error| {
-                    AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
-                        "profile catalog query",
-                        &error,
-                    ))
-                })?;
-            validate_schema(&mut transaction)?;
+            migrate_and_record_schema_version(
+                &mut transaction,
+                &[MIGRATE_V1_TO_V2_SQL, MIGRATE_V2_TO_V3_SQL],
+            )?;
+        }
+        Some(2) => {
+            migrate_and_record_schema_version(&mut transaction, &[MIGRATE_V2_TO_V3_SQL])?;
         }
         Some(SCHEMA_VERSION_I32) => {
             validate_schema(&mut transaction)?;
@@ -1326,6 +1396,7 @@ impl StoredProfileMutationReceipt {
                 self.profile.display_name() == configuration.display_name()
                     && self.profile.preferred_model() == configuration.preferred_model()
                     && self.profile.preferred_reasoning() == configuration.preferred_reasoning()
+                    && self.profile.persona_skill_id() == configuration.persona_skill_id()
                     && self.profile.base_capabilities() == configuration.capabilities()
                     && self.profile.execution_preference() == configuration.execution_preference()
             }
@@ -1362,6 +1433,7 @@ struct RawProfileMutationReceipt {
     updated_at: i64,
     last_used_at: Option<i64>,
     revision: i64,
+    persona_skill_id: Option<String>,
 }
 
 fn load_profile_mutation_receipt(
@@ -1407,7 +1479,43 @@ fn load_raw_profile_mutation_receipt(
             updated_at: row.get(13),
             last_used_at: row.get(14),
             revision: row.get(15),
+            persona_skill_id: row.get(16),
         }))
+}
+
+fn load_profile_mutation_capabilities(
+    client: &mut impl GenericClient,
+    request_id: Uuid,
+) -> Result<Vec<String>, AgentProfileError> {
+    let mut capabilities = Vec::new();
+    let req_bytes = request_id.into_bytes();
+    let rows = client
+        .query(
+            SELECT_PROFILE_MUTATION_CAPABILITIES_SQL,
+            &[&req_bytes.as_slice()],
+        )
+        .map_err(|error| {
+            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
+                "profile catalog query",
+                &error,
+            ))
+        })?;
+    for row in rows {
+        if capabilities.len() >= MAX_CAPABILITIES {
+            return Err(AgentProfileError::Corrupt(
+                "Profile mutation capability count exceeded bound",
+            ));
+        }
+        let capability: String = row.get(0);
+        validate_text("capability", &capability, MAX_CAPABILITY_BYTES)?;
+        if capabilities.last() == Some(&capability) {
+            return Err(AgentProfileError::Corrupt(
+                "duplicate Profile mutation capability",
+            ));
+        }
+        capabilities.push(capability);
+    }
+    Ok(capabilities)
 }
 
 fn decode_profile_mutation_receipt(
@@ -1448,34 +1556,14 @@ fn decode_profile_mutation_receipt(
         raw.preferred_reasoning.as_deref(),
         MAX_PROVIDER_PREFERENCE_BYTES,
     )?;
-    let mut capabilities = Vec::new();
-    let req_bytes = request_id.into_bytes();
-    let rows = client
-        .query(
-            SELECT_PROFILE_MUTATION_CAPABILITIES_SQL,
-            &[&req_bytes.as_slice()],
-        )
-        .map_err(|error| {
-            AgentProfileError::Postgres(crate::pg_worker::redact_pg_error(
-                "profile catalog query",
-                &error,
-            ))
-        })?;
-    for row in rows {
-        if capabilities.len() >= MAX_CAPABILITIES {
-            return Err(AgentProfileError::Corrupt(
-                "Profile mutation capability count exceeded bound",
-            ));
-        }
-        let capability: String = row.get(0);
-        validate_text("capability", &capability, MAX_CAPABILITY_BYTES)?;
-        if capabilities.last() == Some(&capability) {
-            return Err(AgentProfileError::Corrupt(
-                "duplicate Profile mutation capability",
-            ));
-        }
-        capabilities.push(capability);
+    if let Some(ref skill_id) = raw.persona_skill_id
+        && !is_valid_persona_skill_id(skill_id)
+    {
+        return Err(AgentProfileError::Corrupt(
+            "invalid Profile mutation receipt persona_skill_id",
+        ));
     }
+    let capabilities = load_profile_mutation_capabilities(client, request_id)?;
     let execution_preference = execution_preference::load_for_mutation_receipt(client, request_id)?;
     let profile = AgentProfile {
         id: profile_id,
@@ -1485,6 +1573,7 @@ fn decode_profile_mutation_receipt(
         provider_family: decode_profile_provider(raw.provider_family)?,
         preferred_model: raw.preferred_model,
         preferred_reasoning: raw.preferred_reasoning,
+        persona_skill_id: raw.persona_skill_id,
         base_capabilities: capabilities,
         execution_preference,
         lifecycle_state: decode_lifecycle(raw.lifecycle_state)?,
@@ -1552,6 +1641,7 @@ fn insert_profile_mutation_receipt_base(
     let provider_family = encode_profile_provider(profile.provider_family());
     let preferred_model = profile.preferred_model();
     let preferred_reasoning = profile.preferred_reasoning();
+    let persona_skill_id = profile.persona_skill_id();
     let lifecycle_state = encode_lifecycle(profile.lifecycle_state());
     let creation_origin = encode_origin(profile.creation_origin());
     let created_at = profile.created_at().get();
@@ -1578,6 +1668,7 @@ fn insert_profile_mutation_receipt_base(
                 &updated_at,
                 &last_used_at,
                 &revision,
+                &persona_skill_id,
             ],
         )
         .map_err(|error| {
@@ -1653,6 +1744,7 @@ fn apply_profile_mutation(
                 display_name: configuration.display_name().to_owned(),
                 preferred_model: configuration.preferred_model().map(str::to_owned),
                 preferred_reasoning: configuration.preferred_reasoning().map(str::to_owned),
+                persona_skill_id: configuration.persona_skill_id().map(str::to_owned),
                 base_capabilities: configuration.capabilities().to_vec(),
                 execution_preference: configuration.execution_preference().cloned(),
                 updated_at: command.observed_at(),
@@ -1741,6 +1833,7 @@ fn update_profile(
     let display_name = profile.display_name();
     let preferred_model = profile.preferred_model();
     let preferred_reasoning = profile.preferred_reasoning();
+    let persona_skill_id = profile.persona_skill_id();
     let lifecycle_state = encode_lifecycle(profile.lifecycle_state());
     let updated_at = profile.updated_at().get();
     let revision = profile.revision().get();
@@ -1753,6 +1846,7 @@ fn update_profile(
                 &display_name,
                 &preferred_model,
                 &preferred_reasoning,
+                &persona_skill_id,
                 &lifecycle_state,
                 &updated_at,
                 &revision,
@@ -1837,6 +1931,7 @@ fn insert_profile(
                 &updated_at,
                 &last_used_at,
                 &revision,
+                &profile.persona_skill_id,
             ],
         )
         .map_err(|error| {
@@ -1878,6 +1973,7 @@ struct RawProfileRow {
     updated_at_ms: i64,
     last_used_at_ms: Option<i64>,
     revision: i64,
+    persona_skill_id: Option<String>,
 }
 
 fn raw_profile_from_row(row: &postgres::Row) -> RawProfileRow {
@@ -1895,6 +1991,7 @@ fn raw_profile_from_row(row: &postgres::Row) -> RawProfileRow {
         updated_at_ms: row.get(10),
         last_used_at_ms: row.get(11),
         revision: row.get(12),
+        persona_skill_id: row.get(13),
     }
 }
 
@@ -1931,6 +2028,13 @@ fn decode_raw_profile_row(
         raw.preferred_reasoning.as_deref(),
         MAX_PROVIDER_PREFERENCE_BYTES,
     )?;
+    if let Some(ref skill_id) = raw.persona_skill_id
+        && !is_valid_persona_skill_id(skill_id)
+    {
+        return Err(AgentProfileError::Corrupt(
+            "invalid agent profile persona_skill_id",
+        ));
+    }
     Ok(AgentProfile {
         id: profile_id,
         request_id,
@@ -1939,6 +2043,7 @@ fn decode_raw_profile_row(
         provider_family: decode_profile_provider(raw.provider_family)?,
         preferred_model: raw.preferred_model,
         preferred_reasoning: raw.preferred_reasoning,
+        persona_skill_id: raw.persona_skill_id,
         base_capabilities,
         execution_preference,
         lifecycle_state: decode_lifecycle(raw.lifecycle_state)?,
@@ -3282,6 +3387,147 @@ mod tests {
                 .execution_preference()
                 .map(ExecutionPreference::preferred_model),
             Some("gpt-6-sol")
+        );
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[test]
+    fn v2_profile_catalog_migrates_to_v3_and_persists_persona_skill_id_lifecycle()
+    -> Result<(), Box<dyn Error>> {
+        let (url, schema) = database("profile-v2-v3-persona")?;
+        let mut catalog = AgentProfileCatalog::open(&url)?;
+        let legacy = catalog.create_profile(&command(0xED01, 0xED02, "legacy-v2-profile")?)?;
+        let legacy_id = legacy.profile().id();
+        drop(catalog);
+
+        schema.exec_sql(
+            "ALTER TABLE agent_profiles DROP COLUMN persona_skill_id;
+             ALTER TABLE agent_profile_mutation_receipts DROP COLUMN persona_skill_id;
+             UPDATE orchestration_schema_migrations SET schema_version = 2 WHERE component = 'agent_profiles';",
+        )?;
+
+        let mut migrated = AgentProfileCatalog::open(&url)?;
+        let version: i32 = migrated
+            .worker
+            .exec(|client| -> Result<i32, AgentProfileError> {
+                Ok(client
+                    .query_one(
+                        "SELECT schema_version FROM orchestration_schema_migrations WHERE component = 'agent_profiles'",
+                        &[],
+                    )
+                    .map_err(|error| AgentProfileError::Postgres(error.to_string()))?
+                    .get(0))
+            })?;
+        assert_eq!(version, 3);
+        let legacy_loaded = migrated
+            .resolve(legacy_id)?
+            .ok_or("missing migrated legacy profile")?;
+        assert_eq!(legacy_loaded.persona_skill_id(), None);
+
+        // Reject malformed persona_skill_id on create and update.
+        for bad in [
+            "../etc/passwd",
+            "foo/bar",
+            "UpperCase",
+            "-leading",
+            &"a".repeat(65),
+        ] {
+            assert!(matches!(
+                command(0xED10, 0xED11, "bad-create")?.with_persona_skill_id(Some(bad.to_owned())),
+                Err(AgentProfileError::InvalidIdentity("persona_skill_id"))
+            ));
+            assert!(matches!(
+                configuration("Bad Update")?.with_persona_skill_id(Some(bad.to_owned())),
+                Err(AgentProfileError::InvalidIdentity("persona_skill_id"))
+            ));
+        }
+
+        // Trimmed-empty normalizes to None.
+        let empty_norm = command(0xED12, 0xED13, "blank-persona")?
+            .with_persona_skill_id(Some("   ".to_owned()))?;
+        assert_eq!(empty_norm.persona_skill_id(), None);
+
+        // Create with persona_skill_id, verify exact replay vs conflicting replay.
+        let create_req_id = Uuid::from_u128(0xED21);
+        let create_cmd = command(0xED20, 0xED21, "persona-bound")?
+            .with_persona_skill_id(Some("persona-quant-ceo".to_owned()))?;
+        let created = migrated.create_profile(&create_cmd)?;
+        assert!(created.created());
+        assert_eq!(
+            created.profile().persona_skill_id(),
+            Some("persona-quant-ceo")
+        );
+
+        let replayed = migrated.create_profile(&create_cmd)?;
+        assert!(!replayed.created());
+        assert_eq!(replayed.profile(), created.profile());
+
+        let conflicting = command(0xED20, 0xED21, "persona-bound")?
+            .with_persona_skill_id(Some("persona-macro-economist".to_owned()))?;
+        assert!(matches!(
+            migrated.create_profile(&conflicting),
+            Err(AgentProfileError::ReplayConflict(id)) if id == create_req_id
+        ));
+
+        // Update persona_skill_id and verify receipt + replay conflict detection.
+        let update_req_id = Uuid::from_u128(0xED22);
+        let update_cfg = configuration("Persona Updated")?
+            .with_persona_skill_id(Some("persona-risk-underwriter".to_owned()))?;
+        let update_cmd = ProfileMutationCommand::new(
+            update_req_id,
+            created.profile().id(),
+            created.profile().revision(),
+            ProfileMutation::Update(update_cfg),
+            TimestampMillis::new(20)?,
+        )?;
+        let mutated = migrated.mutate_profile(&update_cmd)?;
+        assert!(!mutated.replayed());
+        assert_eq!(mutated.persona_skill_id(), Some("persona-risk-underwriter"));
+        assert_eq!(
+            migrated
+                .resolve(created.profile().id())?
+                .and_then(|p| p.persona_skill_id().map(str::to_owned)),
+            Some("persona-risk-underwriter".to_owned())
+        );
+
+        let replayed_mut = migrated.mutate_profile(&update_cmd)?;
+        assert!(replayed_mut.replayed());
+        assert_eq!(
+            replayed_mut.persona_skill_id(),
+            Some("persona-risk-underwriter")
+        );
+
+        let conflicting_mut = ProfileMutationCommand::new(
+            update_req_id,
+            created.profile().id(),
+            created.profile().revision(),
+            ProfileMutation::Update(
+                configuration("Persona Updated")?
+                    .with_persona_skill_id(Some("persona-order-manager".to_owned()))?,
+            ),
+            TimestampMillis::new(20)?,
+        )?;
+        assert!(matches!(
+            migrated.mutate_profile(&conflicting_mut),
+            Err(AgentProfileError::ProfileMutationReplayConflict(id)) if id == update_req_id
+        ));
+
+        // Clearing persona_skill_id to None succeeds on next revision.
+        let clear_cmd = ProfileMutationCommand::new(
+            Uuid::from_u128(0xED23),
+            created.profile().id(),
+            mutated.profile().revision(),
+            ProfileMutation::Update(configuration("Persona Cleared")?),
+            TimestampMillis::new(30)?,
+        )?;
+        let cleared = migrated.mutate_profile(&clear_cmd)?;
+        assert_eq!(cleared.persona_skill_id(), None);
+        assert_eq!(
+            migrated
+                .resolve(created.profile().id())?
+                .and_then(|p| p.persona_skill_id().map(str::to_owned)),
+            None
         );
         Ok(())
     }

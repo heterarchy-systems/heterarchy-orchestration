@@ -48,6 +48,7 @@ async fn retired_routes_are_absent_and_generic_history_remains() -> TestResult {
         display_name: "Provider neutral profile".to_owned(),
         preferred_model: None,
         preferred_reasoning: None,
+        persona_skill_id: None,
         base_capabilities: vec!["verification".to_owned()],
         created_at_ms: 1,
     };

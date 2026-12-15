@@ -1589,6 +1589,7 @@ else:
             model_id: "gpt-6-luna".to_owned(),
             effect: "high".to_owned(),
             objective: Some("Edit owned files".to_owned()),
+            persona_skill_id: None,
             allow_subagents: false,
             write_files,
         }];
@@ -1694,6 +1695,7 @@ else:
             model_id: "gemini-4-carbon".to_owned(),
             effect: "high".to_owned(),
             objective: Some("Implement feature slice".to_owned()),
+            persona_skill_id: None,
             allow_subagents: true,
             write_files: vec!["src/lib.rs".to_owned()],
         },
@@ -1703,6 +1705,7 @@ else:
             model_id: "claude-opus-5-5".to_owned(),
             effect: "high".to_owned(),
             objective: Some("Coordinate DAG waves".to_owned()),
+            persona_skill_id: None,
             allow_subagents: false,
             write_files: Vec::new(),
         },
@@ -1712,6 +1715,7 @@ else:
             model_id: "gemini-4-hydrogen".to_owned(),
             effect: "high".to_owned(),
             objective: Some("Verify implementation".to_owned()),
+            persona_skill_id: None,
             allow_subagents: false,
             write_files: Vec::new(),
         },
@@ -1988,6 +1992,7 @@ fn convergence_manual_slots() -> Vec<LaunchDagRunAgentSlotWire> {
             objective: "OWNED_FILES: `src/guard.rs`\nImplement guard edge boundary check."
                 .to_owned()
                 .into(),
+            persona_skill_id: None,
             allow_subagents: false,
             write_files: vec!["src/guard.rs".to_owned()],
         },
@@ -1997,6 +2002,7 @@ fn convergence_manual_slots() -> Vec<LaunchDagRunAgentSlotWire> {
             model_id: "claude-sonnet-5-5".to_owned(),
             effect: "high".to_owned(),
             objective: Some("Review worker changes fast before heavy verification.".to_owned()),
+            persona_skill_id: None,
             allow_subagents: false,
             write_files: Vec::new(),
         },
@@ -2006,6 +2012,7 @@ fn convergence_manual_slots() -> Vec<LaunchDagRunAgentSlotWire> {
             model_id: "agy/claude-sonnet-5-5".to_owned(),
             effect: "high".to_owned(),
             objective: Some("Verify guard invariants mechanically.".to_owned()),
+            persona_skill_id: None,
             allow_subagents: false,
             write_files: Vec::new(),
         },
@@ -2446,6 +2453,7 @@ else:
             objective: Some(
                 "OWNED_FILES: `src/shared.rs`\nExtend shared module in Wave 2.".to_owned(),
             ),
+            persona_skill_id: None,
             allow_subagents: false,
             write_files: vec!["src/shared.rs".to_owned()],
         },

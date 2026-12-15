@@ -8,7 +8,9 @@ use heterarchy_orchestration_operations::organization::{
 };
 use heterarchy_orchestration_runtime::{OrchestrationRuntime, RuntimeError};
 
-use crate::teams::scoped::{resolve_member_profile_names, team_member_wire, team_wire};
+use crate::teams::scoped::{
+    resolve_member_profile_decorations, team_member_wire_with_persona, team_wire,
+};
 use crate::wire::organization::{
     OrganizationActivityWire, OrganizationCapacityWire, OrganizationLedgerResponse,
     OrganizationOrchestratorWire, OrganizationTeamLeadershipWire, OrganizationTeamResponse,
@@ -94,7 +96,7 @@ fn team_view_wire(
     runtime: &OrchestrationRuntime,
     view: &OrganizationTeamView,
 ) -> Result<OrganizationTeamWire, RuntimeError> {
-    let names = resolve_member_profile_names(runtime, view.members())?;
+    let decorations = resolve_member_profile_decorations(runtime, view.members())?;
     Ok(OrganizationTeamWire {
         team: team_wire(view.team()),
         max_members: view.max_members(),
@@ -103,11 +105,14 @@ fn team_view_wire(
             .members()
             .iter()
             .map(|member| {
-                let name = member
+                let decoration = member
                     .profile_id()
-                    .and_then(|profile| names.get(&profile))
-                    .map(String::as_str);
-                team_member_wire(member, name)
+                    .and_then(|profile| decorations.get(&profile));
+                let name = decoration.map(|d| d.display_name.as_str());
+                let persona_skill_id = member
+                    .persona_skill_id()
+                    .or_else(|| decoration.and_then(|d| d.persona_skill_id.as_deref()));
+                team_member_wire_with_persona(member, name, persona_skill_id)
             })
             .collect(),
     })

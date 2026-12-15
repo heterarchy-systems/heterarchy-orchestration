@@ -168,8 +168,13 @@ impl PayloadDigest {
     /// Digest one member input. Callers digest members in request order;
     /// the order is part of the payload.
     pub(super) fn member(&mut self, member: &OrganizationTeamMemberInput) -> &mut Self {
+        let persona = member
+            .persona_skill_id
+            .as_deref()
+            .filter(|raw| !raw.trim().is_empty());
         self.id(member.profile_id.into_uuid());
-        self.optional_text(member.role.as_deref())
+        self.optional_text(member.role.as_deref());
+        self.optional_text(persona)
     }
 
     pub(super) fn finish(self) -> [u8; 32] {

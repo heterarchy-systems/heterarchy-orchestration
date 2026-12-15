@@ -55,6 +55,15 @@ macro_rules! org_team_leadership_ddl {
     };
 }
 
+macro_rules! org_team_member_personas_ddl {
+    ($create:literal) => {
+        concat!(
+            $create,
+            " ops_org_team_member_personas (organization_id BLOB NOT NULL CHECK(length(organization_id)=16 AND organization_id!=zeroblob(16)), team_id BLOB NOT NULL CHECK(length(team_id)=16 AND team_id!=zeroblob(16)), participation_id BLOB NOT NULL CHECK(length(participation_id)=16 AND participation_id!=zeroblob(16)), persona_skill_id TEXT NOT NULL CHECK(length(persona_skill_id) BETWEEN 1 AND 64), PRIMARY KEY(organization_id,team_id,participation_id), FOREIGN KEY(organization_id,team_id) REFERENCES ops_org_team_settings(organization_id,team_id))"
+        )
+    };
+}
+
 macro_rules! org_dag_run_staffing_ddl {
     ($create:literal) => {
         concat!(
@@ -122,6 +131,10 @@ const ORG_TEAM_LEADERSHIP_SQL: &str =
     StaticSql::ddl(org_team_leadership_ddl!("CREATE TABLE")).as_str();
 const ORG_TEAM_LEADERSHIP_IF_NOT_EXISTS_SQL: &str =
     StaticSql::ddl(org_team_leadership_ddl!("CREATE TABLE IF NOT EXISTS")).as_str();
+const ORG_TEAM_MEMBER_PERSONAS_SQL: &str =
+    StaticSql::ddl(org_team_member_personas_ddl!("CREATE TABLE")).as_str();
+const ORG_TEAM_MEMBER_PERSONAS_IF_NOT_EXISTS_SQL: &str =
+    StaticSql::ddl(org_team_member_personas_ddl!("CREATE TABLE IF NOT EXISTS")).as_str();
 const ORG_DAG_RUN_STAFFING_SQL: &str =
     StaticSql::ddl(org_dag_run_staffing_ddl!("CREATE TABLE")).as_str();
 const ORG_DAG_RUN_STAFFING_IF_NOT_EXISTS_SQL: &str =
@@ -143,6 +156,11 @@ pub(crate) const fn schema_objects() -> &'static [(&'static str, &'static str, &
         ("table", "ops_org_requests", ORG_REQUESTS_SQL),
         ("table", "ops_org_team_settings", ORG_TEAM_SETTINGS_SQL),
         ("table", "ops_org_team_leadership", ORG_TEAM_LEADERSHIP_SQL),
+        (
+            "table",
+            "ops_org_team_member_personas",
+            ORG_TEAM_MEMBER_PERSONAS_SQL,
+        ),
         (
             "table",
             "ops_org_dag_run_staffing",
@@ -223,6 +241,7 @@ pub(crate) fn ensure_pg_sidecar_tables(
         ORG_REQUESTS_IF_NOT_EXISTS_SQL,
         ORG_TEAM_SETTINGS_IF_NOT_EXISTS_SQL,
         ORG_TEAM_LEADERSHIP_IF_NOT_EXISTS_SQL,
+        ORG_TEAM_MEMBER_PERSONAS_IF_NOT_EXISTS_SQL,
         ORG_DAG_RUN_STAFFING_IF_NOT_EXISTS_SQL,
         ORG_DAG_RUN_STAFFING_MEMBERS_IF_NOT_EXISTS_SQL,
         ORG_WORKSPACE_LINKS_WORKSPACE_IDX_IF_NOT_EXISTS_SQL,

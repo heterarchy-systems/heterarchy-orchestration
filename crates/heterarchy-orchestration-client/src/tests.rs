@@ -119,6 +119,7 @@ async fn oversized_serialization_is_rejected_before_network_and_releases_admissi
         display_name: "x".repeat(MAX_REQUEST_BYTES + 1),
         preferred_model: None,
         preferred_reasoning: None,
+        persona_skill_id: None,
         base_capabilities: Vec::new(),
         execution_preference: None,
     };
@@ -177,6 +178,7 @@ async fn profile_create_accepts_new_unbound_and_exact_legacy_replay()
         display_name: "Profile create replay".to_owned(),
         preferred_model: None,
         preferred_reasoning: None,
+        persona_skill_id: None,
         base_capabilities: vec!["verification".to_owned()],
         execution_preference: None,
     };

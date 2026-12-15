@@ -96,6 +96,8 @@ impl OrchestrationRuntime {
             created_at,
         )
         .map_err(profile_error_to_runtime)?
+        .with_persona_skill_id(command.persona_skill_id)
+        .map_err(profile_error_to_runtime)?
         .with_execution_preference(execution_preference);
         let mut catalog = self.profile_catalog_guard()?;
         let outcome = catalog
@@ -512,6 +514,7 @@ mod tests {
             display_name: format!("Display {name}"),
             preferred_model: Some("gpt-6-luna".to_owned()),
             preferred_reasoning: Some("max".to_owned()),
+            persona_skill_id: None,
             base_capabilities: vec!["rust".to_owned()],
             created_at_ms: 10,
         }

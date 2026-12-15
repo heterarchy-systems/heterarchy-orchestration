@@ -391,6 +391,7 @@ pub struct ArchiveOrganizationCommand {
 pub struct OrganizationTeamMemberInput {
     pub profile_id: AgentProfileId,
     pub role: Option<String>,
+    pub persona_skill_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

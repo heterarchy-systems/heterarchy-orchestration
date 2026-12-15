@@ -187,6 +187,7 @@ pub(super) fn resolve_or_update_switch_profile(
                 new_preference.preferred_reasoning().map(str::to_owned),
                 existing.base_capabilities().to_vec(),
             )?
+            .with_persona_skill_id(existing.persona_skill_id().map(str::to_owned))?
             .with_execution_preference(Some(new_preference.clone()));
             let observed_at =
                 TimestampMillis::new(updated_at_ms).map_err(AgentProfileError::from)?;

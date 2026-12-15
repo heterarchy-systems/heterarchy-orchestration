@@ -328,6 +328,10 @@ pub fn valid_profile(value: &AgentProfileResponse) -> bool {
             "active" | "disabled" | "retired"
         )
         && value
+            .persona_skill_id
+            .as_deref()
+            .is_none_or(heterarchy_orchestration_sessions::is_valid_persona_skill_id)
+        && value
             .execution_preference
             .as_ref()
             .is_none_or(crate::wire::ExecutionPreferenceWire::is_structurally_valid_readback)

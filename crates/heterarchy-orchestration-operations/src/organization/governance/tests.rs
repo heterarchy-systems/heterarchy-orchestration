@@ -330,6 +330,7 @@ impl Fixture {
             member: OrganizationTeamMemberInput {
                 profile_id: profile(seed)?,
                 role: None,
+                persona_skill_id: None,
             },
             observed_at: at(now_ms)?,
         };

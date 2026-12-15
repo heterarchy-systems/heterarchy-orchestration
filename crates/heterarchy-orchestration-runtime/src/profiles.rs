@@ -163,6 +163,7 @@ mod tests {
             display_name: name.to_owned(),
             preferred_model: Some("gpt-6-luna".to_owned()),
             preferred_reasoning: Some("max".to_owned()),
+            persona_skill_id: None,
             base_capabilities: vec!["test".to_owned()],
             created_at_ms: 1,
         }

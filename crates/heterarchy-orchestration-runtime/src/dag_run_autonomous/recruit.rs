@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use heterarchy_orchestration_sessions::CliEngine;
+use heterarchy_orchestration_sessions::{CliEngine, is_valid_persona_skill_id};
 use serde_json::Value;
 
 use super::event_and_assessment::clamp_utf8_text;
@@ -43,7 +43,7 @@ pub fn append_autonomous_dag_coordinator_brief(base_prompt: &str, max_members: u
          - Stage 1 (@coordinator, read-only): analyze scope and decompose downstream Stage 2 (disjoint `worker` slices with explicit `OWNED_FILES`) and Stage 3 (independent `verifier`) within 1..={downstream_cap} recruited nodes (total cap: {max_members}).\n\
          - Strict non-duplicate worker briefs: NEVER assign two workers identical briefs or overlapping `OWNED_FILES`; each worker `brief` must start with `OWNED_FILES:` for its exclusive slice only and list `OUT_OF_SCOPE:` for sibling workers.\n\
          - Specialist model routing: assign each recruited Stage 2 worker and Stage 3 verifier the best-fit specialist `model` and reasoning `effect` from the Allowed Model Catalog by role strength instead of repeating your own Coordinator model.\n\
-         - MANDATORY output fence: prose tables alone do NOT dispatch workers; end your response with one fenced ```dag-recruit JSON block (`members[].{{rosterName, role, model, effect, allowSubagents, brief}}`)."
+         - MANDATORY output fence: prose tables alone do NOT dispatch workers; end your response with one fenced ```dag-recruit JSON block (`members[].{{rosterName, role, model, effect, personaSkillId, allowSubagents, brief}}`)."
     )
 }
 
@@ -60,6 +60,7 @@ pub struct RawRecruitMember {
     pub role: RecruitedMemberRole,
     pub model: String,
     pub effect: String,
+    pub persona_skill_id: Option<String>,
     pub allow_subagents: bool,
     pub brief: String,
 }
@@ -72,6 +73,7 @@ pub struct RecruitedDagRunMemberSpec {
     pub provider: CliEngine,
     pub model_id: String,
     pub effect: String,
+    pub persona_skill_id: Option<String>,
     pub allow_subagents: bool,
     pub brief: String,
 }
@@ -154,11 +156,19 @@ fn parse_raw_recruit_members_from_json(raw_json: &str) -> Option<Vec<RawRecruitM
         if raw_role.is_empty() || brief.is_empty() {
             continue;
         }
+        let persona_skill_id = obj
+            .get("personaSkillId")
+            .or_else(|| obj.get("persona_skill_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty() && is_valid_persona_skill_id(id))
+            .map(str::to_owned);
         results.push(RawRecruitMember {
             roster_name: read_trimmed_json_string(obj, "rosterName"),
             role: normalize_recruited_role(&raw_role),
             model: read_trimmed_json_string(obj, "model"),
             effect: read_trimmed_json_string(obj, "effect"),
+            persona_skill_id,
             allow_subagents: obj
                 .get("allowSubagents")
                 .and_then(Value::as_bool)
@@ -901,6 +911,7 @@ fn ensure_verifier_when_required(
             role: RecruitedMemberRole::Verifier,
             model: String::new(),
             effect: String::new(),
+            persona_skill_id: None,
             allow_subagents: false,
             brief: build_fallback_verifier_brief(plan_context),
         });
@@ -941,6 +952,7 @@ fn synthesize_fallback_members(
             role: RecruitedMemberRole::Worker,
             model: String::new(),
             effect: String::new(),
+            persona_skill_id: None,
             allow_subagents: false,
             brief: build_fallback_worker_brief(
                 idx,
@@ -958,6 +970,7 @@ fn synthesize_fallback_members(
                 role: RecruitedMemberRole::Verifier,
                 model: String::new(),
                 effect: String::new(),
+                persona_skill_id: None,
                 allow_subagents: false,
                 brief: build_fallback_verifier_brief(coordinator_plan),
             });
@@ -1050,6 +1063,7 @@ fn materialize_recruited_members(
                 provider: resolved.provider,
                 model_id: resolved.model_id,
                 effect: resolved.effect,
+                persona_skill_id: entry.persona_skill_id.clone(),
                 allow_subagents: entry.allow_subagents
                     && entry.role != RecruitedMemberRole::Synthesizer,
                 brief: entry.brief.clone(),

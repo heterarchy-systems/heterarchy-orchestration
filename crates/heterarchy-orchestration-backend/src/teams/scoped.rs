@@ -263,6 +263,13 @@ async fn get_query(
     }))
 }
 
+/// Profile decorations attached to Organization Team member wire projections.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MemberProfileDecoration {
+    pub(crate) display_name: String,
+    pub(crate) persona_skill_id: Option<String>,
+}
+
 pub(crate) fn resolve_member_profile_names(
     runtime: &OrchestrationRuntime,
     members: &[TeamMemberRecord],
@@ -271,6 +278,29 @@ pub(crate) fn resolve_member_profile_names(
         runtime,
         members.iter().filter_map(TeamMemberRecord::profile_id),
     )
+}
+
+pub(crate) fn resolve_member_profile_decorations(
+    runtime: &OrchestrationRuntime,
+    members: &[TeamMemberRecord],
+) -> Result<HashMap<Uuid, MemberProfileDecoration>, RuntimeError> {
+    let mut decorations = HashMap::new();
+    let mut resolved = HashSet::new();
+    for profile_id in members.iter().filter_map(TeamMemberRecord::profile_id) {
+        if !resolved.insert(profile_id) {
+            continue;
+        }
+        if let Some(profile) = runtime.agent_profile(profile_id)? {
+            decorations.insert(
+                profile_id,
+                MemberProfileDecoration {
+                    display_name: profile.display_name,
+                    persona_skill_id: profile.persona_skill_id,
+                },
+            );
+        }
+    }
+    Ok(decorations)
 }
 
 /// Display names of Agent Profiles by id; a profile that does not resolve
@@ -328,6 +358,14 @@ pub(crate) fn team_member_wire(
     member: &TeamMemberRecord,
     display_name: Option<&str>,
 ) -> TeamMemberWire {
+    team_member_wire_with_persona(member, display_name, None)
+}
+
+pub(crate) fn team_member_wire_with_persona(
+    member: &TeamMemberRecord,
+    display_name: Option<&str>,
+    persona_skill_id: Option<&str>,
+) -> TeamMemberWire {
     TeamMemberWire {
         workspace_id: member.workspace_id().into_uuid(),
         team_id: member.team_id(),
@@ -335,6 +373,7 @@ pub(crate) fn team_member_wire(
         profile_id: member.profile_id(),
         display_name: display_name.map(str::to_owned),
         role: member.role().map(str::to_owned),
+        persona_skill_id: persona_skill_id.map(str::to_owned),
         state: heterarchy_orchestration_runtime::teams::membership_state_label(member.state())
             .to_owned(),
         revision: member.revision(),

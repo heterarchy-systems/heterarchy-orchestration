@@ -33,6 +33,8 @@ pub struct OrganizationArchiveRequest {
 pub struct OrganizationTeamMemberRequest {
     pub profile_id: String,
     pub role: Option<String>,
+    #[serde(default, rename = "personaSkillId")]
+    pub persona_skill_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -53,6 +55,8 @@ pub struct OrganizationTeamMemberAddRequest {
     pub expected_team_revision: u64,
     pub profile_id: String,
     pub role: Option<String>,
+    #[serde(default, rename = "personaSkillId")]
+    pub persona_skill_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
