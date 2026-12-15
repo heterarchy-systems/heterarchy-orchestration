@@ -301,18 +301,31 @@ async fn evaluate_optimistic_wave_verifiers(
                         rejection_feedback: Vec::new(),
                     },
                 );
+                let has_charter =
+                    crate::dag_run_http::persona_charter::has_persona_charter(&verifier.objective);
                 if let Some(hex) = tree_hint.as_deref() {
                     let header = format!("@{}", verifier.roster_name);
-                    let _ = ctx
-                        .post_event_chunks(
-                            None,
-                            &header,
-                            &format!(
-                                "Verify round {round_ordinal} wave candidates against acceptance criteria.\nCandidate Tree BLAKE3: {hex}"
-                            ),
-                            "\n",
-                            None,
+                    let body = if has_charter {
+                        format!(
+                            "{}\n\nVerify round {round_ordinal} wave candidates against acceptance criteria.\nCandidate Tree BLAKE3: {hex}",
+                            verifier.objective
                         )
+                    } else {
+                        format!(
+                            "Verify round {round_ordinal} wave candidates against acceptance criteria.\nCandidate Tree BLAKE3: {hex}"
+                        )
+                    };
+                    let _ = ctx
+                        .post_event_chunks(None, &header, &body, "\n", None)
+                        .await;
+                } else if has_charter && round_ordinal == 1 {
+                    let header = format!("@{}", verifier.roster_name);
+                    let body = format!(
+                        "{}\n\nVerify completed wave candidates against acceptance criteria.",
+                        verifier.objective
+                    );
+                    let _ = ctx
+                        .post_event_chunks(None, &header, &body, "\n", None)
                         .await;
                 } else if !ctx.is_member_wake_queued(verifier.member_id).await {
                     let header = format!("@{}", verifier.roster_name);

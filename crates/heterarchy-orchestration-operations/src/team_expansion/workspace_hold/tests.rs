@@ -13,9 +13,9 @@ use heterarchy_orchestration_sessions::AgentProfileId;
 use uuid::Uuid;
 
 use super::{
-    WorkspaceHoldPlanSlot, WorkspaceHoldTarget, WorkspaceIdentityKey, schema,
-    validate_plan_ordinals, validate_slot_assignment_target, validate_workspace_hold_history,
-    workspace_capacity_snapshot, workspace_key_union,
+    MAX_WORKSPACE_LOGICAL_AGENTS, WorkspaceHoldPlanSlot, WorkspaceHoldTarget, WorkspaceIdentityKey,
+    schema, validate_plan_ordinals, validate_slot_assignment_target,
+    validate_workspace_hold_history, workspace_capacity_snapshot, workspace_key_union,
 };
 use crate::OperationsError;
 
@@ -23,19 +23,24 @@ type TestResult<T> = Result<T, Box<dyn Error>>;
 
 #[test]
 fn existing_workspace_profile_hold_deduplicates_and_fits_at_full_capacity() {
-    let workspace = (1_u128..=12)
+    let cap = u128::try_from(MAX_WORKSPACE_LOGICAL_AGENTS).unwrap_or(20);
+    let workspace = (1_u128..=cap)
         .map(|id| WorkspaceIdentityKey::Profile(Uuid::from_u128(id)))
         .collect::<BTreeSet<_>>();
-    let holds = [WorkspaceIdentityKey::Profile(Uuid::from_u128(12))]
+    let holds = [WorkspaceIdentityKey::Profile(Uuid::from_u128(cap))]
         .into_iter()
         .collect();
 
-    assert_eq!(workspace_key_union(&workspace, &holds).len(), 12);
+    assert_eq!(
+        workspace_key_union(&workspace, &holds).len(),
+        MAX_WORKSPACE_LOGICAL_AGENTS
+    );
 }
 
 #[test]
 fn new_target_hold_counts_once_against_workspace_capacity() {
-    let workspace = (1_u128..=11)
+    let pre_cap = u128::try_from(MAX_WORKSPACE_LOGICAL_AGENTS - 1).unwrap_or(19);
+    let workspace = (1_u128..=pre_cap)
         .map(|id| WorkspaceIdentityKey::Profile(Uuid::from_u128(id)))
         .collect::<BTreeSet<_>>();
     let holds = [WorkspaceIdentityKey::UnboundSlot {
@@ -45,13 +50,17 @@ fn new_target_hold_counts_once_against_workspace_capacity() {
     .into_iter()
     .collect();
 
-    assert_eq!(workspace_key_union(&workspace, &holds).len(), 12);
+    assert_eq!(
+        workspace_key_union(&workspace, &holds).len(),
+        MAX_WORKSPACE_LOGICAL_AGENTS
+    );
 }
 
 #[test]
-fn eleven_agents_plus_one_hold_blocks_an_unrelated_registration() -> TestResult<()> {
+fn cap_minus_one_agents_plus_one_hold_blocks_an_unrelated_registration() -> TestResult<()> {
     let (connection, workspace_id, decision_id, request_id, team_id) = hold_catalog()?;
-    for seed in 1_u128..=11 {
+    let pre_cap = u128::try_from(MAX_WORKSPACE_LOGICAL_AGENTS - 1)?;
+    for seed in 1_u128..=pre_cap {
         connection.execute(
             "INSERT INTO ops_workspace_participations(workspace_id,agent_profile_id,participation_id)
              VALUES(?1,?2,?3)",
@@ -80,7 +89,7 @@ fn eleven_agents_plus_one_hold_blocks_an_unrelated_registration() -> TestResult<
     )?;
     assert_eq!(
         workspace_capacity_snapshot(&connection, workspace_id)?.used(),
-        12
+        MAX_WORKSPACE_LOGICAL_AGENTS
     );
     assert!(matches!(
         super::ensure_registration_capacity_with_holds(
@@ -101,10 +110,11 @@ fn eleven_agents_plus_one_hold_blocks_an_unrelated_registration() -> TestResult<
 }
 
 #[test]
-fn approval_hold_and_registration_serialize_the_twelfth_workspace_seat() -> TestResult<()> {
+fn approval_hold_and_registration_serialize_the_final_workspace_seat() -> TestResult<()> {
     let path = std::env::temp_dir().join(format!("workspace-hold-race-{}.sqlite", Uuid::now_v7()));
     let (setup, workspace_id, decision_id, request_id, team_id) = hold_catalog_at(Some(&path))?;
-    for seed in 1_u128..=11 {
+    let pre_cap = u128::try_from(MAX_WORKSPACE_LOGICAL_AGENTS - 1)?;
+    for seed in 1_u128..=pre_cap {
         setup.execute(
             "INSERT INTO ops_workspace_participations(workspace_id,agent_profile_id,participation_id) VALUES(?1,?2,?3)",
             params![workspace_id.into_uuid().as_bytes(),Uuid::from_u128(0x300+seed).as_bytes(),Uuid::from_u128(0x400+seed).as_bytes()],
@@ -195,7 +205,8 @@ fn approval_hold_and_registration_serialize_the_twelfth_workspace_seat() -> Test
 
 #[test]
 fn two_distinct_pending_new_slot_holds_compete_for_two_workspace_seats() {
-    let workspace = (1_u128..=11)
+    let pre_cap = u128::try_from(MAX_WORKSPACE_LOGICAL_AGENTS - 1).unwrap_or(19);
+    let workspace = (1_u128..=pre_cap)
         .map(|id| WorkspaceIdentityKey::Profile(Uuid::from_u128(id)))
         .collect::<BTreeSet<_>>();
     let holds = [
@@ -211,7 +222,10 @@ fn two_distinct_pending_new_slot_holds_compete_for_two_workspace_seats() {
     .into_iter()
     .collect();
 
-    assert_eq!(workspace_key_union(&workspace, &holds).len(), 13);
+    assert_eq!(
+        workspace_key_union(&workspace, &holds).len(),
+        MAX_WORKSPACE_LOGICAL_AGENTS + 1
+    );
 }
 
 #[test]

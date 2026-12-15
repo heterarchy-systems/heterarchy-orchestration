@@ -445,7 +445,7 @@ async fn assert_team_routes_contract(
     assert_team_wire(&created["team"], organization_id, 2);
     assert_eq!(
         created["capacity"],
-        json!({ "teamsUsed": 1, "teamsLimit": 4, "agentsUsed": 3, "agentsLimit": 12, "teamMembersLimit": 8 })
+        json!({ "teamsUsed": 1, "teamsLimit": 4, "agentsUsed": 3, "agentsLimit": 20, "teamMembersLimit": 8 })
     );
 
     let (status, body) = post(
@@ -573,6 +573,112 @@ async fn organization_routes_project_contract_shapes_and_failure_codes() -> Test
         "ORG_TEAM_MODEL_FORBIDDEN",
     );
 
+    host.shutdown().await
+}
+
+#[tokio::test]
+async fn organization_capacity_allows_four_teams_fourteen_agents_and_rejects_twenty_first()
+-> TestResult {
+    let host = TestHost::start("organization-cap-20", ORG_DAG_MOCK_CLI_PY).await?;
+    let orchestrator = profiles(&host, "cap-orch", 1)?[0];
+    let members = profiles(&host, "cap-member", 20)?;
+    let organization_id = Uuid::now_v7();
+    create_organization(&host, organization_id, orchestrator).await?;
+    let teams_path = format!("/internal/v1/organizations/{organization_id}/teams/create");
+
+    let team_specs = [
+        ("Research", &members[0..4]),
+        ("Validation", &members[4..7]),
+        ("Risk", &members[7..10]),
+        ("Execution", &members[10..13]),
+    ];
+    let mut created_teams = Vec::with_capacity(team_specs.len());
+    for (name, slice) in team_specs {
+        let team_id = Uuid::now_v7();
+        let mut req = team_body(
+            team_id,
+            &slice.iter().map(|&id| (id, None)).collect::<Vec<_>>(),
+        );
+        req["name"] = json!(name);
+        req["maxMembers"] = json!(8);
+        let (status, created) = post(&host, &teams_path, &req).await?;
+        assert_eq!(status, StatusCode::CREATED, "unexpected body: {created}");
+        let rev = created["team"]["team"]["revision"]
+            .as_u64()
+            .ok_or("missing team revision")?;
+        created_teams.push((team_id, rev));
+    }
+
+    let ledger_path = format!("/internal/v1/organizations/{organization_id}/ledger");
+    let (status, ledger) = get(&host, &ledger_path).await?;
+    assert_eq!(status, StatusCode::OK, "unexpected ledger: {ledger}");
+    assert_eq!(
+        ledger["capacity"],
+        json!({ "teamsUsed": 4, "teamsLimit": 4, "agentsUsed": 14, "agentsLimit": 20, "teamMembersLimit": 8 })
+    );
+
+    // Fill the remaining 6 seats (14 -> 20) across the first team (4 -> 8) and second team (3 -> 5).
+    let additions = [
+        (0usize, members[13]),
+        (0usize, members[14]),
+        (0usize, members[15]),
+        (0usize, members[16]),
+        (1usize, members[17]),
+        (1usize, members[18]),
+    ];
+    for (team_idx, profile_id) in additions {
+        let (team_id, expected_rev) = created_teams[team_idx];
+        let add_path =
+            format!("/internal/v1/organizations/{organization_id}/teams/{team_id}/members/add");
+        let (status, added) = post(
+            &host,
+            &add_path,
+            &json!({
+                "requestId": Uuid::now_v7(),
+                "expectedTeamRevision": expected_rev,
+                "profileId": profile_id,
+                "role": null
+            }),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "unexpected add response: {added}");
+        created_teams[team_idx].1 = added["team"]["team"]["revision"]
+            .as_u64()
+            .ok_or("missing updated team revision")?;
+    }
+
+    let (status, full_ledger) = get(&host, &ledger_path).await?;
+    assert_eq!(status, StatusCode::OK, "unexpected ledger: {full_ledger}");
+    assert_eq!(
+        full_ledger["capacity"],
+        json!({ "teamsUsed": 4, "teamsLimit": 4, "agentsUsed": 20, "agentsLimit": 20, "teamMembersLimit": 8 })
+    );
+
+    // The 21st unique logical agent must be rejected fail-closed with ORG_AGENT_CAP_REACHED.
+    let (team_id, expected_rev) = created_teams[1];
+    let add_path =
+        format!("/internal/v1/organizations/{organization_id}/teams/{team_id}/members/add");
+    let (status, rejected) = post(
+        &host,
+        &add_path,
+        &json!({
+            "requestId": Uuid::now_v7(),
+            "expectedTeamRevision": expected_rev,
+            "profileId": members[19],
+            "role": null
+        }),
+    )
+    .await?;
+    assert_rejected(
+        status,
+        &rejected,
+        StatusCode::CONFLICT,
+        "ORG_AGENT_CAP_REACHED",
+    );
+
+    let (status, unchanged_ledger) = get(&host, &ledger_path).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(unchanged_ledger["capacity"]["agentsUsed"], json!(20));
     host.shutdown().await
 }
 

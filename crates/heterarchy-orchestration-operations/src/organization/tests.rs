@@ -336,7 +336,8 @@ fn team_formation_enforces_caps_home_team_and_orchestrator_exclusion() -> TestRe
         Err(OrganizationError::OrchestratorMembershipForbidden)
     ));
 
-    let first = catalog.create_organization_team(&team_cmd(org, 1, 8, &[1, 2, 3, 4])?)?;
+    let first =
+        catalog.create_organization_team(&team_cmd(org, 1, 8, &[1, 2, 3, 4, 5, 6, 7, 8])?)?;
     assert_eq!(
         first.team.leadership().state(),
         OrganizationTeamLeadershipState::Leaderless
@@ -345,45 +346,45 @@ fn team_formation_enforces_caps_home_team_and_orchestrator_exclusion() -> TestRe
         first.team.leadership().basis(),
         OrganizationTeamLeadershipBasis::Created
     );
-    assert_eq!(first.team.members().len(), 4);
+    assert_eq!(first.team.members().len(), 8);
     assert_eq!(
         first.capacity,
         OrganizationCapacity {
             teams_used: 1,
-            agents_used: 5
+            agents_used: 9
         }
     );
 
     assert!(matches!(
-        catalog.create_organization_team(&team_cmd(org, 2, 4, &[4, 5])?),
+        catalog.create_organization_team(&team_cmd(org, 2, 4, &[4, 9])?),
         Err(OrganizationError::HomeTeamConflict)
     ));
-    let mut reused_team_id = team_cmd(org, 2, 4, &[5, 6])?;
+    let mut reused_team_id = team_cmd(org, 2, 4, &[9, 10])?;
     reused_team_id.team_id = first.team.team().team_id();
     assert!(matches!(
         catalog.create_organization_team(&reused_team_id),
         Err(OrganizationError::TeamIdConflict)
     ));
 
-    catalog.create_organization_team(&team_cmd(org, 2, 8, &[5, 6, 7, 8])?)?;
-    // 1 Orchestrator + 8 members; four more would exceed the 12-agent cap.
+    catalog.create_organization_team(&team_cmd(org, 2, 8, &[9, 10, 11, 12, 13, 14, 15, 16])?)?;
+    // 1 Orchestrator + 16 members; four more would exceed the 20-agent cap.
     assert!(matches!(
-        catalog.create_organization_team(&team_cmd(org, 3, 4, &[9, 10, 11, 12])?),
+        catalog.create_organization_team(&team_cmd(org, 3, 4, &[17, 18, 19, 20])?),
         Err(OrganizationError::AgentCapReached)
     ));
-    let third = catalog.create_organization_team(&team_cmd(org, 3, 4, &[9, 10])?)?;
-    assert_eq!(third.capacity.agents_used, 11);
+    let third = catalog.create_organization_team(&team_cmd(org, 3, 4, &[17, 18])?)?;
+    assert_eq!(third.capacity.agents_used, 19);
 
     // RETIRED Teams keep counting toward the Team cap; retirement releases
     // members so they may join another Team.
     let retired = catalog.retire_organization_team(&retire_cmd(&third.team, 1)?)?;
     assert_eq!(retired.team.team().state(), TeamState::Retired);
     assert!(retired.team.members().is_empty());
-    assert_eq!(retired.capacity.agents_used, 9);
-    let fourth = catalog.create_organization_team(&team_cmd(org, 4, 4, &[9, 10])?)?;
+    assert_eq!(retired.capacity.agents_used, 17);
+    let fourth = catalog.create_organization_team(&team_cmd(org, 4, 4, &[17, 18])?)?;
     assert_eq!(fourth.capacity.teams_used, 4);
     assert!(matches!(
-        catalog.create_organization_team(&team_cmd(org, 5, 4, &[11, 12])?),
+        catalog.create_organization_team(&team_cmd(org, 5, 4, &[19, 20])?),
         Err(OrganizationError::TeamCapReached)
     ));
 
@@ -393,7 +394,7 @@ fn team_formation_enforces_caps_home_team_and_orchestrator_exclusion() -> TestRe
         ledger.capacity,
         OrganizationCapacity {
             teams_used: 4,
-            agents_used: 11
+            agents_used: 19
         }
     );
     Ok(())

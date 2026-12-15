@@ -3,7 +3,8 @@ use crate::binding_observation::BindingReservationObservation;
 use crate::catalog::OperationsCatalog;
 use crate::pg_db::{Connection, TransactionBehavior, params};
 use crate::{
-    OperationsError, RegistrationPhase, RegistrationRequest, native_session_participation_id,
+    MAX_WORKSPACE_LOGICAL_AGENTS, OperationsError, RegistrationPhase, RegistrationRequest,
+    native_session_participation_id,
 };
 use forge_domain::{
     ActivityId, AgentDeclaredRole, AgentDisplayName, AgentInstanceId, AgentSessionId,
@@ -224,7 +225,7 @@ fn insert_profile_session_mapping(
     Ok(())
 }
 
-fn seed_orchestrator_and_ten_pending_agents(
+fn seed_orchestrator_and_pre_cap_pending_agents(
     catalog: &mut OperationsCatalog,
     fixture: &Fixture,
 ) -> Result<(), Box<dyn Error>> {
@@ -244,7 +245,8 @@ fn seed_orchestrator_and_ten_pending_agents(
         ],
     )?;
 
-    for index in 1_u128..=10 {
+    let pending_count = u128::try_from(MAX_WORKSPACE_LOGICAL_AGENTS - 2)?;
+    for index in 1_u128..=pending_count {
         let request = native_request(
             fixture.workspace,
             index,
@@ -304,7 +306,10 @@ fn workspace_limit_counts_pending_and_committed_once_and_preserves_overcap_repla
 -> Result<(), Box<dyn Error>> {
     let fixture = Fixture::new(0xD3000)?;
     let mut catalog = fixture.open()?;
-    seed_orchestrator_and_ten_pending_agents(&mut catalog, &fixture)?;
+    let pre_cap = MAX_WORKSPACE_LOGICAL_AGENTS - 1;
+    let pre_cap_i64 = i64::try_from(pre_cap)?;
+    let pre_cap_u128 = u128::try_from(pre_cap)?;
+    seed_orchestrator_and_pre_cap_pending_agents(&mut catalog, &fixture)?;
     assert_eq!(
         count_workspace_rows(
             &catalog.connection,
@@ -319,40 +324,55 @@ fn workspace_limit_counts_pending_and_committed_once_and_preserves_overcap_repla
             "ops_pending_participants",
             fixture.workspace
         )?,
-        11
+        pre_cap_i64
     );
     assert_eq!(
         workspace_agent_state(&catalog.connection, fixture.workspace)?,
-        11
+        pre_cap
     );
 
-    let twelfth = native_request(fixture.workspace, 11, "Workspace Agent 11", "worker")?;
-    let twelfth_progress = catalog.prepare_registration(fixture.migration, &twelfth)?;
+    let final_slot = native_request(
+        fixture.workspace,
+        pre_cap_u128,
+        "Workspace Agent Final",
+        "worker",
+    )?;
+    let final_progress = catalog.prepare_registration(fixture.migration, &final_slot)?;
     assert_eq!(
         workspace_agent_state(&catalog.connection, fixture.workspace)?,
-        12
+        MAX_WORKSPACE_LOGICAL_AGENTS
     );
-    let replay = catalog.prepare_registration(fixture.migration, &twelfth)?;
-    assert_eq!(replay, twelfth_progress);
+    let replay = catalog.prepare_registration(fixture.migration, &final_slot)?;
+    assert_eq!(replay, final_progress);
 
-    let thirteenth = native_request(fixture.workspace, 12, "Workspace Agent 12", "worker")?;
-    assert_registration_rejection_is_atomic(&mut catalog, &fixture, &thirteenth)?;
+    let over_cap = native_request(
+        fixture.workspace,
+        pre_cap_u128 + 1,
+        "Workspace Agent OverCap",
+        "worker",
+    )?;
+    assert_registration_rejection_is_atomic(&mut catalog, &fixture, &over_cap)?;
 
-    seed_legacy_pending_registration(&mut catalog, &fixture, &thirteenth)?;
+    seed_legacy_pending_registration(&mut catalog, &fixture, &over_cap)?;
     assert_eq!(
         workspace_agent_state(&catalog.connection, fixture.workspace)?,
-        13
+        MAX_WORKSPACE_LOGICAL_AGENTS + 1
     );
     let legacy_progress = catalog
-        .registration_progress(thirteenth.binding().request_id())?
+        .registration_progress(over_cap.binding().request_id())?
         .ok_or_else(|| std::io::Error::other("legacy over-cap registration"))?;
     assert_eq!(
-        catalog.prepare_registration(fixture.migration, &thirteenth)?,
+        catalog.prepare_registration(fixture.migration, &over_cap)?,
         legacy_progress
     );
 
-    let fourteenth = native_request(fixture.workspace, 13, "Workspace Agent 13", "worker")?;
-    assert_registration_rejection_is_atomic(&mut catalog, &fixture, &fourteenth)?;
+    let further_over_cap = native_request(
+        fixture.workspace,
+        pre_cap_u128 + 2,
+        "Workspace Agent OverCap2",
+        "worker",
+    )?;
+    assert_registration_rejection_is_atomic(&mut catalog, &fixture, &further_over_cap)?;
     drop(catalog);
     fixture.cleanup()?;
     Ok(())
@@ -393,7 +413,8 @@ fn profile_sessions_share_one_slot_and_native_participants_keep_distinct_ids()
             0xD4400 + u128::try_from(index)? * 0x10,
         )?;
     }
-    for index in 0_u128..11 {
+    let pre_cap = u128::try_from(MAX_WORKSPACE_LOGICAL_AGENTS - 1)?;
+    for index in 0_u128..pre_cap {
         let session = Uuid::from_u128(0xD4500 + index);
         insert_legacy_logical_member(
             &catalog.connection,
@@ -406,7 +427,7 @@ fn profile_sessions_share_one_slot_and_native_participants_keep_distinct_ids()
 
     assert_eq!(
         workspace_agent_state(&catalog.connection, fixture.workspace)?,
-        12
+        MAX_WORKSPACE_LOGICAL_AGENTS
     );
     let profile_id = AgentProfileId::from_uuid(profile_id)?;
     let transaction = catalog
@@ -452,7 +473,10 @@ fn race_registration(
 fn two_connections_reserve_the_last_workspace_agent_slot_once() -> Result<(), Box<dyn Error>> {
     let fixture = Fixture::new(0xD5000)?;
     let mut seeded = fixture.open()?;
-    for index in 0_u128..11 {
+    let pre_cap = MAX_WORKSPACE_LOGICAL_AGENTS - 1;
+    let pre_cap_u128 = u128::try_from(pre_cap)?;
+    let cap_i64 = i64::try_from(MAX_WORKSPACE_LOGICAL_AGENTS)?;
+    for index in 0_u128..pre_cap_u128 {
         let request = native_request(
             fixture.workspace,
             index,
@@ -463,7 +487,7 @@ fn two_connections_reserve_the_last_workspace_agent_slot_once() -> Result<(), Bo
     }
     assert_eq!(
         workspace_agent_state(&seeded.connection, fixture.workspace)?,
-        11
+        pre_cap
     );
     drop(seeded);
 
@@ -475,8 +499,8 @@ fn two_connections_reserve_the_last_workspace_agent_slot_once() -> Result<(), Bo
     right_catalog
         .connection
         .busy_timeout(Duration::from_secs(5))?;
-    let left_request = native_request(fixture.workspace, 20, "Racing Agent Left", "worker")?;
-    let right_request = native_request(fixture.workspace, 21, "Racing Agent Right", "worker")?;
+    let left_request = native_request(fixture.workspace, 100, "Racing Agent Left", "worker")?;
+    let right_request = native_request(fixture.workspace, 101, "Racing Agent Right", "worker")?;
     let barrier = Arc::new(Barrier::new(2));
     let migration = fixture.migration;
     let left_worker = {
@@ -507,7 +531,7 @@ fn two_connections_reserve_the_last_workspace_agent_slot_once() -> Result<(), Bo
     let mut verification = fixture.open()?;
     assert_eq!(
         workspace_agent_state(&verification.connection, fixture.workspace)?,
-        12
+        MAX_WORKSPACE_LOGICAL_AGENTS
     );
     assert_eq!(
         count_workspace_rows(
@@ -515,7 +539,7 @@ fn two_connections_reserve_the_last_workspace_agent_slot_once() -> Result<(), Bo
             "ops_pending_participants",
             fixture.workspace
         )?,
-        12
+        cap_i64
     );
     assert_eq!(
         count_workspace_rows(
@@ -523,7 +547,7 @@ fn two_connections_reserve_the_last_workspace_agent_slot_once() -> Result<(), Bo
             "ops_registration_requests",
             fixture.workspace
         )?,
-        12
+        cap_i64
     );
     assert!(
         verification
@@ -533,7 +557,7 @@ fn two_connections_reserve_the_last_workspace_agent_slot_once() -> Result<(), Bo
     let replay = verification.prepare_registration(fixture.migration, &winner)?;
     assert_eq!(
         workspace_agent_state(&verification.connection, fixture.workspace)?,
-        12
+        MAX_WORKSPACE_LOGICAL_AGENTS
     );
     assert_eq!(
         count_workspace_rows(
@@ -541,7 +565,7 @@ fn two_connections_reserve_the_last_workspace_agent_slot_once() -> Result<(), Bo
             "ops_registration_requests",
             fixture.workspace
         )?,
-        12
+        cap_i64
     );
     assert_eq!(replay.request(), &winner);
 

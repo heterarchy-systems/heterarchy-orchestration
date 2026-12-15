@@ -42,6 +42,7 @@ pub struct TeamDagRunMemberCandidate {
     pub team_role: Option<String>,
     pub execution_preference: Option<ExecutionPreference>,
     pub preferred_model: Option<String>,
+    pub base_capabilities: Vec<String>,
 }
 
 /// Complete Organization Team context resolved atomically for `DagRun` launch staffing.
@@ -69,6 +70,7 @@ pub(crate) struct HydratedStaffingProfile {
     display_name: String,
     execution_preference: Option<ExecutionPreference>,
     preferred_model: Option<String>,
+    base_capabilities: Vec<String>,
 }
 
 pub(crate) struct RawTeamStaffingCandidate {
@@ -831,6 +833,7 @@ impl OrchestrationRuntime {
                         display_name: profile.display_name().to_owned(),
                         execution_preference: profile.execution_preference().cloned(),
                         preferred_model: profile.preferred_model().map(str::to_owned),
+                        base_capabilities: profile.base_capabilities().to_vec(),
                     },
                 );
             }
@@ -945,5 +948,8 @@ pub(crate) fn hydrate_staffing_candidate(
         team_role: raw.team_role,
         execution_preference: profile_info.and_then(|info| info.execution_preference.clone()),
         preferred_model: profile_info.and_then(|info| info.preferred_model.clone()),
+        base_capabilities: profile_info
+            .map(|info| info.base_capabilities.clone())
+            .unwrap_or_default(),
     }
 }

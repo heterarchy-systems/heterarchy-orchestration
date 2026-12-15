@@ -26,7 +26,7 @@ use crate::{
     TeamExpansionSlotRef, TeamExpansionWorkspaceTarget, TeamExpansionWorkspaceTargetV3, wire,
 };
 
-const MAX_WORKSPACE_LOGICAL_AGENTS: usize = 12;
+use heterarchy_orchestration_policy::organization_governance::MAX_WORKSPACE_LOGICAL_AGENTS;
 type StoredPlanParts = (i64, Option<Vec<u8>>, Option<Vec<u8>>);
 
 /// The exact occupancy key used by registration admission.
@@ -178,7 +178,7 @@ impl WorkspaceCapacitySnapshot {
 /// # Errors
 /// Returns an error for an incomplete or substituted slot plan, invalid or
 /// conflicting Profile identities, corrupt source rows, or a Workspace
-/// occupancy above twelve.
+/// occupancy above [`MAX_WORKSPACE_LOGICAL_AGENTS`].
 pub(super) fn reserve_approved_workspace_holds(
     transaction: &Transaction<'_>,
     reservation: WorkspaceHoldReservation,
@@ -458,7 +458,7 @@ fn workspace_capacity_snapshot_inner(
 /// Team expansion holds. A registration that matches a Profile already held
 /// by an approved slot may proceed: after its pending identity is recorded,
 /// the set union still contains the same one logical Agent. All other new
-/// identities must fit beneath the shared twelve-Agent bound.
+/// identities must fit beneath the shared [`MAX_WORKSPACE_LOGICAL_AGENTS`] bound.
 ///
 /// The caller owns the surrounding IMMEDIATE transaction and must first bind
 /// any synthetic Team hold to the exact Profile this registration intends to

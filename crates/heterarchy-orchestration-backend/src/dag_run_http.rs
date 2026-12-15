@@ -9,6 +9,7 @@
 mod autonomous;
 mod error_mapping;
 pub(crate) mod forge_bridge;
+pub(crate) mod persona_charter;
 pub(crate) mod projections;
 mod team_staffing;
 

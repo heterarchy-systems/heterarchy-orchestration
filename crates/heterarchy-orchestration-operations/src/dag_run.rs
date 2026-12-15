@@ -70,7 +70,7 @@ pub use verifier_panel::{
 pub const MAX_DAG_RUN_SPAWN_DEPTH: u8 = 4;
 /// Default and standard logical agent cap for a workspace DAG-run team configuration (`12`).
 pub const DEFAULT_DAG_RUN_MAX_MEMBERS: u32 = 12;
-/// Hard cap on logical agents in a workspace DAG-run team configuration (`12`).
+/// Hard cap on logical agents in a workspace DAG-run team configuration (`20`).
 pub const MAX_DAG_RUN_MEMBERS: usize =
     heterarchy_orchestration_policy::organization_governance::MAX_DAG_RUN_MEMBERS;
 /// Maximum active members permitted in a single DAG-run storage table (`256`).

@@ -626,11 +626,11 @@ fn exact_merit_comparison_handles_maximum_u64_weights() -> Result<(), Box<dyn Er
 }
 
 #[test]
-fn hard_caps_enforce_four_teams_and_twelve_logical_agents() {
+fn hard_caps_enforce_four_teams_and_twenty_logical_agents() {
     assert_eq!(MAX_WORKSPACE_TEAMS, 4);
-    assert_eq!(MAX_WORKSPACE_LOGICAL_AGENTS, 12);
+    assert_eq!(MAX_WORKSPACE_LOGICAL_AGENTS, 20);
     assert_eq!(MAX_TEAM_LOGICAL_AGENTS, 12);
-    assert_eq!(MAX_DAG_RUN_MEMBERS, 12);
+    assert_eq!(MAX_DAG_RUN_MEMBERS, 20);
 
     assert_eq!(check_workspace_team_cap(3), CapacityCapDecision::Allowed);
     assert_eq!(
@@ -642,14 +642,18 @@ fn hard_caps_enforce_four_teams_and_twelve_logical_agents() {
     );
 
     assert_eq!(
-        check_workspace_logical_agent_cap(12),
+        check_workspace_logical_agent_cap(14),
         CapacityCapDecision::Allowed
     );
     assert_eq!(
-        check_workspace_logical_agent_cap(13),
+        check_workspace_logical_agent_cap(20),
+        CapacityCapDecision::Allowed
+    );
+    assert_eq!(
+        check_workspace_logical_agent_cap(21),
         CapacityCapDecision::AtCapacity {
-            current: 13,
-            limit: 12
+            current: 21,
+            limit: 20
         }
     );
 

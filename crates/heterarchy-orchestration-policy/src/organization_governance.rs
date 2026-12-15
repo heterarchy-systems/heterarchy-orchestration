@@ -12,14 +12,14 @@ use std::fmt;
 /// Hard cap on preserved/registered Teams (`ACTIVE` + `DISABLED`/`RETIRED`) per Workspace.
 pub const MAX_WORKSPACE_TEAMS: usize = 4;
 /// Hard cap on unique logical Agents per Workspace (including an un-teamed Orchestrator).
-pub const MAX_WORKSPACE_LOGICAL_AGENTS: usize = 12;
+pub const MAX_WORKSPACE_LOGICAL_AGENTS: usize = 20;
 /// Hard cap on explicit per-Team logical Agent member capacity.
 pub const MAX_TEAM_LOGICAL_AGENTS: usize = 12;
 /// Hard cap on members of one profile-first native Organization Team. Legacy
 /// Workspace-scoped Teams keep [`MAX_TEAM_LOGICAL_AGENTS`].
 pub const MAX_PROFILE_TEAM_MEMBERS: usize = 8;
 /// Hard cap on logical Agent members in a single workspace DAG run configuration.
-pub const MAX_DAG_RUN_MEMBERS: usize = 12;
+pub const MAX_DAG_RUN_MEMBERS: usize = 20;
 /// Maximum configured model exclusions per Workspace or DAG run.
 pub const MAX_EXCLUDED_MODELS: usize = 64;
 /// Maximum UTF-8 byte length for one configured model identifier.

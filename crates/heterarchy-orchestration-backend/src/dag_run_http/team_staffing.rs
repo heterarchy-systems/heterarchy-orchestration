@@ -27,6 +27,7 @@ use heterarchy_orchestration_sessions::{AgentProfileId, CliEngine};
 use uuid::Uuid;
 
 use super::error_mapping::DagRunReply;
+use super::persona_charter::append_persona_charter;
 use crate::wire::dag_run::DagRunErrorResponse;
 use crate::{ApiError, BackendState};
 
@@ -275,9 +276,12 @@ fn build_staffing_from_context<T>(
         && !context.active_members.is_empty();
 
     if !should_seed_team_roster {
-        let note = Some(format!(
-            "[Organization Team: {} — {}]",
-            context.team_name, context.team_purpose
+        let note = Some(append_persona_charter(
+            format!(
+                "[Organization Team: {} — {}]",
+                context.team_name, context.team_purpose
+            ),
+            &context.leader,
         ));
         return Ok(ResolvedTeamStaffing {
             binding,
@@ -291,9 +295,12 @@ fn build_staffing_from_context<T>(
     }
 
     let seeded_slots = seed_workers_and_verifier(context, inputs, &leader_resolved)?;
-    let coordinator_objective_override = Some(format!(
-        "Coordinate Organization Team '{}' ({}) across its assigned Workers and independent Verifier.",
-        context.team_name, context.team_purpose
+    let coordinator_objective_override = Some(append_persona_charter(
+        format!(
+            "Coordinate Organization Team '{}' ({}) across its assigned Workers and independent Verifier.",
+            context.team_name, context.team_purpose
+        ),
+        &context.leader,
     ));
     Ok(ResolvedTeamStaffing {
         binding,
@@ -338,9 +345,12 @@ fn seed_workers_and_verifier<T>(
         let roster_name =
             clamp_utf8_text(&format!("worker-{ordinal}"), MAX_DAG_RUN_ROSTER_NAME_BYTES);
         let role_desc = member.team_role.as_deref().unwrap_or("team member");
-        let objective = format!(
-            "Execute assigned implementation slice as Organization Team '{}' ({role_desc}) worker @{roster_name}.",
-            context.team_name
+        let objective = append_persona_charter(
+            format!(
+                "Execute assigned implementation slice as Organization Team '{}' ({role_desc}) worker @{roster_name}.",
+                context.team_name
+            ),
+            member,
         );
         seeded.push(TeamSeededSlot {
             roster_name,
@@ -401,16 +411,21 @@ fn pick_independent_verifier<T>(
         )?;
         (picked, None, None)
     };
+    let base_objective = format!(
+        "Independently verify Organization Team '{}' changes before convergence and settlement.",
+        context.team_name
+    );
+    let objective = match external {
+        Some(ext) => append_persona_charter(base_objective, ext),
+        None => base_objective,
+    };
     Ok(TeamSeededSlot {
         roster_name: "verifier-1".to_owned(),
         role_kind: DagRunRoleKind::Verifier,
         provider: resolved.provider,
         model_id: resolved.model_id,
         effect: resolved.effect,
-        objective: format!(
-            "Independently verify Organization Team '{}' changes before convergence and settlement.",
-            context.team_name
-        ),
+        objective,
         bound_profile_id,
         bound_participant_id,
     })

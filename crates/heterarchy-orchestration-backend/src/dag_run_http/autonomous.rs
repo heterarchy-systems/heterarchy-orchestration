@@ -1966,6 +1966,12 @@ fn build_initial_event_bodies(
             &prompt_with_prior,
             usize::try_from(validated.max_members).unwrap_or(12),
         )
+    } else if let Some(coord_obj) = validated.coordinator_objective_override.as_deref() {
+        let max_prompt = MAX_EVENT_TOTAL_BYTES.saturating_sub(coord_obj.len().saturating_add(512));
+        format!(
+            "{coord_obj}\n\n{}",
+            clamp_utf8_text(&prompt_with_prior, max_prompt)
+        )
     } else {
         prompt_with_prior
     };
