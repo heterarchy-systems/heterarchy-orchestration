@@ -803,6 +803,22 @@ pub(in crate::execution_supervisor) fn is_forbidden_ssd_path(path: &Path) -> boo
     has_forbidden_root_components(path, &FORBIDDEN_SSD_COMPONENTS)
 }
 
+pub(super) fn is_forbidden_mcp_command_path(path: &Path, excluded_root: Option<&Path>) -> bool {
+    if is_forbidden_ssd_path(path)
+        || path_or_ancestor_reaches_forbidden_root(path, &FORBIDDEN_SSD_COMPONENTS)
+        || is_path_under_excluded_root(path, excluded_root)
+    {
+        return true;
+    }
+    if let Ok(canonical) = fs::canonicalize(path)
+        && (is_forbidden_ssd_path(&canonical)
+            || is_path_under_excluded_root(&canonical, excluded_root))
+    {
+        return true;
+    }
+    false
+}
+
 fn has_forbidden_root_components(path: &Path, forbidden_segments: &[&str]) -> bool {
     if forbidden_segments.is_empty() {
         return false;

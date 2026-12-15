@@ -30,7 +30,9 @@ use heterarchy_orchestration_runtime::dag_run_autonomous::{
     resolve_or_create_dag_run_profiles, split_event_body_into_chunks,
 };
 use heterarchy_orchestration_runtime::dag_run_dispatcher::TurnHandoffDispatchHint;
-use heterarchy_orchestration_runtime::execution_supervisor::SupervisionOutcome;
+use heterarchy_orchestration_runtime::execution_supervisor::{
+    DagRunMcpServerSpec, SupervisionOutcome,
+};
 use heterarchy_orchestration_runtime::{
     AutoFailoverAttemptOutcome, AutoFailoverEscalationReason, AutoFailoverPolicy,
     AutoModelFailoverCommand, DEFAULT_QUOTA_EXIT_CODE, DagRunDispatchTurnRequest,
@@ -148,6 +150,8 @@ pub(crate) struct DagRunDriverContext {
     /// Run-scoped strictly monotonic next `round_ordinal` cursor (`>= 1`), shared across
     /// waves, acceptance fix rounds, and pause/resume boundaries so persisted rounds never collide.
     pub(crate) convergence_round_cursor: Arc<AtomicU32>,
+    /// Validated workspace-scoped R2 MCP servers forwarded to turn dispatchers for role filtering.
+    pub(crate) mcp_servers: Vec<DagRunMcpServerSpec>,
 }
 
 impl DagRunDriverContext {
@@ -618,6 +622,7 @@ impl DagRunDriverContext {
             dispatched_at_ms,
             clean_exit_output: None,
             allow_subagents: member.allow_subagents,
+            mcp_servers: self.mcp_servers.clone(),
         };
         let heartbeat_interval = self.lease_policy.heartbeat_duration();
         let auto_failover = self.auto_failover_policy();

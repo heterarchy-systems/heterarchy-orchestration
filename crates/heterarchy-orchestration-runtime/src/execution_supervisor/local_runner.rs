@@ -19,7 +19,8 @@ use heterarchy_orchestration_sessions::CliEngine;
 
 use super::invocation::{
     CliExecutableResolver, CliExecutionContext, CliInvocationPlan, CommandOverride,
-    SubagentExecutionPolicy, is_allowed_tmpdir, is_inside_worktree,
+    DagRunMcpServerSpec, DagRunMcpTransport, SubagentExecutionPolicy, is_allowed_tmpdir,
+    is_inside_worktree,
 };
 use super::snapshot_output::SnapshotOutputStore;
 use super::{
@@ -341,6 +342,14 @@ impl ExecutionRunner for LocalProcessRunner {
                 isolated_dir.path().as_os_str().to_os_string(),
             ]);
             Some(isolated_dir)
+        } else if snapshot.resolved_engine() == CliEngine::Claude
+            && !plan.mcp_servers().is_empty()
+            && resolver.command_override().is_none()
+        {
+            Some(attach_isolated_claude_mcp_config(
+                &mut plan,
+                snapshot.snapshot_id(),
+            )?)
         } else {
             None
         };
@@ -357,7 +366,9 @@ impl ExecutionRunner for LocalProcessRunner {
                 snapshot.resolved_engine(),
             )
             .map_err(|error| ExecutionSupervisorError::OutputCapture(error.to_string()))?;
-        if let Some(isolated_dir) = ephemeral_dir.as_ref() {
+        if snapshot.resolved_engine() == CliEngine::Agy
+            && let Some(isolated_dir) = ephemeral_dir.as_ref()
+        {
             capture.set_agy_runtime_dir(isolated_dir.path().join("antigravity-cli"));
         }
         spawn_isolated_process_group(&plan, boot_id, capture, ephemeral_dir)
@@ -683,19 +694,104 @@ pub(super) fn prepare_isolated_agy_gemini_dir(
     builder.create(&cli_dir)?;
     builder.create(&app_dir)?;
 
-    // Mark migration done and write an empty MCP config so ambient user
-    // `~/.gemini/config/mcp_config.json` servers and plugins are never loaded,
-    // install the deterministic PreToolUse subagent guard hook, seed bounded
-    // local `agy` authentication state (`jetski_state.pbtxt`, `antigravity_state.pbtxt`)
-    // from `HOME/.gemini` when present so headless turns never block on OAuth login,
-    // and stamp `last_check.timestamp` so `agy` skips background auto-updates.
+    // Mark migration done and write an isolated MCP config (empty by default,
+    // or strictly populated from validated role-filtered R2 `plan.mcp_servers()`)
+    // so ambient user `~/.gemini/config/mcp_config.json` servers and plugins are
+    // never loaded, install the deterministic PreToolUse subagent guard hook,
+    // seed bounded local `agy` authentication state (`jetski_state.pbtxt`,
+    // `antigravity_state.pbtxt`) from `HOME/.gemini` when present so headless
+    // turns never block on OAuth login, and stamp `last_check.timestamp` so
+    // `agy` skips background auto-updates.
     fs::write(config_dir.join(".migrated"), b"")?;
-    fs::write(config_dir.join("mcp_config.json"), b"{\"mcpServers\":{}}\n")?;
+    let mcp_config_path = config_dir.join("mcp_config.json");
+    fs::write(
+        &mcp_config_path,
+        serialize_agy_mcp_config_json(plan.mcp_servers()),
+    )?;
+    fs::set_permissions(&mcp_config_path, fs::Permissions::from_mode(0o600))?;
     write_agy_subagent_policy_hook(&config_dir, plan.subagent_policy())?;
     fs::write(cli_dir.join("settings.json"), b"{}\n")?;
     fs::write(cli_dir.join("last_check.timestamp"), b"")?;
     seed_host_agy_auth_state(plan, worktree, &canonical_worktree, &cli_dir, &app_dir);
     Ok(runtime_dir)
+}
+
+pub(super) fn attach_isolated_claude_mcp_config(
+    plan: &mut CliInvocationPlan,
+    snapshot_id: uuid::Uuid,
+) -> Result<EphemeralRuntimeDir, ExecutionSupervisorError> {
+    let (isolated_dir, mcp_config_path) = prepare_isolated_claude_mcp_dir(plan, snapshot_id)?;
+    plan.prepend_args([
+        OsString::from("--strict-mcp-config"),
+        OsString::from("--mcp-config"),
+        mcp_config_path.as_os_str().to_os_string(),
+    ]);
+    Ok(isolated_dir)
+}
+
+pub(super) fn prepare_isolated_claude_mcp_dir(
+    plan: &CliInvocationPlan,
+    snapshot_id: uuid::Uuid,
+) -> Result<(EphemeralRuntimeDir, PathBuf), ExecutionSupervisorError> {
+    let worktree = plan.current_dir();
+    let canonical_worktree = fs::canonicalize(worktree)?;
+    let base = select_isolated_runtime_base(plan, worktree, &canonical_worktree)?;
+    let dir_path = base.join(format!(
+        "heterarchy-claude-mcp-{snapshot_id}-{}",
+        uuid::Uuid::now_v7()
+    ));
+
+    let mut builder = fs::DirBuilder::new();
+    builder.mode(0o700);
+    builder.create(&dir_path)?;
+    let runtime_dir = EphemeralRuntimeDir::new(dir_path);
+
+    let mcp_config_path = runtime_dir.path().join("mcp-config.json");
+    fs::write(
+        &mcp_config_path,
+        serialize_claude_mcp_config_json(plan.mcp_servers()),
+    )?;
+    fs::set_permissions(&mcp_config_path, fs::Permissions::from_mode(0o600))?;
+    Ok((runtime_dir, mcp_config_path))
+}
+
+fn serialize_agy_mcp_config_json(mcp_servers: &[DagRunMcpServerSpec]) -> String {
+    if mcp_servers.is_empty() {
+        return "{\"mcpServers\":{}}\n".to_owned();
+    }
+    let mut servers = serde_json::Map::with_capacity(mcp_servers.len());
+    for spec in mcp_servers {
+        let entry = match &spec.transport {
+            DagRunMcpTransport::Stdio { command, args } => serde_json::json!({
+                "command": command,
+                "args": args,
+            }),
+            DagRunMcpTransport::StreamableHttp { url } => serde_json::json!({
+                "url": url,
+            }),
+        };
+        servers.insert(spec.server_id.clone(), entry);
+    }
+    format!("{}\n", serde_json::json!({ "mcpServers": servers }))
+}
+
+fn serialize_claude_mcp_config_json(mcp_servers: &[DagRunMcpServerSpec]) -> String {
+    let mut servers = serde_json::Map::with_capacity(mcp_servers.len());
+    for spec in mcp_servers {
+        let entry = match &spec.transport {
+            DagRunMcpTransport::Stdio { command, args } => serde_json::json!({
+                "type": "stdio",
+                "command": command,
+                "args": args,
+            }),
+            DagRunMcpTransport::StreamableHttp { url } => serde_json::json!({
+                "type": "http",
+                "url": url,
+            }),
+        };
+        servers.insert(spec.server_id.clone(), entry);
+    }
+    format!("{}\n", serde_json::json!({ "mcpServers": servers }))
 }
 
 const MAX_AGY_AUTH_SEED_FILE_BYTES: u64 = 64 * 1024;

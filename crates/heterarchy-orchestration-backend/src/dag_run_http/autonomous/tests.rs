@@ -603,3 +603,130 @@ async fn manual_launch_bootstrap_binds_distinct_persona_profiles_sharing_model()
     std::fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn launch_mcp_servers_wire_contract_deserializes_and_rejects_invalid_specs() -> TestResult {
+    use heterarchy_orchestration_runtime::execution_supervisor::{
+        DagRunMcpAccessClass, DagRunMcpTransport,
+    };
+
+    // Exact camelCase wire contract matching Gateway's LaunchDagRunMcpServerSchema.
+    let valid_req: LaunchAutonomousDagRunRequest = serde_json::from_value(json!({
+        "requestId": Uuid::now_v7(),
+        "prompt": "Run autonomous DAG with workspace MCPs",
+        "count": 3,
+        "coordinatorProvider": "agy",
+        "coordinatorModelId": MODEL,
+        "coordinatorEffect": "high",
+        "defaultWorktreePath": "/var/tmp/wt",
+        "mcpServers": [
+            {
+                "serverId": "alexandria",
+                "transport": "stdio",
+                "command": "/Users/imhaneul/.local/bin/heterarchy-alexandria-mcp",
+                "args": ["--mode", "read-only"],
+                "url": null,
+                "accessClass": "read_only"
+            },
+            {
+                "serverId": "sky-backcraft",
+                "transport": "streamable_http",
+                "command": null,
+                "args": null,
+                "url": "http://127.0.0.1:8787/mcp",
+                "accessClass": "WRITE_CAPABLE"
+            }
+        ]
+    }))?;
+    let parsed = parse_launch_mcp_servers(&valid_req.mcp_servers, None)
+        .map_err(|err| format!("expected valid mcpServers: {err}"))?;
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].server_id, "alexandria");
+    assert_eq!(parsed[0].access_class, DagRunMcpAccessClass::ReadOnly);
+    assert_eq!(
+        parsed[0].transport,
+        DagRunMcpTransport::Stdio {
+            command: "/Users/imhaneul/.local/bin/heterarchy-alexandria-mcp".to_owned(),
+            args: vec!["--mode".to_owned(), "read-only".to_owned()],
+        }
+    );
+    assert_eq!(parsed[1].server_id, "sky-backcraft");
+    assert_eq!(parsed[1].access_class, DagRunMcpAccessClass::WriteCapable);
+    assert_eq!(
+        parsed[1].transport,
+        DagRunMcpTransport::StreamableHttp {
+            url: "http://127.0.0.1:8787/mcp".to_owned(),
+        }
+    );
+
+    // Omitting mcpServers stays backward compatible and serializes without the key.
+    let legacy_req: LaunchAutonomousDagRunRequest = serde_json::from_value(json!({
+        "requestId": Uuid::now_v7(),
+        "prompt": "Legacy launch without mcpServers",
+        "count": 2,
+        "coordinatorProvider": "codex",
+        "coordinatorModelId": MODEL,
+        "coordinatorEffect": "high",
+        "defaultWorktreePath": "/var/tmp/wt"
+    }))?;
+    assert!(legacy_req.mcp_servers.is_empty());
+    let serialized = serde_json::to_value(&legacy_req)?;
+    assert!(serialized.get("mcpServers").is_none());
+
+    // deny_unknown_fields rejects unexpected keys on LaunchDagRunMcpServerWire.
+    assert!(
+        serde_json::from_value::<LaunchDagRunMcpServerWire>(json!({
+            "serverId": "alexandria",
+            "transport": "streamable_http",
+            "url": "http://127.0.0.1:8787/mcp",
+            "accessClass": "read_only",
+            "unexpectedSecret": "nope"
+        }))
+        .is_err()
+    );
+
+    // Fail-closed rejections: SSD command, duplicate ID, >16 servers.
+    let ssd_wire = vec![LaunchDagRunMcpServerWire {
+        server_id: "bad-ssd".to_owned(),
+        transport: "stdio".to_owned(),
+        command: Some("/Volumes/256.SSD/RustBuild/bin/mcp".to_owned()),
+        args: Vec::new(),
+        url: None,
+        access_class: "read_only".to_owned(),
+    }];
+    assert!(parse_launch_mcp_servers(&ssd_wire, None).is_err());
+
+    let dup_wire = vec![
+        LaunchDagRunMcpServerWire {
+            server_id: "alexandria".to_owned(),
+            transport: "streamable_http".to_owned(),
+            command: None,
+            args: Vec::new(),
+            url: Some("http://127.0.0.1:8787/mcp".to_owned()),
+            access_class: "read_only".to_owned(),
+        },
+        LaunchDagRunMcpServerWire {
+            server_id: "alexandria".to_owned(),
+            transport: "streamable_http".to_owned(),
+            command: None,
+            args: Vec::new(),
+            url: Some("http://127.0.0.1:8788/mcp".to_owned()),
+            access_class: "read_only".to_owned(),
+        },
+    ];
+    assert!(parse_launch_mcp_servers(&dup_wire, None).is_err());
+
+    let too_many_wire: Vec<LaunchDagRunMcpServerWire> = (0..17)
+        .map(|idx| LaunchDagRunMcpServerWire {
+            server_id: format!("srv-{idx}"),
+            transport: "streamable_http".to_owned(),
+            command: None,
+            args: Vec::new(),
+            url: Some(format!("http://127.0.0.1:87{idx:02}/mcp")),
+            access_class: "read_only".to_owned(),
+        })
+        .collect();
+    assert!(parse_launch_mcp_servers(&too_many_wire, None).is_err());
+    Ok(())
+}

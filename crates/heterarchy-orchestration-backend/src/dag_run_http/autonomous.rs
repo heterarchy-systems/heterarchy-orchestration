@@ -48,7 +48,10 @@ use heterarchy_orchestration_runtime::dag_run_autonomous::{
     unwrap_and_sanitize_dag_run_prompt_in,
 };
 use heterarchy_orchestration_runtime::dag_run_dispatcher::TurnContextPack;
-use heterarchy_orchestration_runtime::execution_supervisor::CliExecutableResolver;
+use heterarchy_orchestration_runtime::execution_supervisor::{
+    CliExecutableResolver, DagRunMcpServerSpec, MAX_DAG_RUN_MCP_SERVERS,
+    parse_dag_run_mcp_server_spec_with_excluded, validate_dag_run_mcp_servers_with_excluded,
+};
 use heterarchy_orchestration_sessions::{AgentProfileId, CliEngine};
 use uuid::Uuid;
 
@@ -79,8 +82,8 @@ use crate::wire::WorkspaceQueryScope;
 use crate::wire::dag_run::{
     DagRunDriverControlResponse, DagRunErrorResponse, LaunchAcceptanceCriterionWire,
     LaunchAutonomousDagRunRequest, LaunchAutonomousDagRunResponse, LaunchDagRunAgentSlotWire,
-    PauseAutonomousDagRunRequest, ResumeAutonomousDagRunRequest, parse_dag_run_role_kind,
-    parse_optional_staffing_policy, resolve_launch_permissions,
+    LaunchDagRunMcpServerWire, PauseAutonomousDagRunRequest, ResumeAutonomousDagRunRequest,
+    parse_dag_run_role_kind, parse_optional_staffing_policy, resolve_launch_permissions,
 };
 use crate::{ApiError, BackendState, canonical_uuid, current_timestamp_millis};
 
@@ -141,6 +144,7 @@ struct ValidatedLaunchInput {
     task_lane: Option<TaskLaneKind>,
     convergence_loop: Option<ConvergenceLoopSpec>,
     turn_context_pack: Option<TurnContextPack>,
+    mcp_servers: Vec<DagRunMcpServerSpec>,
 }
 
 #[allow(clippy::too_many_lines)]
@@ -890,6 +894,17 @@ async fn validate_launch_request(
             }
         },
     };
+    let resolver = state.process_runner.current_resolver().unwrap_or_default();
+    let mcp_servers =
+        match parse_launch_mcp_servers(&request.mcp_servers, resolver.excluded_build_root()) {
+            Ok(servers) => servers,
+            Err(reason) => {
+                return Ok(Err(DagRunReply::DomainRejected(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    DagRunErrorResponse::permanent("INVALID_MCP_SERVERS", reason),
+                )));
+            }
+        };
     if style == DagRunExecutionStyle::ManualRoster && request.agent_slots.is_empty() {
         return Err(ApiError::Runtime(RuntimeError::InvalidInput));
     }
@@ -974,7 +989,6 @@ async fn validate_launch_request(
         explicit_staffing
     };
 
-    let resolver = state.process_runner.current_resolver().unwrap_or_default();
     let catalog = load_effective_model_catalog(state).await;
     let disabled_models = disabled_cli_provider_model_ids(&catalog, &resolver);
 
@@ -1263,6 +1277,7 @@ async fn validate_launch_request(
         task_lane,
         convergence_loop,
         turn_context_pack,
+        mcp_servers,
     }))
 }
 
@@ -1307,6 +1322,36 @@ fn parse_launch_acceptance_criteria(
     validate_acceptance_criteria_list(&criteria)
         .map_err(|err| format!("acceptanceCriteria: {err}"))?;
     Ok(criteria)
+}
+
+/// Validate workspace-scoped R2 MCP server definitions (at most 16, unique canonical IDs,
+/// clean absolute non-SSD stdio commands, HTTP(S) streamable URLs, and explicit access classes).
+fn parse_launch_mcp_servers(
+    items: &[LaunchDagRunMcpServerWire],
+    excluded_root: Option<&std::path::Path>,
+) -> Result<Vec<DagRunMcpServerSpec>, String> {
+    if items.len() > MAX_DAG_RUN_MCP_SERVERS {
+        return Err(format!(
+            "mcpServers exceeds maximum of {MAX_DAG_RUN_MCP_SERVERS} servers"
+        ));
+    }
+    let mut parsed = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        let spec = parse_dag_run_mcp_server_spec_with_excluded(
+            &item.server_id,
+            &item.transport,
+            item.command.as_deref(),
+            &item.args,
+            item.url.as_deref(),
+            &item.access_class,
+            excluded_root,
+        )
+        .map_err(|err| format!("mcpServers[{index}]: {err}"))?;
+        parsed.push(spec);
+    }
+    validate_dag_run_mcp_servers_with_excluded(&parsed, excluded_root)
+        .map_err(|err| format!("mcpServers: {err}"))?;
+    Ok(parsed)
 }
 
 type ParsedManualSlotsOutcome = Result<
@@ -2087,6 +2132,7 @@ fn spawn_launched_graph_driver(
     base_ctx.capture_baseline = validated.capture_baseline;
     base_ctx.task_lane = validated.task_lane;
     base_ctx.convergence_loop = validated.convergence_loop;
+    base_ctx.mcp_servers.clone_from(&validated.mcp_servers);
     let is_auto = validated.substrate_mode.is_auto_staffed();
     let start_from_wave_index = validated.start_from_wave_index;
     let reused_roster_names = validated.reused_roster_names.clone();
@@ -2353,6 +2399,7 @@ fn build_driver_context_template(
         task_lane: None,
         convergence_loop: None,
         convergence_round_cursor: Arc::new(AtomicU32::new(1)),
+        mcp_servers: Vec::new(),
     }
 }
 

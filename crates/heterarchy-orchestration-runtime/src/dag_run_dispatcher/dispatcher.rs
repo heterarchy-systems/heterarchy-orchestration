@@ -38,8 +38,8 @@ use self::guards::{
 use self::prompt::build_dag_run_execution_context;
 use crate::dag_run_autonomous::model_catalog::active_model_catalog;
 use crate::execution_supervisor::{
-    CliExecutionContext, ExecutionCancellation, ExecutionRunner, ExecutionSupervisor,
-    ExecutionSupervisorError, LocalProcessRunner, SupervisionOutcome,
+    CliExecutionContext, DagRunMcpServerSpec, ExecutionCancellation, ExecutionRunner,
+    ExecutionSupervisor, ExecutionSupervisorError, LocalProcessRunner, SupervisionOutcome,
 };
 use crate::{CatalogHandle, OrchestrationRuntime};
 
@@ -152,6 +152,7 @@ pub struct DagRunDispatchTurnRequest {
     pub dispatched_at_ms: i64,
     pub clean_exit_output: Option<DagRunTurnOutput>,
     pub allow_subagents: bool,
+    pub mcp_servers: Vec<DagRunMcpServerSpec>,
 }
 
 /// Durable member-state transition applied when a supervised DAG-run turn finishes.

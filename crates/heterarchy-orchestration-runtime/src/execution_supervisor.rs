@@ -55,10 +55,16 @@ use snapshot_output::SnapshotOutputCapture;
 
 pub use invocation::{
     ALLOWLISTED_HOST_ENV_KEYS, CliExecutableResolver, CliExecutionContext, CliInvocationPlan,
-    CommandOverride, EXCLUDED_BUILD_ROOT_ENV, FORBIDDEN_SSD_BUILD_PREFIX, MAX_ATTACHED_IMAGES,
-    MAX_CLI_PROMPT_BYTES, MAX_IMAGE_FILE_BYTES, MAX_TOTAL_IMAGE_BYTES, SubagentExecutionPolicy,
-    is_path_under_excluded_root, is_supported_image_magic, parse_excluded_build_root_spec,
-    validate_attached_image_paths, validate_worktree_dir, validate_worktree_dir_with_excluded,
+    CommandOverride, DagRunMcpAccessClass, DagRunMcpServerSpec, DagRunMcpTransport,
+    EXCLUDED_BUILD_ROOT_ENV, FORBIDDEN_SSD_BUILD_PREFIX, MAX_ATTACHED_IMAGES, MAX_CLI_PROMPT_BYTES,
+    MAX_DAG_RUN_MCP_SERVER_ID_BYTES, MAX_DAG_RUN_MCP_SERVERS, MAX_IMAGE_FILE_BYTES,
+    MAX_TOTAL_IMAGE_BYTES, SubagentExecutionPolicy, filter_dag_run_mcp_servers_for_turn,
+    is_path_under_excluded_root, is_supported_image_magic,
+    parse_dag_run_mcp_server_spec_with_excluded, parse_excluded_build_root_spec,
+    validate_attached_image_paths, validate_dag_run_mcp_servers,
+    validate_dag_run_mcp_servers_with_excluded, validate_mcp_http_url, validate_mcp_server_id,
+    validate_mcp_stdio_args, validate_mcp_stdio_command_with_excluded, validate_worktree_dir,
+    validate_worktree_dir_with_excluded,
 };
 pub use local_runner::{LocalProcessRunner, LocalProcessRunnerConfig, current_system_boot_id};
 pub use runner_client::{
@@ -473,6 +479,13 @@ impl SpawnedProcessHandle {
     #[must_use]
     pub const fn ownership(&self) -> &ProcessOwnershipIdentity {
         &self.ownership
+    }
+
+    #[cfg(test)]
+    pub(super) fn ephemeral_runtime_dir_path(&self) -> Option<&Path> {
+        self.ephemeral_runtime_dir
+            .as_ref()
+            .map(EphemeralRuntimeDir::path)
     }
 
     /// Return the OS `PID` of the retained trusted un-reaped [`Child`], if any.

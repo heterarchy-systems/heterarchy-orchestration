@@ -44,6 +44,26 @@ pub struct LaunchDagRunAgentSlotWire {
     pub write_files: Vec<String>,
 }
 
+/// Optional workspace-scoped R2 MCP server specification forwarded on
+/// `POST /v1/workspaces/{workspace_id}/dag-runs/launch`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LaunchDagRunMcpServerWire {
+    pub server_id: String,
+    pub transport: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    pub access_class: String,
+}
+
 /// Request payload for `POST /v1/workspaces/{workspace_id}/dag-runs/launch`.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -133,6 +153,14 @@ pub struct LaunchAutonomousDagRunRequest {
     /// Optional `G3` bounded turn-start context pack (`CodeGraph <= 12KB`, `Alexandria <= 16KB`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_context_pack: Option<TurnContextPack>,
+    /// Optional workspace-scoped R2 MCP servers mounted per turn according to role and
+    /// workspace-write policy.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub mcp_servers: Vec<LaunchDagRunMcpServerWire>,
 }
 
 /// One requested run-level acceptance criterion.

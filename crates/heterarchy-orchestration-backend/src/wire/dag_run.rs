@@ -39,8 +39,8 @@ mod forge_bridge;
 pub(crate) use autonomous::resolve_launch_permissions;
 pub use autonomous::{
     DagRunDriverControlResponse, LaunchAcceptanceCriterionWire, LaunchAutonomousDagRunRequest,
-    LaunchAutonomousDagRunResponse, LaunchDagRunAgentSlotWire, PauseAutonomousDagRunRequest,
-    ResumeAutonomousDagRunRequest,
+    LaunchAutonomousDagRunResponse, LaunchDagRunAgentSlotWire, LaunchDagRunMcpServerWire,
+    PauseAutonomousDagRunRequest, ResumeAutonomousDagRunRequest,
 };
 pub use convergence::{
     ConvergenceLoopSpecWire, ConvergenceRoundRecordWire, DagRunConvergenceProjectionResponse,

@@ -16,6 +16,7 @@ use super::DagRunDispatchTurnRequest;
 use crate::dag_run_autonomous::model_catalog::{ModelCatalog, active_model_catalog};
 use crate::execution_supervisor::{
     CliExecutionContext, ExecutionSupervisorError, MAX_CLI_PROMPT_BYTES, SubagentExecutionPolicy,
+    filter_dag_run_mcp_servers_for_turn,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,6 +84,10 @@ pub(super) fn build_dag_run_execution_context(
         && request.permissions.allow_network();
     let allow_ssd_build_dir =
         role_kind == DagRunRoleKind::Verifier && request.permissions.allow_local_shell();
+    let allow_write_mcp = matches!(role_kind, DagRunRoleKind::Worker | DagRunRoleKind::Helper)
+        && request.permissions.allow_workspace_write();
+    let mounted_mcp_servers =
+        filter_dag_run_mcp_servers_for_turn(&request.mcp_servers, allow_write_mcp);
     let prompt = format_dag_run_turn_prompt_with_context(
         claimed_batch,
         policy,
@@ -96,7 +101,8 @@ pub(super) fn build_dag_run_execution_context(
         .with_dag_member_id(request.member_id)?
         .with_subagent_policy(subagent_policy)
         .with_unsandboxed_full_access(request_full_access)
-        .with_allow_ssd_build_dir(allow_ssd_build_dir);
+        .with_allow_ssd_build_dir(allow_ssd_build_dir)
+        .with_mcp_servers(mounted_mcp_servers)?;
     if let Some(addr) = orchestration_backend_addr {
         context = context.with_orchestration_backend_addr(addr)?;
     }
@@ -1412,6 +1418,148 @@ mod tests {
         assert!(synth_prompt.contains("## Synthesizer Delivery & Artifact Packaging Contract"));
         assert!(synth_prompt.contains("artifact/summary-only"));
         assert!(synth_prompt.contains("NEVER edit repository files or spawn subagents."));
+        Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn role_scoped_mcp_filtering_gates_write_capable_servers_to_writable_workers_and_helpers()
+    -> TestResult {
+        use forge_domain::ActivityId;
+        use heterarchy_orchestration_operations::{
+            ExecutionPermissions, ExecutionTimeouts, ForgeWorktreeRef, LeaseRef,
+        };
+
+        use crate::execution_supervisor::{
+            DagRunMcpAccessClass, DagRunMcpServerSpec, DagRunMcpTransport,
+        };
+
+        let dir = TempCatalogDir::new()?;
+        let mut catalog =
+            OperationsCatalog::open(&dir.0.join("ops.sqlite3"), Uuid::from_u128(0xE801))?;
+        let workspace_id = WorkspaceId::from_uuid(Uuid::from_u128(0xE802));
+        let run = catalog.create_dag_run(&CreateDagRunCommand {
+            request_id: Uuid::from_u128(0xE803),
+            workspace_id,
+            title: "Role-scoped MCP filtering test".to_owned(),
+            execution_plan: ExecutionPlanKind::Graph,
+            staffing_policy: StaffingPolicyKind::Auto,
+            max_members: 10,
+            max_spawn_depth: 2,
+            max_total_turns: 40,
+            required_verifier_quorum: 1,
+            excluded_models: BTreeSet::new(),
+            baseline_commit_oid: DagRunCommitOid::new("c".repeat(40))?,
+            baseline_tree_blake3: [0x88; 32],
+            created_at_ms: 1_000,
+        })?;
+
+        let read_only_servers = vec![
+            DagRunMcpServerSpec {
+                server_id: "alexandria".to_owned(),
+                transport: DagRunMcpTransport::Stdio {
+                    command: "/usr/local/bin/heterarchy-alexandria-mcp".to_owned(),
+                    args: vec!["--mode".to_owned(), "read-only".to_owned()],
+                },
+                access_class: DagRunMcpAccessClass::ReadOnly,
+            },
+            DagRunMcpServerSpec {
+                server_id: "codegraph".to_owned(),
+                transport: DagRunMcpTransport::StreamableHttp {
+                    url: "http://127.0.0.1:8788/mcp".to_owned(),
+                },
+                access_class: DagRunMcpAccessClass::ReadOnly,
+            },
+        ];
+        let write_capable_server = DagRunMcpServerSpec {
+            server_id: "sky-backcraft".to_owned(),
+            transport: DagRunMcpTransport::Stdio {
+                command: "/usr/local/bin/sky-backcraft-mcp".to_owned(),
+                args: Vec::new(),
+            },
+            access_class: DagRunMcpAccessClass::WriteCapable,
+        };
+        let mut all_servers = read_only_servers.clone();
+        all_servers.push(write_capable_server);
+
+        let worktree = ForgeWorktreeRef::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")))?;
+        let cases = [
+            ("coordinator", DagRunRoleKind::Coordinator, true, false),
+            ("verifier-1", DagRunRoleKind::Verifier, true, false),
+            ("researcher-1", DagRunRoleKind::Researcher, true, false),
+            ("reviewer-1", DagRunRoleKind::Reviewer, true, false),
+            ("synthesizer-1", DagRunRoleKind::Synthesizer, true, false),
+            ("worker-ro", DagRunRoleKind::Worker, false, false),
+            ("helper-ro", DagRunRoleKind::Helper, false, false),
+            ("worker-rw", DagRunRoleKind::Worker, true, true),
+            ("helper-rw", DagRunRoleKind::Helper, true, true),
+        ];
+
+        let coordinator_member_id = Uuid::from_u128(0xE810);
+        for (idx, (roster_name, role_kind, allow_write, expect_write_mcp)) in
+            cases.into_iter().enumerate()
+        {
+            let offset = u128::try_from(idx)?;
+            let member_id = Uuid::from_u128(0xE810 + offset);
+            let parent_member_id =
+                (role_kind == DagRunRoleKind::Helper).then_some(coordinator_member_id);
+            add_test_member(
+                &mut catalog,
+                workspace_id,
+                run.dag_run_id(),
+                &TestMemberSpec {
+                    member_id,
+                    roster_name,
+                    role_kind,
+                    parent_member_id,
+                    seed: 0xE840 + offset * 4,
+                },
+            )?;
+            catalog.post_dag_run_event(&PostDagRunEventCommand {
+                event_id: Uuid::from_u128(0xE880 + offset),
+                workspace_id,
+                dag_run_id: run.dag_run_id(),
+                author: DagRunEventAuthor::System,
+                body: format!("@{roster_name} execute turn"),
+                created_at_ms: 1_050 + i64::try_from(idx)?,
+            })?;
+            let batch = catalog.claim_dag_run_turn_batch(ClaimDagRunTurnCommand {
+                workspace_id,
+                dag_run_id: run.dag_run_id(),
+                member_id,
+                snapshot_id: Uuid::from_u128(0xE8B0 + offset),
+                claimed_at_ms: 1_100 + i64::try_from(idx)?,
+            })?;
+            let request = DagRunDispatchTurnRequest {
+                snapshot_request_id: Uuid::from_u128(0xE8D0 + offset),
+                snapshot_id: Uuid::from_u128(0xE8B0 + offset),
+                workspace_id,
+                dag_run_id: run.dag_run_id(),
+                member_id,
+                activity_id: ActivityId::from_uuid(Uuid::from_u128(0xE8F0)),
+                default_worktree: worktree.clone(),
+                lease: LeaseRef::new(Uuid::from_u128(0xE8F1), 1, 900_000)?,
+                mcp_grant: None,
+                permissions: ExecutionPermissions::new(allow_write, true, false),
+                timeouts: ExecutionTimeouts::new(1_000, 5_000, 300)?,
+                dispatched_at_ms: 1_100,
+                clean_exit_output: None,
+                allow_subagents: false,
+                mcp_servers: all_servers.clone(),
+            };
+            let (ctx, _) =
+                build_dag_run_execution_context(&request, &batch, None, None, None, None)?;
+            let expected = if expect_write_mcp {
+                all_servers.as_slice()
+            } else {
+                read_only_servers.as_slice()
+            };
+            assert_eq!(
+                ctx.mcp_servers(),
+                expected,
+                "unexpected mounted MCP servers for role={role_kind:?} allow_write={allow_write}"
+            );
+        }
         Ok(())
     }
 }

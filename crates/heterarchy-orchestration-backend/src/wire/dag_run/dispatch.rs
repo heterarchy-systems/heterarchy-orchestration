@@ -137,6 +137,7 @@ impl DispatchDagRunTurnRequest {
             dispatched_at_ms,
             clean_exit_output,
             allow_subagents: self.allow_subagents,
+            mcp_servers: Vec::new(),
         }))
     }
 }

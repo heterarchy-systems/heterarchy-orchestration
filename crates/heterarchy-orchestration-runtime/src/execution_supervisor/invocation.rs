@@ -2,6 +2,7 @@
 //! defense-in-depth validation, and host environment scrubbing.
 
 mod environment;
+mod mcp;
 mod path_guard;
 #[cfg(test)]
 mod tests;
@@ -30,6 +31,13 @@ use path_guard::{
     validate_bearer_file_with_excluded, validate_search_path_entries,
 };
 
+pub use mcp::{
+    DagRunMcpAccessClass, DagRunMcpServerSpec, DagRunMcpTransport, MAX_DAG_RUN_MCP_SERVER_ID_BYTES,
+    MAX_DAG_RUN_MCP_SERVERS, filter_dag_run_mcp_servers_for_turn,
+    parse_dag_run_mcp_server_spec_with_excluded, validate_dag_run_mcp_servers,
+    validate_dag_run_mcp_servers_with_excluded, validate_mcp_http_url, validate_mcp_server_id,
+    validate_mcp_stdio_args, validate_mcp_stdio_command_with_excluded,
+};
 pub use path_guard::{
     MAX_ATTACHED_IMAGES, MAX_IMAGE_FILE_BYTES, MAX_TOTAL_IMAGE_BYTES, is_path_under_excluded_root,
     is_supported_image_magic, parse_excluded_build_root_spec, validate_attached_image_paths,
@@ -112,6 +120,7 @@ pub struct CliExecutionContext {
     subagent_policy: SubagentExecutionPolicy,
     unsandboxed_full_access: bool,
     allow_ssd_build_dir: bool,
+    mcp_servers: Vec<DagRunMcpServerSpec>,
 }
 
 impl fmt::Debug for CliExecutionContext {
@@ -134,6 +143,7 @@ impl fmt::Debug for CliExecutionContext {
             .field("subagent_policy", &self.subagent_policy)
             .field("unsandboxed_full_access", &self.unsandboxed_full_access)
             .field("allow_ssd_build_dir", &self.allow_ssd_build_dir)
+            .field("mcp_servers", &self.mcp_servers)
             .finish()
     }
 }
@@ -153,6 +163,7 @@ impl CliExecutionContext {
             subagent_policy: SubagentExecutionPolicy::Disabled,
             unsandboxed_full_access: false,
             allow_ssd_build_dir: false,
+            mcp_servers: Vec::new(),
         }
     }
 
@@ -321,6 +332,21 @@ impl CliExecutionContext {
         self
     }
 
+    /// Attach validated workspace-scoped R2 MCP servers (`0..=16`, unique IDs).
+    ///
+    /// # Errors
+    /// Rejects excessive counts, duplicate or invalid server IDs, non-HTTP(S) URLs,
+    /// control characters, relative commands, or `/Volumes/256.SSD/RustBuild` commands.
+    pub fn with_mcp_servers(
+        mut self,
+        mcp_servers: Vec<DagRunMcpServerSpec>,
+    ) -> Result<Self, ExecutionSupervisorError> {
+        validate_dag_run_mcp_servers(&mcp_servers)
+            .map_err(ExecutionSupervisorError::InvalidExecutionContext)?;
+        self.mcp_servers = mcp_servers;
+        Ok(self)
+    }
+
     #[must_use]
     pub fn bearer_file(&self) -> Option<&Path> {
         self.bearer_file.as_deref()
@@ -341,6 +367,11 @@ impl CliExecutionContext {
         self.allow_ssd_build_dir
     }
 
+    #[must_use]
+    pub fn mcp_servers(&self) -> &[DagRunMcpServerSpec] {
+        &self.mcp_servers
+    }
+
     pub(super) fn validate_against_snapshot(
         &self,
         snapshot: &AssignmentExecutionSnapshot,
@@ -350,6 +381,8 @@ impl CliExecutionContext {
             validate_prompt(prompt)?;
         }
         validate_attached_image_paths_with_excluded(&self.image_paths, excluded_root)
+            .map_err(ExecutionSupervisorError::InvalidExecutionContext)?;
+        validate_dag_run_mcp_servers_with_excluded(&self.mcp_servers, excluded_root)
             .map_err(ExecutionSupervisorError::InvalidExecutionContext)?;
         if let Some(workspace_id) = self.workspace_id {
             if workspace_id.into_uuid().is_nil() {
@@ -592,6 +625,7 @@ pub struct CliInvocationPlan {
     current_dir: PathBuf,
     subagent_policy: SubagentExecutionPolicy,
     excluded_build_root: Option<PathBuf>,
+    mcp_servers: Vec<DagRunMcpServerSpec>,
 }
 
 impl CliInvocationPlan {
@@ -618,6 +652,11 @@ impl CliInvocationPlan {
     #[must_use]
     pub const fn subagent_policy(&self) -> SubagentExecutionPolicy {
         self.subagent_policy
+    }
+
+    #[must_use]
+    pub fn mcp_servers(&self) -> &[DagRunMcpServerSpec] {
+        &self.mcp_servers
     }
 
     pub(super) fn prepend_args(&mut self, prefix: impl IntoIterator<Item = OsString>) {
@@ -978,6 +1017,7 @@ impl CliExecutableResolver {
             current_dir: worktree.to_path_buf(),
             subagent_policy: effective_subagent_policy,
             excluded_build_root: self.excluded_build_root.clone(),
+            mcp_servers: context.mcp_servers().to_vec(),
         })
     }
 
@@ -1011,62 +1051,16 @@ impl CliExecutableResolver {
             && permissions.allow_network();
         match snapshot.resolved_engine() {
             CliEngine::Codex => {
-                let mut args = vec![OsString::from("exec")];
-                if self.json_stream {
-                    args.push(OsString::from("--json"));
-                }
-                // Forge can materialize a read-only source tree without Git metadata.
-                args.push(OsString::from("--skip-git-repo-check"));
-                args.push(OsString::from("--ephemeral"));
-                args.push(OsString::from("-m"));
-                args.push(OsString::from(model));
-                if let Some(reasoning) = resolved_reasoning {
-                    let tier = normalize_codex_reasoning_tier(validate_reasoning_tier(reasoning)?);
-                    args.push(OsString::from("-c"));
-                    args.push(OsString::from(format!("model_reasoning_effort={tier:?}")));
-                }
-                // Scrub ambient proxy overrides (`headroom` `<<ccr:...>>` tokens that require
-                // `headroom_retrieve` MCP), desktop GUI/browser/app plugins (`cua_repl`),
-                // notify/user hooks, and MCP servers that hang under scrubbed PATH, while
-                // keeping `code_mode_host` available for GPT-6 tool routing and gating
-                // sub-agent spawning and web_search explicitly.
-                let agents_cfg = match subagent_policy {
-                    SubagentExecutionPolicy::Disabled => "agents.enabled=false",
-                    SubagentExecutionPolicy::ReadOnlyResearch
-                    | SubagentExecutionPolicy::ScopedWorkspaceWrite => "agents.enabled=true",
-                };
-                let web_search_cfg = if permissions.allow_network() {
-                    "web_search=\"live\""
-                } else {
-                    "web_search=\"disabled\""
-                };
-                for cfg in [
-                    "model_provider=\"openai\"",
-                    "openai_base_url=\"\"",
-                    "notify=[]",
-                    "features.hooks=false",
-                    "features.plugin_hooks=false",
-                    "features.computer_use=false",
-                    "features.browser_use=false",
-                    "features.apps=false",
-                    agents_cfg,
-                    "mcp_servers={}",
-                    web_search_cfg,
-                ] {
-                    args.push(OsString::from("-c"));
-                    args.push(OsString::from(cfg));
-                }
-                append_codex_sandbox_args(&mut args, is_full_access, effective_allow_write);
-                for image_path in &canonical_images {
-                    args.push(OsString::from("-i"));
-                    args.push(OsString::from(image_path));
-                }
-                if let Some(prompt) = context.prompt() {
-                    // Always place `--` before the positional prompt so prompts starting with `-`
-                    // cannot be parsed as `codex exec` flags.
-                    args.push(OsString::from("--"));
-                    args.push(OsString::from(prompt));
-                }
+                let args = self.build_codex_args(
+                    model,
+                    resolved_reasoning,
+                    snapshot,
+                    context,
+                    subagent_policy,
+                    &canonical_images,
+                    effective_allow_write,
+                    is_full_access,
+                )?;
                 Ok((self.codex.binary.clone(), args))
             }
             CliEngine::Agy => {
@@ -1094,6 +1088,80 @@ impl CliExecutableResolver {
                 Ok((self.claude.binary.clone(), args))
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_codex_args(
+        &self,
+        model: &str,
+        resolved_reasoning: Option<&str>,
+        snapshot: &AssignmentExecutionSnapshot,
+        context: &CliExecutionContext,
+        subagent_policy: SubagentExecutionPolicy,
+        canonical_images: &[String],
+        effective_allow_write: bool,
+        is_full_access: bool,
+    ) -> Result<Vec<OsString>, ExecutionSupervisorError> {
+        let permissions = snapshot.permissions();
+        let mut args = vec![OsString::from("exec")];
+        if self.json_stream {
+            args.push(OsString::from("--json"));
+        }
+        // Forge can materialize a read-only source tree without Git metadata.
+        args.push(OsString::from("--skip-git-repo-check"));
+        args.push(OsString::from("--ephemeral"));
+        args.push(OsString::from("-m"));
+        args.push(OsString::from(model));
+        if let Some(reasoning) = resolved_reasoning {
+            let tier = normalize_codex_reasoning_tier(validate_reasoning_tier(reasoning)?);
+            args.push(OsString::from("-c"));
+            args.push(OsString::from(format!("model_reasoning_effort={tier:?}")));
+        }
+        // Scrub ambient proxy overrides (`headroom` `<<ccr:...>>` tokens that require
+        // `headroom_retrieve` MCP), desktop GUI/browser/app plugins (`cua_repl`),
+        // notify/user hooks, and MCP servers that hang under scrubbed PATH, while
+        // keeping `code_mode_host` available for GPT-6 tool routing and gating
+        // sub-agent spawning and web_search explicitly.
+        let agents_cfg = match subagent_policy {
+            SubagentExecutionPolicy::Disabled => "agents.enabled=false",
+            SubagentExecutionPolicy::ReadOnlyResearch
+            | SubagentExecutionPolicy::ScopedWorkspaceWrite => "agents.enabled=true",
+        };
+        let web_search_cfg = if permissions.allow_network() {
+            "web_search=\"live\""
+        } else {
+            "web_search=\"disabled\""
+        };
+        for cfg in [
+            "model_provider=\"openai\"",
+            "openai_base_url=\"\"",
+            "notify=[]",
+            "features.hooks=false",
+            "features.plugin_hooks=false",
+            "features.computer_use=false",
+            "features.browser_use=false",
+            "features.apps=false",
+            agents_cfg,
+            "mcp_servers={}",
+        ] {
+            args.push(OsString::from("-c"));
+            args.push(OsString::from(cfg));
+        }
+        append_codex_mcp_server_args(&mut args, context.mcp_servers())?;
+        args.push(OsString::from("-c"));
+        args.push(OsString::from(web_search_cfg));
+        append_codex_sandbox_args(&mut args, is_full_access, effective_allow_write);
+        for image_path in canonical_images {
+            args.push(OsString::from("-i"));
+            args.push(OsString::from(image_path));
+        }
+        if let Some(prompt) = context.prompt() {
+            // Always place `--` before the positional prompt so prompts starting with `-`
+            // cannot be parsed as `codex exec` flags.
+            args.push(OsString::from("--"));
+            args.push(OsString::from(prompt));
+        }
+        Ok(args)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1125,6 +1193,7 @@ impl CliExecutableResolver {
             effective_allow_write,
             is_full_access,
             context.allow_ssd_build_dir(),
+            context.mcp_servers(),
         );
         append_image_dirs(&mut args, canonical_images);
         let effective_prompt = format_prompt_with_images(prompt, canonical_images, "read_file");
@@ -1156,7 +1225,9 @@ impl CliExecutableResolver {
             args.push(OsString::from("stream-json"));
             args.push(OsString::from("--verbose"));
         }
-        args.push(OsString::from("--safe-mode"));
+        if context.mcp_servers().is_empty() {
+            args.push(OsString::from("--safe-mode"));
+        }
         args.push(OsString::from("--no-session-persistence"));
         args.push(OsString::from("--model"));
         args.push(OsString::from(normalize_claude_model_id(model)));
@@ -1171,6 +1242,7 @@ impl CliExecutableResolver {
             effective_allow_write,
             is_full_access,
             context.allow_ssd_build_dir(),
+            context.mcp_servers(),
         );
         append_image_dirs(&mut args, canonical_images);
         let effective_prompt = format_prompt_with_images(prompt, canonical_images, "Read");
@@ -1214,12 +1286,61 @@ fn format_prompt_with_images<'a>(
     Cow::Owned(out)
 }
 
+fn append_codex_mcp_server_args(
+    args: &mut Vec<OsString>,
+    mcp_servers: &[DagRunMcpServerSpec],
+) -> Result<(), ExecutionSupervisorError> {
+    for server in mcp_servers {
+        match &server.transport {
+            DagRunMcpTransport::StreamableHttp { url } => {
+                let encoded_url = serde_json::to_string(url).map_err(|_| {
+                    ExecutionSupervisorError::InvalidExecutionContext(
+                        "failed to encode MCP server url",
+                    )
+                })?;
+                args.push(OsString::from("-c"));
+                args.push(OsString::from(format!(
+                    "mcp_servers.{}.url={encoded_url}",
+                    server.server_id
+                )));
+            }
+            DagRunMcpTransport::Stdio {
+                command,
+                args: server_args,
+            } => {
+                let encoded_cmd = serde_json::to_string(command).map_err(|_| {
+                    ExecutionSupervisorError::InvalidExecutionContext(
+                        "failed to encode MCP server command",
+                    )
+                })?;
+                let encoded_args = serde_json::to_string(server_args).map_err(|_| {
+                    ExecutionSupervisorError::InvalidExecutionContext(
+                        "failed to encode MCP server args",
+                    )
+                })?;
+                args.push(OsString::from("-c"));
+                args.push(OsString::from(format!(
+                    "mcp_servers.{}.command={encoded_cmd}",
+                    server.server_id
+                )));
+                args.push(OsString::from("-c"));
+                args.push(OsString::from(format!(
+                    "mcp_servers.{}.args={encoded_args}",
+                    server.server_id
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn append_claude_permission_args(
     args: &mut Vec<OsString>,
     permissions: heterarchy_orchestration_operations::ExecutionPermissions,
     effective_allow_write: bool,
     is_full_access: bool,
     allow_ssd_build_dir: bool,
+    mcp_servers: &[DagRunMcpServerSpec],
 ) {
     if is_full_access {
         args.push(OsString::from("--permission-mode"));
@@ -1235,13 +1356,23 @@ fn append_claude_permission_args(
         args.push(OsString::from("acceptEdits"));
         args.push(OsString::from("--permission-prompts"));
         args.push(OsString::from("none"));
-        let mut allowed = vec!["Read", "Glob", "Grep", "Edit", "Write", "NotebookEdit"];
+        let mut allowed: Vec<String> = vec![
+            "Read".to_owned(),
+            "Glob".to_owned(),
+            "Grep".to_owned(),
+            "Edit".to_owned(),
+            "Write".to_owned(),
+            "NotebookEdit".to_owned(),
+        ];
         if permissions.allow_local_shell() {
-            allowed.push("Bash");
+            allowed.push("Bash".to_owned());
         }
         if permissions.allow_network() {
-            allowed.push("WebSearch");
-            allowed.push("WebFetch");
+            allowed.push("WebSearch".to_owned());
+            allowed.push("WebFetch".to_owned());
+        }
+        for server in mcp_servers {
+            allowed.push(format!("mcp__{}__*", server.server_id));
         }
         args.push(OsString::from("--allowedTools"));
         args.push(OsString::from(allowed.join(",")));
@@ -1265,8 +1396,14 @@ fn append_claude_permission_args(
         };
         args.push(OsString::from("--tools"));
         args.push(OsString::from(tools_csv));
+        let mut allowed_tools = tools_csv.to_owned();
+        for server in mcp_servers {
+            allowed_tools.push_str(",mcp__");
+            allowed_tools.push_str(&server.server_id);
+            allowed_tools.push_str("__*");
+        }
         args.push(OsString::from("--allowedTools"));
-        args.push(OsString::from(tools_csv));
+        args.push(OsString::from(allowed_tools));
         if !permissions.allow_network() {
             args.push(OsString::from("--disallowedTools"));
             args.push(OsString::from("WebSearch,WebFetch"));
@@ -1334,6 +1471,7 @@ fn append_agy_permission_args(
     effective_allow_write: bool,
     is_full_access: bool,
     allow_ssd_build_dir: bool,
+    mcp_servers: &[DagRunMcpServerSpec],
 ) {
     if is_full_access {
         args.push(OsString::from("--dangerously-skip-permissions"));
@@ -1345,14 +1483,18 @@ fn append_agy_permission_args(
             args.push(OsString::from("--add-dir"));
             args.push(ssd_dir.as_os_str().to_os_string());
         }
-        if permissions.allow_local_shell() {
-            let settings_json =
-                build_agy_workspace_write_settings_json(permissions.allow_network());
+        if permissions.allow_local_shell() || !mcp_servers.is_empty() {
+            let settings_json = build_agy_workspace_write_settings_json(
+                permissions.allow_local_shell(),
+                permissions.allow_network(),
+                mcp_servers,
+            );
             args.push(OsString::from("--settings"));
             args.push(OsString::from(settings_json));
         }
     } else {
-        let settings_json = build_agy_read_only_settings_json(permissions.allow_network());
+        let settings_json =
+            build_agy_read_only_settings_json(permissions.allow_network(), mcp_servers);
         args.push(OsString::from("--sandbox"));
         if allow_ssd_build_dir
             && permissions.allow_local_shell()
@@ -1366,14 +1508,24 @@ fn append_agy_permission_args(
     }
 }
 
-fn build_agy_workspace_write_settings_json(allow_network: bool) -> String {
-    let mut deny = Vec::new();
-    let mut allow = vec!["command(*)"];
+fn build_agy_workspace_write_settings_json(
+    allow_local_shell: bool,
+    allow_network: bool,
+    mcp_servers: &[DagRunMcpServerSpec],
+) -> String {
+    let mut deny: Vec<&str> = Vec::new();
+    let mut allow: Vec<String> = Vec::new();
+    if allow_local_shell {
+        allow.push("command(*)".to_owned());
+    }
     if allow_network {
-        allow.push("read_url(*)");
+        allow.push("read_url(*)".to_owned());
     } else {
         deny.push("download_url(*)");
         deny.push("execute_url(*)");
+    }
+    for server in mcp_servers {
+        allow.push(format!("mcp({}/*)", server.server_id));
     }
     serde_json::json!({
         "permissions": {
@@ -1384,7 +1536,10 @@ fn build_agy_workspace_write_settings_json(allow_network: bool) -> String {
     .to_string()
 }
 
-fn build_agy_read_only_settings_json(allow_network: bool) -> String {
+fn build_agy_read_only_settings_json(
+    allow_network: bool,
+    mcp_servers: &[DagRunMcpServerSpec],
+) -> String {
     const ALLOW_BASE: [&str; 24] = [
         "command(ls)",
         "command(find)",
@@ -1411,23 +1566,29 @@ fn build_agy_read_only_settings_json(allow_network: bool) -> String {
         "command(uv run pytest*)",
         "command(python3 *)",
     ];
-    // `mcp(*)` is an explicit deny, not an absent rule: absent rules fall back to
-    // "ask", which headless `agy` auto-denies by ending the turn with no output
-    // (built-in tools such as the browser subagent's DevTools tools are MCP-class).
-    const DENY_RULES: [&str; 5] = [
+    // `mcp(*)` is an explicit deny only when no R2 MCP servers are mounted: absent
+    // rules fall back to "ask", which headless `agy` auto-denies by ending the turn
+    // with no output. When workspace MCP servers are mounted, omit `mcp(*)` from
+    // `deny` and explicitly allow `mcp(<server_id>/*)` for each mounted server.
+    let mut deny: Vec<&str> = vec![
         "write_file(*)",
         "download_url(*)",
         "execute_url(*)",
         "unsandboxed(*)",
-        "mcp(*)",
     ];
-    let mut allow: Vec<&str> = ALLOW_BASE.to_vec();
+    if mcp_servers.is_empty() {
+        deny.push("mcp(*)");
+    }
+    let mut allow: Vec<String> = ALLOW_BASE.iter().map(|rule| (*rule).to_owned()).collect();
     if allow_network {
-        allow.push("read_url(*)");
+        allow.push("read_url(*)".to_owned());
+    }
+    for server in mcp_servers {
+        allow.push(format!("mcp({}/*)", server.server_id));
     }
     serde_json::json!({
         "permissions": {
-            "deny": DENY_RULES,
+            "deny": deny,
             "allow": allow,
         }
     })

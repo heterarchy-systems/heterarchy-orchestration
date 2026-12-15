@@ -369,6 +369,7 @@ fn sample_dispatch_request(
         dispatched_at_ms,
         clean_exit_output: None,
         allow_subagents: false,
+        mcp_servers: Vec::new(),
     })
 }
 

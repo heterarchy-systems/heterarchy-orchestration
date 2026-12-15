@@ -422,6 +422,7 @@ fn base_launch_request(
         task_lane: None,
         convergence_loop: None,
         turn_context_pack: None,
+        mcp_servers: Vec::new(),
     }
 }
 

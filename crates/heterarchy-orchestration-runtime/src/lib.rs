@@ -85,8 +85,11 @@ pub use dag_run_dispatcher::{
 };
 pub use execution_supervisor::{
     DEFAULT_SSD_ORCHESTRATION_TARGET_DIR, DEFAULT_SSD_TMPDIR, DEFAULT_SSD_WORKTREE_ROOT,
-    IsolatedWorkerWorktree, IsolatedWorkerWorktreeGuard, WorkerWorktreeManager,
-    WorktreeCleanupReport, WorktreeManagerError,
+    DagRunMcpAccessClass, DagRunMcpServerSpec, DagRunMcpTransport, IsolatedWorkerWorktree,
+    IsolatedWorkerWorktreeGuard, MAX_DAG_RUN_MCP_SERVER_ID_BYTES, MAX_DAG_RUN_MCP_SERVERS,
+    WorkerWorktreeManager, WorktreeCleanupReport, WorktreeManagerError,
+    filter_dag_run_mcp_servers_for_turn, parse_dag_run_mcp_server_spec_with_excluded,
+    validate_dag_run_mcp_servers, validate_dag_run_mcp_servers_with_excluded,
 };
 pub use heterarchy_orchestration_operations::ProviderModelReceipt;
 

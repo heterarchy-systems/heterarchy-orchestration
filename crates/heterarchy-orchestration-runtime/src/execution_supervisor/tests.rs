@@ -26,8 +26,8 @@ use uuid::Uuid;
 
 use super::invocation::{is_forbidden_ssd_path, validate_worktree_dir_with_forbidden};
 use super::local_runner::{
-    IMMEDIATE_EXIT_START_TIME, UnconfirmedSpawnGuard, inspect_process_group,
-    prepare_isolated_agy_gemini_dir,
+    IMMEDIATE_EXIT_START_TIME, UnconfirmedSpawnGuard, attach_isolated_claude_mcp_config,
+    inspect_process_group, prepare_isolated_agy_gemini_dir,
 };
 use super::{
     BootRecoveryCleanup, CliExecutableResolver, CliExecutionContext, CommandOverride,
@@ -2676,5 +2676,171 @@ fn ssd_worker_worktree_manager_isolates_parallel_workers_shares_target_dir_forbi
         ));
         let _ = fs::remove_file(&dangling_wt);
     }
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn mcp_config_materialization_populates_agy_and_claude_ephemeral_dirs_and_cleans_up() -> TestResult
+{
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use super::{DagRunMcpAccessClass, DagRunMcpServerSpec, DagRunMcpTransport};
+
+    let non_ssd_root = ScratchDir::new_non_ssd("mcp-materialize")?;
+    let worktree = non_ssd_root.path.join("worktree");
+    let safe_tmpdir = non_ssd_root.path.join("tmpdir");
+    fs::create_dir_all(&worktree)?;
+    fs::create_dir_all(&safe_tmpdir)?;
+
+    let servers = vec![
+        DagRunMcpServerSpec {
+            server_id: "alexandria".to_owned(),
+            transport: DagRunMcpTransport::Stdio {
+                command: "/Users/imhaneul/.local/bin/heterarchy-alexandria-mcp".to_owned(),
+                args: vec!["--read-only".to_owned()],
+            },
+            access_class: DagRunMcpAccessClass::ReadOnly,
+        },
+        DagRunMcpServerSpec {
+            server_id: "codegraph".to_owned(),
+            transport: DagRunMcpTransport::StreamableHttp {
+                url: "http://127.0.0.1:8788/mcp".to_owned(),
+            },
+            access_class: DagRunMcpAccessClass::ReadOnly,
+        },
+    ];
+    let ctx = CliExecutionContext::new()
+        .with_prompt("verify mounted mcp configs")?
+        .with_mcp_servers(servers)?;
+    let synthetic_env = [
+        ("PATH", "/usr/bin:/bin"),
+        ("HOME", "/Users/tester"),
+        ("TMPDIR", safe_tmpdir.to_str().ok_or("utf8 tmpdir")?),
+    ];
+    let resolver = CliExecutableResolver::new()
+        .with_agy_binary("/bin/echo")
+        .with_claude_binary("/bin/echo");
+
+    // 1. Agy isolated dir writes populated config/mcp_config.json with 0o600 permissions.
+    let agy_snap = SnapshotFixtureBuilder::new(71)
+        .engine(CliEngine::Agy)
+        .worktree_path(worktree.clone())
+        .build()?;
+    let agy_plan = resolver.resolve_with_env_and_context(&agy_snap, synthetic_env, &ctx)?;
+    let agy_dir = prepare_isolated_agy_gemini_dir(&agy_plan, agy_snap.snapshot_id())?;
+    let agy_mcp_path = agy_dir.path().join("config/mcp_config.json");
+    assert_eq!(
+        fs::metadata(&agy_mcp_path)?.permissions().mode() & 0o777,
+        0o600
+    );
+    let agy_mcp_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&agy_mcp_path)?)?;
+    assert_eq!(
+        agy_mcp_json,
+        serde_json::json!({
+            "mcpServers": {
+                "alexandria": {
+                    "command": "/Users/imhaneul/.local/bin/heterarchy-alexandria-mcp",
+                    "args": ["--read-only"]
+                },
+                "codegraph": {
+                    "url": "http://127.0.0.1:8788/mcp"
+                }
+            }
+        })
+    );
+    drop(agy_dir);
+
+    // 2. Claude isolated dir attaches --strict-mcp-config --mcp-config <path> (0o700 dir + 0o600 JSON),
+    // omits --safe-mode, includes mcp__<id>__* in --allowedTools, and cleans up on drop.
+    let claude_snap = SnapshotFixtureBuilder::new(72)
+        .engine(CliEngine::Claude)
+        .model_override("claude-opus-5-5")
+        .worktree_path(worktree.clone())
+        .permissions(false, false, false)
+        .build()?;
+    let mut claude_plan =
+        resolver.resolve_with_env_and_context(&claude_snap, synthetic_env, &ctx)?;
+    let claude_dir =
+        attach_isolated_claude_mcp_config(&mut claude_plan, claude_snap.snapshot_id())?;
+    let claude_dir_path = claude_dir.path().to_path_buf();
+    let claude_mcp_path = claude_dir_path.join("mcp-config.json");
+    assert!(!is_forbidden_ssd_path(&claude_dir_path));
+    assert_eq!(
+        fs::metadata(&claude_dir_path)?.permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::metadata(&claude_mcp_path)?.permissions().mode() & 0o777,
+        0o600
+    );
+    let claude_args: Vec<String> = claude_plan
+        .args()
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(claude_args[0], "--strict-mcp-config");
+    assert_eq!(claude_args[1], "--mcp-config");
+    assert_eq!(PathBuf::from(&claude_args[2]), claude_mcp_path);
+    assert!(!claude_args.iter().any(|arg| arg == "--safe-mode"));
+    assert!(claude_args.windows(2).any(|p| {
+        p == [
+            "--allowedTools",
+            "Read,Glob,Grep,mcp__alexandria__*,mcp__codegraph__*",
+        ]
+    }));
+    let claude_mcp_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&claude_mcp_path)?)?;
+    assert_eq!(
+        claude_mcp_json,
+        serde_json::json!({
+            "mcpServers": {
+                "alexandria": {
+                    "type": "stdio",
+                    "command": "/Users/imhaneul/.local/bin/heterarchy-alexandria-mcp",
+                    "args": ["--read-only"]
+                },
+                "codegraph": {
+                    "type": "http",
+                    "url": "http://127.0.0.1:8788/mcp"
+                }
+            }
+        })
+    );
+    drop(claude_dir);
+    assert!(!claude_dir_path.exists());
+
+    // 3. End-to-end LocalProcessRunner spawn for Claude retains EphemeralRuntimeDir while live
+    // and removes it upon reap; empty MCP context allocates no ephemeral dir.
+    let runner = LocalProcessRunner::new(
+        LocalProcessRunnerConfig::new()
+            .with_resolver(resolver)
+            .with_boot_id_override(current_system_boot_id()?),
+    );
+    let mut handle = runner.spawn_prepared_with_context(&claude_snap, &ctx)?;
+    let spawned_dir = handle
+        .ephemeral_runtime_dir_path()
+        .ok_or("expected Claude spawn with MCP servers to retain EphemeralRuntimeDir")?
+        .to_path_buf();
+    let spawned_mcp_path = spawned_dir.join("mcp-config.json");
+    assert!(spawned_mcp_path.is_file());
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&fs::read_to_string(&spawned_mcp_path)?)?,
+        claude_mcp_json
+    );
+    let _exit = handle.reap()?;
+    assert!(!spawned_dir.exists());
+
+    let empty_ctx = CliExecutionContext::new().with_prompt("legacy claude without mcp")?;
+    let claude_empty_snap = SnapshotFixtureBuilder::new(73)
+        .engine(CliEngine::Claude)
+        .model_override("claude-opus-5-5")
+        .worktree_path(worktree)
+        .permissions(false, false, false)
+        .build()?;
+    let mut empty_handle = runner.spawn_prepared_with_context(&claude_empty_snap, &empty_ctx)?;
+    assert!(empty_handle.ephemeral_runtime_dir_path().is_none());
+    let _ = empty_handle.reap()?;
     Ok(())
 }

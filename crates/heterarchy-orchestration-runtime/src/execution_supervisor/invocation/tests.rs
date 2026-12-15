@@ -1017,3 +1017,328 @@ fn validate_model_token_rejects_flag_injection_after_provider_prefix() {
         );
     }
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn mcp_servers_synthesize_agy_claude_and_codex_args_while_empty_preserves_legacy_contract()
+-> TestResult {
+    use super::{DagRunMcpAccessClass, DagRunMcpServerSpec, DagRunMcpTransport};
+
+    let ws_id = WorkspaceId::from_uuid(Uuid::from_u128(0xC201));
+    let resolver = CliExecutableResolver::new()
+        .with_json_stream(true)
+        .with_codex_binary("/bin/sh")
+        .with_agy_binary("/bin/sh")
+        .with_claude_binary("/bin/sh");
+    let servers = vec![
+        DagRunMcpServerSpec {
+            server_id: "alexandria".to_owned(),
+            transport: DagRunMcpTransport::Stdio {
+                command: "/Users/imhaneul/.local/bin/heterarchy-alexandria-mcp".to_owned(),
+                args: vec!["--workspace".to_owned(), "/tmp/ws".to_owned()],
+            },
+            access_class: DagRunMcpAccessClass::ReadOnly,
+        },
+        DagRunMcpServerSpec {
+            server_id: "sky-backcraft".to_owned(),
+            transport: DagRunMcpTransport::StreamableHttp {
+                url: "http://127.0.0.1:8787/mcp".to_owned(),
+            },
+            access_class: DagRunMcpAccessClass::WriteCapable,
+        },
+    ];
+    let ctx_with_mcp = CliExecutionContext::new()
+        .with_prompt("inspect with MCP")?
+        .with_mcp_servers(servers.clone())?;
+    let ctx_empty = CliExecutionContext::new().with_prompt("inspect without MCP")?;
+
+    // Agy read-only: emits mcp(<id>/*) in allow and omits mcp(*) from deny.
+    let agy_ro_args = resolve_args(
+        &resolver,
+        &sample_snapshot_with_perms(ws_id, CliEngine::Agy, false, true, false)?,
+        &ctx_with_mcp,
+    )?;
+    let agy_ro_settings_raw = agy_ro_args
+        .windows(2)
+        .find_map(|p| (p[0] == "--settings").then_some(p[1].as_str()))
+        .ok_or("missing Agy read-only --settings")?;
+    let agy_ro_settings: serde_json::Value = serde_json::from_str(agy_ro_settings_raw)?;
+    let ro_allow = agy_ro_settings["permissions"]["allow"]
+        .as_array()
+        .ok_or("missing permissions.allow")?;
+    let ro_deny = agy_ro_settings["permissions"]["deny"]
+        .as_array()
+        .ok_or("missing permissions.deny")?;
+    assert!(ro_allow.contains(&serde_json::json!("mcp(alexandria/*)")));
+    assert!(ro_allow.contains(&serde_json::json!("mcp(sky-backcraft/*)")));
+    assert!(!ro_deny.contains(&serde_json::json!("mcp(*)")));
+
+    // Agy empty MCP read-only: keeps legacy explicit mcp(*) deny.
+    let agy_ro_empty_args = resolve_args(
+        &resolver,
+        &sample_snapshot_with_perms(ws_id, CliEngine::Agy, false, true, false)?,
+        &ctx_empty,
+    )?;
+    let agy_ro_empty_raw = agy_ro_empty_args
+        .windows(2)
+        .find_map(|p| (p[0] == "--settings").then_some(p[1].as_str()))
+        .ok_or("missing legacy Agy read-only --settings")?;
+    let agy_ro_empty: serde_json::Value = serde_json::from_str(agy_ro_empty_raw)?;
+    assert!(
+        agy_ro_empty["permissions"]["deny"]
+            .as_array()
+            .ok_or("missing legacy deny")?
+            .contains(&serde_json::json!("mcp(*)"))
+    );
+
+    // Agy workspace-write (even with allow_local_shell=false): emits --settings with mcp(...) and NO command(*).
+    let agy_ww_noshell_args = resolve_args(
+        &resolver,
+        &sample_snapshot_with_perms(ws_id, CliEngine::Agy, true, false, false)?,
+        &ctx_with_mcp,
+    )?;
+    let agy_ww_raw = agy_ww_noshell_args
+        .windows(2)
+        .find_map(|p| (p[0] == "--settings").then_some(p[1].as_str()))
+        .ok_or("missing Agy workspace-write --settings")?;
+    let agy_ww_settings: serde_json::Value = serde_json::from_str(agy_ww_raw)?;
+    let ww_allow = agy_ww_settings["permissions"]["allow"]
+        .as_array()
+        .ok_or("missing ww allow")?;
+    let ww_deny = agy_ww_settings["permissions"]["deny"]
+        .as_array()
+        .ok_or("missing ww deny")?;
+    assert!(ww_allow.contains(&serde_json::json!("mcp(alexandria/*)")));
+    assert!(ww_allow.contains(&serde_json::json!("mcp(sky-backcraft/*)")));
+    assert!(!ww_allow.contains(&serde_json::json!("command(*)")));
+    assert!(!ww_deny.contains(&serde_json::json!("mcp(*)")));
+
+    // Claude read-only & workspace-write: omits --safe-mode and appends mcp__<id>__* to --allowedTools.
+    let claude_ro_args = resolve_args(
+        &resolver,
+        &sample_snapshot_with_perms(ws_id, CliEngine::Claude, false, false, false)?,
+        &ctx_with_mcp,
+    )?;
+    assert!(!claude_ro_args.iter().any(|a| a == "--safe-mode"));
+    assert!(
+        claude_ro_args
+            .windows(2)
+            .any(|p| p == ["--tools", "Read,Glob,Grep"])
+    );
+    assert!(claude_ro_args.windows(2).any(|p| {
+        p == [
+            "--allowedTools",
+            "Read,Glob,Grep,mcp__alexandria__*,mcp__sky-backcraft__*",
+        ]
+    }));
+
+    let claude_ww_args = resolve_args(
+        &resolver,
+        &sample_snapshot_with_perms(ws_id, CliEngine::Claude, true, true, false)?,
+        &ctx_with_mcp,
+    )?;
+    assert!(!claude_ww_args.iter().any(|a| a == "--safe-mode"));
+    assert!(claude_ww_args.windows(2).any(|p| {
+        p == [
+            "--allowedTools",
+            "Read,Glob,Grep,Edit,Write,NotebookEdit,Bash,mcp__alexandria__*,mcp__sky-backcraft__*",
+        ]
+    }));
+
+    // Codex: emits mcp_servers.<id>.* overrides immediately after mcp_servers={} as valid TOML.
+    let codex_plan = resolver.resolve_with_env_and_context(
+        &sample_snapshot_with_perms(ws_id, CliEngine::Codex, true, true, false)?,
+        [("PATH", "/usr/bin:/bin")],
+        &ctx_with_mcp,
+    )?;
+    assert_eq!(codex_plan.mcp_servers(), servers.as_slice());
+    let codex_args: Vec<String> = codex_plan
+        .args()
+        .iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    let c_values: Vec<&str> = codex_args
+        .windows(2)
+        .filter_map(|p| (p[0] == "-c").then_some(p[1].as_str()))
+        .collect();
+    let clear_pos = c_values
+        .iter()
+        .position(|v| *v == "mcp_servers={}")
+        .ok_or("missing mcp_servers={}")?;
+    assert_eq!(
+        c_values[clear_pos + 1],
+        "mcp_servers.alexandria.command=\"/Users/imhaneul/.local/bin/heterarchy-alexandria-mcp\""
+    );
+    assert_eq!(
+        c_values[clear_pos + 2],
+        "mcp_servers.alexandria.args=[\"--workspace\",\"/tmp/ws\"]"
+    );
+    assert_eq!(
+        c_values[clear_pos + 3],
+        "mcp_servers.sky-backcraft.url=\"http://127.0.0.1:8787/mcp\""
+    );
+    for toml_entry in &c_values[clear_pos + 1..=clear_pos + 3] {
+        let parsed: toml::Value = toml::from_str(toml_entry)?;
+        assert!(parsed.get("mcp_servers").is_some());
+    }
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn mcp_server_validation_rejects_invalid_ids_duplicates_ssd_paths_and_malformed_transports()
+-> TestResult {
+    use super::{
+        DagRunMcpAccessClass, DagRunMcpServerSpec, DagRunMcpTransport,
+        parse_dag_run_mcp_server_spec_with_excluded,
+    };
+
+    struct BadCase<'a> {
+        id: &'a str,
+        transport: &'a str,
+        cmd: Option<&'a str>,
+        args: &'a [&'a str],
+        url: Option<&'a str>,
+    }
+
+    // >16 servers rejected.
+    let too_many: Vec<DagRunMcpServerSpec> = (0..17)
+        .map(|idx| DagRunMcpServerSpec {
+            server_id: format!("srv-{idx}"),
+            transport: DagRunMcpTransport::StreamableHttp {
+                url: format!("http://127.0.0.1:87{idx:02}/mcp"),
+            },
+            access_class: DagRunMcpAccessClass::ReadOnly,
+        })
+        .collect();
+    assert!(
+        CliExecutionContext::new()
+            .with_mcp_servers(too_many)
+            .is_err()
+    );
+
+    // Duplicate server_id rejected.
+    let dup = vec![
+        DagRunMcpServerSpec {
+            server_id: "alexandria".to_owned(),
+            transport: DagRunMcpTransport::StreamableHttp {
+                url: "http://127.0.0.1:8787/mcp".to_owned(),
+            },
+            access_class: DagRunMcpAccessClass::ReadOnly,
+        },
+        DagRunMcpServerSpec {
+            server_id: "alexandria".to_owned(),
+            transport: DagRunMcpTransport::StreamableHttp {
+                url: "http://127.0.0.1:8788/mcp".to_owned(),
+            },
+            access_class: DagRunMcpAccessClass::WriteCapable,
+        },
+    ];
+    assert!(CliExecutionContext::new().with_mcp_servers(dup).is_err());
+
+    // Bad IDs, bad commands, SSD path, control chars, mismatched fields, bad URLs.
+    let bad_specs = [
+        BadCase {
+            id: "BadUpper",
+            transport: "streamable_http",
+            cmd: None,
+            args: &[],
+            url: Some("http://127.0.0.1:8787/mcp"),
+        },
+        BadCase {
+            id: "alexandria",
+            transport: "stdio",
+            cmd: Some("/Volumes/256.SSD/RustBuild/bin/mcp"),
+            args: &[],
+            url: None,
+        },
+        BadCase {
+            id: "alexandria",
+            transport: "stdio",
+            cmd: Some("relative/mcp"),
+            args: &[],
+            url: None,
+        },
+        BadCase {
+            id: "alexandria",
+            transport: "stdio",
+            cmd: Some("/usr/local/bin/mcp"),
+            args: &["--bad\0arg"],
+            url: None,
+        },
+        BadCase {
+            id: "alexandria",
+            transport: "stdio",
+            cmd: Some("/usr/local/bin/mcp"),
+            args: &[],
+            url: Some("http://127.0.0.1:8787/mcp"),
+        },
+        BadCase {
+            id: "codegraph",
+            transport: "streamable_http",
+            cmd: None,
+            args: &["--extra"],
+            url: Some("http://127.0.0.1:8787/mcp"),
+        },
+        BadCase {
+            id: "codegraph",
+            transport: "streamable_http",
+            cmd: None,
+            args: &[],
+            url: Some("file:///etc/passwd"),
+        },
+        BadCase {
+            id: "codegraph",
+            transport: "streamable_http",
+            cmd: None,
+            args: &[],
+            url: Some("http://127.0.0.1:8787/bad space"),
+        },
+    ];
+    for case in bad_specs {
+        let args: Vec<String> = case.args.iter().map(|s| (*s).to_owned()).collect();
+        assert!(
+            parse_dag_run_mcp_server_spec_with_excluded(
+                case.id,
+                case.transport,
+                case.cmd,
+                &args,
+                case.url,
+                "read_only",
+                None
+            )
+            .is_err(),
+            "expected rejection for id={} transport={} cmd={:?} url={:?}",
+            case.id,
+            case.transport,
+            case.cmd,
+            case.url
+        );
+    }
+
+    // Runtime excluded_build_root also rejects MCP stdio commands under that root at resolve time.
+    let ws_id = WorkspaceId::from_uuid(Uuid::from_u128(0xC202));
+    let ctx = CliExecutionContext::new()
+        .with_prompt("test excluded root")?
+        .with_mcp_servers(vec![DagRunMcpServerSpec {
+            server_id: "custom-mcp".to_owned(),
+            transport: DagRunMcpTransport::Stdio {
+                command: "/Volumes/CustomBuild/bin/mcp".to_owned(),
+                args: Vec::new(),
+            },
+            access_class: DagRunMcpAccessClass::ReadOnly,
+        }])?;
+    let resolver = CliExecutableResolver::new()
+        .with_excluded_build_root(Some(PathBuf::from("/Volumes/CustomBuild")))
+        .with_codex_binary("/bin/sh");
+    assert!(
+        resolver
+            .resolve_with_env_and_context(
+                &sample_snapshot(ws_id)?,
+                [("PATH", "/usr/bin:/bin")],
+                &ctx,
+            )
+            .is_err()
+    );
+    Ok(())
+}
