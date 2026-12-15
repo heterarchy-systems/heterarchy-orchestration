@@ -469,3 +469,137 @@ fn manual_agent_slots_validate_persona_skill_id_and_reject_malformed_ids() -> Te
     assert_eq!(parsed[1].persona_skill_id, None);
     Ok(())
 }
+
+fn persona_profile(
+    runtime: &OrchestrationRuntime,
+    name: &str,
+    persona_skill_id: &str,
+) -> TestResult<AgentProfileId> {
+    let preference = ExecutionPreference::new(
+        CliEngine::Agy,
+        MODEL.to_owned(),
+        Some("high".to_owned()),
+        Vec::new(),
+        None,
+    )?;
+    let summary = runtime.create_agent_profile_with_execution_preference(
+        AgentProfileCreateCommand {
+            request_id: Uuid::now_v7(),
+            stable_name: name.to_owned(),
+            display_name: name.to_owned(),
+            preferred_model: Some(MODEL.to_owned()),
+            preferred_reasoning: Some("high".to_owned()),
+            persona_skill_id: Some(persona_skill_id.to_owned()),
+            base_capabilities: vec!["code".to_owned()],
+            created_at_ms: 1_000,
+        },
+        Some(preference),
+    )?;
+    Ok(AgentProfileId::from_uuid(summary.profile.profile_id)?)
+}
+
+#[tokio::test]
+async fn manual_launch_bootstrap_binds_distinct_persona_profiles_sharing_model() -> TestResult {
+    let root = std::fs::canonicalize(std::env::temp_dir())?
+        .join(format!("persona-bind-{}", Uuid::now_v7()));
+    std::fs::create_dir_all(&root)?;
+    let worktree = worktree_base().join(format!("persona-bind-wt-{}", Uuid::now_v7()));
+    std::fs::create_dir_all(&worktree)?;
+    let pg_schema = TestPostgresSchema::create()?;
+    let broker = FakeBroker::start().await?;
+    let principal =
+        AuthenticatedPrincipal::DirectToken(DirectTokenId::from_uuid(Uuid::from_u128(0x0B)));
+    let runtime = OrchestrationRuntime::open_with_broker_cluster(
+        &root,
+        pg_schema.database_url(),
+        broker.cluster,
+    )?
+    .with_operator_policy(OperatorPolicy::new(vec![principal])?);
+
+    let coord_pid = persona_profile(&runtime, "lead-profile", "persona-lead")?;
+    let researcher_pid = persona_profile(&runtime, "spec-a-profile", "persona-specialist-a")?;
+    let reviewer_pid = persona_profile(&runtime, "spec-b-profile", "persona-specialist-b")?;
+    let workspace_id = register_workspace_scope(&runtime)?;
+    let state = BackendState::new(runtime, Arc::new(RealtimeHub::new()));
+
+    let request_id = Uuid::now_v7();
+    let req: LaunchAutonomousDagRunRequest = serde_json::from_value(json!({
+        "requestId": request_id,
+        "prompt": "Coordinate multi-specialist task",
+        "count": 3,
+        "coordinatorProvider": "agy",
+        "coordinatorModelId": MODEL,
+        "coordinatorEffect": "high",
+        "defaultWorktreePath": worktree,
+        "approvalMode": "read-only",
+        "agentSlots": [
+            {
+                "role": "COORDINATOR",
+                "provider": "agy",
+                "modelId": MODEL,
+                "effect": "high",
+                "objective": "Lead coordination",
+                "personaSkillId": "persona-lead"
+            },
+            {
+                "role": "RESEARCHER",
+                "provider": "agy",
+                "modelId": MODEL,
+                "effect": "high",
+                "objective": "Analyze track A",
+                "personaSkillId": "persona-specialist-a"
+            },
+            {
+                "role": "REVIEWER",
+                "provider": "agy",
+                "modelId": MODEL,
+                "effect": "high",
+                "objective": "Review track B",
+                "personaSkillId": "persona-specialist-b"
+            }
+        ]
+    }))?;
+
+    let Ok(validated) = api(validate_launch_request(&state, workspace_id, request_id, req).await)?
+    else {
+        return Err("expected valid multi-specialist launch".into());
+    };
+    assert_eq!(
+        validated.coordinator_persona_skill_id.as_deref(),
+        Some("persona-lead")
+    );
+    let Ok(run) = api(create_standalone_launch_run(&state, principal, &validated).await)? else {
+        return Err("run creation rejected".into());
+    };
+    let Ok((driver_members, _)) = api(bootstrap_launch_roster_and_events(
+        &state,
+        principal,
+        &validated,
+        &run,
+        Uuid::now_v7(),
+    )
+    .await)?
+    else {
+        return Err("roster bootstrap rejected".into());
+    };
+    let bound: Vec<(&str, AgentProfileId)> = driver_members
+        .iter()
+        .map(|m| (m.roster_name.as_str(), m.profile_id))
+        .collect();
+    assert_eq!(
+        bound,
+        vec![
+            ("coordinator", coord_pid),
+            ("researcher-1", researcher_pid),
+            ("reviewer-1", reviewer_pid),
+        ]
+    );
+
+    state.stop_admission();
+    state.drain().await;
+    drop(state);
+    drop(broker);
+    std::fs::remove_dir_all(worktree)?;
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}

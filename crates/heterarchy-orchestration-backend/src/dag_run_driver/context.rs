@@ -540,6 +540,7 @@ impl DagRunDriverContext {
                         provider: spec.provider,
                         model_id: spec.model_id.clone(),
                         effect: spec.effect.clone(),
+                        persona_skill_id: spec.persona_skill_id.clone(),
                     },
                     spec,
                 )

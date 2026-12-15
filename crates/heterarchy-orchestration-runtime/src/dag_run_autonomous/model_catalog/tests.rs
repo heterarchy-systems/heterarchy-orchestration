@@ -3,13 +3,16 @@ use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use heterarchy_orchestration_sessions::CliEngine;
+use heterarchy_orchestration_operations::DagRunRoleKind;
+use heterarchy_orchestration_sessions::test_postgres::TestPostgresSchema;
+use heterarchy_orchestration_sessions::{AgentProfileId, CliEngine, ExecutionPreference};
 use uuid::Uuid;
 
 use crate::execution_supervisor::{
     CliRunRequest, RunnerApprovalMode, RunnerEnvContext, RunnerProvider,
     prepare_wire_run_request_in,
 };
+use crate::{AgentProfileCreateCommand, OrchestrationRuntime};
 
 use super::*;
 
@@ -505,4 +508,335 @@ verifier = "high"
         parse_and_validate_model_catalog(&three_cycle_toml).is_err(),
         "3-node fallback_chain cycle must fail closed"
     );
+}
+
+fn seed_active_profile(
+    runtime: &OrchestrationRuntime,
+    stable_name: &str,
+    provider: CliEngine,
+    model_id: &str,
+    effect: &str,
+    persona_skill_id: Option<&str>,
+    created_at_ms: i64,
+) -> TestResult<AgentProfileId> {
+    let pref = ExecutionPreference::new(
+        provider,
+        model_id.to_owned(),
+        Some(effect.to_owned()),
+        Vec::new(),
+        None,
+    )?;
+    let summary = runtime.create_agent_profile_with_execution_preference(
+        AgentProfileCreateCommand {
+            request_id: Uuid::now_v7(),
+            stable_name: stable_name.to_owned(),
+            display_name: stable_name.to_owned(),
+            preferred_model: Some(model_id.to_owned()),
+            preferred_reasoning: Some(effect.to_owned()),
+            persona_skill_id: persona_skill_id.map(str::to_owned),
+            base_capabilities: Vec::new(),
+            created_at_ms,
+        },
+        Some(pref),
+    )?;
+    Ok(AgentProfileId::from_uuid(summary.profile.profile_id)?)
+}
+
+fn open_profile_test_runtime(
+    label: &str,
+) -> TestResult<(TempDir, TestPostgresSchema, OrchestrationRuntime)> {
+    let base = fs::canonicalize(std::env::temp_dir())?;
+    let root = base.join(format!("{label}-{}", Uuid::now_v7()));
+    fs::create_dir_all(&root)?;
+    let pg_schema = TestPostgresSchema::create()?;
+    let runtime = OrchestrationRuntime::open(&root, pg_schema.database_url())?;
+    Ok((TempDir(root), pg_schema, runtime))
+}
+
+fn slot_spec(
+    role_kind: DagRunRoleKind,
+    provider: CliEngine,
+    model_id: &str,
+    effect: &str,
+    persona_skill_id: Option<&str>,
+) -> DagRunProfileSlotSpec {
+    DagRunProfileSlotSpec {
+        member_id: Uuid::now_v7(),
+        role_kind,
+        provider,
+        model_id: model_id.to_owned(),
+        effect: effect.to_owned(),
+        persona_skill_id: persona_skill_id.map(str::to_owned),
+    }
+}
+
+struct SeededPersonaProfiles {
+    generic_agy: AgentProfileId,
+    alpha_agy: AgentProfileId,
+    beta_agy: AgentProfileId,
+    gamma_other_model_agy: AgentProfileId,
+    delta_codex: AgentProfileId,
+    fallback_agy: AgentProfileId,
+}
+
+fn seed_persona_binding_fixture(
+    runtime: &OrchestrationRuntime,
+) -> TestResult<SeededPersonaProfiles> {
+    // Seed generic profile BEFORE specialist profiles so newest-first listing puts specialists ahead.
+    Ok(SeededPersonaProfiles {
+        generic_agy: seed_active_profile(
+            runtime,
+            "generic-agy-hydrogen",
+            CliEngine::Agy,
+            "gemini-4-hydrogen",
+            "extra",
+            None,
+            1_000,
+        )?,
+        alpha_agy: seed_active_profile(
+            runtime,
+            "specialist-alpha",
+            CliEngine::Agy,
+            "gemini-4-hydrogen",
+            "extra",
+            Some("persona-alpha"),
+            1_001,
+        )?,
+        beta_agy: seed_active_profile(
+            runtime,
+            "specialist-beta",
+            CliEngine::Agy,
+            "gemini-4-hydrogen",
+            "extra",
+            Some("persona-beta"),
+            1_002,
+        )?,
+        gamma_other_model_agy: seed_active_profile(
+            runtime,
+            "specialist-gamma",
+            CliEngine::Agy,
+            "gemini-4-argon",
+            "high",
+            Some("persona-gamma"),
+            1_003,
+        )?,
+        delta_codex: seed_active_profile(
+            runtime,
+            "specialist-delta-codex",
+            CliEngine::Codex,
+            "gpt-6.2-astra",
+            "high",
+            Some("persona-delta"),
+            1_004,
+        )?,
+        fallback_agy: seed_active_profile(
+            runtime,
+            "specialist-fallback",
+            CliEngine::Agy,
+            "gemini-4-hydrogen",
+            "extra",
+            Some("persona-fallback"),
+            1_005,
+        )?,
+    })
+}
+
+#[test]
+fn resolve_or_create_dag_run_profiles_binds_distinct_personas_on_shared_model() -> TestResult {
+    let (_dir, _pg, runtime) = open_profile_test_runtime("model-catalog-persona-bind")?;
+    let seeded = seed_persona_binding_fixture(&runtime)?;
+    let slots = [
+        slot_spec(
+            DagRunRoleKind::Coordinator,
+            CliEngine::Agy,
+            "gemini-4-hydrogen",
+            "extra",
+            Some("  persona-alpha  "),
+        ),
+        slot_spec(
+            DagRunRoleKind::Worker,
+            CliEngine::Agy,
+            "gemini-4-hydrogen",
+            "extra",
+            Some("persona-beta"),
+        ),
+        slot_spec(
+            DagRunRoleKind::Worker,
+            CliEngine::Agy,
+            "gemini-4-hydrogen",
+            "extra",
+            Some("persona-beta"),
+        ),
+        slot_spec(
+            DagRunRoleKind::Researcher,
+            CliEngine::Agy,
+            "gemini-4-neon",
+            "high",
+            Some("persona-gamma"),
+        ),
+        slot_spec(
+            DagRunRoleKind::Worker,
+            CliEngine::Agy,
+            "gemini-4-hydrogen",
+            "extra",
+            Some("persona-delta"),
+        ),
+        slot_spec(
+            DagRunRoleKind::Worker,
+            CliEngine::Agy,
+            "gemini-4-hydrogen",
+            "extra",
+            None,
+        ),
+    ];
+
+    let resolved = resolve_or_create_dag_run_profiles(&runtime, &slots, &BTreeSet::new(), 2_000)?;
+    let get = |idx: usize| -> TestResult<&ResolvedDagRunProfile> {
+        resolved
+            .get(&slots[idx].member_id)
+            .ok_or_else(|| format!("missing slot {idx}").into())
+    };
+
+    // Distinct personas on identical (provider, model_id, effect) bind to their own profiles.
+    assert_eq!(
+        (get(0)?.profile_id, get(0)?.created),
+        (seeded.alpha_agy, false)
+    );
+    assert_eq!(
+        (get(1)?.profile_id, get(1)?.created),
+        (seeded.beta_agy, false)
+    );
+    assert_eq!(
+        (get(2)?.profile_id, get(2)?.created),
+        (seeded.beta_agy, false)
+    );
+    assert_ne!(get(0)?.profile_id, get(1)?.profile_id);
+
+    // Same-provider persona fallback binds specialist profile while preserving requested model/effect.
+    let gamma = get(3)?;
+    assert_eq!(
+        (gamma.profile_id, gamma.created),
+        (seeded.gamma_other_model_agy, false)
+    );
+    assert_eq!(
+        (gamma.model_id.as_str(), gamma.effect.as_str()),
+        ("gemini-4-neon", "high")
+    );
+
+    // Different provider with matching persona must not cross-bind; auto-created profile persists persona.
+    let delta = get(4)?;
+    assert!(delta.created);
+    assert_ne!(delta.profile_id, seeded.delta_codex);
+    let stored_delta = runtime
+        .agent_profile(delta.profile_id.into_uuid())?
+        .ok_or("missing auto-created delta profile")?;
+    assert_eq!(
+        stored_delta.persona_skill_id.as_deref(),
+        Some("persona-delta")
+    );
+    assert_eq!(
+        stored_delta
+            .execution_preference
+            .as_ref()
+            .map(|pref| pref.cli_engine),
+        Some("agy")
+    );
+
+    // Generic slot (persona = None) prefers persona-less profile over newer specialist profiles.
+    assert_eq!(
+        (get(5)?.profile_id, get(5)?.created),
+        (seeded.generic_agy, false)
+    );
+    Ok(())
+}
+
+#[test]
+fn resolve_or_create_dag_run_profiles_preserves_verifier_non_collision_with_personas() -> TestResult
+{
+    let (_dir, _pg, runtime) = open_profile_test_runtime("model-catalog-verifier-iso")?;
+    let seeded = seed_persona_binding_fixture(&runtime)?;
+    let slots = [
+        // Author then verifier with the same persona: verifier must not collide.
+        slot_spec(
+            DagRunRoleKind::Worker,
+            CliEngine::Agy,
+            "gemini-4-hydrogen",
+            "extra",
+            Some("persona-alpha"),
+        ),
+        slot_spec(
+            DagRunRoleKind::Verifier,
+            CliEngine::Agy,
+            "gemini-4-hydrogen",
+            "extra",
+            Some("persona-alpha"),
+        ),
+        // Verifier then author with the same persona: author must not collide with verifier.
+        slot_spec(
+            DagRunRoleKind::Verifier,
+            CliEngine::Agy,
+            "gemini-4-argon",
+            "high",
+            Some("persona-gamma"),
+        ),
+        slot_spec(
+            DagRunRoleKind::Worker,
+            CliEngine::Agy,
+            "gemini-4-argon",
+            "high",
+            Some("persona-gamma"),
+        ),
+        // Verifier requesting a prebound specialist profile must not collide.
+        slot_spec(
+            DagRunRoleKind::Verifier,
+            CliEngine::Agy,
+            "gemini-4-hydrogen",
+            "extra",
+            Some("persona-beta"),
+        ),
+        // Generic verifier with prebound generic profile falls back to an unused active match.
+        slot_spec(
+            DagRunRoleKind::Verifier,
+            CliEngine::Agy,
+            "gemini-4-hydrogen",
+            "extra",
+            None,
+        ),
+    ];
+
+    let prebound_used = BTreeSet::from([seeded.generic_agy, seeded.beta_agy]);
+    let resolved = resolve_or_create_dag_run_profiles(&runtime, &slots, &prebound_used, 2_000)?;
+    let get = |idx: usize| -> TestResult<&ResolvedDagRunProfile> {
+        resolved
+            .get(&slots[idx].member_id)
+            .ok_or_else(|| format!("missing slot {idx}").into())
+    };
+
+    assert_eq!(
+        (get(0)?.profile_id, get(0)?.created),
+        (seeded.alpha_agy, false)
+    );
+    assert!(get(1)?.created);
+    assert_ne!(get(1)?.profile_id, seeded.alpha_agy);
+    let stored_verifier = runtime
+        .agent_profile(get(1)?.profile_id.into_uuid())?
+        .ok_or("missing verifier profile")?;
+    assert_eq!(
+        stored_verifier.persona_skill_id.as_deref(),
+        Some("persona-alpha")
+    );
+
+    assert_eq!(
+        (get(2)?.profile_id, get(2)?.created),
+        (seeded.gamma_other_model_agy, false)
+    );
+    assert!(get(3)?.created);
+    assert_ne!(get(3)?.profile_id, seeded.gamma_other_model_agy);
+    assert!(get(4)?.created);
+    assert_ne!(get(4)?.profile_id, seeded.beta_agy);
+    assert_eq!(
+        (get(5)?.profile_id, get(5)?.created),
+        (seeded.fallback_agy, false)
+    );
+    Ok(())
 }

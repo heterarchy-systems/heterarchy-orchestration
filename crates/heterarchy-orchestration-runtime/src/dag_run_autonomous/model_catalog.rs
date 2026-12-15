@@ -24,7 +24,7 @@ use uuid::Uuid;
 use crate::execution_supervisor::{
     CliExecutableResolver, FORBIDDEN_SSD_BUILD_PREFIX, is_path_under_excluded_root,
 };
-use crate::{AgentProfileCreateCommand, OrchestrationRuntime, RuntimeError};
+use crate::{AgentProfileCreateCommand, AgentProfileSummary, OrchestrationRuntime, RuntimeError};
 
 use super::event_and_assessment::clamp_utf8_text;
 
@@ -962,6 +962,7 @@ pub struct DagRunProfileSlotSpec {
     pub provider: CliEngine,
     pub model_id: String,
     pub effect: String,
+    pub persona_skill_id: Option<String>,
 }
 
 /// Resolved active `AgentProfile` bound to one DAG-run member slot.
@@ -980,6 +981,7 @@ fn create_dag_run_agent_profile(
     provider: CliEngine,
     model_id: &str,
     effect: &str,
+    persona_skill_id: Option<String>,
     now_ms: i64,
 ) -> Result<(AgentProfileId, i64, bool), RuntimeError> {
     let preferred_reasoning = (!effect.is_empty()).then(|| effect.to_owned());
@@ -999,7 +1001,7 @@ fn create_dag_run_agent_profile(
             display_name,
             preferred_model: Some(model_id.to_owned()),
             preferred_reasoning,
-            persona_skill_id: None,
+            persona_skill_id,
             base_capabilities: Vec::new(),
             created_at_ms: now_ms,
         },
@@ -1013,6 +1015,89 @@ fn create_dag_run_agent_profile(
         created_summary.created,
     ))
 }
+
+struct ExistingProfileMatchQuery<'a> {
+    provider: CliEngine,
+    model_id: &'a str,
+    effect: &'a str,
+    persona_skill_id: Option<&'a str>,
+    is_verifier: bool,
+}
+
+fn profile_allowed_for_slot(
+    pid: AgentProfileId,
+    is_verifier: bool,
+    used_profile_ids: &BTreeSet<AgentProfileId>,
+    used_by_verifier_ids: &BTreeSet<AgentProfileId>,
+) -> bool {
+    if is_verifier {
+        !used_profile_ids.contains(&pid)
+    } else {
+        !used_by_verifier_ids.contains(&pid)
+    }
+}
+
+fn find_matching_existing_profile(
+    existing_profiles: &[AgentProfileSummary],
+    query: &ExistingProfileMatchQuery<'_>,
+    used_profile_ids: &BTreeSet<AgentProfileId>,
+    used_by_verifier_ids: &BTreeSet<AgentProfileId>,
+) -> Option<(AgentProfileId, i64)> {
+    let desired_reasoning = (!query.effect.is_empty()).then_some(query.effect);
+    let find_first = |predicate: &dyn Fn(&AgentProfileSummary) -> bool| {
+        existing_profiles.iter().find_map(|profile| {
+            if profile.lifecycle_state != "active" || !predicate(profile) {
+                return None;
+            }
+            let pid = AgentProfileId::from_uuid(profile.profile_id).ok()?;
+            profile_allowed_for_slot(
+                pid,
+                query.is_verifier,
+                used_profile_ids,
+                used_by_verifier_ids,
+            )
+            .then_some((pid, profile.revision))
+        })
+    };
+    let matches_exact_execution = |profile: &AgentProfileSummary| {
+        profile.execution_preference.as_ref().is_some_and(|pref| {
+            pref.cli_engine == query.provider.as_str()
+                && pref.preferred_model == query.model_id
+                && pref.preferred_reasoning.as_deref() == desired_reasoning
+        })
+    };
+
+    if let Some(persona) = query.persona_skill_id {
+        find_first(&|profile| {
+            matches_exact_execution(profile) && profile.persona_skill_id.as_deref() == Some(persona)
+        })
+        .or_else(|| {
+            find_first(&|profile| {
+                profile.persona_skill_id.as_deref() == Some(persona)
+                    && profile.execution_preference.as_ref().is_some_and(|pref| {
+                        pref.cli_engine == query.provider.as_str()
+                            && pref.preferred_model == query.model_id
+                    })
+            })
+        })
+        .or_else(|| {
+            find_first(&|profile| {
+                profile.persona_skill_id.as_deref() == Some(persona)
+                    && profile
+                        .execution_preference
+                        .as_ref()
+                        .is_some_and(|pref| pref.cli_engine == query.provider.as_str())
+            })
+        })
+    } else {
+        find_first(&|profile| {
+            matches_exact_execution(profile) && profile.persona_skill_id.is_none()
+        })
+        .or_else(|| find_first(&matches_exact_execution))
+    }
+}
+
+type SharedProfileKey = (CliEngine, String, String, Option<String>);
 
 /// Resolve existing active `AgentProfile`s or auto-create matching profiles via
 /// [`OrchestrationRuntime::create_agent_profile_with_execution_preference`] while preventing
@@ -1028,8 +1113,7 @@ pub fn resolve_or_create_dag_run_profiles(
 ) -> Result<BTreeMap<Uuid, ResolvedDagRunProfile>, RuntimeError> {
     let catalog = active_model_catalog();
     let existing_profiles = runtime.agent_profiles(64)?;
-    let mut shared_by_key: BTreeMap<(CliEngine, String, String), (AgentProfileId, i64)> =
-        BTreeMap::new();
+    let mut shared_by_key: BTreeMap<SharedProfileKey, (AgentProfileId, i64)> = BTreeMap::new();
     let mut used_profile_ids = existing_used_profile_ids.clone();
     let mut used_by_verifier_ids: BTreeSet<AgentProfileId> = BTreeSet::new();
     let mut resolved = BTreeMap::new();
@@ -1038,62 +1122,76 @@ pub fn resolve_or_create_dag_run_profiles(
         let model_id =
             canonicalize_benchmark_model_id_in(&catalog, &slot.model_id, Some(slot.provider));
         let effect = slot.effect.trim().to_owned();
-        let key = (slot.provider, model_id.clone(), effect.clone());
+        let persona_skill_id = slot
+            .persona_skill_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+        let key = (
+            slot.provider,
+            model_id.clone(),
+            effect.clone(),
+            persona_skill_id.clone(),
+        );
         let is_verifier = slot.role_kind == DagRunRoleKind::Verifier;
 
-        if let Some(&(cached_id, cached_rev)) = shared_by_key.get(&key) {
-            let collides = if is_verifier {
-                used_profile_ids.contains(&cached_id)
-            } else {
-                used_by_verifier_ids.contains(&cached_id)
-            };
-            if !collides {
-                used_profile_ids.insert(cached_id);
-                if is_verifier {
-                    used_by_verifier_ids.insert(cached_id);
-                }
-                resolved.insert(
-                    slot.member_id,
-                    ResolvedDagRunProfile {
-                        profile_id: cached_id,
-                        revision: cached_rev,
-                        provider: slot.provider,
-                        model_id,
-                        effect,
-                        created: false,
-                    },
-                );
-                continue;
+        if let Some(&(cached_id, cached_rev)) = shared_by_key.get(&key)
+            && profile_allowed_for_slot(
+                cached_id,
+                is_verifier,
+                &used_profile_ids,
+                &used_by_verifier_ids,
+            )
+        {
+            used_profile_ids.insert(cached_id);
+            if is_verifier {
+                used_by_verifier_ids.insert(cached_id);
             }
+            resolved.insert(
+                slot.member_id,
+                ResolvedDagRunProfile {
+                    profile_id: cached_id,
+                    revision: cached_rev,
+                    provider: slot.provider,
+                    model_id,
+                    effect,
+                    created: false,
+                },
+            );
+            continue;
         }
 
-        let matching_existing = existing_profiles.iter().find_map(|profile| {
-            if profile.lifecycle_state != "active" {
-                return None;
-            }
-            let pref = profile.execution_preference.as_ref()?;
-            if pref.cli_engine != slot.provider.as_str()
-                || pref.preferred_model != model_id
-                || pref.preferred_reasoning.as_deref() != Some(effect.as_str())
-            {
-                return None;
-            }
-            let pid = AgentProfileId::from_uuid(profile.profile_id).ok()?;
-            let allowed = if is_verifier {
-                !used_profile_ids.contains(&pid)
-            } else {
-                !used_by_verifier_ids.contains(&pid)
-            };
-            allowed.then_some((pid, profile.revision))
-        });
+        let query = ExistingProfileMatchQuery {
+            provider: slot.provider,
+            model_id: &model_id,
+            effect: &effect,
+            persona_skill_id: persona_skill_id.as_deref(),
+            is_verifier,
+        };
+        let matching_existing = find_matching_existing_profile(
+            &existing_profiles,
+            &query,
+            &used_profile_ids,
+            &used_by_verifier_ids,
+        );
 
         let (profile_id, revision, created) = if let Some((pid, rev)) = matching_existing {
             (pid, rev, false)
         } else {
-            create_dag_run_agent_profile(runtime, slot.provider, &model_id, &effect, now_ms)?
+            create_dag_run_agent_profile(
+                runtime,
+                slot.provider,
+                &model_id,
+                &effect,
+                persona_skill_id,
+                now_ms,
+            )?
         };
 
-        shared_by_key.entry(key).or_insert((profile_id, revision));
+        if !is_verifier {
+            shared_by_key.entry(key).or_insert((profile_id, revision));
+        }
         used_profile_ids.insert(profile_id);
         if is_verifier {
             used_by_verifier_ids.insert(profile_id);

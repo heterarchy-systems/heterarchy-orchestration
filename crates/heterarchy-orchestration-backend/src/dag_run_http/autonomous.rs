@@ -121,6 +121,7 @@ struct ValidatedLaunchInput {
     coordinator_model_id: String,
     coordinator_effect: String,
     coordinator_objective_override: Option<String>,
+    coordinator_persona_skill_id: Option<String>,
     manual_slots: Vec<ParsedManualSlot>,
     excluded_models: Vec<String>,
     permissions: ExecutionPermissions,
@@ -1042,6 +1043,7 @@ async fn validate_launch_request(
     };
     let has_coord_override = coord_override.is_some();
     let mut coordinator_objective_override = None;
+    let mut coordinator_persona_skill_id = None;
     if let Some(coord_slot) = coord_override {
         coordinator_provider = coord_slot.provider;
         coordinator_model_id = coord_slot.model_id;
@@ -1052,6 +1054,7 @@ async fn validate_launch_request(
             }
             None => coord_slot.objective,
         };
+        coordinator_persona_skill_id = coord_slot.persona_skill_id;
         coordinator_objective_override = Some(objective);
     }
 
@@ -1242,6 +1245,7 @@ async fn validate_launch_request(
         coordinator_model_id,
         coordinator_effect,
         coordinator_objective_override,
+        coordinator_persona_skill_id,
         manual_slots,
         excluded_models: effective_request_excluded,
         permissions,
@@ -1737,6 +1741,7 @@ async fn bootstrap_launch_roster_and_events(
             provider: validated.coordinator_provider,
             model_id: validated.coordinator_model_id.clone(),
             effect: validated.coordinator_effect.clone(),
+            persona_skill_id: validated.coordinator_persona_skill_id.clone(),
         });
     }
 
@@ -1753,6 +1758,7 @@ async fn bootstrap_launch_roster_and_events(
                 provider: slot.provider,
                 model_id: slot.model_id.clone(),
                 effect: slot.effect.clone(),
+                persona_skill_id: slot.persona_skill_id.clone(),
             });
         }
         manual_with_ids.push((member_id, slot));
