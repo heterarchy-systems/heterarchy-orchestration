@@ -3,11 +3,12 @@
 use forge_domain::WorkspaceId;
 use uuid::Uuid;
 
-use super::codecs::{load_members_by_run, require_run_by_id};
+use super::codecs::{decode_run_row, load_members_by_run, read_raw_run_row, require_run_by_id};
 use super::members_and_turns::count_working_members;
 use super::sql::{
-    QUIESCE_DAG_RUN_WAKE_QUEUED_MEMBERS_SQL, UPDATE_DAG_RUN_ABORTED_SQL,
-    UPDATE_DAG_RUN_CANDIDATE_READY_SQL, UPDATE_DAG_RUN_CONVERGING_SQL,
+    ABORT_ORPHANED_ORG_COLLAB_SESSIONS_SQL, EXISTS_ORPHANED_EXECUTIONS_FOR_BOOT_SWEEP_SQL,
+    QUIESCE_DAG_RUN_WAKE_QUEUED_MEMBERS_SQL, SELECT_ORPHANED_DAG_RUNS_FOR_BOOT_SWEEP_SQL,
+    UPDATE_DAG_RUN_ABORTED_SQL, UPDATE_DAG_RUN_CANDIDATE_READY_SQL, UPDATE_DAG_RUN_CONVERGING_SQL,
     UPDATE_DAG_RUN_MEMBER_KILL_SQL, UPDATE_DAG_RUN_SETTLED_SQL,
 };
 use super::types::{
@@ -20,6 +21,13 @@ use super::{
 };
 use crate::pg_db::{Transaction, TransactionBehavior, params};
 use crate::{OperationsCatalog, OperationsError};
+
+/// Summary of orphaned collaboration sessions and DAG runs reconciled to `ABORTED` on boot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct OrphanExecutionSweepReport {
+    pub aborted_collab_sessions: usize,
+    pub aborted_dag_runs: usize,
+}
 
 impl OperationsCatalog {
     /// Transition an `Active` DAG run to `Converging`.
@@ -253,6 +261,73 @@ impl OperationsCatalog {
         tx.commit().map_err(OperationsError::from)?;
         Ok(settled)
     }
+
+    /// Report whether any orphaned collaboration sessions or DAG runs exist on boot.
+    ///
+    /// # Errors
+    /// Returns [`OperationsError`] on database query failure.
+    pub fn has_orphaned_executions_on_boot(&self) -> Result<bool, OperationsError> {
+        self.connection
+            .query_row(EXISTS_ORPHANED_EXECUTIONS_FOR_BOOT_SWEEP_SQL, [], |row| {
+                row.get(0)
+            })
+            .map_err(OperationsError::from)
+    }
+
+    /// Idempotently reconcile orphaned collaboration sessions and DAG runs left
+    /// non-terminal across a process crash or restart.
+    ///
+    /// Transitions `PLANNING`/`ACTIVE` `ops_org_collab_sessions` to `ABORTED`,
+    /// then aborts non-terminal `ACTIVE`/`CONVERGING` DAG runs that belong to
+    /// non-active collaboration sessions, are mid-convergence (`CONVERGING`), or
+    /// still have `WORKING`/`WAKE_QUEUED` members — while preserving paused
+    /// standalone `ACTIVE` runs whose members are all `WAITING`/`STOPPED`/`SUSPENDED_QUOTA`.
+    ///
+    /// # Errors
+    /// Rejects negative timestamps or database errors.
+    pub fn reconcile_orphaned_executions_on_boot(
+        &mut self,
+        observed_at_ms: i64,
+    ) -> Result<OrphanExecutionSweepReport, OperationsError> {
+        if observed_at_ms < 0 {
+            return Err(OperationsError::Bounds(
+                "boot_sweep observed_at_ms must be non-negative",
+            ));
+        }
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let aborted_collab_sessions = tx.execute(
+            ABORT_ORPHANED_ORG_COLLAB_SESSIONS_SQL,
+            params![observed_at_ms],
+        )?;
+        let orphaned_runs = {
+            let mut stmt = tx.prepare(SELECT_ORPHANED_DAG_RUNS_FOR_BOOT_SWEEP_SQL)?;
+            let raw_rows = stmt
+                .query_map([], read_raw_run_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            raw_rows
+                .into_iter()
+                .map(decode_run_row)
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        let mut aborted_dag_runs = 0_usize;
+        for run in &orphaned_runs {
+            let abort_ts = observed_at_ms.max(run.created_at_ms).max(run.updated_at_ms);
+            let _ = abort_run_in_tx(&tx, run, abort_ts).map_err(|err| match err {
+                DagRunError::Operations(op) => op,
+                DagRunError::NotFound(msg) => OperationsError::Corrupt(msg),
+                DagRunError::InvalidStateTransition(msg) => OperationsError::Conflict(msg),
+                _ => OperationsError::Corrupt("boot sweep failed to abort orphaned dag_run"),
+            })?;
+            aborted_dag_runs += 1;
+        }
+        tx.commit()?;
+        Ok(OrphanExecutionSweepReport {
+            aborted_collab_sessions,
+            aborted_dag_runs,
+        })
+    }
 }
 
 pub(super) fn abort_run_in_tx(
@@ -284,7 +359,7 @@ pub(super) fn abort_run_in_tx(
                 params![
                     run.dag_run_id.as_bytes(),
                     member.member_id.as_bytes(),
-                    observed_at_ms,
+                    observed_at_ms.max(member.created_at_ms),
                 ],
             )
             .map_err(OperationsError::from)?;

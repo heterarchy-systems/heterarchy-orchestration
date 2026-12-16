@@ -631,6 +631,74 @@ pub fn parse_retry_after_ms(diagnostic: &str) -> Option<i64> {
     None
 }
 
+const QUOTA_EXHAUSTED_PATTERNS: &[&str] = &[
+    "insufficient_quota",
+    "quota exceeded",
+    "exceeded your current quota",
+    "usage limit",
+    "hit your limit",
+    "hit your usage limit",
+    "reached your limit",
+    "reached your usage limit",
+    "credit balance",
+    "out of credits",
+];
+
+const RATE_LIMITED_PATTERNS: &[&str] = &["too many requests", "rate limit", "rate_limit"];
+
+const TRANSIENT_UPSTREAM_PATTERNS: &[&str] = &[
+    "bad gateway",
+    "service unavailable",
+    "gateway timeout",
+    "overloaded",
+    "error loading config.toml",
+    "failed to load bootstrap configuration",
+    "not supported for stdio in mcp_servers",
+];
+
+fn is_hex_or_hyphen(byte: Option<u8>) -> bool {
+    byte.is_some_and(|b| b.is_ascii_hexdigit() || b == b'-')
+}
+
+fn preceded_by_status_keyword(prefix: &str) -> bool {
+    let trimmed = prefix.trim_end_matches(|c: char| {
+        c.is_ascii_whitespace() || matches!(c, '-' | '_' | ':' | '=' | '(' | '[' | '/')
+    });
+    ["http", "status", "error", "code"].iter().any(|keyword| {
+        trimmed.strip_suffix(keyword).is_some_and(|rest| {
+            rest.as_bytes()
+                .last()
+                .is_none_or(|b| !b.is_ascii_alphanumeric())
+        })
+    })
+}
+
+/// Returns `true` when `code` (e.g. `"429"`, `"502"`) appears in `lower` as a
+/// standalone HTTP status token rather than an alphanumeric, identifier, or
+/// hyphen-delimited hex/UUID substring.
+fn contains_standalone_http_status(lower: &str, code: &str) -> bool {
+    let bytes = lower.as_bytes();
+    for (idx, _) in lower.match_indices(code) {
+        let end = idx + code.len();
+        let prev = idx.checked_sub(1).and_then(|i| bytes.get(i)).copied();
+        let next = bytes.get(end).copied();
+        if prev.is_some_and(|b| b.is_ascii_alphanumeric())
+            || next.is_some_and(|b| b.is_ascii_alphanumeric())
+        {
+            continue;
+        }
+        let embedded_identifier_or_hex = matches!(prev, Some(b'-' | b'_'))
+            || next == Some(b'_')
+            || (next == Some(b'-')
+                && (is_hex_or_hyphen(prev) || is_hex_or_hyphen(bytes.get(end + 1).copied())));
+        if embedded_identifier_or_hex && !preceded_by_status_keyword(&lower[..idx]) {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
 /// Classify a supervised CLI / HTTP execution failure into a [`ProviderFailureKind`]
 /// and optional `Retry-After` milliseconds for circuit-breaker tracking.
 #[must_use]
@@ -654,27 +722,25 @@ pub fn classify_provider_failure(
     }
     if let Some(diag) = diagnostic {
         let lower = diag.to_ascii_lowercase();
-        if lower.contains("insufficient_quota")
-            || lower.contains("quota exceeded")
-            || lower.contains("usage limit")
-            || lower.contains("credit balance")
+        if QUOTA_EXHAUSTED_PATTERNS
+            .iter()
+            .any(|needle| lower.contains(needle))
         {
             return Some((ProviderFailureKind::QuotaExhausted, retry_after_ms));
         }
-        if lower.contains("429")
-            || lower.contains("too many requests")
-            || lower.contains("rate limit")
-            || lower.contains("rate_limit")
+        if contains_standalone_http_status(&lower, "429")
+            || RATE_LIMITED_PATTERNS
+                .iter()
+                .any(|needle| lower.contains(needle))
         {
             return Some((ProviderFailureKind::RateLimited, retry_after_ms));
         }
-        if lower.contains("502")
-            || lower.contains("503")
-            || lower.contains("504")
-            || lower.contains("bad gateway")
-            || lower.contains("service unavailable")
-            || lower.contains("gateway timeout")
-            || lower.contains("overloaded")
+        if contains_standalone_http_status(&lower, "502")
+            || contains_standalone_http_status(&lower, "503")
+            || contains_standalone_http_status(&lower, "504")
+            || TRANSIENT_UPSTREAM_PATTERNS
+                .iter()
+                .any(|needle| lower.contains(needle))
         {
             return Some((ProviderFailureKind::TransientUpstream, retry_after_ms));
         }
@@ -683,4 +749,80 @@ pub fn classify_provider_failure(
         return Some((ProviderFailureKind::ConsecutiveTimeout, retry_after_ms));
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ProviderFailureKind, classify_provider_failure};
+
+    const QUOTA_EXIT: i32 = 75;
+
+    #[test]
+    fn classify_provider_failure_rejects_uuid_and_hex_substrings() {
+        for benign in [
+            "session=01a27e00-6236-7261-9df4-97502ae0fd16 exited with code 1",
+            "id=12345678-0502-4502-8502-000000000429 failed",
+            "trace=-502- span=-429- corr=deadbeef-503",
+            "request=504-a1b2c3d4 failed cleanly",
+            "worker_502_ok and code429ignored and 503ms elapsed",
+        ] {
+            assert_eq!(
+                classify_provider_failure(Some(1), QUOTA_EXIT, None, Some(benign), false),
+                None,
+                "false positive on benign diagnostic: {benign}"
+            );
+        }
+    }
+
+    #[test]
+    fn classify_provider_failure_matches_standalone_http_status_and_keywords() {
+        for (diag, expected) in [
+            ("HTTP 502", ProviderFailureKind::TransientUpstream),
+            ("status: 503", ProviderFailureKind::TransientUpstream),
+            ("error (429)", ProviderFailureKind::RateLimited),
+            ("504 gateway", ProviderFailureKind::TransientUpstream),
+            ("http-502 upstream", ProviderFailureKind::TransientUpstream),
+            ("error-429 throttled", ProviderFailureKind::RateLimited),
+            (
+                "session=01a27e00-6236-7261-9df4-97502ae0fd16\nHTTP 502 Bad Gateway",
+                ProviderFailureKind::TransientUpstream,
+            ),
+        ] {
+            assert_eq!(
+                classify_provider_failure(Some(1), QUOTA_EXIT, None, Some(diag), false),
+                Some((expected, None)),
+                "missed status classification on: {diag}"
+            );
+        }
+    }
+
+    #[test]
+    fn classify_provider_failure_detects_quota_and_cli_config_failover_diagnostics() {
+        for quota_diag in [
+            "You exceeded your current quota, please check your plan",
+            "You've hit your limit for today",
+            "You hit your usage limit; retry later",
+            "Account reached your limit",
+            "You reached your usage limit for this window",
+            "Workspace is out of credits",
+        ] {
+            assert_eq!(
+                classify_provider_failure(Some(1), QUOTA_EXIT, None, Some(quota_diag), false),
+                Some((ProviderFailureKind::QuotaExhausted, None)),
+                "missed quota diagnostic: {quota_diag}"
+            );
+        }
+
+        for config_diag in [
+            "Error loading config.toml: invalid table",
+            "failed to load bootstrap configuration for codex",
+            "field `url` is not supported for stdio in mcp_servers",
+        ] {
+            assert_eq!(
+                classify_provider_failure(Some(1), QUOTA_EXIT, None, Some(config_diag), false),
+                Some((ProviderFailureKind::TransientUpstream, None)),
+                "missed CLI bootstrap/config failover diagnostic: {config_diag}"
+            );
+        }
+    }
 }

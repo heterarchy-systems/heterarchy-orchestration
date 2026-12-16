@@ -13,6 +13,11 @@ pub(crate) mod persona_charter;
 pub(crate) mod projections;
 mod team_staffing;
 
+pub(crate) use autonomous::{
+    launch_autonomous_dag_run, parse_launch_mcp_servers, parse_launch_worktree,
+};
+pub(crate) use error_mapping::DagRunReply;
+
 use std::time::Duration;
 
 use axum::{
@@ -53,7 +58,7 @@ use crate::wire::dag_run::{
     parse_optional_staffing_policy, parse_optional_worktree,
 };
 use crate::{ApiError, BackendState, canonical_uuid, current_timestamp_millis};
-use error_mapping::{DagRunReply, map_dag_run_dispatch_error, map_dag_run_error};
+use error_mapping::{map_dag_run_dispatch_error, map_dag_run_error};
 use projections::{
     ParsedConvergenceInput, enrich_dispatch_turn_response, execute_converge_dag_run,
     is_readonly_coordinator_only_baseline_run, load_full_inspection, project_member_wire,

@@ -38,6 +38,7 @@ pub mod node_team;
 mod operations_import;
 mod org_governance_driver;
 mod organization;
+mod organization_collab_http;
 mod reviewer_participation;
 mod reviewer_qualification_rule;
 use app_support::runtime_error_response;
@@ -70,6 +71,7 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::realtime::{RealtimeEvent, RealtimeEventKind, RealtimeHub};
@@ -550,6 +552,8 @@ struct BackendState {
     verification_queue: execution_substrate::VerificationQueue,
     autonomy_outbox: heterarchy_orchestration_runtime::AutonomyOutboxBridge,
     org_governance: org_governance_driver::OrgGovernanceDriver,
+    org_collab_drivers: organization_collab_http::driver::OrganizationCollabDriverRegistry,
+    orphan_boot_swept: Arc<AtomicBool>,
 }
 
 impl BackendState {
@@ -590,6 +594,50 @@ impl BackendState {
             verification_queue: execution_substrate::VerificationQueue::new(),
             autonomy_outbox,
             org_governance: org_governance_driver::OrgGovernanceDriver::new(),
+            org_collab_drivers:
+                organization_collab_http::driver::OrganizationCollabDriverRegistry::new(),
+            orphan_boot_swept: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    async fn probe_and_reconcile_orphans_on_boot(&self) {
+        match self
+            .run_catalog(OrchestrationRuntime::has_orphaned_executions_on_boot)
+            .await
+        {
+            Ok(false) => self.orphan_boot_swept.store(true, Ordering::Release),
+            Ok(true) if self.runtime.ensure_broker_owner().await.is_ok() => {
+                self.reconcile_orphaned_executions_once().await;
+            }
+            Ok(true) | Err(_) => {}
+        }
+    }
+
+    async fn reconcile_orphaned_executions_once(&self) {
+        if self.orphan_boot_swept.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(now_ms) = current_timestamp_millis() else {
+            return;
+        };
+        match self
+            .run_catalog(move |rt| rt.reconcile_orphaned_executions_on_boot(now_ms))
+            .await
+        {
+            Ok(report) => {
+                self.orphan_boot_swept.store(true, Ordering::Release);
+                info!(
+                    aborted_collab_sessions = report.aborted_collab_sessions,
+                    aborted_dag_runs = report.aborted_dag_runs,
+                    "reconciled orphaned executions on boot"
+                );
+            }
+            Err(err) => {
+                warn!(
+                    ?err,
+                    "orphaned execution boot sweep failed; will retry on next leadership tick"
+                );
+            }
         }
     }
 
@@ -1391,6 +1439,7 @@ impl BackendState {
     }
 
     fn stop_admission(&self) {
+        self.org_collab_drivers.stop_admission();
         self.dag_run_drivers
             .stop_admission(&self.dag_run_dispatcher);
         self.catalog_execution.stop_admission();
@@ -1399,6 +1448,7 @@ impl BackendState {
     }
 
     async fn drain(&self) {
+        self.org_collab_drivers.drain().await;
         self.dag_run_drivers.drain().await;
         self.discussion_manager.drain().await;
         self.catalog_execution.drain().await;
@@ -1614,6 +1664,7 @@ pub async fn serve_with_runtime_and_dag_run_options(
     state.process_runner = process_runner;
     state.dag_run_dispatcher = Arc::new(dag_run_dispatcher);
     state.discussion_manager.warm_up().await;
+    Box::pin(state.probe_and_reconcile_orphans_on_boot()).await;
     let runner_addr = state.process_runner.runner_addr();
     let authorizer = auth::BearerAuthorizer::new(token_client);
     let router = router(state.clone(), authorizer.clone());
@@ -1713,6 +1764,9 @@ fn spawn_leadership_ticker(
                     if ticker_state.runtime.ensure_broker_owner().await.is_err() {
                         continue;
                     }
+                    if !ticker_state.orphan_boot_swept.load(Ordering::Acquire) {
+                        ticker_state.reconcile_orphaned_executions_once().await;
+                    }
                     let Ok(now_ms) = current_timestamp_millis() else {
                         continue;
                     };
@@ -1793,6 +1847,7 @@ fn router(mut state: BackendState, authorizer: auth::BearerAuthorizer) -> Router
         .merge(provisioning::routes())
         .merge(teams::routes())
         .merge(organization::routes())
+        .merge(organization_collab_http::routes())
         .merge(mission_evaluation::routes())
         .merge(mission_t2_checkpoint::routes())
         .merge(mission_evidence::routes())

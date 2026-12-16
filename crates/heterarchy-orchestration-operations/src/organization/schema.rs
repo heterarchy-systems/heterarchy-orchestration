@@ -172,6 +172,31 @@ pub(crate) const fn schema_objects() -> &'static [(&'static str, &'static str, &
             ORG_DAG_RUN_STAFFING_MEMBERS_SQL,
         ),
         (
+            "table",
+            "ops_org_collab_sessions",
+            crate::organization_collab::schema::COLLAB_SESSIONS_SQL,
+        ),
+        (
+            "table",
+            "ops_org_collab_team_runs",
+            crate::organization_collab::schema::COLLAB_TEAM_RUNS_SQL,
+        ),
+        (
+            "table",
+            "ops_org_collab_packets",
+            crate::organization_collab::schema::COLLAB_PACKETS_SQL,
+        ),
+        (
+            "table",
+            "ops_org_collab_delegation_receipts",
+            crate::organization_collab::schema::COLLAB_DELEGATION_RECEIPTS_SQL,
+        ),
+        (
+            "index",
+            "ops_org_collab_sessions_org_idx",
+            crate::organization_collab::schema::COLLAB_SESSIONS_ORG_IDX_SQL,
+        ),
+        (
             "index",
             "ops_org_workspace_links_workspace_idx",
             ORG_WORKSPACE_LINKS_WORKSPACE_IDX_SQL,
@@ -250,6 +275,7 @@ pub(crate) fn ensure_pg_sidecar_tables(
     }
     super::mission::schema::ensure_pg_sidecar_tables(transaction)?;
     super::governance::schema::ensure_pg_sidecar_tables(transaction)?;
+    crate::organization_collab::schema::ensure_pg_sidecar_tables(transaction)?;
     let objects = [
         schema_objects(),
         mission_schema_objects(),

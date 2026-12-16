@@ -437,6 +437,33 @@ impl DagRunAutonomousDriverRegistry {
         self.tasks.close();
         self.tasks.wait().await;
     }
+
+    /// Wait cooperatively for a running background driver of `dag_run_id` to finish
+    /// (or return early if `cancellation` fires), then return its recorded terminal
+    /// disposition if present.
+    pub(crate) async fn wait_for_driver_completion(
+        &self,
+        dag_run_id: Uuid,
+        cancellation: &CancellationToken,
+    ) -> Option<CoordinatorSynthesisDisposition> {
+        let notify = {
+            let guard = self.state.lock().ok()?;
+            guard
+                .runs
+                .get(&dag_run_id)
+                .and_then(|entry| entry.completed.clone())
+        };
+        if let Some(notify) = notify {
+            tokio::select! {
+                () = cancellation.cancelled() => return None,
+                () = wait_until_driver_exits(&self.state, dag_run_id, &notify) => {}
+            }
+        }
+        self.state
+            .lock()
+            .ok()
+            .and_then(|guard| guard.runs.get(&dag_run_id)?.terminal_disposition)
+    }
 }
 
 struct DriverFinishGuard {

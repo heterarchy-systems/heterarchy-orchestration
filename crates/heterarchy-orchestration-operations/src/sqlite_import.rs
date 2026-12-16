@@ -38,6 +38,10 @@ const PG_ONLY_OPTIONAL_TABLES: &[&str] = &[
     "ops_org_team_member_personas",
     "ops_org_dag_run_staffing",
     "ops_org_dag_run_staffing_members",
+    "ops_org_collab_sessions",
+    "ops_org_collab_team_runs",
+    "ops_org_collab_packets",
+    "ops_org_collab_delegation_receipts",
     "ops_org_missions",
     "ops_org_mission_plans",
     "ops_org_mission_plan_versions",
@@ -804,7 +808,7 @@ mod tests {
             dest,
         )?;
         let report = first_report.ok_or("expected initial legacy sqlite import report")?;
-        assert_eq!(report.table_count, 184);
+        assert_eq!(report.table_count, 189);
         assert_eq!(report.total_rows, 3);
         assert_eq!(report.per_table_rows.get("ops_catalog_identity"), Some(&1));
         assert_eq!(report.per_table_rows.get("ops_imports"), Some(&1));

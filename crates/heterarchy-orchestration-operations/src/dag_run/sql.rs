@@ -174,6 +174,21 @@ pub(super) const UPDATE_DAG_RUN_ABORTED_SQL: &str = StaticSql::dml(
 )
 .as_str();
 
+pub(super) const EXISTS_ORPHANED_EXECUTIONS_FOR_BOOT_SWEEP_SQL: &str = StaticSql::dml(
+    "SELECT EXISTS(SELECT 1 FROM ops_org_collab_sessions WHERE state IN('PLANNING','ACTIVE') UNION ALL SELECT 1 FROM ops_dag_runs r WHERE r.state IN('ACTIVE','CONVERGING') AND (EXISTS(SELECT 1 FROM ops_org_collab_team_runs tr JOIN ops_org_collab_sessions s ON s.collab_session_id=tr.collab_session_id WHERE tr.dag_run_id=r.dag_run_id AND s.state NOT IN('PLANNING','ACTIVE')) OR r.state='CONVERGING' OR (r.state='ACTIVE' AND EXISTS(SELECT 1 FROM ops_dag_run_members m WHERE m.dag_run_id=r.dag_run_id AND m.member_state IN('WORKING','WAKE_QUEUED')))))",
+)
+.as_str();
+
+pub(super) const ABORT_ORPHANED_ORG_COLLAB_SESSIONS_SQL: &str = StaticSql::dml(
+    "UPDATE ops_org_collab_sessions SET state='ABORTED',updated_at_ms=MAX(updated_at_ms,?1) WHERE state IN('PLANNING','ACTIVE')",
+)
+.as_str();
+
+pub(super) const SELECT_ORPHANED_DAG_RUNS_FOR_BOOT_SWEEP_SQL: &str = StaticSql::dml(
+    "SELECT substr(r.dag_run_id,1,17),substr(r.workspace_id,1,17),substr(r.request_id,1,17),substr(r.payload_digest,1,33),substr(CAST(r.title AS BLOB),1,257),r.state,r.max_members,r.max_spawn_depth,r.max_total_turns,r.total_turns_used,r.required_verifier_quorum,substr(CAST(r.baseline_commit_oid AS BLOB),1,65),substr(r.baseline_tree_blake3,1,33),substr(CAST(r.converged_commit_oid AS BLOB),1,65),substr(r.converged_tree_blake3,1,33),substr(r.converged_diff_digest,1,33),substr(r.settlement_request_id,1,17),r.revision,r.created_at_ms,r.updated_at_ms,p.execution_plan,p.staffing_policy FROM ops_dag_runs r LEFT JOIN ops_dag_run_execution_plans p ON p.dag_run_id=r.dag_run_id WHERE r.state IN('ACTIVE','CONVERGING') AND (EXISTS(SELECT 1 FROM ops_org_collab_team_runs tr JOIN ops_org_collab_sessions s ON s.collab_session_id=tr.collab_session_id WHERE tr.dag_run_id=r.dag_run_id AND s.state NOT IN('PLANNING','ACTIVE')) OR r.state='CONVERGING' OR (r.state='ACTIVE' AND EXISTS(SELECT 1 FROM ops_dag_run_members m WHERE m.dag_run_id=r.dag_run_id AND m.member_state IN('WORKING','WAKE_QUEUED')))) ORDER BY r.created_at_ms ASC, r.dag_run_id ASC",
+)
+.as_str();
+
 pub(super) const INCREMENT_DAG_RUN_TURNS_SQL: &str = StaticSql::dml(
     "UPDATE ops_dag_runs SET total_turns_used=total_turns_used+1,revision=revision+1,updated_at_ms=?3 WHERE workspace_id=?1 AND dag_run_id=?2 AND total_turns_used<max_total_turns",
 )

@@ -39,6 +39,7 @@ pub use acceptance::{
     bound_criterion_evidence, combine_criterion_statuses, is_valid_acceptance_criterion_id,
     validate_acceptance_criteria_list,
 };
+pub use convergence::OrphanExecutionSweepReport;
 pub use convergence_ledger::{
     DagRunCircuitTrippedKind, DagRunConvergenceLoopSpec, DagRunConvergenceProjection,
     DagRunConvergenceRoundRecord, DagRunEdgePromptReceiptRecord, DagRunHandoffCriterion,

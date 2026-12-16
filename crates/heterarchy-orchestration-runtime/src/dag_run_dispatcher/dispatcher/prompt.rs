@@ -146,6 +146,44 @@ fn parse_leading_mention_targets(body: &str) -> (bool, Vec<&str>) {
     (mentions_all, targets)
 }
 
+fn is_non_coordinator_peer_event(ev: &DagRunEventRecord) -> bool {
+    ev.author_member_id().is_some() && !ev.author_name().eq_ignore_ascii_case("coordinator")
+}
+
+fn body_mentions_roster_name(body: &str, roster_name: &str) -> bool {
+    let bytes = body.as_bytes();
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if bytes[idx] != b'@' {
+            idx += 1;
+            continue;
+        }
+        let preceded_by_disallowed = body[..idx]
+            .chars()
+            .next_back()
+            .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '@');
+        if preceded_by_disallowed {
+            idx += 1;
+            continue;
+        }
+        let start = idx + 1;
+        if start >= bytes.len() || !bytes[start].is_ascii_alphanumeric() {
+            idx += 1;
+            continue;
+        }
+        let mut end = start + 1;
+        while end < bytes.len() && is_valid_roster_token_char(char::from(bytes[end])) {
+            end += 1;
+        }
+        let token = &body[start..end];
+        if token.eq_ignore_ascii_case(roster_name) || token.eq_ignore_ascii_case("all") {
+            return true;
+        }
+        idx = end;
+    }
+    false
+}
+
 fn event_exclusively_targets_other_peer(
     ev: &DagRunEventRecord,
     self_roster_name: &str,
@@ -166,6 +204,15 @@ fn event_exclusively_targets_other_peer(
     if targets
         .iter()
         .any(|target| target.eq_ignore_ascii_case(self_roster_name))
+    {
+        return false;
+    }
+    // Preserve peer-authored `@mention` events (e.g., Stage 1 worker drafts relayed with a
+    // Line-1 `@verifier-1` header and Line-2+ peer `@worker-*` mentions) while keeping
+    // Coordinator/System Wave-1 task briefs isolated across sibling workers.
+    if is_non_coordinator_peer_event(ev)
+        && !ev.author_name().eq_ignore_ascii_case(self_roster_name)
+        && body_mentions_roster_name(ev.body(), self_roster_name)
     {
         return false;
     }
@@ -1560,6 +1607,198 @@ mod tests {
                 "unexpected mounted MCP servers for role={role_kind:?} allow_write={allow_write}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn peer_relay_event_retains_multiline_peer_mentions_while_keeping_coordinator_briefs_isolated()
+    -> TestResult {
+        let dir = TempCatalogDir::new()?;
+        let mut catalog =
+            OperationsCatalog::open(&dir.0.join("ops.sqlite3"), Uuid::from_u128(0xE901))?;
+        let workspace_id = WorkspaceId::from_uuid(Uuid::from_u128(0xE902));
+        let run = catalog.create_dag_run(&CreateDagRunCommand {
+            request_id: Uuid::from_u128(0xE903),
+            workspace_id,
+            title: "Stage 2 peer multiline mention retention test".to_owned(),
+            execution_plan: ExecutionPlanKind::Graph,
+            staffing_policy: StaffingPolicyKind::Auto,
+            max_members: 5,
+            max_spawn_depth: 1,
+            max_total_turns: 20,
+            required_verifier_quorum: 1,
+            excluded_models: BTreeSet::new(),
+            baseline_commit_oid: DagRunCommitOid::new("d".repeat(40))?,
+            baseline_tree_blake3: [0x99; 32],
+            created_at_ms: 1_000,
+        })?;
+        let coord_id = Uuid::from_u128(0xE910);
+        let worker_1_id = Uuid::from_u128(0xE921);
+        let worker_2_id = Uuid::from_u128(0xE922);
+        let prefix_peer_id = Uuid::from_u128(0xE923);
+        let verifier_id = Uuid::from_u128(0xE931);
+        add_test_member(
+            &mut catalog,
+            workspace_id,
+            run.dag_run_id(),
+            &TestMemberSpec {
+                member_id: coord_id,
+                roster_name: "coordinator",
+                role_kind: DagRunRoleKind::Coordinator,
+                parent_member_id: None,
+                seed: 0xE911,
+            },
+        )?;
+        for (id, name, role, seed) in [
+            (worker_1_id, "worker-1", DagRunRoleKind::Worker, 0xE924),
+            (worker_2_id, "worker-2", DagRunRoleKind::Worker, 0xE925),
+            (prefix_peer_id, "worker-20", DagRunRoleKind::Worker, 0xE926),
+            (verifier_id, "verifier-1", DagRunRoleKind::Verifier, 0xE932),
+        ] {
+            add_test_member(
+                &mut catalog,
+                workspace_id,
+                run.dag_run_id(),
+                &TestMemberSpec {
+                    member_id: id,
+                    roster_name: name,
+                    role_kind: role,
+                    parent_member_id: Some(coord_id),
+                    seed,
+                },
+            )?;
+        }
+
+        // Seed Wave 1 briefs and claim initial Stage 1 turns (advancing committed_seen_seq past Wave 1).
+        for (idx, (author, body)) in [
+            (
+                DagRunEventAuthor::Member(coord_id),
+                "@worker-1\nOWNED_FILES: crates/a.rs\nDo not overlap with @worker-2 on Stage 1.",
+            ),
+            (
+                DagRunEventAuthor::Member(coord_id),
+                "@worker-2\nOWNED_FILES: crates/b.rs\nImplement slice B.",
+            ),
+            (
+                DagRunEventAuthor::Member(coord_id),
+                "@worker-20\nOWNED_FILES: crates/c.rs\nImplement slice C.",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            catalog.post_dag_run_event(&PostDagRunEventCommand {
+                event_id: Uuid::from_u128(0xE940 + u128::try_from(idx)?),
+                workspace_id,
+                dag_run_id: run.dag_run_id(),
+                author,
+                body: body.to_owned(),
+                created_at_ms: 1_010 + i64::try_from(idx)?,
+            })?;
+        }
+        let stage1_w1 = catalog.claim_dag_run_turn_batch(ClaimDagRunTurnCommand {
+            workspace_id,
+            dag_run_id: run.dag_run_id(),
+            member_id: worker_1_id,
+            snapshot_id: Uuid::from_u128(0xE951),
+            claimed_at_ms: 1_020,
+        })?;
+        let stage1_w2 = catalog.claim_dag_run_turn_batch(ClaimDagRunTurnCommand {
+            workspace_id,
+            dag_run_id: run.dag_run_id(),
+            member_id: worker_2_id,
+            snapshot_id: Uuid::from_u128(0xE952),
+            claimed_at_ms: 1_021,
+        })?;
+        let stage1_prefix_peer = catalog.claim_dag_run_turn_batch(ClaimDagRunTurnCommand {
+            workspace_id,
+            dag_run_id: run.dag_run_id(),
+            member_id: prefix_peer_id,
+            snapshot_id: Uuid::from_u128(0xE953),
+            claimed_at_ms: 1_022,
+        })?;
+        // Verify Wave 1 Coordinator brief targeting @worker-1 is STILL isolated from @worker-2
+        // even though @worker-2 is mentioned on Line 3 of Coordinator's brief.
+        let stage1_prompt_w2 =
+            format_dag_run_turn_prompt(&stage1_w2, None, SubagentExecutionPolicy::Disabled);
+        assert!(!stage1_prompt_w2.contains("crates/a.rs"));
+        assert!(stage1_prompt_w2.contains("crates/b.rs"));
+
+        for (member_id, snap, ts) in [
+            (worker_1_id, stage1_w1.snapshot_id(), 1_030),
+            (worker_2_id, stage1_w2.snapshot_id(), 1_031),
+            (prefix_peer_id, stage1_prefix_peer.snapshot_id(), 1_032),
+        ] {
+            catalog.complete_dag_run_member_turn(
+                &heterarchy_orchestration_operations::CompleteDagRunTurnCommand {
+                    workspace_id,
+                    dag_run_id: run.dag_run_id(),
+                    member_id,
+                    expected_snapshot_id: snap,
+                    output: None,
+                    completed_at_ms: ts,
+                },
+            )?;
+        }
+
+        // Stage 1 worker-1 draft relayed with Line 1 `@verifier-1` and Line 2+ `@worker-2` mention,
+        // plus a later Coordinator brief targeting @worker-1 only (must still be isolated from worker-2),
+        // plus the Stage 2 `[team-roundtable]` System banner targeting `@worker-2 @worker-20`.
+        for (idx, (author, body)) in [
+            (
+                DagRunEventAuthor::Member(worker_1_id),
+                "@verifier-1\n@worker-2 Canary hash 5e2c9a please cross-check (ignore email foo@worker-20.org).",
+            ),
+            (
+                DagRunEventAuthor::Member(coord_id),
+                "@worker-1\nOWNED_FILES: crates/secret_coord.rs\nCoordinator note mentioning @worker-2.",
+            ),
+            (
+                DagRunEventAuthor::System,
+                "@worker-2 @worker-20\n[team-roundtable] Intra-team peer round 1/2",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            catalog.post_dag_run_event(&PostDagRunEventCommand {
+                event_id: Uuid::from_u128(0xE960 + u128::try_from(idx)?),
+                workspace_id,
+                dag_run_id: run.dag_run_id(),
+                author,
+                body: body.to_owned(),
+                created_at_ms: 1_040 + i64::try_from(idx)?,
+            })?;
+        }
+
+        let stage2_w2 = catalog.claim_dag_run_turn_batch(ClaimDagRunTurnCommand {
+            workspace_id,
+            dag_run_id: run.dag_run_id(),
+            member_id: worker_2_id,
+            snapshot_id: Uuid::from_u128(0xE971),
+            claimed_at_ms: 1_050,
+        })?;
+        let stage2_prefix_peer = catalog.claim_dag_run_turn_batch(ClaimDagRunTurnCommand {
+            workspace_id,
+            dag_run_id: run.dag_run_id(),
+            member_id: prefix_peer_id,
+            snapshot_id: Uuid::from_u128(0xE972),
+            claimed_at_ms: 1_051,
+        })?;
+
+        let stage2_prompt_w2 =
+            format_dag_run_turn_prompt(&stage2_w2, None, SubagentExecutionPolicy::Disabled);
+        assert!(stage2_prompt_w2.contains("Canary hash 5e2c9a"));
+        assert!(!stage2_prompt_w2.contains("crates/secret_coord.rs"));
+
+        // Token boundary & email prefix check: `@worker-2` and `foo@worker-20.org` must NOT match `worker-20`.
+        let stage2_prompt_prefix_peer = format_dag_run_turn_prompt(
+            &stage2_prefix_peer,
+            None,
+            SubagentExecutionPolicy::Disabled,
+        );
+        assert!(!stage2_prompt_prefix_peer.contains("Canary hash 5e2c9a"));
         Ok(())
     }
 }

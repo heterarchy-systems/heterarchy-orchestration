@@ -11,11 +11,12 @@ use heterarchy_orchestration_operations::{
     DagRunSnapshot, DagRunVerdictRecord, DagRunVerificationPanelRecord,
     DagRunWorkCreditAwardOutcome, DeclareDagRunAcceptanceCriteriaCommand,
     FailOrSuspendDagRunTurnCommand, ForgeDagRunCreatePreflight, ForgeDagRunCreateSpec,
-    KillDagRunMemberCommand, LatestExecutionSnapshot, LeadershipScope, PostDagRunEventCommand,
-    PostDagRunEventOutcome, ReadDagRunEventsQuery, RecordDagRunConvergenceCommand,
-    RecordDagRunCriterionObservationsCommand, RecordDagRunVerdictCommand,
-    ReplaceWorkspaceModelPolicyCommand, SettleDagRunCommand, SwitchDagRunMemberProfileCommand,
-    TeamMembershipState, TeamState, WorkspaceModelPolicyMutation, WorkspaceModelPolicySnapshot,
+    KillDagRunMemberCommand, LatestExecutionSnapshot, LeadershipScope, OrphanExecutionSweepReport,
+    PostDagRunEventCommand, PostDagRunEventOutcome, ReadDagRunEventsQuery,
+    RecordDagRunConvergenceCommand, RecordDagRunCriterionObservationsCommand,
+    RecordDagRunVerdictCommand, ReplaceWorkspaceModelPolicyCommand, SettleDagRunCommand,
+    SwitchDagRunMemberProfileCommand, TeamMembershipState, TeamState, WorkspaceModelPolicyMutation,
+    WorkspaceModelPolicySnapshot,
 };
 use heterarchy_orchestration_sessions::{AgentProfileId, ExecutionPreference};
 use uuid::Uuid;
@@ -629,6 +630,27 @@ impl OrchestrationRuntime {
             dag_run_id,
             observed_at_ms,
         ))
+    }
+
+    /// Report whether any orphaned collaboration sessions or DAG runs exist on boot.
+    ///
+    /// # Errors
+    /// Returns [`RuntimeError`] on catalog storage failure.
+    pub fn has_orphaned_executions_on_boot(&self) -> Result<bool, RuntimeError> {
+        Ok(self.catalog()?.has_orphaned_executions_on_boot()?)
+    }
+
+    /// Idempotently reconcile orphaned collaboration sessions and DAG runs on boot.
+    ///
+    /// # Errors
+    /// Returns [`RuntimeError`] on invalid timestamp or catalog storage failure.
+    pub fn reconcile_orphaned_executions_on_boot(
+        &self,
+        observed_at_ms: i64,
+    ) -> Result<OrphanExecutionSweepReport, RuntimeError> {
+        Ok(self
+            .catalog()?
+            .reconcile_orphaned_executions_on_boot(observed_at_ms)?)
     }
 
     /// Durably bind a `DagRun` to an Organization Team and confirmed Leader.

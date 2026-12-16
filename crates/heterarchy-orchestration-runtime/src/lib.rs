@@ -91,7 +91,7 @@ pub use execution_supervisor::{
     filter_dag_run_mcp_servers_for_turn, parse_dag_run_mcp_server_spec_with_excluded,
     validate_dag_run_mcp_servers, validate_dag_run_mcp_servers_with_excluded,
 };
-pub use heterarchy_orchestration_operations::ProviderModelReceipt;
+pub use heterarchy_orchestration_operations::{OrphanExecutionSweepReport, ProviderModelReceipt};
 
 const OPERATIONS_CATALOG_FILE_NAME: &str = "agent-operations.sqlite3";
 const DESTINATION_FILE_NAME: &str = "agent-operations-destination";

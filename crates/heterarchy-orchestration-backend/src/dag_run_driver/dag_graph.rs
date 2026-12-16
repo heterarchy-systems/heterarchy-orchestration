@@ -39,6 +39,7 @@ use super::context::{
 
 mod acceptance;
 mod convergence;
+pub(crate) mod team_roundtable;
 
 pub(crate) use acceptance::BASELINE_EVENT_HEADER;
 use acceptance::{
@@ -47,6 +48,11 @@ use acceptance::{
 };
 use convergence::{
     build_round_completion_envelope, compute_round_tree_and_diff_hex, run_reviewer_fast_fail_gate,
+};
+use team_roundtable::{
+    IntraTeamRoundTablePolicy, RoundTableLoopOutcome, TeamRoundTableContext,
+    post_team_coordinator_kickoff_if_needed, resolve_team_roundtable_context,
+    run_intra_team_roundtable_loop, run_stage3_team_convergence_synthesis_if_needed,
 };
 
 #[derive(Debug, Error)]
@@ -728,6 +734,11 @@ async fn run_dag_plan_and_handoff(
     let mut dag_revision: u64 = 1;
     let mut baseline: Option<String> = None;
     let mut baseline_pending = capture_baseline && ctx.recovered_baseline.is_none();
+    let team_roundtable = resolve_team_roundtable_context(ctx).await;
+    let verifier_roster_names: BTreeSet<String> = verifiers
+        .iter()
+        .map(|slot| slot.roster_name.clone())
+        .collect();
 
     for planned_wave in dag_plan.waves() {
         if ctx.is_cancelled() {
@@ -788,8 +799,16 @@ async fn run_dag_plan_and_handoff(
             verifier_mentions: &verifier_mentions,
             relay_author_reports,
         };
-        match drive_wave_until_accepted(ctx, lifecycle, &wave, active_slots, &mut dag_revision)
-            .await
+        match drive_wave_until_accepted_with_roundtable(
+            ctx,
+            lifecycle,
+            &wave,
+            active_slots,
+            &mut dag_revision,
+            team_roundtable.as_ref(),
+            &verifier_roster_names,
+        )
+        .await
         {
             WaveRoundOutcome::Accepted { approved_verifiers } => {
                 if let Some(approved) = approved_verifiers {
@@ -908,17 +927,40 @@ fn runtime_policy_for_context(ctx: &DagRunDriverContext) -> RuntimePolicy {
 
 /// Admit, dispatch, and verify `active_slots`, replanning only failing or rejected nodes under
 /// the lifecycle's attempt and replan budgets until every node is accepted.
-#[allow(clippy::too_many_lines)]
 async fn drive_wave_until_accepted(
+    ctx: &DagRunDriverContext,
+    lifecycle: &mut DagRunLifecycleController,
+    wave: &WaveRound<'_>,
+    active_slots: Vec<DriverMemberSlot>,
+    dag_revision: &mut u64,
+) -> WaveRoundOutcome {
+    let empty_verifiers = BTreeSet::new();
+    drive_wave_until_accepted_with_roundtable(
+        ctx,
+        lifecycle,
+        wave,
+        active_slots,
+        dag_revision,
+        None,
+        &empty_verifiers,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_lines)]
+async fn drive_wave_until_accepted_with_roundtable(
     ctx: &DagRunDriverContext,
     lifecycle: &mut DagRunLifecycleController,
     wave: &WaveRound<'_>,
     mut active_slots: Vec<DriverMemberSlot>,
     dag_revision: &mut u64,
+    team_roundtable: Option<&TeamRoundTableContext>,
+    verifier_roster_names: &BTreeSet<String>,
 ) -> WaveRoundOutcome {
     let mut wave_accepted_candidates: BTreeMap<Uuid, NodeCandidate> = BTreeMap::new();
     let mut author_outputs: BTreeMap<Uuid, String> = BTreeMap::new();
     let mut approved_verifiers = None;
+    let mut roundtable_rounds_used: u32 = 0;
     let convergence_enabled = ctx.convergence_loop.is_some()
         && active_slots
             .iter()
@@ -980,6 +1022,8 @@ async fn drive_wave_until_accepted(
             &admitted_attempts,
             relay_mentions,
             wave.relay_author_reports,
+            team_roundtable.is_some(),
+            verifier_roster_names,
         )
         .await;
         if ctx.is_cancelled() {
@@ -992,6 +1036,29 @@ async fn drive_wave_until_accepted(
         author_outputs.extend(completed_outputs);
 
         let mut retry_node_ids: BTreeSet<Uuid> = failed_nodes.into_iter().collect();
+
+        // Stage 2: Bounded intra-team `@mention` reactive round-table loop for team-bound runs.
+        // Runs once Stage 1 specialist drafts succeed and before independent verification so
+        // teammates debate, critique, and refine back-and-forth without endless re-waking.
+        if team_roundtable.is_some()
+            && retry_node_ids.is_empty()
+            && !wave_accepted_candidates.is_empty()
+        {
+            match run_intra_team_roundtable_loop(
+                ctx,
+                lifecycle.quiescence(),
+                wave.members_by_id,
+                &mut wave_accepted_candidates,
+                &mut author_outputs,
+                &mut roundtable_rounds_used,
+                IntraTeamRoundTablePolicy::default(),
+            )
+            .await
+            {
+                RoundTableLoopOutcome::Completed { .. } => {}
+                RoundTableLoopOutcome::Cancelled => return WaveRoundOutcome::Stopped(None),
+            }
+        }
 
         if !wave_accepted_candidates.is_empty() {
             let ordered_candidates: Vec<NodeCandidate> = wave
@@ -1276,6 +1343,7 @@ fn mark_defective_authors_for_retry(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_dag_wave_nodes(
     ctx: &DagRunDriverContext,
     quiescence: &QuiescenceTracker,
@@ -1283,6 +1351,8 @@ async fn dispatch_dag_wave_nodes(
     admitted_attempts: &BTreeMap<Uuid, u32>,
     relay_mentions: &str,
     relay_author_reports: bool,
+    relay_team_coordinator_kickoff: bool,
+    verifier_roster_names: &BTreeSet<String>,
 ) -> (Vec<NodeCandidate>, BTreeMap<Uuid, String>, Vec<Uuid>) {
     let mut join_set = JoinSet::new();
     for slot in slots.iter().cloned() {
@@ -1290,6 +1360,7 @@ async fn dispatch_dag_wave_nodes(
         let quiescence = quiescence.clone();
         let attempt_ordinal = admitted_attempts.get(&slot.member_id).copied().unwrap_or(1);
         let relay_header = relay_mentions.to_owned();
+        let verifier_names = verifier_roster_names.clone();
         join_set.spawn(async move {
             let _turn_guard = quiescence.track_in_flight_turn();
             let turn = ctx.dispatch_member_turn(&slot).await;
@@ -1309,6 +1380,19 @@ async fn dispatch_dag_wave_nodes(
                         None,
                     )
                     .await;
+            } else if relay_team_coordinator_kickoff
+                && slot.role == DagRunRoleKind::Coordinator
+                && turn.outcome == DriverTurnOutcome::Done
+                && !ctx.is_cancelled()
+                && !turn.clean_output.is_empty()
+            {
+                post_team_coordinator_kickoff_if_needed(
+                    &ctx,
+                    &slot,
+                    &turn.clean_output,
+                    &verifier_names,
+                )
+                .await;
             }
             (slot, attempt_ordinal, turn)
         });
@@ -1348,6 +1432,16 @@ async fn commit_graph_handoff_intent(
     dag_revision: u64,
 ) -> Option<CoordinatorSynthesisDisposition> {
     if ctx.is_cancelled() {
+        return None;
+    }
+    if !run_stage3_team_convergence_synthesis_if_needed(
+        ctx,
+        lifecycle.quiescence(),
+        has_authors,
+        approved_verifiers,
+    )
+    .await
+    {
         return None;
     }
     let Some((commit_oid, verified_tree_blake3)) = ctx.capture_converged_anchor().await else {

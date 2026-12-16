@@ -398,34 +398,39 @@ fn contains_ascii_word_ignore_case(haystack: &str, needle: &str) -> bool {
     false
 }
 
+fn is_verdict_token_char(ch: char) -> bool {
+    is_ascii_word_char(ch) || (!ch.is_ascii() && ch.is_alphanumeric())
+}
+
 fn contains_verdict_value(prose: &str, allowed_values: &[&str]) -> bool {
-    let lower = prose.to_ascii_lowercase();
-    let bytes = lower.as_bytes();
-    let mut offset = 0usize;
-    while let Some(rel) = lower[offset..].find("verdict") {
-        let start = offset + rel;
-        let left_ok = start == 0 || !is_ascii_word_char(char::from(bytes[start - 1]));
-        let mut cursor = start + "verdict".len();
-        if left_ok {
-            while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
-                cursor += 1;
-            }
-            if cursor < bytes.len() && bytes[cursor] == b':' {
-                cursor += 1;
-                while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
-                    cursor += 1;
-                }
-                let val_start = cursor;
-                while cursor < bytes.len() && is_ascii_word_char(char::from(bytes[cursor])) {
-                    cursor += 1;
-                }
-                let token = &lower[val_start..cursor];
-                if allowed_values.contains(&token) {
+    let cleaned: String = prose.chars().filter(|&ch| ch != '*' && ch != '`').collect();
+    let lower = cleaned.to_lowercase();
+    for label in ["verdict", "판정"] {
+        let mut offset = 0usize;
+        while let Some(rel) = lower[offset..].find(label) {
+            let start = offset + rel;
+            let left_ok = start == 0
+                || lower[..start]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|prev| !is_ascii_word_char(prev) || label == "판정");
+            let after_label = &lower[start + label.len()..];
+            let trimmed_after = after_label.trim_start_matches([' ', '\t']);
+            if left_ok && let Some(after_colon) = trimmed_after.strip_prefix(':') {
+                let val_trimmed = after_colon.trim_start_matches([' ', '\t']);
+                let token_len: usize = val_trimmed
+                    .chars()
+                    .take_while(|&ch| is_verdict_token_char(ch))
+                    .map(char::len_utf8)
+                    .sum();
+                let token = &val_trimmed[..token_len];
+                if !token.is_empty() && allowed_values.contains(&token) {
                     return true;
                 }
             }
+            let step = lower[start..].chars().next().map_or(1, char::len_utf8);
+            offset = start + step;
         }
-        offset = start + 1;
     }
     false
 }
@@ -448,27 +453,37 @@ fn has_korean_need_phrase(prose: &str, stem: &str) -> bool {
     compact.contains(&format!("{stem}필요")) || compact.contains(&format!("{stem}이필요"))
 }
 
+const EXPLICIT_REJECT_VERDICT_VALUES: &[&str] = &[
+    "reject",
+    "rejected",
+    "block",
+    "blocked",
+    "fail",
+    "failed",
+    "hold",
+    "needs_changes",
+    "changes_requested",
+    "반려",
+    "거절",
+    "불합격",
+    "실패",
+    "보류",
+];
+
 fn has_explicit_final_pass(prose: &str) -> bool {
-    contains_verdict_value(prose, &["pass", "passed", "accepted", "approved"])
+    contains_verdict_value(
+        prose,
+        &[
+            "pass", "passed", "accepted", "approved", "승인", "통과", "합격",
+        ],
+    ) && !contains_verdict_value(prose, EXPLICIT_REJECT_VERDICT_VALUES)
 }
 
 fn has_reject_or_hold_signal(prose: &str) -> bool {
     if contains_any_literal_ignore_case(prose, &["[fix-needed]", "[blocked]"]) {
         return true;
     }
-    if contains_verdict_value(
-        prose,
-        &[
-            "reject",
-            "rejected",
-            "block",
-            "blocked",
-            "fail",
-            "failed",
-            "needs_changes",
-            "changes_requested",
-        ],
-    ) {
+    if contains_verdict_value(prose, EXPLICIT_REJECT_VERDICT_VALUES) {
         return true;
     }
     for word in [

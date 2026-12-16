@@ -148,7 +148,7 @@ struct ValidatedLaunchInput {
 }
 
 #[allow(clippy::too_many_lines)]
-pub(super) async fn launch_autonomous_dag_run(
+pub(crate) async fn launch_autonomous_dag_run(
     State(state): State<BackendState>,
     Path(workspace_path): Path<String>,
     Extension(principal): Extension<AuthenticatedPrincipal>,
@@ -1326,7 +1326,7 @@ fn parse_launch_acceptance_criteria(
 
 /// Validate workspace-scoped R2 MCP server definitions (at most 16, unique canonical IDs,
 /// clean absolute non-SSD stdio commands, HTTP(S) streamable URLs, and explicit access classes).
-fn parse_launch_mcp_servers(
+pub(crate) fn parse_launch_mcp_servers(
     items: &[LaunchDagRunMcpServerWire],
     excluded_root: Option<&std::path::Path>,
 ) -> Result<Vec<DagRunMcpServerSpec>, String> {
@@ -2488,7 +2488,7 @@ async fn resolve_launch_worktree_anchor(
     Err(ApiError::Runtime(RuntimeError::InvalidInput))
 }
 
-fn parse_launch_worktree(
+pub(crate) fn parse_launch_worktree(
     raw: &str,
 ) -> Result<Result<ForgeWorktreeRef, DagRunErrorResponse>, ApiError> {
     let trimmed = raw.trim();

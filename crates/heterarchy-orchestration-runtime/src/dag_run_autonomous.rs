@@ -396,6 +396,21 @@ mod tests {
         assert!(passed.passed);
         assert!(passed.fix_targets.is_empty());
 
+        let korean_passed = classify_verifier_assessment(
+            "**판정**: ACCEPTED\n운용팀이 실거래 재개 보류(HOLD_FOR_APPROVAL) 상신을 정상 기록함을 확인함.",
+            &workers,
+            "verifier-1",
+        );
+        assert!(korean_passed.passed);
+        assert!(korean_passed.fix_targets.is_empty());
+
+        let korean_hold = classify_verifier_assessment(
+            "**최종 판정**: 보류\n2배 비용 스트레스 수치가 누락됨.",
+            &workers,
+            "verifier-1",
+        );
+        assert!(!korean_hold.passed);
+
         assert_eq!(
             classify_coordinator_synthesis_disposition(
                 "Summary\n```dag-user-decision\n{\"question\":\"Pick option\"}\n```"
